@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from stock_agent import options_live_hooks as live_hooks
 from stock_agent.broker import BrokerError
 from stock_agent.options_book import Leg, StructState, Structure, new_structure_id
 from stock_agent.options_exec import close_value_floor
@@ -1188,8 +1189,40 @@ class DeskEngineMixin:
             for aid, q, px, t in sorted(slices, key=lambda x: x[3]):
                 st.leg_fills.append({"cid": cid, "purpose": rec["purpose"], "contract": sym, "qty": sign * int(q),
                                      "price": px, "at": t.isoformat(), "proof": "activity", "slice_id": aid})
+        if proved:
+            await self._record_live_fees(st, cid, ids, list(acts.values()))
         self._save()  # type: ignore[attr-defined]
         return proved
+
+    def _fee_fx(self) -> Mapping[str, float] | None:
+        fx = getattr(self, "fee_fx_to_usd", None)   # broker ExchangeRate per currency (account map)
+        try:
+            return fx() if callable(fx) else fx
+        except Exception:
+            return None
+
+    async def _record_live_fees(self, st: Structure, cid: str, order_ids: list[str], acts: list[dict]) -> None:
+        """Real-money epoch: real commissions from the fills (no-op on the Alpaca book).
+        Provisional/unknown-currency orders are retried by ``retry_fill_proofs``."""
+        res = live_hooks.record_fees(self.store, cid, acts, self._fee_fx())  # type: ignore[attr-defined]
+        if res is None:
+            return
+        meta = self.meta  # type: ignore[attr-defined]
+        pending: dict = meta.setdefault("fee_pending", {})
+        if res.get("status") == "final":
+            pending.pop(cid, None)
+        else:
+            pending[cid] = {"structure_id": st.id, "order_ids": order_ids}
+        self._j("options.fees_recorded", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
+                status=res.get("status"), fees_usd=res.get("fees_usd"))
+        if res.get("status") == "unknown_currency":
+            alerted: list = meta.setdefault("fee_ccy_alerted", [])
+            if cid not in alerted:
+                alerted.append(cid)
+                await self._alert("warning", f"Options fee currency unknown: {st.underlying}",  # type: ignore[attr-defined]
+                                  f"Commission in {', '.join(res.get('unknown_currencies') or [])} with no broker "
+                                  "rate; using the provisional USD minimum until a rate arrives.",
+                                  key=f"opt-fee-ccy-{cid}")
 
     async def retry_fill_proofs(self, *, max_attempts: int = 3) -> int:
         """Report-time retry (lead ruling): re-fetch FILL activities for recorded orders
@@ -1197,6 +1230,8 @@ class DeskEngineMixin:
         the activities state them. Returns how many orders were upgraded."""
         tries: dict[str, int] = self.__dict__.setdefault("_fill_proof_tries", {})
         upgraded = 0
+        await self._apply_fill_corrections()
+        await self._retry_live_fees()
         for st in list(self.structures):  # type: ignore[attr-defined]
             cids = sorted({f["cid"] for f in st.leg_fills if f.get("proof") in ("order_record", "unproved")})
             for cid in cids:
@@ -1214,6 +1249,51 @@ class DeskEngineMixin:
                 if await self._prove_leg_fills(st, order):
                     upgraded += 1
         return upgraded
+
+    async def _apply_fill_corrections(self) -> None:
+        """Lead ruling 5: a corrected execution re-proves its order (and so re-records fees
+        and re-scores). Matched by client order id, or by the replaced activity ids."""
+        meta = self.meta  # type: ignore[attr-defined]
+        seen: list = meta.setdefault("fill_corrections_seen", [])
+        for corr in live_hooks.new_corrections(self.store, seen):  # type: ignore[attr-defined]
+            replaced = {str(x) for x in corr.get("replaced") or ()}
+            for st in list(self.structures):  # type: ignore[attr-defined]
+                cids = {f["cid"] for f in st.leg_fills
+                        if f.get("cid") and (f["cid"] == corr.get("client_order_id")
+                                             or str(f.get("slice_id")) in replaced)}
+                for cid in sorted(cids):
+                    st.leg_fills = live_hooks.collapse_for_reproof(st.leg_fills, cid)
+                    try:
+                        order = await self.broker.get_order_by_client_id(cid)  # type: ignore[attr-defined]
+                    except Exception:
+                        order = None
+                    self._j("options.fill_corrected", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
+                            activity_id=corr.get("activity_id"))
+                    if order is not None:
+                        await self._prove_leg_fills(st, order)
+            seen.append(str(corr.get("activity_id")))
+            del seen[:-500]
+        self._save()  # type: ignore[attr-defined]
+
+    async def _retry_live_fees(self) -> None:
+        pending: dict = dict(self.meta.get("fee_pending") or {})  # type: ignore[attr-defined]
+        by_id = {st.id: st for st in self.structures}  # type: ignore[attr-defined]
+        for cid, info in pending.items():
+            st = by_id.get(info.get("structure_id"))
+            ids = list(info.get("order_ids") or ())
+            if st is None or not ids:
+                self.meta["fee_pending"].pop(cid, None)  # type: ignore[attr-defined]
+                continue
+            acts: dict[str, dict] = {}
+            try:
+                for oid in ids:
+                    for a in await self.broker.get_activities(("FILL",), order_id=oid):  # type: ignore[attr-defined]
+                        if a.get("order_id") in ids and a.get("id"):
+                            acts[str(a["id"])] = a
+            except Exception:
+                continue
+            await self._record_live_fees(st, cid, ids, list(acts.values()))
+        self._save()  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------ exits
     @staticmethod

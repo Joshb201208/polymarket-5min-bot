@@ -33,6 +33,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from stock_agent import options_live_hooks as live_hooks
 from stock_agent.broker import BrokerError, BrokerOrder, BrokerPosition
 from stock_agent.broker_factory import broker_name
 from stock_agent.margin_capacity import ACCOUNT_MAX_AGE, MarginCapacity, MarginRegime
@@ -1076,6 +1077,13 @@ class OptionsManager(DeskEngineMixin):
         extras = [_Pos(sym, broker_qty[sym], p.avg_entry_price) for sym, p in opt_pos.items()
                   if sym not in claimed and sym not in in_flight and broker_qty[sym] != 0]
         if extras:
+            # real-money epoch: never adopt a leg the bot did not create (watch-only), nor one
+            # the core reconcile has not classified yet (held for the next round)
+            ok, held = live_hooks.split_adoptable(self.store, [x.symbol for x in extras])
+            if held:
+                self._j("options.adoption_held", symbols=sorted(held), reason="watch-only or not yet classified")
+            extras = [x for x in extras if x.symbol in ok]
+        if extras:
             for st in adopt_positions(extras, now, self.meta.get("legacy_hints")):
                 self.structures.append(st)
                 rep.adopted.append(st.id)
@@ -1198,9 +1206,12 @@ class OptionsManager(DeskEngineMixin):
             await self._repair(now, out)
             if not self.mode.may_manage:
                 return out
+            watch = live_hooks.watch_only_contracts(self.store)
             for st in list(self.structures):
                 if st.st is not StructState.OPEN:
                     continue
+                if watch and any(lg.symbol in watch for lg in st.legs):
+                    continue  # watch-only (not the bot's): never closed or rolled
                 try:
                     v2 = self.is_v2(st)  # new-family structures exit on their own tables and signs
                     reason = await self._managed_exit_reason(st, now, v2=v2)
@@ -1255,7 +1266,10 @@ class OptionsManager(DeskEngineMixin):
         rep = out.reconcile
         if rep is None:
             return
+        watch = live_hooks.watch_only_contracts(self.store)
         for sym, qty in rep.short_stock.items():
+            if sym in watch:
+                continue  # a short the bot did not create is watch-only: never covered by the bot
             if self._cover_short is None:
                 await self._alert("critical", f"Short stock {sym}", f"{qty} shares short and no cover service",
                                   key=f"opt-short-{sym}")
@@ -1267,6 +1281,8 @@ class OptionsManager(DeskEngineMixin):
             except Exception as e:
                 await self._alert("critical", f"Short stock cover failed: {sym}", str(e), key=f"opt-short-{sym}")
         for st in [s for s in self.structures if s.st is StructState.REPAIR]:
+            if watch and any(lg.symbol in watch for lg in st.legs):
+                continue  # watch-only legs are never repaired by the bot
             try:
                 res = await self._close(st, ExitReason.REPAIR, now)
                 out.repairs.append(f"close {st.id}: {res}")
