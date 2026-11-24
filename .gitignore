@@ -6,6 +6,8 @@
 
 # Runtime state & rotating logs
 data/
+!stock_agent/data/
+!stock_agent/data/macro_calendar.json
 *.log
 
 # Python bytecode & virtualenvs

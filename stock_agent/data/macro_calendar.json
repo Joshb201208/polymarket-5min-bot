@@ -1,0 +1,419 @@
+{
+  "retrieved_at": "2026-11-24T00:00:00Z",
+  "valid_from": "2026-01-01",
+  "valid_through": "2027-12-31",
+  "source_urls": [
+    "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+    "https://www.bls.gov/schedule/news_release/cpi.htm",
+    "https://www.bls.gov/schedule/news_release/empsit.htm",
+    "https://www.bls.gov/schedule/2026/home.htm",
+    "https://www.bls.gov/schedule/2027/home.htm"
+  ],
+  "sources": {
+    "fomc": [
+      "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    ],
+    "cpi": [
+      "https://www.bls.gov/schedule/news_release/cpi.htm",
+      "https://www.bls.gov/schedule/2026/home.htm",
+      "https://www.bls.gov/schedule/2027/home.htm"
+    ],
+    "jobs": [
+      "https://www.bls.gov/schedule/news_release/empsit.htm",
+      "https://www.bls.gov/schedule/2026/home.htm",
+      "https://www.bls.gov/schedule/2027/home.htm"
+    ]
+  },
+  "events": [
+    {
+      "kind": "jobs",
+      "date": "2026-01-09",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-01-13",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-01-28",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-02-11",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-02-13",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-03-06",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-03-11",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-03-18",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-04-03",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-04-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-04-29",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-05-08",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-05-12",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-06-05",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-06-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-06-17",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-07-02",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-07-14",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-07-29",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-08-07",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-08-12",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-09-04",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-09-11",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-09-16",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-10-02",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-10-14",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/2026/home.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-10-28",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-11-06",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-11-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2026-12-04",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2026-12-09",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2026-12-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-01-08",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-01-13",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-01-27",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-02-05",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-02-11",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-03-05",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-03-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-03-17",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-04-02",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-04-13",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-04-28",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-05-07",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-05-12",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-06-04",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-06-09",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-06-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-07-02",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-07-14",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-07-28",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-08-06",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-08-11",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-09-03",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-09-14",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-09-15",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-10-08",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-10-14",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-10-27",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-11-05",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-11-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2027-11-17",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    },
+    {
+      "kind": "jobs",
+      "date": "2027-12-03",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/empsit.htm"
+    },
+    {
+      "kind": "cpi",
+      "date": "2027-12-10",
+      "time_et": "08:30",
+      "source_url": "https://www.bls.gov/schedule/news_release/cpi.htm"
+    },
+    {
+      "kind": "fomc",
+      "date": "2028-01-26",
+      "time_et": "14:00",
+      "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+    }
+  ]
+}
