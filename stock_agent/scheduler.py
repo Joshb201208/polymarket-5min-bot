@@ -37,6 +37,11 @@ from stock_agent.options_desk_schedule import (
 from stock_agent.options_manager import OptionCandidate, OptionsError, OptionsManager
 from stock_agent.options_provider_runtime import PROVIDER_TIMEOUT, OptionsProviderRuntime
 from stock_agent.options_settings import resolve_mode
+from stock_agent.options_stage_policy import (
+    apply_certified_loss_holds,
+    apply_weekly_stage_decisions,
+    release_review_pauses,
+)
 from stock_agent.performance import DEPOSIT_KINDS, close_session
 from stock_agent.price_service import PriceService
 from stock_agent.research_gate import ResearchGate
@@ -1184,6 +1189,7 @@ class StockAgentScheduler:
                                   key="options-startup")
         if self._shutdown:
             return
+        self._review_options_stages(_now_utc())
         self._state_ready = True
         self._publish_runtime()
         startup_at = _now_et()
@@ -1250,6 +1256,7 @@ class StockAgentScheduler:
                     rollback=event["event"] == "rollback",
                 ):
                     self.store.kv_set("deploy.last_notified", event["at"])
+        self._review_options_stages(_now_utc())
         try:
             async with asyncio.timeout(6):
                 note = "broker sync healthy" if self._reconciled else "broker sync needs attention"
@@ -2068,8 +2075,12 @@ class StockAgentScheduler:
 
     async def _run_options_lane(self, now: datetime):
         if self._desk_enabled():
-            async with asyncio.timeout(MONITOR_TIMEOUT):
-                await self._check_options_positions()
+            try:
+                async with asyncio.timeout(MONITOR_TIMEOUT):
+                    await self._check_options_positions()
+            finally:
+                # A confirmed close may have been recorded before a later monitor error.
+                self._review_options_stages(_now_utc())
             return
         await self._check_options_positions()
         if not self._entries_enabled():
@@ -2639,13 +2650,37 @@ class StockAgentScheduler:
             try:
                 grade = self._options_report_quote_grade()
                 async with asyncio.timeout(8):
-                    embeds, _ = await builder.build_weekly_options_scorecard(as_of_date=day, quote_grade=grade)
+                    embeds, score = await builder.build_weekly_options_scorecard(as_of_date=day, quote_grade=grade)
+                options_ledger = getattr(self, "options_ledger", None)
+                if self._desk_enabled() and options_ledger is not None:
+                    try:
+                        apply_weekly_stage_decisions(options_ledger, self.calendar, day, score)
+                    except Exception as exc:
+                        logger.warning("R6 options stage review incomplete: %s", type(exc).__name__)
                 if embeds:
                     self.alerts.alert("info", f"Weekly Options Scorecard: {day}", "",
                                       key=f"weekly_options_scorecard:{now.strftime('%Y-%W')}",
                                       channel_key="options:weekly_eli5", embeds=embeds)
             except Exception as exc:
                 logger.warning("Weekly options scorecard unavailable: %s", type(exc).__name__)
+
+    def _alert_r6_max_loss(self, family: str, structure_id: str) -> bool:
+        return self.alerts.alert(
+            "critical", "Options loss exceeded certified maximum",
+            f"Trade {structure_id} in {family} exceeded 1.05× certified maximum loss. "
+            "This family cannot open new trades until explicit operator override; exits remain active.",
+            key=f"options-r6-max-loss:{structure_id}", channel_key="options:risk", mirror_telegram=True,
+        )
+
+    def _review_options_stages(self, now: datetime) -> None:
+        if not self._desk_enabled() or (ledger := getattr(self, "options_ledger", None)) is None:
+            return
+        try:
+            apply_certified_loss_holds(ledger, ledger.certified_loss_breaches(), on_bug=self._alert_r6_max_loss)
+            release_review_pauses(ledger, self.calendar, now)
+        except Exception as exc:
+            # Do not lift a temporary hold when the certified-loss sweep failed.
+            logger.warning("R6 options stage maintenance incomplete: %s", type(exc).__name__)
 
     async def _run_options_scan(self):
         """Once-per-session options entry scan via OptionsManager.

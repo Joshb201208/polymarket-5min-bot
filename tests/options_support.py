@@ -183,17 +183,17 @@ def requote(world, sym, mid, half=0.05):
 
 
 def main_config(**overrides):
-    """Config exactly as ``python -m stock_agent`` builds it: Settings from the environment
-    (the test world's env plus these overrides), then ``Config(**settings fields)``."""
+    """Run the same environment-to-Config path as ``python -m stock_agent``."""
     import os
 
-    from stock_agent.config import Config, Settings, load_settings
+    from stock_agent.config import Config, load_settings
 
     env = dict(os.environ)
+    env["STOCK_DATA_DIR"] = str(Config.DATA_DIR)
     for name, value in overrides.items():
         env[name] = ("true" if value else "false") if isinstance(value, bool) else str(value)
     settings = load_settings(environ=env, load_dotenv_file=False, require_runtime_secrets=False)
-    return Config(**{name: getattr(settings, name) for name in Settings.model_fields})
+    return Config.from_settings(settings)
 
 
 def set_capabilities(broker, caps):
