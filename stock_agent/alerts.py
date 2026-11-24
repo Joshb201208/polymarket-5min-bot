@@ -33,39 +33,40 @@ from zoneinfo import ZoneInfo
 
 from stock_agent.config import Config
 from stock_agent.discord_alerts import DiscordReporter
+from stock_agent.logging_setup import redact_text
 from stock_agent.telegram_alerts import TelegramReporter, _escape_html
 
 logger = logging.getLogger(__name__)
 
-_QUERY_SECRET_RE = re.compile(
-    r"(?i)((?:[?&]|\b)(?:[a-z0-9_]*_)?(?:apikey|api_key|token|access_token|secret|password|auth|key)=)([^&\s'\"<>]+)"
-)
-_HEADER_SECRET_RE = re.compile(
-    r"(?i)(\b(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|(?:[a-z0-9_]*_)?(?:apikey|api_key|secret_key|token))\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
-)
-_BOT_PATH_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
 
-
-def redact_secrets_in_text(text: str) -> str:
-    """Mask URL query keys, auth headers (Bot/Bearer/API keys), and Telegram bot paths."""
+def redact_secrets_in_text(
+    text: str,
+    *,
+    secrets: Iterable[str] = (),
+    config: Any = None,
+) -> str:
+    """Mask URL query/S3 keys, auth headers, configured secrets, and Telegram bot paths."""
     if not text:
         return ""
-    cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", str(text))
-    cleaned = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _BOT_PATH_RE.sub("/bot[REDACTED]", cleaned)
-    return cleaned
+    return redact_text(
+        str(text),
+        secrets=secrets,
+        mask_bot_id=True,
+        include_config_secrets=True,
+        config=config,
+    )
 
 
-def _redact_structure(value: Any) -> Any:
+def _redact_structure(value: Any, *, config: Any = None) -> Any:
     """Recursively scrub credentials from embed dicts, lists, and tuples."""
     if isinstance(value, str):
-        return redact_secrets_in_text(value)
+        return redact_secrets_in_text(value, config=config)
     if isinstance(value, dict):
-        return {k: _redact_structure(v) for k, v in value.items()}
+        return {k: _redact_structure(v, config=config) for k, v in value.items()}
     if isinstance(value, list):
-        return [_redact_structure(v) for v in value]
+        return [_redact_structure(v, config=config) for v in value]
     if isinstance(value, tuple):
-        return tuple(_redact_structure(v) for v in value)
+        return tuple(_redact_structure(v, config=config) for v in value)
     return value
 
 
@@ -514,10 +515,10 @@ class AlertService:
         if dedupe_window_sec is None and dedupe_window is not None:
             dedupe_window_sec = dedupe_window
         sev = coerce_severity(severity)
-        clean_title = redact_secrets_in_text(title).strip() or "Stock Agent Notice"
-        clean_body = redact_secrets_in_text(body).strip()
+        clean_title = redact_secrets_in_text(title, config=self.config).strip() or "Stock Agent Notice"
+        clean_body = redact_secrets_in_text(body, config=self.config).strip()
         raw_key = key.strip() if isinstance(key, str) and key.strip() else None
-        dedup_key = redact_secrets_in_text(raw_key) if raw_key else None
+        dedup_key = redact_secrets_in_text(raw_key, config=self.config) if raw_key else None
 
         default_channel = "risk" if sev in (Severity.CRITICAL, Severity.WARNING) else "announcements"
         target_channel = channel_key or default_channel
@@ -582,10 +583,14 @@ class AlertService:
             return False
 
         clean_fields = [
-            (redact_secrets_in_text(name), redact_secrets_in_text(val), bool(inl))
+            (
+                redact_secrets_in_text(name, config=self.config),
+                redact_secrets_in_text(val, config=self.config),
+                bool(inl),
+            )
             for name, val, inl in (fields or [])
         ]
-        clean_embeds = _redact_structure(list(embeds or []))
+        clean_embeds = _redact_structure(list(embeds or []), config=self.config)
 
         event = AlertEvent(
             event_id=f"alrt-{uuid.uuid4().hex[:16]}",

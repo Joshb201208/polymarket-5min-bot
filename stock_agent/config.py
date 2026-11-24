@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -37,6 +37,108 @@ _SECRET_EXTRA_NAMES = frozenset({"HEARTBEAT_PING_URL", "HEARTBEAT_URL"})
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
 _VALID_RESEARCH_PROVIDERS = frozenset({"perplexity", "openai", "anthropic"})
+
+# Retired v0 OPTIONS_* fields removed per OPTIONS_DESK_PLAN.md R3 / Slice I.
+RETIRED_OPTIONS_V0_NAMES: tuple[str, ...] = (
+    "OPTIONS_MAX_POSITIONS",
+    "OPTIONS_MAX_SINGLE_TRADE_PCT",
+    "OPTIONS_MAX_TOTAL_EXPOSURE_PCT",
+    "OPTIONS_AUTO_CLOSE_PROFIT_PCT",
+    "OPTIONS_AUTO_CLOSE_DTE",
+    "OPTIONS_MIN_DTE",
+    "OPTIONS_MAX_DTE",
+    "OPTIONS_MIN_PREMIUM_PCT",
+    "OPTIONS_SPREAD_WIDTH_MIN",
+    "OPTIONS_SPREAD_WIDTH_MAX",
+    "OPTIONS_MIN_RR_RATIO",
+)
+
+# Canonical option family sets (INTERFACES.md §2 / OPTIONS_DESK_PLAN.md R1).
+DEFAULT_OPTIONS_FAMILIES: tuple[str, ...] = (
+    "long_call",
+    "long_put",
+    "call_debit_spread",
+    "put_debit_spread",
+)
+
+WAVE1_OPEN_FAMILIES: frozenset[str] = frozenset({
+    "long_call",
+    "long_put",
+    "call_debit_spread",
+    "put_debit_spread",
+    "put_credit_spread",
+    "call_credit_spread",
+    "iron_condor",
+    "long_straddle",
+    "long_strangle",
+    "protective_put",
+    "index_put_hedge",
+})
+
+NON_WAVE1_FAMILIES: frozenset[str] = frozenset({
+    "iron_butterfly",
+    "cash_secured_put",
+    "covered_call",
+    "collar",
+    "calendar",
+    "diagonal",
+    "custom",
+})
+
+ALL_KNOWN_FAMILIES: frozenset[str] = WAVE1_OPEN_FAMILIES | NON_WAVE1_FAMILIES
+
+_LEGACY_FAMILY_ALIASES: dict[str, str] = {
+    "bull_call_spread": "call_debit_spread",
+    "bear_put_spread": "put_debit_spread",
+}
+
+_FAMILY_STAGE_TIGHTNESS_RANK: dict[str, int] = {
+    "active": 0,
+    "probation": 1,
+    "demoted": 2,
+    "paused": 3,
+    "killed": 4,
+}
+_FAMILY_STAGE_PREFIX = "OPTIONS_FAMILY_STAGE_"
+
+# R3 hard code ceilings (OPTIONS_DESK_PLAN.md R3: 25% total / 24 structures / 3% per trade).
+OPTIONS_HARD_MAX_LOSS_TOTAL_PCT = 0.25
+OPTIONS_HARD_MAX_STRUCTURES = 24
+OPTIONS_HARD_PER_TRADE_LOSS_PCT = 0.03
+OPTIONS_HARD_SESSION_NEW_RISK_PCT = 0.05
+OPTIONS_HARD_SESSION_MAX_NEW_STRUCTURES = 8
+
+# Mapping from RiskProfile field key (options_desk_risk.py) -> (Settings field, standard default, small default).
+_OPTIONS_DESK_RISK_SPECS: tuple[tuple[str, str, float | int, float | int], ...] = (
+    ("total_loss", "OPTIONS_DESK_MAX_LOSS_TOTAL_PCT", 0.20, 0.20),
+    ("structures", "OPTIONS_DESK_MAX_STRUCTURES", 20, 8),
+    ("probation_trade", "OPTIONS_DESK_PROBATION_MAX_LOSS_PCT", 0.01, 0.01),
+    ("promoted_trade", "OPTIONS_DESK_PROMOTED_MAX_LOSS_PCT", 0.02, 0.015),
+    ("session_risk", "OPTIONS_DESK_SESSION_NEW_RISK_PCT", 0.04, 0.04),
+    ("session_count", "OPTIONS_DESK_SESSION_MAX_NEW_STRUCTURES", 6, 3),
+    ("probation_session_count", "OPTIONS_DESK_SESSION_PROBATION_MAX_NEW_STRUCTURES", 3, 3),
+    ("issuer", "OPTIONS_DESK_ISSUER_MAX_LOSS_PCT", 0.03, 0.03),
+    ("sector", "OPTIONS_DESK_SECTOR_MAX_LOSS_PCT", 0.06, 0.06),
+    ("expiry_week", "OPTIONS_DESK_EXPIRY_WEEK_MAX_LOSS_PCT", 0.08, 0.08),
+    ("earnings_total", "OPTIONS_DESK_EARNINGS_TOTAL_MAX_LOSS_PCT", 0.03, 0.03),
+    ("earnings_issuer", "OPTIONS_DESK_EARNINGS_ISSUER_MAX_LOSS_PCT", 0.01, 0.01),
+    ("session_loss", "OPTIONS_DESK_SESSION_LOSS_STOP_PCT", 0.02, 0.02),
+    ("rolling_probation", "OPTIONS_DESK_ROLLING20_PROBATION_LOSS_PCT", 0.04, 0.04),
+    ("rolling_pause", "OPTIONS_DESK_ROLLING20_PAUSE_LOSS_PCT", 0.07, 0.07),
+    ("pause_sessions", "OPTIONS_DESK_ROLLING20_PAUSE_SESSIONS", 5, 5),
+    ("assignment_issuer", "OPTIONS_DESK_GROSS_ASSIGNMENT_ISSUER_PCT", 0.25, 0.25),
+    ("assignment_total", "OPTIONS_DESK_GROSS_ASSIGNMENT_TOTAL_PCT", 0.40, 0.40),
+)
+_OPTIONS_DESK_DEFAULT_BY_FIELD: dict[str, float | int] = {
+    field_name: std_default for _, field_name, std_default, _ in _OPTIONS_DESK_RISK_SPECS
+}
+
+_OPTIONS_PAUSE_FILENAMES: tuple[str, ...] = (
+    "PAUSED",
+    "OPTIONS_PAUSED",
+    "options-paused",
+    "options-deploy-freeze",
+)
 
 _DEFAULT_DISCORD_CHANNEL_ENV: tuple[tuple[str, str, str], ...] = (
     ("announcements", "DISCORD_CH_ANNOUNCEMENTS", "1488045682710413312"),
@@ -152,6 +254,17 @@ class SettingsError(ValueError):
     """Plain-language startup configuration error."""
 
 
+class _ClassOrInstanceMethod:
+    """Descriptor allowing ``Config.fn(...)`` and ``Config().fn(...)`` identically."""
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        self._fn = fn
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Callable[..., Any]:
+        target = objtype if obj is None else obj
+        return lambda *args, **kwargs: self._fn(target, *args, **kwargs)
+
+
 def _default_data_dir() -> Path:
     try:
         return _VPS_DATA_DIR if _VPS_DATA_DIR.exists() else _LOCAL_DATA_DIR
@@ -181,17 +294,58 @@ def _parse_strict_bool(value: Any, env_name: str) -> bool:
     )
 
 
-def _pause_file_exists(data_dir: Path) -> bool:
-    candidates = [data_dir / "PAUSED"]
+def _candidate_data_dirs(data_dir: Path) -> list[Path]:
+    dirs = [data_dir]
     if data_dir.parent.name == "data":
-        candidates.append(data_dir.parent / "PAUSED")
-    for candidate in candidates:
+        dirs.append(data_dir.parent)
+    return dirs
+
+
+def _pause_file_exists(data_dir: Path) -> bool:
+    for base in _candidate_data_dirs(data_dir):
         try:
-            if candidate.exists():
+            if (base / "PAUSED").exists():
                 return True
         except OSError:
             continue
     return False
+
+
+def _options_pause_file_reasons(data_dir: Path) -> list[str]:
+    found: list[str] = []
+    for base in _candidate_data_dirs(data_dir):
+        for marker in _OPTIONS_PAUSE_FILENAMES:
+            try:
+                if (base / marker).exists():
+                    reason = f"file:{marker}"
+                    if reason not in found:
+                        found.append(reason)
+            except OSError:
+                continue
+    return found
+
+
+def normalize_option_family(raw_family: str) -> str:
+    """Normalize canonical or legacy option family name; raises ValueError on unknown."""
+    cleaned = str(raw_family).strip().lower()
+    cleaned = _LEGACY_FAMILY_ALIASES.get(cleaned, cleaned)
+    if cleaned not in ALL_KNOWN_FAMILIES:
+        raise ValueError(f"Unknown option family {raw_family!r}")
+    return cleaned
+
+
+def _validate_family_stage_overrides(raw: Mapping[str, Any]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for raw_family, raw_stage in raw.items():
+        fam = normalize_option_family(str(raw_family))
+        stage = str(raw_stage).strip().lower()
+        if stage not in _FAMILY_STAGE_TIGHTNESS_RANK:
+            allowed = ", ".join(_FAMILY_STAGE_TIGHTNESS_RANK)
+            raise ValueError(
+                f"Invalid stage override {raw_stage!r} for family {fam!r} (expected one of: {allowed})"
+            )
+        normalized[fam] = stage
+    return normalized
 
 
 class Settings(BaseModel):
@@ -202,12 +356,20 @@ class Settings(BaseModel):
     _BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset({
         "STOCK_AGENT_LIVE_CONFIRMED",
         "STOCK_TRADING_PAUSED",
+        "STOCK_AGENT_CREDENTIAL_PROXY",
         "RISK_PAUSE_NEW_BUYS",
         "MARGIN_ENABLED",
         "EARNINGS_CHECK_ENABLED",
         "FMP_QUOTES_ENABLED",
         "TIPRANKS_ENABLED",
+        "ORATS_ENABLED",
+        "UNUSUAL_WHALES_ENABLED",
         "OPTIONS_ENABLED",
+        "OPTIONS_ENGINE_V2",
+        "OPTIONS_DESK_ENABLED",
+        "OPTIONS_DESK_LEDGER",
+        "OPTIONS_EXEC_V2",
+        "OPTIONS_PAUSED",
         "RESEARCH_SHARE_NOTES",
     })
 
@@ -220,6 +382,7 @@ class Settings(BaseModel):
     MODE: Literal["PAPER", "LIVE"] = "PAPER"
     STOCK_AGENT_LIVE_CONFIRMED: bool = False
     STOCK_TRADING_PAUSED: bool = False
+    STOCK_AGENT_CREDENTIAL_PROXY: bool = False
 
     # ── Research pipeline & LLM routes (owned by research_pipeline) ────────────────
     PERPLEXITY_API_KEY: str = ""
@@ -235,15 +398,21 @@ class Settings(BaseModel):
     RESEARCH_THESIS_MAX_AGE_H: int = Field(default=96, ge=1)
     RESEARCH_MAX_ADJUSTMENT: int = Field(default=1, ge=0, le=1)
     RESEARCH_WEEKLY_BUDGET_USD: float = Field(default=15.0, ge=0.0)
+    OPTIONS_STRATEGIST_SESSION_BUDGET_USD: float = Field(default=0.25, ge=0.0, le=0.25)
+    OPTIONS_STRATEGIST_WEEKLY_BUDGET_USD: float = Field(default=1.25, ge=0.0, le=1.25)
     RESEARCH_EXIT_RESERVE_PCT: int = Field(default=20, ge=0, lt=100)
     RESEARCH_MAX_MODEL_EXITS_PER_SESSION: int = Field(default=4, ge=1)
     RESEARCH_SHARE_NOTES: bool = False
 
-    # ── News & market data providers (owned by news_data) ──────────────────────────
+    # ── News, options data & market data providers (owned by news_data / security_config) ──
     FMP_API_KEY: str = ""
     FMP_QUOTES_ENABLED: bool = True
     FINNHUB_API_KEY: str = ""
     SEC_USER_AGENT: str = ""
+    ORATS_ENABLED: bool = False
+    ORATS_API_TOKEN: str = ""
+    UNUSUAL_WHALES_ENABLED: bool = False
+    UNUSUAL_WHALES_API_KEY: str = ""
     TIPRANKS_ENABLED: bool = True
     TIPRANKS_MIN_SMART_SCORE: int = Field(default=8, ge=1, le=10)
     TIPRANKS_UNIVERSE_LIMIT: int = Field(default=100, ge=1, le=10_000)
@@ -266,7 +435,7 @@ class Settings(BaseModel):
     ALERT_INFO_COOLDOWN_SEC: int = Field(default=3600, ge=0)
     ALERT_OUTBOX_MAX_ITEMS: int = Field(default=200, ge=1)
 
-    # ── Risk limits (owned by risk_limits) ─────────────────────────────────────────
+    # ── Risk limits (owned by risk_limits / security_config) ───────────────────────
     MAX_POSITION_PCT: float = Field(default=0.15, gt=0.0, le=1.0)
     MARGIN_ENABLED: bool = True
     MAX_GROSS_EXPOSURE_PCT: float = Field(default=2.00, gt=0.0, le=2.0)
@@ -294,9 +463,16 @@ class Settings(BaseModel):
     DRAWDOWN_RECOVERY_SESSIONS: int = Field(default=5, ge=1, le=10_000)
     DRAWDOWN_ROLLING_SESSIONS: int = Field(default=252, ge=2, le=10_000)
     DRAWDOWN_PAUSE_MAX_SESSIONS: int = Field(default=21, ge=1, le=10_000)
-    RISK_OPTION_MAX_LOSS_PCT: float = Field(default=0.03, gt=0.0, le=1.0)
-    RISK_OPTION_TOTAL_LOSS_PCT: float = Field(default=0.10, gt=0.0, le=1.0)
-    RISK_OPTION_MAX_STRUCTURES: int = Field(default=6, ge=1)
+    # Legacy options path limits kept at 691e98a defaults, bounded by R3 hard ceilings (3% / 25% / 24).
+    RISK_OPTION_MAX_LOSS_PCT: float = Field(
+        default=0.03, gt=0.0, le=OPTIONS_HARD_PER_TRADE_LOSS_PCT
+    )
+    RISK_OPTION_TOTAL_LOSS_PCT: float = Field(
+        default=0.10, gt=0.0, le=OPTIONS_HARD_MAX_LOSS_TOTAL_PCT
+    )
+    RISK_OPTION_MAX_STRUCTURES: int = Field(
+        default=6, ge=1, le=OPTIONS_HARD_MAX_STRUCTURES
+    )
     MIN_CONVICTION: int = Field(default=7, ge=1, le=10)
     CONVICTION_SIZE_MAP: dict[int, float] = Field(
         default_factory=lambda: dict(_DEFAULT_CONVICTION_SIZE_MAP)
@@ -311,20 +487,48 @@ class Settings(BaseModel):
     )
     SECTOR_MAP: dict[str, str] = Field(default_factory=lambda: dict(_DEFAULT_SECTOR_MAP))
 
-    # ── Options (owned by options) ─────────────────────────────────────────────────
+    # ── Options desk flags, kill switches & R3 ceilings (owned by options / security_config) ──
     OPTIONS_MODE: Literal["defined_risk", "close_only", "off"] = "defined_risk"
     OPTIONS_ENABLED: bool = True
-    OPTIONS_MAX_POSITIONS: int = Field(default=10, ge=1)
-    OPTIONS_MAX_SINGLE_TRADE_PCT: float = Field(default=0.07, gt=0.0, le=1.0)
-    OPTIONS_MAX_TOTAL_EXPOSURE_PCT: float = Field(default=0.15, gt=0.0, le=1.0)
-    OPTIONS_AUTO_CLOSE_PROFIT_PCT: float = Field(default=0.50, gt=0.0)
-    OPTIONS_AUTO_CLOSE_DTE: int = Field(default=3, ge=0)
-    OPTIONS_MIN_DTE: int = Field(default=14, ge=1)
-    OPTIONS_MAX_DTE: int = Field(default=45, ge=1)
-    OPTIONS_MIN_PREMIUM_PCT: float = Field(default=0.005, ge=0.0)
-    OPTIONS_SPREAD_WIDTH_MIN: float = Field(default=5.0, gt=0.0)
-    OPTIONS_SPREAD_WIDTH_MAX: float = Field(default=10.0, gt=0.0)
-    OPTIONS_MIN_RR_RATIO: float = Field(default=2.0, gt=0.0)
+    OPTIONS_ENGINE_V2: bool = False
+    OPTIONS_DESK_ENABLED: bool = False
+    OPTIONS_DESK_LEDGER: bool = False
+    OPTIONS_EXEC_V2: bool = False
+    OPTIONS_PAUSED: bool = False
+    OPTIONS_RISK_PROFILE: Literal["standard", "small"] = "standard"
+    OPTIONS_FAMILIES: tuple[str, ...] = DEFAULT_OPTIONS_FAMILIES
+    OPTIONS_FAMILY_STAGE_OVERRIDES: dict[str, str] = Field(default_factory=dict)
+
+    # R3 capital, concentration & brake limits (.env may only tighten active profile defaults;
+    # hard ceilings 25% total / 24 structures / 3% per trade enforced in code).
+    OPTIONS_DESK_MAX_LOSS_TOTAL_PCT: float = Field(
+        default=0.20, gt=0.0, le=OPTIONS_HARD_MAX_LOSS_TOTAL_PCT
+    )
+    OPTIONS_DESK_MAX_STRUCTURES: int = Field(
+        default=20, ge=1, le=OPTIONS_HARD_MAX_STRUCTURES
+    )
+    OPTIONS_DESK_PROBATION_MAX_LOSS_PCT: float = Field(default=0.01, gt=0.0, le=0.01)
+    OPTIONS_DESK_PROMOTED_MAX_LOSS_PCT: float = Field(
+        default=0.02, gt=0.0, le=OPTIONS_HARD_PER_TRADE_LOSS_PCT
+    )
+    OPTIONS_DESK_SESSION_NEW_RISK_PCT: float = Field(
+        default=0.04, gt=0.0, le=OPTIONS_HARD_SESSION_NEW_RISK_PCT
+    )
+    OPTIONS_DESK_SESSION_MAX_NEW_STRUCTURES: int = Field(
+        default=6, ge=1, le=OPTIONS_HARD_SESSION_MAX_NEW_STRUCTURES
+    )
+    OPTIONS_DESK_SESSION_PROBATION_MAX_NEW_STRUCTURES: int = Field(default=3, ge=1, le=3)
+    OPTIONS_DESK_ISSUER_MAX_LOSS_PCT: float = Field(default=0.03, gt=0.0, le=0.03)
+    OPTIONS_DESK_SECTOR_MAX_LOSS_PCT: float = Field(default=0.06, gt=0.0, le=0.06)
+    OPTIONS_DESK_EXPIRY_WEEK_MAX_LOSS_PCT: float = Field(default=0.08, gt=0.0, le=0.08)
+    OPTIONS_DESK_EARNINGS_TOTAL_MAX_LOSS_PCT: float = Field(default=0.03, gt=0.0, le=0.03)
+    OPTIONS_DESK_EARNINGS_ISSUER_MAX_LOSS_PCT: float = Field(default=0.01, gt=0.0, le=0.01)
+    OPTIONS_DESK_SESSION_LOSS_STOP_PCT: float = Field(default=0.02, gt=0.0, le=0.02)
+    OPTIONS_DESK_ROLLING20_PROBATION_LOSS_PCT: float = Field(default=0.04, gt=0.0, le=0.04)
+    OPTIONS_DESK_ROLLING20_PAUSE_LOSS_PCT: float = Field(default=0.07, gt=0.0, le=0.07)
+    OPTIONS_DESK_ROLLING20_PAUSE_SESSIONS: int = Field(default=5, ge=5, le=252)
+    OPTIONS_DESK_GROSS_ASSIGNMENT_ISSUER_PCT: float = Field(default=0.25, gt=0.0, le=0.25)
+    OPTIONS_DESK_GROSS_ASSIGNMENT_TOTAL_PCT: float = Field(default=0.40, gt=0.0, le=0.40)
 
     # ── Schedule, paths & logging (owned by scheduler_deploy / security_config) ────
     WEEKLY_ANALYSIS_DAY: int = Field(default=6, ge=0, le=6)
@@ -349,9 +553,9 @@ class Settings(BaseModel):
             return value.strip().rstrip("/")
         return value
 
-    @field_validator("OPTIONS_MODE", mode="before")
+    @field_validator("OPTIONS_MODE", "OPTIONS_RISK_PROFILE", mode="before")
     @classmethod
-    def _normalize_options_mode(cls, value: Any) -> Any:
+    def _normalize_lower_enum(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip().lower()
         return value
@@ -362,6 +566,36 @@ class Settings(BaseModel):
         if isinstance(value, str):
             return value.strip().upper()
         return value
+
+    @field_validator("OPTIONS_FAMILIES", mode="before")
+    @classmethod
+    def _parse_options_families(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str):
+            raw_items = [part.strip() for part in value.split(",") if part.strip()]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            raw_items = [str(part).strip() for part in value if str(part).strip()]
+        else:
+            raise ValueError("OPTIONS_FAMILIES must be a comma-separated string or sequence of family names")
+
+        parsed: list[str] = []
+        for raw_item in raw_items:
+            canonical = normalize_option_family(raw_item)
+            if canonical in NON_WAVE1_FAMILIES:
+                raise ValueError(
+                    f"Family {canonical!r} is disabled for Wave 1 opening and cannot be added to OPTIONS_FAMILIES"
+                )
+            if canonical not in parsed:
+                parsed.append(canonical)
+        return tuple(parsed)
+
+    @field_validator("OPTIONS_FAMILY_STAGE_OVERRIDES", mode="before")
+    @classmethod
+    def _parse_family_stage_overrides(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("OPTIONS_FAMILY_STAGE_OVERRIDES must be a mapping of family -> stage")
+        return _validate_family_stage_overrides(value)
 
     @field_validator("PRIORITY_SYMBOLS", mode="before")
     @classmethod
@@ -406,6 +640,11 @@ class Settings(BaseModel):
         "TIPRANKS_MIN_SMART_SCORE",
         "TIPRANKS_UNIVERSE_LIMIT",
         "TIPRANKS_UNIVERSE_SLICE",
+        "RISK_OPTION_MAX_STRUCTURES",
+        "OPTIONS_DESK_MAX_STRUCTURES",
+        "OPTIONS_DESK_SESSION_MAX_NEW_STRUCTURES",
+        "OPTIONS_DESK_SESSION_PROBATION_MAX_NEW_STRUCTURES",
+        "OPTIONS_DESK_ROLLING20_PAUSE_SESSIONS",
         mode="before",
     )
     @classmethod
@@ -446,6 +685,10 @@ class Settings(BaseModel):
                     "STOCK_AGENT_MODE is LIVE, which requires explicit second confirmation "
                     "STOCK_AGENT_LIVE_CONFIRMED=true."
                 )
+            if self.STOCK_AGENT_CREDENTIAL_PROXY:
+                raise ValueError(
+                    "STOCK_AGENT_CREDENTIAL_PROXY cannot be enabled when STOCK_AGENT_MODE is LIVE."
+                )
 
         if "OPTIONS_ENABLED" in self.model_fields_set and "OPTIONS_MODE" not in self.model_fields_set:
             object.__setattr__(
@@ -472,6 +715,31 @@ class Settings(BaseModel):
             )
         if self.MARGIN_TRIM_EXCESS_PCT >= self.MARGIN_MIN_EXCESS_PCT:
             raise ValueError("MARGIN_TRIM_EXCESS_PCT must be less than MARGIN_MIN_EXCESS_PCT.")
+
+        # R3 tightening-only check: explicitly set OPTIONS_DESK_* values may only tighten active profile.
+        use_small = self.OPTIONS_RISK_PROFILE == "small"
+        for _, field_name, std_default, small_default in _OPTIONS_DESK_RISK_SPECS:
+            if field_name not in self.model_fields_set:
+                if use_small:
+                    object.__setattr__(self, field_name, small_default)
+                continue
+            profile_default = small_default if use_small else std_default
+            actual = getattr(self, field_name)
+            if field_name == "OPTIONS_DESK_ROLLING20_PAUSE_SESSIONS":
+                if actual < profile_default:
+                    raise ValueError(
+                        f"{field_name} may only tighten (>={profile_default} sessions; got {actual})."
+                    )
+            elif actual > profile_default:
+                raise ValueError(
+                    f"{field_name} may only tighten active {self.OPTIONS_RISK_PROFILE} profile "
+                    f"default (<={profile_default}; got {actual})."
+                )
+        if self.OPTIONS_DESK_ROLLING20_PROBATION_LOSS_PCT > self.OPTIONS_DESK_ROLLING20_PAUSE_LOSS_PCT:
+            raise ValueError(
+                "OPTIONS_DESK_ROLLING20_PROBATION_LOSS_PCT must not exceed "
+                "OPTIONS_DESK_ROLLING20_PAUSE_LOSS_PCT."
+            )
         return self
 
     @property
@@ -498,6 +766,55 @@ class Settings(BaseModel):
             return True
         return _pause_file_exists(data_dir if data_dir is not None else self.DATA_DIR)
 
+    def options_pause_reasons(self, data_dir: Path | None = None) -> tuple[str, ...]:
+        """Bounded reasons pausing new option openings (exits/repairs/equity stops unaffected)."""
+        reasons: list[str] = []
+        if self.OPTIONS_MODE != "defined_risk":
+            reasons.append(f"options_mode:{self.OPTIONS_MODE}")
+        if self.OPTIONS_PAUSED:
+            reasons.append("env:OPTIONS_PAUSED")
+        if self.STOCK_TRADING_PAUSED:
+            reasons.append("env:STOCK_TRADING_PAUSED")
+        if self.RISK_PAUSE_NEW_BUYS:
+            reasons.append("env:RISK_PAUSE_NEW_BUYS")
+        target_dir = data_dir if data_dir is not None else self.DATA_DIR
+        reasons.extend(_options_pause_file_reasons(Path(target_dir)))
+        return tuple(reasons)
+
+    def is_options_paused(self, data_dir: Path | None = None) -> bool:
+        """True when new option openings are paused by mode, env flag, or local pause file."""
+        return bool(self.options_pause_reasons(data_dir=data_dir))
+
+    def options_desk_risk_overrides(self) -> dict[str, float | int]:
+        """Return only explicitly configured R3 desk overrides for ``RiskProfile.tightened``."""
+        overrides: dict[str, float | int] = {}
+        for profile_key, field_name, _, _ in _OPTIONS_DESK_RISK_SPECS:
+            if field_name in self.model_fields_set:
+                overrides[profile_key] = getattr(self, field_name)
+        return overrides
+
+    def resolve_open_families(self) -> tuple[str, ...]:
+        """Return Wave-1 families permitted to open after mode, pause, and stage overrides."""
+        if self.is_options_paused():
+            return ()
+        allowed: list[str] = []
+        for fam in self.OPTIONS_FAMILIES:
+            if fam not in WAVE1_OPEN_FAMILIES:
+                continue
+            override = self.OPTIONS_FAMILY_STAGE_OVERRIDES.get(fam)
+            if override in {"paused", "killed"}:
+                continue
+            allowed.append(fam)
+        return tuple(allowed)
+
+    def resolve_family_stage_override(
+        self,
+        family: str,
+        ledger_stage: str | None = None,
+    ) -> str | None:
+        """Apply R6 tightening-only ``OPTIONS_FAMILY_STAGE_<FAMILY>`` override."""
+        return resolve_family_stage_override(family, ledger_stage, config=self)
+
     def secret_values(self) -> tuple[str, ...]:
         """Non-empty configured secret values for log redaction (never print)."""
         values: list[str] = []
@@ -516,6 +833,9 @@ class Settings(BaseModel):
             "market_data_url": self.market_data_url,
             "live_confirmed": self.STOCK_AGENT_LIVE_CONFIRMED,
             "options_mode": self.OPTIONS_MODE,
+            "options_engine_v2": self.OPTIONS_ENGINE_V2,
+            "options_desk_enabled": self.OPTIONS_DESK_ENABLED,
+            "options_paused": self.is_options_paused(),
             "trading_paused": self.is_trading_paused(),
             "log_level": self.LOG_LEVEL,
             "data_dir": str(self.DATA_DIR),
@@ -526,6 +846,8 @@ class Settings(BaseModel):
                 "anthropic": bool(self.ANTHROPIC_API_KEY),
                 "fmp": bool(self.FMP_API_KEY),
                 "finnhub": bool(self.FINNHUB_API_KEY),
+                "orats": bool(self.ORATS_API_TOKEN),
+                "unusual_whales": bool(self.UNUSUAL_WHALES_API_KEY),
                 "tipranks": bool(self.TIPRANKS_ENABLED),
                 "discord": bool(self.DISCORD_BOT_TOKEN),
                 "telegram": bool(self.TELEGRAM_BOT_TOKEN and self.TELEGRAM_CHAT_ID),
@@ -549,6 +871,7 @@ class Settings(BaseModel):
                 "max_positions": self.MAX_POSITIONS,
                 "min_conviction": self.MIN_CONVICTION,
                 "research_weekly_budget_usd": self.RESEARCH_WEEKLY_BUDGET_USD,
+                "options_risk_profile": self.OPTIONS_RISK_PROFILE,
             },
         }
 
@@ -627,8 +950,26 @@ def load_settings(
         enabled = _parse_strict_bool(raw_opt_enabled, "OPTIONS_ENABLED")
         raw_values["OPTIONS_MODE"] = "defined_risk" if enabled else "off"
 
+    # Per-family stage tightening overrides: OPTIONS_FAMILY_STAGE_<FAMILY>=probation|active|paused|killed
+    stage_overrides: dict[str, str] = {}
+    for env_key, env_val in merged.items():
+        if env_key.startswith(_FAMILY_STAGE_PREFIX) and env_val.strip():
+            raw_family = env_key.removeprefix(_FAMILY_STAGE_PREFIX)
+            try:
+                fam = normalize_option_family(raw_family)
+                stage_overrides.update(_validate_family_stage_overrides({fam: env_val}))
+            except ValueError as exc:
+                raise SettingsError(f"Invalid configuration: {env_key}: {exc}") from exc
+    if stage_overrides:
+        raw_values["OPTIONS_FAMILY_STAGE_OVERRIDES"] = stage_overrides
+
     for field_name, field_info in Settings.model_fields.items():
-        if field_name in {"DISCORD_CHANNELS", "OPTIONS_MODE", "OPTIONS_ENABLED"}:
+        if field_name in {
+            "DISCORD_CHANNELS",
+            "OPTIONS_MODE",
+            "OPTIONS_ENABLED",
+            "OPTIONS_FAMILY_STAGE_OVERRIDES",
+        }:
             continue
         env_name = _ENV_ALIASES.get(field_name, field_name)
         if env_name not in merged:
@@ -668,11 +1009,98 @@ def load_settings(
                 "Set them in the environment or .env before starting stock_agent."
             )
 
-    if warn_retired and "MAX_TOTAL_EXPOSURE_PCT" in merged:
-        logging.getLogger(__name__).warning(
-            "MAX_TOTAL_EXPOSURE_PCT is retired and ignored; use MAX_GROSS_EXPOSURE_PCT."
-        )
+    if warn_retired:
+        log = logging.getLogger(__name__)
+        if "MAX_TOTAL_EXPOSURE_PCT" in merged:
+            log.warning(
+                "MAX_TOTAL_EXPOSURE_PCT is retired and ignored; use MAX_GROSS_EXPOSURE_PCT."
+            )
+        present_retired_options = [name for name in RETIRED_OPTIONS_V0_NAMES if name in merged]
+        if present_retired_options:
+            log.warning(
+                "Retired v0 options setting(s) ignored (%s); use R3 OPTIONS_DESK_* / RISK_OPTION_* settings.",
+                ", ".join(present_retired_options),
+            )
     return settings
+
+
+def _compute_options_desk_overrides(target: Any) -> dict[str, float | int]:
+    explicit = set(getattr(target, "_explicit_fields", ()))
+    use_small = str(getattr(target, "OPTIONS_RISK_PROFILE", "standard") or "standard").strip().lower() == "small"
+    overrides: dict[str, float | int] = {}
+    for profile_key, field_name, std_default, small_default in _OPTIONS_DESK_RISK_SPECS:
+        profile_default = small_default if use_small else std_default
+        val = getattr(target, field_name, profile_default)
+        if field_name in explicit or val != profile_default:
+            overrides[profile_key] = val
+    return overrides
+
+
+def _compute_options_pause_reasons(target: Any, data_dir: Path | None = None) -> tuple[str, ...]:
+    reasons: list[str] = []
+    opt_mode = str(getattr(target, "OPTIONS_MODE", "defined_risk") or "defined_risk").strip().lower()
+    if opt_mode != "defined_risk":
+        reasons.append(f"options_mode:{opt_mode}")
+    if bool(getattr(target, "OPTIONS_PAUSED", False)):
+        reasons.append("env:OPTIONS_PAUSED")
+    if bool(getattr(target, "STOCK_TRADING_PAUSED", False)):
+        reasons.append("env:STOCK_TRADING_PAUSED")
+    if bool(getattr(target, "RISK_PAUSE_NEW_BUYS", False)):
+        reasons.append("env:RISK_PAUSE_NEW_BUYS")
+    resolved_dir = data_dir if data_dir is not None else getattr(target, "DATA_DIR", _default_data_dir())
+    reasons.extend(_options_pause_file_reasons(Path(resolved_dir)))
+    return tuple(reasons)
+
+
+def is_options_paused(config: Any = None, *, data_dir: Path | None = None) -> bool:
+    """Return True when new option openings are paused (exits, repairs & equity untouched)."""
+    target = Config if config is None else config
+    return bool(_compute_options_pause_reasons(target, data_dir=data_dir))
+
+
+def resolve_family_stage_override(
+    family: str,
+    ledger_stage: str | None = None,
+    *,
+    config: Any = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve R6 per-family stage override; never loosens ``ledger_stage``.
+
+    - If ``ledger_stage`` is ``None``, returns the configured override stage (or ``None``).
+    - If ``ledger_stage`` is provided, returns ``max(ledger_stage, override)`` by tightness
+      (``active < probation < demoted < paused < killed``), so ``.env`` can only tighten.
+    """
+    canonical = normalize_option_family(family)
+    target = Config if config is None else config
+    overrides_map = getattr(target, "OPTIONS_FAMILY_STAGE_OVERRIDES", None)
+    override: str | None = None
+    if isinstance(overrides_map, Mapping) and canonical in overrides_map:
+        override = str(overrides_map[canonical]).strip().lower()
+
+    if environ is not None:
+        env_key = f"{_FAMILY_STAGE_PREFIX}{canonical.upper()}"
+        raw_env_val = environ.get(env_key, "").strip().lower()
+        if raw_env_val:
+            validated = _validate_family_stage_overrides({canonical: raw_env_val})[canonical]
+            if override is None or (
+                _FAMILY_STAGE_TIGHTNESS_RANK[validated] > _FAMILY_STAGE_TIGHTNESS_RANK[override]
+            ):
+                override = validated
+
+    if ledger_stage is None:
+        return override
+
+    base_stage = str(ledger_stage).strip().lower()
+    if base_stage not in _FAMILY_STAGE_TIGHTNESS_RANK:
+        raise ValueError(f"Unknown ledger stage {ledger_stage!r}")
+    if override is None:
+        return base_stage
+    return (
+        override
+        if _FAMILY_STAGE_TIGHTNESS_RANK[override] >= _FAMILY_STAGE_TIGHTNESS_RANK[base_stage]
+        else base_stage
+    )
 
 
 class _ConfigMeta(type):
@@ -702,10 +1130,18 @@ class Config(metaclass=_ConfigMeta):
     in ``FakeWorld``) and ``Config()`` / ``Config(**overrides)`` validated instance access.
     """
 
+    _explicit_fields: frozenset[str] = frozenset()
+
     def __init__(self, **overrides: Any) -> None:
         seed: dict[str, Any] = {}
         cls = type(self)
+        cls_explicit = set(getattr(cls, "_explicit_fields", ()))
         for name in Settings.model_fields:
+            if name in _OPTIONS_DESK_DEFAULT_BY_FIELD:
+                val = getattr(cls, name)
+                if name in cls_explicit or val != _OPTIONS_DESK_DEFAULT_BY_FIELD[name]:
+                    seed[name] = val
+                continue
             val = getattr(cls, name)
             if isinstance(val, (dict, list)):
                 val = copy.deepcopy(val)
@@ -716,6 +1152,9 @@ class Config(metaclass=_ConfigMeta):
         except ValidationError as exc:
             raise SettingsError(_format_validation_error(exc)) from exc
         self._settings = validated
+        self._explicit_fields = frozenset(
+            (cls_explicit | set(overrides.keys())) & set(Settings.model_fields)
+        )
         for name in Settings.model_fields:
             val = getattr(validated, name)
             if isinstance(val, (dict, list)):
@@ -738,22 +1177,67 @@ class Config(metaclass=_ConfigMeta):
     def effective_max_gross_exposure_pct(self) -> float:
         return self.MAX_GROSS_EXPOSURE_PCT if self.MARGIN_ENABLED else 1.0
 
-    def is_trading_paused(self, data_dir: Path | None = None) -> bool:
-        if self.STOCK_TRADING_PAUSED or self.RISK_PAUSE_NEW_BUYS:
-            return True
-        return _pause_file_exists(data_dir if data_dir is not None else Path(self.DATA_DIR))
+    is_trading_paused = _ClassOrInstanceMethod(
+        lambda target, data_dir=None: (
+            bool(getattr(target, "STOCK_TRADING_PAUSED", False))
+            or bool(getattr(target, "RISK_PAUSE_NEW_BUYS", False))
+            or _pause_file_exists(
+                Path(data_dir if data_dir is not None else getattr(target, "DATA_DIR", _default_data_dir()))
+            )
+        )
+    )
 
-    def secret_values(self) -> tuple[str, ...]:
-        values: list[str] = []
-        for name in Settings.model_fields:
-            if _is_secret_field(name):
-                val = getattr(self, name, "")
-                if isinstance(val, str) and val:
-                    values.append(val)
-        return tuple(values)
+    options_pause_reasons = _ClassOrInstanceMethod(_compute_options_pause_reasons)
+
+    is_options_paused = _ClassOrInstanceMethod(
+        lambda target, data_dir=None: bool(_compute_options_pause_reasons(target, data_dir=data_dir))
+    )
+
+    options_desk_risk_overrides = _ClassOrInstanceMethod(_compute_options_desk_overrides)
+
+    resolve_family_stage_override = _ClassOrInstanceMethod(
+        lambda target, family, ledger_stage=None: resolve_family_stage_override(
+            family, ledger_stage, config=target
+        )
+    )
+
+    resolve_open_families = _ClassOrInstanceMethod(
+        lambda target: (
+            ()
+            if bool(_compute_options_pause_reasons(target))
+            else tuple(
+                fam
+                for fam in getattr(target, "OPTIONS_FAMILIES", DEFAULT_OPTIONS_FAMILIES)
+                if fam in WAVE1_OPEN_FAMILIES
+                and getattr(target, "OPTIONS_FAMILY_STAGE_OVERRIDES", {}).get(fam)
+                not in {"paused", "killed"}
+            )
+        )
+    )
+
+    secret_values = _ClassOrInstanceMethod(
+        lambda target: tuple(
+            val
+            for name in Settings.model_fields
+            if _is_secret_field(name)
+            for val in (getattr(target, name, ""),)
+            if isinstance(val, str) and val
+        )
+    )
 
     def redacted_summary(self) -> dict[str, Any]:
-        current = Settings(**{name: getattr(self, name) for name in Settings.model_fields})
+        use_small = str(getattr(self, "OPTIONS_RISK_PROFILE", "standard") or "standard").strip().lower() == "small"
+        profile_defaults = {
+            field_name: (small_default if use_small else std_default)
+            for _, field_name, std_default, small_default in _OPTIONS_DESK_RISK_SPECS
+        }
+        seed: dict[str, Any] = {}
+        for name in Settings.model_fields:
+            if name in profile_defaults and name not in self._explicit_fields:
+                if getattr(self, name) == profile_defaults[name]:
+                    continue
+            seed[name] = getattr(self, name)
+        current = Settings(**seed)
         return current.redacted_summary()
 
     def __repr__(self) -> str:
@@ -771,6 +1255,7 @@ class Config(metaclass=_ConfigMeta):
 
 
 def _sync_config_class(settings: Settings) -> None:
+    Config._explicit_fields = frozenset(settings.model_fields_set)
     for name in Settings.model_fields:
         val = getattr(settings, name)
         if isinstance(val, (dict, list)):
@@ -782,11 +1267,24 @@ _DEFAULT_SETTINGS = load_settings()
 _sync_config_class(_DEFAULT_SETTINGS)
 
 __all__ = [
+    "ALL_KNOWN_FAMILIES",
     "Config",
     "DEFAULT_ALPACA_DATA_URL",
+    "DEFAULT_OPTIONS_FAMILIES",
     "LIVE_ALPACA_BASE_URL",
+    "NON_WAVE1_FAMILIES",
+    "OPTIONS_HARD_MAX_LOSS_TOTAL_PCT",
+    "OPTIONS_HARD_MAX_STRUCTURES",
+    "OPTIONS_HARD_PER_TRADE_LOSS_PCT",
+    "OPTIONS_HARD_SESSION_MAX_NEW_STRUCTURES",
+    "OPTIONS_HARD_SESSION_NEW_RISK_PCT",
     "PAPER_ALPACA_BASE_URL",
+    "RETIRED_OPTIONS_V0_NAMES",
     "Settings",
     "SettingsError",
+    "WAVE1_OPEN_FAMILIES",
+    "is_options_paused",
     "load_settings",
+    "normalize_option_family",
+    "resolve_family_stage_override",
 ]

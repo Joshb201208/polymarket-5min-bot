@@ -1,4 +1,4 @@
-"""Central logging setup with secret redaction, httpx clamping, and rotating logs."""
+"""Central logging setup with unified secret redaction, httpx clamping, and rotating logs."""
 
 from __future__ import annotations
 
@@ -17,19 +17,48 @@ DEFAULT_LOG_MAX_BYTES = 10_000_000
 DEFAULT_LOG_BACKUP_COUNT = 12
 
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:apikey|api_key|token|access_token|secret|password|auth|key)=)([^&\s'\"<>]+)"
+    r"(?i)((?:[?&]|\b)(?:(?:[a-z0-9_]*_)?(?:apikey|api_key|token|access_token|secret|password|auth|key)|"
+    r"x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid|signature)=)"
+    r"([^&\s'\"<>]+)"
 )
-_BARE_KV_SECRET_RE = re.compile(
-    r"(?i)(\b(?:apikey|api_key|access_token|x-finnhub-token|x-apikey|x-apitoken|"
-    r"apca-api-secret-key|apca-api-key-id|password|secret)\s*[:=]\s*['\"]?)([^\s,'\"<>};]+)"
+_URLENC_QUERY_SECRET_RE = re.compile(
+    r"(?i)(%(?:3f|26)(?:(?:[a-z0-9_]*_)?(?:apikey|api_key|token|access_token|secret|password|auth|key)|"
+    r"x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid|signature)%3d)"
+    r"([^%&\s'\"<>]+)"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|bot|token|basic)\s+)([^\s,'\"<>};]+)"
+    r"(?i)(\bauthorization\s*[:=]\s*(?:(?:bearer|bot|token|basic)\s+)?)([^\s,'\"<>};]+)"
+)
+_BARE_KV_SECRET_RE = re.compile(
+    r"(?i)(\b(?:(?:[a-z0-9_]*_)?(?:apikey|api_key|access_token|secret_key|token)|"
+    r"orats_api_token|unusual_whales_api_key|uw_api_token|"
+    r"x-finnhub-token|x-api-key|x-apikey|x-apitoken|apca-api-secret-key|apca-api-key-id|"
+    r"discord_bot_token|telegram_bot_token|bot_token|password|secret)"
+    r"\s*[:=]\s*['\"]?)([^&\s,'\"<>};]+)"
+)
+_HEADER_SCHEME_KV_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
 )
 _BEARER_TOKEN_RE = re.compile(
     r"(?i)(\b(?:bearer|bot)\s+)([A-Za-z0-9._~+/=-]{8,})"
 )
-_TELEGRAM_BOT_PATH_RE = re.compile(r"(/bot\d+:)[A-Za-z0-9_-]+")
+_TELEGRAM_BOT_KEEP_ID_RE = re.compile(r"(/bot\d+:)[A-Za-z0-9_-]+", re.IGNORECASE)
+_TELEGRAM_BOT_MASK_ID_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
+
+
+def configured_secret_values(config: Any = None) -> tuple[str, ...]:
+    """Collect non-empty configured secret values from ``Config`` and optional ``config``."""
+    collected: list[str] = []
+    for target in (Config, config):
+        if target is None:
+            continue
+        secret_fn = getattr(target, "secret_values", None)
+        if callable(secret_fn):
+            try:
+                collected.extend(s for s in secret_fn() if isinstance(s, str) and s)
+            except Exception:  # noqa: BLE001
+                continue
+    return tuple(collected)
 
 
 def _normalize_secrets(secrets: Iterable[str]) -> tuple[str, ...]:
@@ -38,16 +67,32 @@ def _normalize_secrets(secrets: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(unique, key=len, reverse=True))
 
 
-def redact_text(text: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub URL query/path secrets, auth headers, and configured secret literals."""
+def redact_text(
+    text: str,
+    secrets: Iterable[str] = (),
+    *,
+    mask_bot_id: bool = False,
+    include_config_secrets: bool = False,
+    config: Any = None,
+) -> str:
+    """Unified scrubber for query/path secrets, S3 presigned params, headers, and config literals."""
     if not text:
         return text
-    cleaned = _TELEGRAM_BOT_PATH_RE.sub(r"\1[REDACTED]", text)
+    if mask_bot_id:
+        cleaned = _TELEGRAM_BOT_MASK_ID_RE.sub("/bot[REDACTED]", text)
+        cleaned = _HEADER_SCHEME_KV_RE.sub(r"\1[REDACTED]", cleaned)
+    else:
+        cleaned = _TELEGRAM_BOT_KEEP_ID_RE.sub(r"\1[REDACTED]", text)
+        cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URLENC_QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BARE_KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
-    for secret in _normalize_secrets(secrets):
+
+    combined_secrets: Iterable[str] = secrets
+    if include_config_secrets or config is not None:
+        combined_secrets = (*configured_secret_values(config), *secrets)
+    for secret in _normalize_secrets(combined_secrets):
         if secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     return cleaned
@@ -68,7 +113,7 @@ class SecretRedactingFilter(logging.Filter):
             rendered = record.getMessage()
         except Exception:  # noqa: BLE001
             rendered = str(record.msg)
-        record.msg = redact_text(rendered, self._secrets)
+        record.msg = redact_text(rendered, self._secrets, include_config_secrets=True)
         record.args = ()
         return True
 
@@ -91,7 +136,7 @@ class SecretRedactingFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         rendered = super().format(record)
-        return redact_text(rendered, self._secrets)
+        return redact_text(rendered, self._secrets, include_config_secrets=True)
 
 
 def configure_logging(
@@ -112,8 +157,7 @@ def configure_logging(
     if not isinstance(level, int):
         level = logging.INFO
 
-    secret_fn = getattr(cfg, "secret_values", None)
-    secrets: tuple[str, ...] = tuple(secret_fn()) if callable(secret_fn) else ()
+    secrets = configured_secret_values(cfg)
 
     redacting_filter = SecretRedactingFilter(secrets)
     formatter = SecretRedactingFormatter(DEFAULT_LOG_FORMAT, secrets=secrets)
@@ -191,5 +235,6 @@ __all__ = [
     "SecretRedactingFilter",
     "SecretRedactingFormatter",
     "configure_logging",
+    "configured_secret_values",
     "redact_text",
 ]

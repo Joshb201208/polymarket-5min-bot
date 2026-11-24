@@ -69,13 +69,30 @@ def test_stop_loss_range():
 
 
 def test_options_limit_values_in_config():
-    assert Config.OPTIONS_MAX_POSITIONS == 10
-    assert Config.OPTIONS_MAX_SINGLE_TRADE_PCT == 0.07
-    assert Config.OPTIONS_MAX_TOTAL_EXPOSURE_PCT == 0.15
-    assert Config.OPTIONS_MIN_DTE == 14
-    assert Config.OPTIONS_MAX_DTE == 45
-    assert Config.OPTIONS_AUTO_CLOSE_PROFIT_PCT == 0.50
-    assert Config.OPTIONS_AUTO_CLOSE_DTE == 3
+    from stock_agent.config import (
+        OPTIONS_HARD_MAX_LOSS_TOTAL_PCT,
+        OPTIONS_HARD_MAX_STRUCTURES,
+        OPTIONS_HARD_PER_TRADE_LOSS_PCT,
+        RETIRED_OPTIONS_V0_NAMES,
+    )
+
+    for retired in RETIRED_OPTIONS_V0_NAMES:
+        assert not hasattr(Config, retired), f"Retired v0 field still exposed: {retired}"
+
+    # Legacy path parity defaults + R3 hard ceilings (25% / 24 structures / 3% per trade).
+    assert Config.RISK_OPTION_MAX_LOSS_PCT == 0.03
+    assert Config.RISK_OPTION_TOTAL_LOSS_PCT == 0.10
+    assert Config.RISK_OPTION_MAX_STRUCTURES == 6
+    assert OPTIONS_HARD_MAX_LOSS_TOTAL_PCT == 0.25
+    assert OPTIONS_HARD_MAX_STRUCTURES == 24
+    assert OPTIONS_HARD_PER_TRADE_LOSS_PCT == 0.03
+    assert Config.OPTIONS_DESK_MAX_LOSS_TOTAL_PCT == 0.20
+    assert Config.OPTIONS_DESK_MAX_STRUCTURES == 20
+    assert Config.OPTIONS_DESK_PROBATION_MAX_LOSS_PCT == 0.01
+    assert Config.OPTIONS_DESK_PROMOTED_MAX_LOSS_PCT == 0.02
+    assert Config.OPTIONS_DESK_SESSION_NEW_RISK_PCT == 0.04
+    assert Config.OPTIONS_DESK_SESSION_MAX_NEW_STRUCTURES == 6
+    assert Config.OPTIONS_DESK_SESSION_PROBATION_MAX_NEW_STRUCTURES == 3
 
 
 @pytest.mark.parametrize(("name", "expected"), [

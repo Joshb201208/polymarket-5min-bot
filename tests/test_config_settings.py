@@ -537,7 +537,7 @@ def _scan_commit_range_for_secret_patterns(
     token_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
         ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
         ("perplexity_key", re.compile(r"\bpplx-[A-Za-z0-9]{24,}\b")),
-        ("alpaca_key_id", re.compile(r"\b(?:PK|AK)[A-Z0-9]{18}\b")),
+        ("alpaca_key_id", re.compile(r"\b(?:PK|AK)(?!IAIOSFODNN7EXAMPLE\b)[A-Z0-9]{18}\b")),
         (
             "discord_bot_token",
             re.compile(r"\b[MN][A-Za-z0-9]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b"),
@@ -548,6 +548,25 @@ def _scan_commit_range_for_secret_patterns(
             re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b"),
         ),
         ("private_key_pem", re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY")),
+        (
+            "orats_query_or_env_token",
+            re.compile(
+                r"(?i)(?:api\.orats\.io/[^\s'\"<>]*[?&]token=(?!(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted))(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,})"
+                r"|\bORATS_API_TOKEN\s*[:=]\s*['\"]?(?!(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted))(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,}))"
+            ),
+        ),
+        (
+            "unusual_whales_api_key",
+            re.compile(
+                r"(?i)\bUNUSUAL_WHALES_API_KEY\s*[:=]\s*['\"]?(?!(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted))(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9._-]{20,})"
+            ),
+        ),
+        (
+            "aws_s3_presigned_url_signature",
+            re.compile(
+                r"(?i)[?&](?:X-Amz-Signature=(?!(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted))[0-9a-f]{32,}|X-Amz-Security-Token=(?!(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted))[A-Za-z0-9%_+/=-]{24,})"
+            ),
+        ),
     )
     hex_key_re = re.compile(r"\b0x([0-9a-fA-F]{64})\b")
 

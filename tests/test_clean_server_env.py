@@ -92,8 +92,21 @@ def test_script_uses_python_stdlib_only() -> None:
 
 def test_allowlists_cover_exact_retired_and_required_names() -> None:
     assert len(OLD_BOT_RETIRED_NAMES) == 27
-    assert RETIRED_STOCK_AGENT_NAMES == ("MAX_TOTAL_EXPOSURE_PCT",)
-    assert len(UNCONDITIONAL_REMOVE_NAMES) == 28
+    assert RETIRED_STOCK_AGENT_NAMES == (
+        "MAX_TOTAL_EXPOSURE_PCT",
+        "OPTIONS_MAX_POSITIONS",
+        "OPTIONS_MAX_SINGLE_TRADE_PCT",
+        "OPTIONS_MAX_TOTAL_EXPOSURE_PCT",
+        "OPTIONS_AUTO_CLOSE_PROFIT_PCT",
+        "OPTIONS_AUTO_CLOSE_DTE",
+        "OPTIONS_MIN_DTE",
+        "OPTIONS_MAX_DTE",
+        "OPTIONS_MIN_PREMIUM_PCT",
+        "OPTIONS_SPREAD_WIDTH_MIN",
+        "OPTIONS_SPREAD_WIDTH_MAX",
+        "OPTIONS_MIN_RR_RATIO",
+    )
+    assert len(UNCONDITIONAL_REMOVE_NAMES) == 39
     assert len(REQUIRED_KEPT_NAMES) == 9
     assert not (UNCONDITIONAL_REMOVE_NAMES & set(REQUIRED_KEPT_NAMES))
 

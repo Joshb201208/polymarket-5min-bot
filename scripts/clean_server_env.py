@@ -6,9 +6,10 @@ Safety guarantees:
 - NEVER prints or logs any variable value or raw `.env` line (names, counts,
   and line numbers only).
 - `--dry-run` is the default; `--apply` is required to touch disk.
-- Removes ONLY an explicit hard-coded allowlist of 28 retired variable names
-  (27 legacy Polymarket/NBA/NHL/Events bot names + `MAX_TOTAL_EXPOSURE_PCT`),
-  plus `TELEGRAM_*` variables ONLY when their value is empty.
+- Removes ONLY an explicit hard-coded allowlist of 39 retired variable names
+  (27 legacy Polymarket/NBA/NHL/Events bot names + `MAX_TOTAL_EXPOSURE_PCT` +
+  11 retired v0 `OPTIONS_*` settings), plus `TELEGRAM_*` variables ONLY when
+  their value is empty.
 - Collapses exact duplicate assignments of kept variables, while failing closed
   if a kept variable has conflicting duplicate values.
 - Refuses to modify anything (non-zero exit) on any syntax ambiguity or if any
@@ -61,9 +62,20 @@ OLD_BOT_RETIRED_NAMES: tuple[str, ...] = (
     "EVENTS_STARTING_BANKROLL",
 )
 
-# Retired stock_agent variable replaced by MARGIN_ENABLED + MAX_GROSS_EXPOSURE_PCT.
+# Retired stock_agent variables (MAX_TOTAL_EXPOSURE_PCT + 11 retired v0 OPTIONS_* fields).
 RETIRED_STOCK_AGENT_NAMES: tuple[str, ...] = (
     "MAX_TOTAL_EXPOSURE_PCT",
+    "OPTIONS_MAX_POSITIONS",
+    "OPTIONS_MAX_SINGLE_TRADE_PCT",
+    "OPTIONS_MAX_TOTAL_EXPOSURE_PCT",
+    "OPTIONS_AUTO_CLOSE_PROFIT_PCT",
+    "OPTIONS_AUTO_CLOSE_DTE",
+    "OPTIONS_MIN_DTE",
+    "OPTIONS_MAX_DTE",
+    "OPTIONS_MIN_PREMIUM_PCT",
+    "OPTIONS_SPREAD_WIDTH_MIN",
+    "OPTIONS_SPREAD_WIDTH_MAX",
+    "OPTIONS_MIN_RR_RATIO",
 )
 
 UNCONDITIONAL_REMOVE_NAMES: frozenset[str] = frozenset(OLD_BOT_RETIRED_NAMES) | frozenset(
