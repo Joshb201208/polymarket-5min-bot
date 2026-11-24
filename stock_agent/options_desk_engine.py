@@ -744,6 +744,9 @@ class DeskEngineMixin:
                     verdict, err = (None, prefetch_error) if prefetch_error else await self._desk_verdict(
                         intent_for(limit, risk), exclude=st.id, prepared=prepared,
                     )
+                    fam = family_of(st.strategy, st.family)
+                    if fam is not None and self._stage(fam).value != (st.stage_at_entry or Stage.PROBATION.value):
+                        err = "family stage changed while repricing"  # R6 PAUSE/CUT landed mid-ladder
                     if err or not verdict.ok:
                         st.state = StructState.VOID.value
                         st.note("reprice refused: " + (err or "; ".join(verdict.reasons)))

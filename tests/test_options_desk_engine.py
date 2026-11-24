@@ -367,3 +367,35 @@ def test_stage_change_while_pricing_refuses_inside_the_capital_lock(world, tmp_p
     now = world.clock.now()
     out = run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
     assert not out.opened and out.reason == "family stage changed while pricing" and not risk.intents
+
+
+def test_stage_change_between_ladder_rungs_refuses_the_reprice(world, tmp_path):
+    """G: a PAUSE/CUT persisted while rung 1 rests must stop rung 2 (no superseded-stage order)."""
+    m, risk = desk_manager(world, tmp_path)
+    real_v2 = m._v2_submit
+
+    async def two_rungs(st, sel, *a, **k):  # a second, less greedy rung to reprice into
+        return await real_v2(st, replace(sel, ladder_ps=(sel.ladder_ps[0], round(sel.ladder_ps[0] + 0.01, 2))), *a, **k)
+
+    m._v2_submit = two_rungs
+    paused = {"on": False}
+    m._desk = replace(m._desk, stage_of=lambda f: Stage.PAUSED if paused["on"] else Stage.PROBATION)
+    real_submit, sent = m.broker.submit_raw_order, []
+
+    async def submit(body):
+        sent.append(body)
+        if len(sent) == 1:  # rung 1 demands 20x the credit, so it rests unfilled
+            body = {**body, "limit_price": f"{float(body['limit_price']) * 20:.2f}"}
+        return await real_submit(body)
+
+    async def wait_or_cancel(order):
+        await m.broker.cancel_order(order.id)
+        paused["on"] = True  # telemetry certifies a breach while rung 1 was working
+        return await m.broker.wait_terminal(order.id, timeout_s=5, poll_s=0.01)
+
+    m.broker.submit_raw_order, m._wait_or_cancel = submit, wait_or_cancel
+    now = world.clock.now()
+    out = run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
+    assert not out.opened and len(sent) == 1, (out, len(sent))
+    st = next(s for s in m.structures if s.underlying == "AAA")
+    assert st.st is StructState.VOID and any("family stage changed while repricing" in n for n in st.notes), st.notes
