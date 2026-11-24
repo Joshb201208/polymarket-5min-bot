@@ -112,6 +112,8 @@ def test_active_opposite_verdict_below_open_threshold_vetoes_credit(family, tren
     s = snapshot(vol=replace(RICH, trend_vs_ma20=trend), thesis=low)
     assert not check(s, family=family)
     assert check(replace(s, thesis=replace(low, active=False)), family=family)
+    aligned = replace(low, view="bullish" if view == "bearish" else "bearish")
+    assert check(replace(s, thesis=aligned, vol=replace(RICH, trend_vs_ma20=-trend)), family=family)
 
 
 def test_condor_requires_dated_top_ten_and_blocks_only_strong_directional_conflict():

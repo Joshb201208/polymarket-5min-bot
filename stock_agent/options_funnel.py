@@ -427,9 +427,9 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
     strong = current is not None and type(thesis.effective_conviction) is int and thesis.effective_conviction >= 8
     refs = (vol_ref, thesis.evidence) if current is not None else (vol_ref,)
     if family == "put_credit_spread":
-        aligned = current != "bearish" and (strong and current == "bullish" or _finite(trend) and trend >= 0)
+        aligned = current != "bearish" and (current == "bullish" or _finite(trend) and trend >= 0)
     elif family == "call_credit_spread":
-        aligned = current != "bullish" and (strong and current == "bearish" or _finite(trend) and trend <= 0)
+        aligned = current != "bullish" and (current == "bearish" or _finite(trend) and trend <= 0)
     else:
         rank_ref = None if s.symbol in _BENCHMARKS else _condor_rank(s, now)
         aligned = ((s.symbol in _BENCHMARKS or rank_ref is not None)
