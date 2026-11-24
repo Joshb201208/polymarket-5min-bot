@@ -459,6 +459,8 @@ class DeskEngineMixin:
         async with self._capital_lock_cm():  # type: ignore[attr-defined]
             if generation is not None and getattr(lock, "generation", None) != generation:
                 return ScanOutcome(sym, None, "capital changed while pricing", final=False)
+            if self._stage(f) is not stage:  # R6 telemetry moved the family (PAUSE/CUT) while pricing
+                return ScanOutcome(sym, None, "family stage changed while pricing", final=False)
             # every option open is judged against the whole current book, stocks included
             if idea.source == IdeaSource.UW_FLOW and (lots != 1 or bps > PROBATION_BPS and probation):
                 return ScanOutcome(sym, None, "flow-sourced ideas open one probation lot only")

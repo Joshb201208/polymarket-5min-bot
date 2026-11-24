@@ -350,3 +350,20 @@ def test_desk_opened_legacy_family_close_records_its_own_quote_defect_a03(world,
     assert st.order_grades[st.close_client_id] == "indicative"
     closes = [f for f in st.leg_fills if f["purpose"] == "close"]
     assert closes and {f["proof"] for f in closes} == {"activity"}
+
+
+def test_stage_change_while_pricing_refuses_inside_the_capital_lock(world, tmp_path):
+    """G: a PAUSE/CUT persisted while a scan is pricing must not be bypassed."""
+    m, risk = desk_manager(world, tmp_path)
+    paused = {"on": False}
+    m._desk = replace(m._desk, stage_of=lambda f: Stage.PAUSED if paused["on"] else Stage.PROBATION)
+    real = m._prepare_desk_risk
+
+    async def prepare(**kw):  # telemetry persists a PAUSE while this scan is between pricing and lock
+        paused["on"] = True
+        return await real(**kw)
+
+    m._prepare_desk_risk = prepare
+    now = world.clock.now()
+    out = run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
+    assert not out.opened and out.reason == "family stage changed while pricing" and not risk.intents
