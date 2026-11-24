@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS option_permission (
   at TEXT NOT NULL,
   PRIMARY KEY (account_fp, epoch_id, family)
 );
+CREATE TABLE IF NOT EXISTS option_route_dark (
+  account_fp TEXT NOT NULL,
+  epoch_id TEXT NOT NULL,
+  route TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (account_fp, epoch_id, route)
+);
 """
 
 
@@ -45,6 +53,8 @@ class OrderRecord:
     order_id: int = 0
     perm_id: int = 0
     qty: float | None = None   # ordered quantity (restart: a partial is not mistaken for the whole)
+    fee_cap: float | None = None  # option orders: admitted per-contract fee ceiling (USD, GST incl.)
+    route: str | None = None      # option orders: exchange the order was sent to
 
 
 class _PermissionLatch:
@@ -66,7 +76,25 @@ class _PermissionLatch:
         return {r[0]: {"state": "dark", "code": int(r[1]), "reason": r[2], "at": r[3]} for r in rows}
 
 
-class SqliteOrderStore(_PermissionLatch):
+class _RouteLatch:
+    """Fee-overrun latch per (account fingerprint, epoch, route): a real commission above
+    the admitted ceiling darkens new opens on that route until an operator reviews it."""
+
+    def latch_route_dark(self, account_fp: str, epoch_id: str, route: str, *, reason: str, at: datetime) -> bool:
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "INSERT OR IGNORE INTO option_route_dark (account_fp, epoch_id, route, reason, at) VALUES (?,?,?,?,?)",
+                (account_fp, epoch_id, route, reason, at.isoformat()))
+            return cur.rowcount == 1
+
+    def dark_routes(self, account_fp: str, epoch_id: str) -> dict[str, dict]:
+        rows = self._db.execute(  # type: ignore[attr-defined]
+            "SELECT route, reason, at FROM option_route_dark WHERE account_fp=? AND epoch_id=?",
+            (account_fp, epoch_id)).fetchall()
+        return {r[0]: {"state": "dark", "reason": r[1], "at": r[2]} for r in rows}
+
+
+class SqliteOrderStore(_PermissionLatch, _RouteLatch):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:
@@ -76,22 +104,24 @@ class SqliteOrderStore(_PermissionLatch):
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(_SCHEMA)
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(orders)")}
-        if "qty" not in cols:  # forward migration of an existing id map
-            self._db.execute("ALTER TABLE orders ADD COLUMN qty REAL")
+        for col, typ in (("qty", "REAL"), ("fee_cap", "REAL"), ("route", "TEXT")):
+            if col not in cols:  # forward migration of an existing id map
+                self._db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         self._lock = threading.Lock()
 
     def close(self) -> None:
         self._db.close()
 
     def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
-                      qty: float | None = None) -> None:
+                      qty: float | None = None, fee_cap: float | None = None, route: str | None = None) -> None:
         if not client_order_id:
             raise ValueError("client_order_id is required")
         at = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
         with self._lock:
-            self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty)"
-                             " VALUES (?,?,?,?)", (client_order_id, int(client_id), at.isoformat(),
-                                                   None if qty is None else float(qty)))
+            self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty, fee_cap,"
+                             " route) VALUES (?,?,?,?,?,?)",
+                             (client_order_id, int(client_id), at.isoformat(), None if qty is None else float(qty),
+                              None if fee_cap is None else float(fee_cap), route))
 
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
         with self._lock:
@@ -101,12 +131,13 @@ class SqliteOrderStore(_PermissionLatch):
                 self._db.execute("UPDATE orders SET perm_id=? WHERE client_order_id=?", (int(perm_id), client_order_id))
 
     def _row(self, where: str, arg: object) -> OrderRecord | None:
-        r = self._db.execute(f"SELECT client_order_id, client_id, submitted_at, order_id, perm_id, qty FROM orders"
+        r = self._db.execute(f"SELECT client_order_id, client_id, submitted_at, order_id, perm_id, qty, fee_cap,"
+                             f" route FROM orders"
                              f" WHERE {where}=?", (arg,)).fetchone()
         if r is None:
             return None
         return OrderRecord(r[0], int(r[1]), datetime.fromisoformat(r[2]), int(r[3]), int(r[4]),
-                           None if r[5] is None else float(r[5]))
+                           None if r[5] is None else float(r[5]), None if r[6] is None else float(r[6]), r[7])
 
     def lookup(self, client_order_id: str) -> OrderRecord | None:
         return self._row("client_order_id", client_order_id)

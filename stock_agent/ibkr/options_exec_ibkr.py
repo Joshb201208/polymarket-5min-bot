@@ -19,8 +19,8 @@ from typing import Any
 
 from stock_agent.broker import BrokerError
 from stock_agent.broker_protocol import WhatIfResult
-from stock_agent.ibkr.combos import Quote, build_option_order, exercise_args
-from stock_agent.ibkr.contracts import ConIdCache, occ_from_local_symbol
+from stock_agent.ibkr.combos import Quote, build_option_order, exercise_args, option_route
+from stock_agent.ibkr.contracts import ConIdCache, ContractError, occ_from_local_symbol, parse_occ
 from stock_agent.ibkr.fills import UNSET_DOUBLE, FillJournal
 from stock_agent.ibkr.mapping import last_error
 from stock_agent.ibkr.orders_store import SqliteOrderStore
@@ -111,11 +111,98 @@ class IbkrOptions:
             raise BrokerError("rejected", "IBKR options data is not installed", path="ibkr:get_option_snapshots")
         return await self.data.get_option_snapshots(symbols, feed=feed)
 
-    def option_fee_bound(self, symbol: str, *, now: datetime) -> Decimal:
-        """Per-contract fee bound for one leg (seam used by the desk's _broker_fee)."""
+    async def option_fee_bound(self, symbol: str, *, now: datetime) -> Decimal:
+        """Per-contract fee bound for one leg (seam used by the desk's _broker_fee).
+
+        The route is the one the order will use (combos.option_route); the builder proves it
+        per leg at preview and send or refuses the open. A SMART root additionally needs
+        positive US stock/ETF evidence here, and a route darkened by a fee overrun gives no
+        bound at all, so the desk sees the fee as unknown and opens nothing there."""
         from stock_agent.ibkr.fees import option_fee_bound
 
-        return option_fee_bound(1, side="sell", now=now)
+        route = option_route(symbol)
+        self._refuse_dark_route(route, "option_fee_bound")
+        us_equity = False
+        if route == "SMART":
+            try:
+                us_equity = await self.cache.us_equity_underlying(self.ib, symbol)
+            except Exception:  # noqa: BLE001 - no evidence is not positive evidence
+                us_equity = False
+        return option_fee_bound(1, side="sell", now=now, symbol=symbol, route=route, us_equity_underlying=us_equity)
+
+    # ------------------------------------------------------------ fee-overrun route latch
+    def option_route_state(self) -> dict[str, dict]:
+        fp, epoch = self.account_fp(), self.epoch_id()
+        return self.store.dark_routes(fp, epoch) if fp and epoch else {}
+
+    def _refuse_dark_route(self, route: str, method: str) -> None:
+        if route in self.option_route_state():
+            raise BrokerError("guard", f"IBKR {route} option route is dark after a fee overrun; open refused",
+                              method=method, path="ibkr")
+
+    def _admitted_cap(self, contract: Any, body: Mapping[str, Any], quotes: Mapping[str, Quote] | None, *,
+                      guard: bool = True) -> float | None:
+        """The per-contract ceiling this open was admitted under (stored with the intent, so a
+        late or post-expiry commission is compared with it, not with a later schedule). New
+        opens whose sell-leg ask implies proceeds beyond the flat SEC reserve are refused."""
+        from stock_agent.ibkr.fees import option_fee_bound, sell_proceeds_cap
+
+        legs = body.get("legs") or [{"symbol": body.get("symbol"), "side": body.get("side")}]
+        now = self.clock()
+        try:  # no schedule in force: no fee basis, so no horizon and no stored cap (the desk
+            horizon = sell_proceeds_cap(now)  # already refuses opens without a fee bound)
+        except BrokerError:
+            return None
+        for lg in legs if guard else []:  # exits are never gated
+            if lg.get("side") != "sell":
+                continue
+            ask = (quotes or {}).get(str(lg.get("symbol")), (None, None))[1]
+            if not body.get("legs") and body.get("limit_price") is not None:
+                ask = max(float(ask or 0), abs(float(str(body["limit_price"]))))
+            if ask is not None and Decimal(str(ask)) * 100 > horizon:
+                raise BrokerError("guard", "sell-leg proceeds exceed the fee reserve horizon; open refused",
+                                  method="submit_raw_order", path="ibkr")
+        try:
+            root = parse_occ(str(legs[0].get("symbol"))).root
+            return float(option_fee_bound(1, side="sell", now=now, symbol=root, route=contract.exchange,
+                                          us_equity_underlying=contract.exchange == "SMART"))
+        except (BrokerError, ContractError, ValueError):
+            return None
+
+    def on_commission(self, report: Any) -> None:
+        """After a commission report is journalled: compare our option leg's real USD fee
+        with the ceiling it was admitted under, per execution and summed per order and
+        contract. Above it: darken that route for new opens and alert once. Exits are never
+        gated. Unset, zero or non-USD fees prove nothing and never trigger."""
+        rows = self.journal.fee_rows(str(getattr(report, "execId", "") or ""))
+        if not rows or rows[0]["sec_type"] != "OPT" or rows[0]["client_id"] != self.client_id:
+            return
+        rec = self.store.lookup(rows[0]["order_ref"])
+        if rec is None or rec.fee_cap is None or not rec.route:
+            return
+        cap, eps = Decimal(str(rec.fee_cap)), Decimal("0.0001")
+        known = [r for r in rows if r["commission"] is not None and r["commission"] > 0
+                 and (r["currency"] or "").upper() == "USD" and r["shares"] > 0]
+        over = [r for r in known if Decimal(str(r["commission"])) > cap * Decimal(str(r["shares"])) + eps]
+        total = sum((Decimal(str(r["commission"])) for r in known), Decimal(0))
+        qty = sum((Decimal(str(r["shares"])) for r in known), Decimal(0))
+        if not over and not (qty > 0 and total > cap * qty + eps):
+            return
+        fp, epoch = self.account_fp(), self.epoch_id()
+        if not fp or not epoch:
+            return
+        per = (total / qty).quantize(Decimal("0.0001")) if qty else Decimal(0)
+        reason = f"{rec.client_order_id}: {per} per contract above the admitted {cap}"
+        if self.store.latch_route_dark(fp, epoch, rec.route, reason=reason[:200], at=self.clock()) \
+                and self.on_permission_dark is not None:
+            try:
+                self.on_permission_dark(
+                    f"route_{rec.route}", f"IBKR {rec.route} option fees above the ceiling",
+                    f"A real option commission ({per} USD per contract) came in above the ceiling the order was "
+                    f"admitted under ({cap} USD). New option opens routed {rec.route} are paused until the fee "
+                    "ceiling is reviewed. Exits and stops are not affected.")
+            except Exception:  # an alert failure never undoes the latch
+                pass
 
     @property
     def account(self) -> str:
@@ -256,8 +343,10 @@ class IbkrOptions:
         if self.store.lookup(cid) is not None:
             raise BrokerError("guard", f"client_order_id {cid} was already sent; look it up instead",
                               method="submit_raw_order", path="ibkr")
+        quotes = await self._quotes_for(body)
         contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
-                                                   quotes=await self._quotes_for(body))
+                                                   quotes=quotes, risk_reducing=risk_reducing)
+        cap = self._admitted_cap(contract, body, quotes, guard=not risk_reducing)
         if self.require_write is not None:  # final gate: nothing awaited between here and the send
             self.require_write("submit_raw_order", risk_reducing=risk_reducing)
         if not risk_reducing:  # a late 201 may have landed during the awaits above
@@ -265,8 +354,9 @@ class IbkrOptions:
             if (fp2, epoch2) != (fp, epoch) or (fp2 and epoch2 and self._is_dark(family, fp2, epoch2)):
                 raise BrokerError("guard", f"IBKR options permission changed for {family}; open refused",
                                   method="submit_raw_order", path="ibkr")
+            self._refuse_dark_route(str(contract.exchange), "submit_raw_order")
         self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock(),  # write-ahead
-                                 qty=float(order.totalQuantity))
+                                 qty=float(order.totalQuantity), fee_cap=cap, route=str(contract.exchange))
         try:
             trade = self.ib.placeOrder(contract, order)
         except Exception as e:
@@ -316,6 +406,7 @@ class IbkrOptions:
         """Margin/commission preview. Never transmits: whatIf is asserted on the order."""
         contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
                                                    quotes=await self._quotes_for(body))
+        self._refuse_dark_route(str(contract.exchange), "what_if")
         order.whatIf = True
         assert order.whatIf is True
         st = await self.ib.whatIfOrderAsync(contract, order)

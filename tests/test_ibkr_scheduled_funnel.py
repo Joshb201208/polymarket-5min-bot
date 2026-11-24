@@ -153,6 +153,7 @@ async def _scheduled_condor(world, monkeypatch, realtime_options, attested, actu
     # Populate the missing dated route row with a synthetic fee, not a live rate.
     monkeypatch.setattr(fees, "SCHEDULES", (replace(
         fees.SCHEDULES[0], effective=date(2026, 11, 23), exchange_max_per_contract=Decimal(".10"),
+        sec_sell_reserve=Decimal(".01"),
     ),))
     world.openai.respond_with(lambda body: _approve(body, "iron_condor", "vol_rich"))
     scheduler = StockAgentScheduler(config, services=SimpleNamespace(broker=broker))

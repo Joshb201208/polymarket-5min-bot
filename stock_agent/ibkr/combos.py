@@ -146,9 +146,57 @@ def check_option_body(body: Mapping[str, Any], *, quotes: Mapping[str, Quote] | 
     return limit
 
 
+CBOE_PINNED_ROOTS = frozenset({"XSP", "SPY"})
+
+
+def option_route(root: str) -> str:
+    """The one route rule, shared by the fee seam, the order builder and the fill check:
+    XSP and SPY (dated direct-Cboe fee rows) are pinned to CBOE; every
+    other US option routes SMART against the worst-case SMART fee ceiling."""
+    return "CBOE" if root in CBOE_PINNED_ROOTS else "SMART"
+
+
+def _us_equity_option(details: Any) -> bool:
+    c = getattr(details, "contract", None)
+    return (getattr(c, "secType", "") == "OPT" and getattr(c, "currency", "") == "USD"
+            and str(getattr(c, "multiplier", "")) == "100" and getattr(details, "underSecType", "") == "STK")
+
+
+async def _route(ib: Any, cache: ConIdCache, root: str, con_ids: list[int], *, risk_reducing: bool) -> str:
+    """Exchange for every part of the order (leg, BAG and each ComboLeg).
+
+    Opens need positive proof from each leg's ContractDetails: the pinned venue in
+    validExchanges, and for SMART also a USD, x100 option on a stock/ETF underlying
+    (the class the SMART fee ceiling covers). An open without it is refused. A
+    risk-reducing order never waits on that proof: it uses the proven route if it has
+    one, otherwise SMART, so routing never blocks an exit. Directed combos:
+    https://www.interactivebrokers.com/docs/tws-api/contracts/combos-spreads ;
+    validExchanges/underSecType: https://www.interactivebrokers.com/docs/tws-api/ref/contract-details
+    """
+    route = option_route(root)
+    try:
+        ok = True
+        for c in con_ids:
+            details = await cache.details(ib, c)
+            names = cache.exchanges_of(details)
+            if route not in names or (route == "SMART" and not _us_equity_option(details)):
+                ok = False
+                break
+    except Exception:  # noqa: BLE001 - a failed details read proves nothing
+        ok = False
+    if ok:
+        return route
+    if risk_reducing:
+        return "SMART"
+    what = f"routable to {route}" if route != "SMART" else "a US stock/ETF option routable SMART"
+    raise _guard(f"{root} options are not proven {what}; open refused")
+
+
 async def build_option_order(ib: Any, cache: ConIdCache, body: Mapping[str, Any], *, account: str,
-                             quotes: Mapping[str, Quote] | None = None) -> tuple[Any, Any]:
-    """Alpaca-shaped option body -> (Contract, Order) ready for placeOrder. Raises guard."""
+                             quotes: Mapping[str, Quote] | None = None,
+                             risk_reducing: bool = False) -> tuple[Any, Any]:
+    """Alpaca-shaped option body -> (Contract, Order) ready for placeOrder. Raises guard.
+    Previews and sends both build here, so they always carry the same route."""
     if not account:
         raise _guard("no pinned IBKR account")
     cid = str(body.get("client_order_id") or "")
@@ -170,12 +218,16 @@ async def build_option_order(ib: Any, cache: ConIdCache, body: Mapping[str, Any]
         roots = {parse_occ(lg.symbol).root for lg in legs}
         if len(roots) != 1:
             raise _guard("combo legs must share one underlying")
-        contract = bag_contract(roots.pop(), [(con[lg.symbol], lg.ratio, "BUY" if lg.sign > 0 else "SELL")
-                                              for lg in legs])
+        root = roots.pop()
+        exchange = await _route(ib, cache, root, [con[lg.symbol] for lg in legs], risk_reducing=risk_reducing)
+        contract = bag_contract(root, [(con[lg.symbol], lg.ratio, "BUY" if lg.sign > 0 else "SELL")
+                                       for lg in legs], exchange=exchange)
         action, price = "BUY", limit
     else:
         contract = option_contract(legs[0].symbol)
         contract.conId = con[legs[0].symbol]
+        contract.exchange = await _route(ib, cache, parse_occ(legs[0].symbol).root, [contract.conId],
+                                         risk_reducing=risk_reducing)
         action, price = ("BUY" if legs[0].sign > 0 else "SELL"), abs(limit)
     order = Order(action=action, totalQuantity=qty, orderType="LMT", lmtPrice=round(price, 2), tif="DAY",
                   orderRef=cid, account=account, transmit=True)

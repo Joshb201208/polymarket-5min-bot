@@ -299,6 +299,13 @@ class IbkrClient:
             self.fills.record_commission(report)
         except Exception as e:  # noqa: BLE001
             logger.exception("IBKR commission journal failed: %s", e)
+            return
+        check = getattr(getattr(self, "options", None), "on_commission", None)
+        if check is not None:
+            try:
+                check(report)
+            except Exception as e:  # noqa: BLE001 - a fee check never breaks the event loop
+                logger.exception("IBKR option fee check failed: %s", e)
 
     def _all_trades(self) -> list[Any]:
         seen: set[int] = set()
@@ -921,7 +928,8 @@ class IbkrClient:
         self._need_options("register_option_family")(client_order_id, family)
 
     async def option_fee_bound(self, symbol: str, *, now: datetime) -> Any:
-        return self._need_options("option_fee_bound")(symbol, now=now)
+        out = self._need_options("option_fee_bound")(symbol, now=now)
+        return await out if inspect.isawaitable(out) else out
 
     async def what_if(self, body: dict[str, Any]):
         return await self._need_options("what_if")(body)

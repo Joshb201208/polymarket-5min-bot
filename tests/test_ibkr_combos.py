@@ -105,9 +105,20 @@ def test_occ_round_trip_and_index_contracts():
 
 
 class _QualifyIB:
-    def __init__(self, local=None):
+    def __init__(self, local=None, *, exchanges="SMART,CBOE,NASDAQ", under="STK", fail_details=False):
         self.local = local or {}
         self.n = 0
+        self.exchanges, self.under, self.fail_details = exchanges, under, fail_details
+        self.details_calls = 0
+
+    async def reqContractDetailsAsync(self, c):
+        from types import SimpleNamespace as NS
+
+        self.details_calls += 1
+        if self.fail_details:
+            raise TimeoutError("synthetic")
+        leg = NS(conId=c.conId, secType="OPT", currency="USD", multiplier="100")
+        return [NS(contract=leg, validExchanges=self.exchanges, underSecType=self.under)]
 
     async def qualifyContractsAsync(self, *cs):
         out = []
@@ -185,3 +196,58 @@ def test_index_settlement_proof():
     assert not index_settlement_proof(P95, det())[0]
     assert not index_settlement_proof(X_P500, det(settlementMethod="Physical"))[0]
     assert index_settlement_proof(X_P500, det(settlementMethod="Cash"))[0]
+
+
+# ----------------------------------------------------------------- route (CBOE pin / SMART)
+X_C510, X_C515 = "XSP261218C00510000", "XSP261218C00515000"
+S_P95, S_P90 = "SPY261218P00095000", "SPY261218P00090000"
+
+
+def _bag(legs, ib, *, risk_reducing=False):
+    return asyncio.run(build_option_order(ib, ConIdCache(), mleg(legs, -1.00), account="ACCT",
+                                          risk_reducing=risk_reducing))
+
+
+@pytest.mark.parametrize("legs", [[(X_P500, "sell", "sell_to_open"), (X_P495, "buy", "buy_to_open")],
+                                  [(S_P95, "sell", "sell_to_open"), (S_P90, "buy", "buy_to_open")]])
+def test_cboe_roots_pin_bag_and_every_leg(legs):
+    contract, _ = _bag(legs, _QualifyIB(under="IND" if legs[0][0].startswith("XSP") else "STK"))
+    assert contract.exchange == "CBOE" and {lg.exchange for lg in contract.comboLegs} == {"CBOE"}
+
+
+def test_single_leg_cboe_root_pins_the_leg():
+    body = {"symbol": S_P95, "side": "buy", "qty": "1", "type": "limit", "limit_price": "1.50",
+            "client_order_id": "c", "time_in_force": "day"}
+    contract, _ = asyncio.run(build_option_order(_QualifyIB(), ConIdCache(), body, account="ACCT"))
+    assert contract.exchange == "CBOE"
+
+
+def test_open_refused_when_cboe_not_valid_but_exit_falls_back_to_smart():
+    legs = [(X_P500, "sell", "sell_to_open"), (X_P495, "buy", "buy_to_open")]
+    with pytest.raises(BrokerError) as e:
+        _bag(legs, _QualifyIB(exchanges="SMART,C2", under="IND"))
+    assert "CBOE" in e.value.message
+    contract, _ = _bag(legs, _QualifyIB(exchanges="SMART,C2", under="IND"), risk_reducing=True)
+    assert contract.exchange == "SMART" and {lg.exchange for lg in contract.comboLegs} == {"SMART"}
+
+
+def test_smart_open_needs_a_us_stock_option_and_smart_in_valid_exchanges():
+    contract, _ = _bag(PUT_CREDIT, _QualifyIB())
+    assert contract.exchange == "SMART" and {lg.exchange for lg in contract.comboLegs} == {"SMART"}
+    for ib in (_QualifyIB(under="IND"), _QualifyIB(exchanges="CBOE"), _QualifyIB(fail_details=True)):
+        with pytest.raises(BrokerError):
+            _bag(PUT_CREDIT, ib)
+        assert _bag(PUT_CREDIT, ib, risk_reducing=True)[0].exchange == "SMART"
+
+
+def test_details_cached_per_con_id():
+    ib, cache = _QualifyIB(), ConIdCache()
+    asyncio.run(build_option_order(ib, cache, mleg(PUT_CREDIT, -1.00), account="ACCT"))
+    asyncio.run(build_option_order(ib, cache, mleg(PUT_CREDIT, -1.00, cid="cid-2"), account="ACCT"))
+    assert ib.details_calls == 2
+
+
+def test_option_route_rule():
+    from stock_agent.ibkr.combos import option_route
+
+    assert (option_route("XSP"), option_route("SPY"), option_route("AAA")) == ("CBOE", "CBOE", "SMART")

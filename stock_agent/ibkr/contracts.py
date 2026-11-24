@@ -108,12 +108,12 @@ def option_contract(symbol: str) -> Any:
     return c
 
 
-def bag_contract(underlying: str, legs: list[tuple[int, int, str]]) -> Any:
-    """legs: (conId, ratio, "BUY"|"SELL"). All legs route SMART."""
+def bag_contract(underlying: str, legs: list[tuple[int, int, str]], *, exchange: str = "SMART") -> Any:
+    """legs: (conId, ratio, "BUY"|"SELL"). The BAG and every leg route to `exchange`."""
     if not legs:
         raise ContractError("a combo needs legs")
-    return Contract(secType="BAG", symbol=underlying, exchange="SMART", currency="USD",
-                    comboLegs=[ComboLeg(conId=c, ratio=r, action=a, exchange="SMART") for c, r, a in legs])
+    return Contract(secType="BAG", symbol=underlying, exchange=exchange, currency="USD",
+                    comboLegs=[ComboLeg(conId=c, ratio=r, action=a, exchange=exchange) for c, r, a in legs])
 
 
 class ConIdCache:
@@ -122,6 +122,8 @@ class ConIdCache:
 
     def __init__(self) -> None:
         self._by_occ: dict[str, int] = {}
+        self._details: dict[int, Any] = {}
+        self._us_equity: set[str] = set()
 
     def get(self, occ: str) -> int | None:
         return self._by_occ.get(occ)
@@ -148,6 +150,38 @@ class ConIdCache:
         if unresolved:
             raise ContractError(f"no IBKR contract for {', '.join(unresolved)}")
         return out
+
+    async def details(self, ib: Any, con_id: int) -> Any:
+        """ContractDetails for one qualified conId (cached once found; None if unknown).
+        https://www.interactivebrokers.com/docs/tws-api/ref/contract-details"""
+        if con_id not in self._details:
+            rows = await ib.reqContractDetailsAsync(Contract(conId=int(con_id)))
+            hit = next((r for r in rows or [] if getattr(getattr(r, "contract", None), "conId", 0) == con_id), None)
+            if hit is None:
+                return None  # not cached: a later call may succeed
+            self._details[con_id] = hit
+        return self._details[con_id]
+
+    async def us_equity_underlying(self, ib: Any, root: str) -> bool:
+        """Positive proof that `root` is a US-listed stock/ETF at IBKR: its STK/SMART/USD
+        ContractDetails resolve to one conId (ETFs report secType STK). Cached once proved.
+        https://www.interactivebrokers.com/docs/tws-api/ref/contract-details"""
+        if root in self._us_equity:
+            return True
+        rows = await ib.reqContractDetailsAsync(Contract(secType="STK", symbol=root, exchange="SMART", currency="USD"))
+        hits = {int(getattr(getattr(r, "contract", None), "conId", 0) or 0) for r in rows or []
+                if getattr(getattr(r, "contract", None), "secType", "") == "STK"
+                and getattr(getattr(r, "contract", None), "currency", "") == "USD"
+                and getattr(getattr(r, "contract", None), "symbol", "") == root}
+        if len(hits) == 1 and 0 not in hits:
+            self._us_equity.add(root)
+            return True
+        return False
+
+    @staticmethod
+    def exchanges_of(details: Any) -> frozenset[str]:
+        raw = str(getattr(details, "validExchanges", "") or "")
+        return frozenset(x.strip().upper() for x in raw.split(",") if x.strip())
 
 
 def index_settlement_proof(symbol: str, details: Any) -> tuple[bool, str]:

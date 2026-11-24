@@ -146,6 +146,19 @@ class FillJournal:
             self._db.execute("UPDATE execs SET commission=?, commission_currency=? WHERE exec_id=?", (fee, ccy, eid))
 
     # ----------------------------------------------------------------- read side
+    def fee_rows(self, exec_id: str) -> list[dict]:
+        """Every leg execution of the same order and contract as `exec_id` (fee checks)."""
+        one = self._db.execute("SELECT order_ref, con_id, sec_type, client_id FROM execs WHERE exec_id=?",
+                               (str(exec_id),)).fetchone()
+        if one is None:
+            return []
+        rows = self._db.execute(
+            "SELECT exec_id, shares, commission, commission_currency FROM execs WHERE order_ref=? AND con_id=?",
+            (one[0], one[1])).fetchall()
+        return [{"exec_id": r[0], "shares": float(r[1]), "commission": r[2], "currency": r[3],
+                 "order_ref": one[0], "con_id": int(one[1]), "sec_type": one[2], "client_id": int(one[3])}
+                for r in rows]
+
     def activities(self, *, after: datetime | None = None, order_id: str | None = None) -> list[dict]:
         q = "SELECT * FROM execs"
         args: list[Any] = []
