@@ -2308,6 +2308,11 @@ class StockAgentScheduler:
                     except Exception as alert_err:
                         logger.warning("Weekly scorecard fallback alert failed (%s)", type(alert_err).__name__)
 
+            if isinstance(self.alerts, AlertService):
+                from stock_agent.options_reporting import options_v2_enabled
+
+                if options_v2_enabled(self.config):
+                    await self._queue_options_close_reports(builder, snap, now, week_end=is_week_end)
             if self.alerts is not None:
                 try:
                     self._flush_blocked_buy_overflow(now)
@@ -2323,6 +2328,35 @@ class StockAgentScheduler:
                 logger.info("Daily summary outcome=%s", daily_status)
         except Exception as outer_err:
             logger.error("Daily summary outer guard caught %s", type(outer_err).__name__)
+
+    async def _queue_options_close_reports(self, builder, snapshot, now: datetime, *, week_end: bool) -> None:
+        day = now.date()
+        for flush, kwargs in (
+            (self.alerts.flush_options_card_batch, {"force": True}),
+            (self.alerts.flush_blocked_option_overflow, {}),
+        ):
+            try:
+                flush(day, **kwargs)
+            except Exception as exc:
+                logger.warning("Options close card flush incomplete: %s", type(exc).__name__)
+        try:
+            async with asyncio.timeout(8):
+                embeds, _ = await builder.build_daily_options_brief(snapshot=snapshot, session_date=day)
+            if embeds:
+                self.alerts.alert("info", f"Daily Options Brief: {day}", "", key=f"daily_options_brief:{day}",
+                                  channel_key="options:daily_pnl", embeds=embeds)
+        except Exception as exc:
+            logger.warning("Daily options brief unavailable: %s", type(exc).__name__)
+        if week_end:
+            try:
+                async with asyncio.timeout(8):
+                    embeds, _ = await builder.build_weekly_options_scorecard(as_of_date=day)
+                if embeds:
+                    self.alerts.alert("info", f"Weekly Options Scorecard: {day}", "",
+                                      key=f"weekly_options_scorecard:{now.strftime('%Y-%W')}",
+                                      channel_key="options:weekly_eli5", embeds=embeds)
+            except Exception as exc:
+                logger.warning("Weekly options scorecard unavailable: %s", type(exc).__name__)
 
     async def _run_options_scan(self):
         """Once-per-session options entry scan via OptionsManager.
