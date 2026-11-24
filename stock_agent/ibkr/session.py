@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from stock_agent.broker import BrokerError
+from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, marker_problem
 from stock_agent.ibkr.mapping import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ class IbkrSettings:
     ack_timeout: float = 10.0
     max_backoff: float = 60.0
     pacing_per_s: float = 40.0
+    # Gateway health marker (lead ruling): must read write_enabled/verified_by_operator/ready.
+    gateway_mode_file: str = str(DEFAULT_MODE_FILE)
 
     @classmethod
     def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
@@ -70,6 +73,7 @@ class IbkrSettings:
             client_id=int(pick("ibkr_client_id", "IBKR_CLIENT_ID", cls.client_id)),
             account=str(pick("ibkr_account", "IBKR_ACCOUNT", "")).strip(),
             allow_live=allow if isinstance(allow, bool) else str(allow).strip().lower() in _TRUE,
+            gateway_mode_file=str(pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)),
         )
 
     def problem(self) -> str | None:
@@ -91,8 +95,10 @@ class IbkrSession:
     reconciled only after every callback succeeded on that same generation."""
 
     def __init__(self, ib: Any, settings: IbkrSettings, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-                 rng: Callable[[], float] = random.random, monotonic: Callable[[], float] = time.monotonic):
+                 rng: Callable[[], float] = random.random, monotonic: Callable[[], float] = time.monotonic,
+                 marker: Callable[[str], str | None] = marker_problem):
         self.ib = ib
+        self._marker = marker
         self.settings = settings
         self._sleep = sleep
         self._rng = rng
@@ -159,6 +165,9 @@ class IbkrSession:
             return self._gate_reason
         if self._blocks:
             return "; ".join(self._blocks[k] for k in sorted(self._blocks))
+        marker = self._marker_problem()
+        if marker:
+            return marker
         if not self.ready:
             return f"not ready: {self.status_reason or 'unreconciled'}"
         return None
@@ -197,8 +206,14 @@ class IbkrSession:
                               path=f"ibkr:{op}")
         return self.connection_generation
 
+    def _marker_problem(self) -> str | None:
+        try:
+            return self._marker(self.settings.gateway_mode_file)
+        except Exception as e:  # noqa: BLE001 - fail closed
+            return f"gateway health marker check failed ({type(e).__name__})"
+
     def require_write(self, op: str) -> int:
-        if self._gate_reason or self._blocks:
+        if self._gate_reason or self._blocks or self._marker_problem():
             raise BrokerError("guard", f"IBKR read-only: {self.write_reason}", path=f"ibkr:{op}")
         if not self.ready:
             raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",

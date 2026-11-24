@@ -24,9 +24,27 @@ class PersistentStore(MemoryOrderStore):
     persistent = True
 
 
+_MARKER: dict[str, str] = {}
+
+
+def write_marker(d, *, status="ready\n", mode="write_enabled\n", settings="verified_by_operator\n"):
+    for name, text in (("status", status), ("mode", mode), ("settings", settings)):
+        (d / name).write_text(text)
+        (d / name).chmod(0o644)
+    return str(d / "mode")
+
+
+@pytest.fixture(autouse=True)
+def _gateway_marker(tmp_path):
+    _MARKER["path"] = write_marker(tmp_path)
+    yield
+    _MARKER.clear()
+
+
 def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
     ib = MiniIB(accounts, **ib_kw)
-    s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0)
+    s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
+                     gateway_mode_file=_MARKER["path"])
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01)
     return ib, c
 
@@ -434,5 +452,49 @@ def test_manual_fill_with_our_prefix_is_foreign_and_seen_without_an_event():
         acts = await c.get_activities()  # no connect() awaited first
         assert len(acts) == 1 and acts[0]["foreign"]
         assert acts[0]["client_order_id"] == "foreign:sa-typed-in-tws"
+        await c.aclose()
+    run(go())
+
+
+def test_gateway_health_marker_gates_writes(tmp_path):
+    """Lead ruling: writes need status=ready, mode=write_enabled and
+    settings=verified_by_operator, each fresh; anything else is read-only."""
+    import os
+
+    from stock_agent.ibkr.gateway_marker import marker_problem
+
+    path = write_marker(tmp_path)
+    assert marker_problem(path, strict=False) is None
+    assert "read_only" in marker_problem(write_marker(tmp_path, mode="read_only\n"), strict=False)
+    assert "malformed" in marker_problem(write_marker(tmp_path, mode="write_enabled \n"), strict=False)
+    assert marker_problem(write_marker(tmp_path, mode="write_enabled"), strict=False) is not None  # no newline
+    write_marker(tmp_path)
+    # production path: owner must be the ibkr-health user (absent in the sandbox -> read-only)
+    assert marker_problem(path, strict=True) is not None
+    assert IbkrSettings.from_config(None, {"IBKR_GATEWAY_MODE_FILE": path}).gateway_mode_file == path
+    assert IbkrSettings.from_config(None, {}).gateway_mode_file == "/run/ibkr-gateway-health/mode"
+    assert "unverified" in marker_problem(write_marker(tmp_path, settings="unverified\n"), strict=False)
+    write_marker(tmp_path)
+    old = os.stat(path).st_mtime - 600
+    os.utime(tmp_path / "settings", (old, old))
+    assert "stale" in marker_problem(path, strict=False)
+    write_marker(tmp_path)
+    (tmp_path / "status").unlink()
+    assert "unreadable" in marker_problem(path, strict=False)
+    write_marker(tmp_path)
+    (tmp_path / "mode").chmod(0o666)
+    assert "writable" in marker_problem(path, strict=False)
+    assert marker_problem(None) is not None
+
+    async def go():
+        ib, c = make()
+        await c.connect()
+        write_marker(tmp_path, mode="read_only\n")
+        assert not c.writable and "read_only" in c.write_reason
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req(qty=1))
+        assert e.value.kind == "guard" and ib._trades == []
+        write_marker(tmp_path)
+        assert c.writable
         await c.aclose()
     run(go())
