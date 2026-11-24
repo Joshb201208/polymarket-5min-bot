@@ -269,8 +269,6 @@ def test_invalid_marker_blocks_exits(world, gw, monkeypatch, marker_dir):
     run(go())
 
 
-@pytest.mark.xfail(strict=False, reason="split gate not applied to option combos yet: submit_raw_order refuses "
-                   "a closing (risk-reducing) BAG while stale-after-latch (IbkrOptions + session gate)")
 def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world, gw, monkeypatch, marker_dir):
     from datetime import date
 
@@ -333,8 +331,6 @@ def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, g
     run(go())
 
 
-@pytest.mark.xfail(strict=False, reason="a combo BrokerOrder keeps id pending:<clientId>:<orderId>; after the "
-                   "permId arrives cancel_order/wait_terminal on that id never reach Cancelled (IbkrOptions)")
 def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, gw, monkeypatch):
     from datetime import date
 
