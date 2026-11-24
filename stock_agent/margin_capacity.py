@@ -20,6 +20,14 @@ class MarginRegime(StrEnum):
 
 
 @dataclass(frozen=True)
+class FxToUsd:
+    """Account-stream translation rate, not a fill-time FX quote or conversion."""
+
+    usd_per_unit: Decimal
+    at: datetime
+
+
+@dataclass(frozen=True)
 class MarginCapacity:
     at: datetime
     currency: str
@@ -47,6 +55,11 @@ class MarginCapacity:
     day_trades_remaining: int | None = None
     foreign_cash_present: bool = False
     ready: bool = False
+    fx_rates: tuple[tuple[str, FxToUsd], ...] = ()
+
+    @property
+    def fx_to_usd(self) -> dict[str, FxToUsd]:
+        return dict(self.fx_rates)
 
     def project(self, now: datetime, *, borrowing: bool) -> "MarginProjection | None":
         if (not self.ready or self.currency != "USD" or self.regime is None

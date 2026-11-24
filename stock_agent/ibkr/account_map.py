@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from stock_agent.broker import Account
-from stock_agent.margin_capacity import MarginCapacity, MarginRegime
+from stock_agent.margin_capacity import FxToUsd, MarginCapacity, MarginRegime
 
 
 class AccountValue(Protocol):
@@ -109,6 +109,25 @@ def map_account(
         settled = None if usd_cash is None or settled is None else min(usd_cash, settled)
     count = _number(scalar("DayTradesRemaining"))
     securities_excess = _number(fields.get(("ExcessLiquidity-S", "USD")))
+    # ExchangeRate is a currency's rate to the account base, not to USD by
+    # definition. Require explicit USD base, or a USD-only aggregate NLV
+    # corroborated by a unity USD rate. Never interpret a BASE row as a currency.
+    stated_base = {raw for (tag, _), raw in fields.items() if tag == "BaseCurrency"}
+    nlv_currencies = {currency for tag, currency in fields if tag == "NetLiquidation"}
+    usd_rate = fields.get(("ExchangeRate", "USD"))
+    base_proved = stated_base == {"USD"} or (
+        not stated_base and nlv_currencies <= {"USD", "BASE"} and _number(usd_rate) == 1
+    )
+    fx_rates = ()
+    if (not conflict and readiness <= {"true", "1"} and base_proved
+            and (usd_rate is None or _number(usd_rate) == 1)):
+        fx_rates = tuple(sorted(
+            (currency, FxToUsd(rate, at))
+            for (tag, currency), raw in fields.items()
+            if tag == "ExchangeRate" and currency != "USD"
+            and len(currency) == 3 and currency.isascii() and currency.isalpha() and currency.isupper()
+            and (rate := _number(raw)) is not None and rate > 0
+        ))
     capacity = MarginCapacity(
         at=at, currency="USD", regime=regime, equity=equity, buying_power=money("BuyingPower"),
         settled_cash=settled, equity_with_loan=money("EquityWithLoanValue"),
@@ -130,6 +149,7 @@ def map_account(
         ready=(not conflict and not foreign_debt_or_unknown and readiness <= {"true", "1"}
                and scalar("BaseCurrency") in {None, "USD"}
                and (("ExcessLiquidity-S", "USD") not in fields or securities_excess is not None)),
+        fx_rates=fx_rates,
     )
     # Keep raw broker equity/cash even when the detailed capacity is incomplete.
     # No fake Alpaca multiplier, overnight BP, or options-specific buying power.

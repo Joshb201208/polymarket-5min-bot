@@ -192,3 +192,29 @@ def test_missing_settled_tag_uses_only_proved_usd_ledger_and_settlement_debits()
     assert mapped.margin_capacity.settled_cash == D(280)
     assert map_account(rows(SettledCash="bad"), at=NOW, usd_ledger_cash=D(400),
                        unsettled_usd_debits=D(120)).margin_capacity.settled_cash is None
+
+
+def test_account_stream_fx_exposes_only_exact_timestamped_usd_translation():
+    rates = [Value("ExchangeRate", "1", "USD"), Value("ExchangeRate", "1", "BASE"),
+             Value("ExchangeRate", ".74256", "SGD"), Value("ExchangeRate", "1.18", "EUR"),
+             Value("ExchangeRate", "NaN", "GBP"), Value("ExchangeRate", "-1", "CAD"),
+             Value("ExchangeRate", "1", "EUR.USD")]
+    cap = map_account(rows() + rates, at=NOW).margin_capacity
+    assert set(cap.fx_to_usd) == {"SGD", "EUR"}
+    assert cap.fx_to_usd["SGD"].usd_per_unit == D(".74256") and cap.fx_to_usd["SGD"].at == NOW
+    assert cap.fx_to_usd["EUR"].usd_per_unit == D("1.18")
+    assert not map_account(rows() + rates[1:], at=NOW).margin_capacity.fx_to_usd
+    explicit = rows() + [Value("BaseCurrency", "USD", ""), rates[2]]
+    assert map_account(explicit, at=NOW).margin_capacity.fx_to_usd["SGD"].at == NOW
+
+
+@pytest.mark.parametrize("extra", [
+    [Value("BaseCurrency", "SGD", "")],
+    [Value("BaseCurrency", "USD", ""), Value("BaseCurrency", "EUR", "EUR")],
+    [Value("AccountReady", "false", "USD")],
+    [Value("ExchangeRate", "1.01", "SGD")],
+    [Value("NetLiquidation", "10000", "SGD")],
+])
+def test_uncertain_currency_or_capture_does_not_convert_fees(extra):
+    raw = rows() + [Value("ExchangeRate", "1", "USD"), Value("ExchangeRate", ".75", "SGD")]
+    assert map_account(raw + extra, at=NOW).margin_capacity.fx_to_usd == {}
