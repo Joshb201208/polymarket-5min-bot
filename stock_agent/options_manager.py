@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import inspect
 import logging
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -1340,6 +1341,7 @@ class OptionsManager(DeskEngineMixin):
         else:
             fracs = [1.0]
         fallback = StructState.REPAIR if reason is ExitReason.REPAIR else StructState.OPEN
+        cap = await self._repair_cap(st) if reason is ExitReason.REPAIR and fracs == [None] else None
         status = "not sent"
         for i, frac in enumerate(fracs):
             if i:
@@ -1369,6 +1371,8 @@ class OptionsManager(DeskEngineMixin):
                         st.note("close skipped: no usable quote")
                         self._save()
                         return "no usable quote"
+            elif cap is not None:
+                limit = math.ceil(cap * 100 - 1e-6) / 100  # a whole cent, never a larger debit than the cap
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             if st.open_client_id and st.open_client_id in st.order_quotes:
                 # a desk-opened debit family (DEFECT-A-03): the exit records its own quote and
@@ -1414,6 +1418,33 @@ class OptionsManager(DeskEngineMixin):
         st.close_attempts += 1
         self._save()
         return status
+
+    async def _repair_cap(self, st: Structure) -> float | None:
+        """V2 repair close: the max-value cap (close_value_floor) when every leg is still
+        held in full at the broker, so the package is intact and can never be worth more.
+        An imbalanced repair keeps the market close and pages the owner."""
+        if not self.is_v2(st) or len(st.legs) < 2:
+            return None
+        from stock_agent.options_exec import close_value_floor
+
+        floor = close_value_floor(st.legs)
+        if floor is None:
+            return None
+        try:
+            held = {p.symbol: float(p.qty) for p in await self.broker.get_positions()}
+        except BrokerError as e:
+            if e.uncertain or e.kind == "auth":
+                raise
+            held = None
+        if held is not None and all(abs(held.get(lg.symbol, 0.0) - lg.sign * lg.ratio * st.qty) < 1e-9
+                                    for lg in st.legs):
+            return floor
+        why = "positions unreadable" if held is None else "legs imbalanced at the broker"
+        st.note(f"repair close at market: {why}")
+        self._j("options.repair_uncapped", structure_id=st.id, underlying=st.underlying, why=why)
+        await self._alert("critical", f"Options repair at market: {st.underlying}",
+                          f"{st.id}: {why}; closing without a price cap", key=f"opt-repair-uncapped-{st.id}")
+        return None
 
     def _apply_close_order(self, st: Structure, order: BrokerOrder, now: datetime,
                            fallback_state: StructState | None = None, count_attempt: bool = True) -> None:
