@@ -48,13 +48,16 @@ _OTHER_WHAM_TYPES = {None, "other", "PCE", "ISM", "Retail Sales", "JOLTS", "Powe
 @dataclass(frozen=True)
 class _Earnings:
     day: date
-    timing: str
+    timing: str | None
+    conflicting_date: bool = False
 
 
 @dataclass(frozen=True)
 class _RichVol:
     facts: VolFacts
     next_earnings: date | None
+    event_exit_at: datetime | None
+    earnings_sessions: int | None
     ma20: float | None
 
 
@@ -143,7 +146,6 @@ class OptionsSnapshotService:
             if not isinstance(rows, list) or len(rows) > 12_000:
                 return False
             events: dict[str, _Earnings | None] = {}
-            ambiguous = set()
             for row in rows:
                 if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
                     continue
@@ -155,24 +157,38 @@ class OptionsSnapshotService:
                     continue
                 sym, timing = row["symbol"], row.get("hour")
                 if timing not in ("amc", "bmo", "dmh"):
-                    ambiguous.add(sym)
-                    continue
+                    timing = None
                 event = _Earnings(day, timing)
-                if (prior := events.get(sym)) is not None and prior != event:
-                    ambiguous.add(sym)
-                events[sym] = event
-            for sym in ambiguous:
-                events[sym] = None
+                prior = events.get(sym)
+                if prior is None:
+                    events[sym] = event
+                elif day != prior.day:
+                    events[sym] = replace(min(prior, event, key=lambda e: e.day), conflicting_date=True)
+                elif day == prior.day and prior.timing != timing:
+                    events[sym] = replace(prior, timing=None)
             self._calendar, self._calendar_at = events, self.clock()
             return True
 
     async def earnings(self, symbol: str) -> tuple[bool, date | None]:
         if symbol in CONDOR_ETFS:
             return True, None  # these index trackers do not have issuer earnings
-        if not await self._update_calendar() or symbol not in self._calendar:
-            return False, None
-        event = self._calendar[symbol]
-        return (True, event.day) if event is not None else (False, None)
+        listed = self._calendar.get(symbol) if await self._update_calendar() else None
+        dates = [listed.day] if listed else []
+        if self.orats.enabled:
+            try:
+                observed = await self.orats.get_cores([symbol])
+                core = observed.data.get(symbol)
+                now = self.clock()
+                if (core and core.next_ern and core.updated_at and observed.fetched_at and not observed.truncated
+                        and core.updated_at <= observed.fetched_at <= now
+                        and timedelta(0) <= now - core.updated_at < _FORECAST_LIMIT
+                        and core.next_ern >= now.astimezone(_ET).date()):
+                    dates.append(core.next_ern)
+            except SafeHttpError:
+                pass
+        # A may tighten a persisted cutoff on a single newly seen earlier date.
+        # New credit nomination still requires both independent sources.
+        return (True, min(dates)) if dates else (False, None)
 
     async def options_vol(self, symbol, quotes, now):
         if symbol in CONDOR_ETFS:
@@ -191,7 +207,7 @@ class OptionsSnapshotService:
         if not await self._update_calendar():
             return None, "earnings_calendar_unavailable"
         listed = self._calendar.get(symbol)
-        if listed is None or self._calendar_at is None:
+        if listed is None or listed.timing is None or listed.conflicting_date or self._calendar_at is None:
             return None, "event_unconfirmed"
         days = self.options.calendar.trading_days_between(now.astimezone(_ET).date(), listed.day)
         if days not in (1, 2, 3) or self.options.calendar.session_on(listed.day) is None:
@@ -292,14 +308,21 @@ class OptionsSnapshotService:
             if hazard is not False:
                 return None, "macro_release_buffer" if hazard else "macro_calendar_unavailable"
             earnings = None
+            event_exit_at = None
+            sessions = None
         else:
             listed = self._calendar.get(symbol)
-            two = self._sessions_forward(today, 2)
-            if not listed or listed.day != core.next_ern or listed.timing != core.next_ern_tod or not two:
+            hold_end = self._sessions_forward(today, 7)
+            if not listed or not core.next_ern or core.next_ern < today or hold_end is None:
                 return None, "event_unconfirmed"
-            if listed.day <= two:
+            earnings = min(listed.day, core.next_ern)
+            if earnings <= hold_end:
                 return None, "earnings_overlap"
-            earnings = listed.day
+            preceding = self.options.calendar.previous_session(earnings)
+            sessions = self.options.calendar.trading_days_between(today, earnings)
+            if preceding is None or sessions is None or sessions <= 7:
+                return None, "event_unconfirmed"
+            event_exit_at = preceding.closes_at
             if self._calendar_at is None:
                 return None, "event_unconfirmed"
             expiry = min(expiry, self._calendar_at + _CALENDAR_TTL)
@@ -322,18 +345,20 @@ class OptionsSnapshotService:
             summary.quote_at, max(ce.fetched_at, se.fetched_at, re.fetched_at), expiry,
         )
         facts = VolFacts(evidence, True, True, True, rank.iv_pct_1y, implied, forecast, core.or_hv_20d,
-                         verified_delay_seconds=delay)
-        return _RichVol(facts, earnings, ma20), "rich_vol_ready"
+                         verified_delay_seconds=delay, ex_earnings_iv_pair=True)
+        return _RichVol(facts, earnings, event_exit_at, sessions, ma20), "rich_vol_ready"
 
     def _thesis(self, symbol: str, now: datetime, expiry: datetime) -> ThesisFacts | None:
         verdict = self.options.gate.is_entry_eligible(symbol, now)
         direction = str(verdict.direction or "").lower()
-        if (not verdict.ok or not verdict.thesis_id or verdict.generated_at is None
-                or direction not in ("buy", "bearish") or (verdict.raw_conviction or 0) < 7):
+        if (not verdict.thesis_id or verdict.generated_at is None or direction not in ("buy", "bearish")
+                or type(verdict.raw_conviction) is not int or not 7 <= verdict.raw_conviction <= 10
+                or type(verdict.effective_conviction) is not int or not 7 <= verdict.effective_conviction <= 10
+                or {"stale_or_invalid_thesis", "unverified_thesis", "invalid_clock"}.intersection(verdict.reasons)):
             return None
         return ThesisFacts(
             EvidenceRef(verdict.thesis_id, verdict.generated_at, now, expiry), verdict.thesis_id,
-            True, True, "bullish" if direction == "buy" else "bearish", verdict.effective_conviction,
+            verdict.ok, True, "bullish" if direction == "buy" else "bearish", verdict.effective_conviction,
         )
 
     async def load(self, nomination: NominationLike, *, deadline: datetime) -> CandidateSnapshot | None:
@@ -360,7 +385,7 @@ class OptionsSnapshotService:
         # News is not reclassified as research, and UW always requires F's
         # independent active thesis plus a current exact alert ID.
         thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
-        direction_match = (thesis and (nomination.direction is None or nomination.source == "uw_flow"
+        direction_match = (thesis and thesis.gate_ok and (nomination.direction is None or nomination.source == "uw_flow"
                            or nomination.direction.lower() in {
                                thesis.view, "buy" if thesis.view == "bullish" else "bearish",
                            }))
@@ -403,14 +428,16 @@ class OptionsSnapshotService:
             if isinstance(result, Selection):
                 if family in _RICH:
                     assert rich is not None
-                    if rich.next_earnings is not None and rich.next_earnings <= result.expiry:
+                    if (rich.next_earnings is not None and rich.next_earnings <= result.expiry
+                            and getattr(self.config, "MODE", None) != "PAPER"):
                         self._reason(nomination, "earnings_overlap")
                         continue
                     if rich_facts is None:
                         trend = result.spot / rich.ma20 - 1 if rich.ma20 else None
                         rich_facts = replace(rich.facts, trend_vs_ma20=trend)
                 template = self._template(nomination, result, event, thesis, probe.expires_at,
-                                          rich=rich_facts if family in _RICH else None)
+                                          rich=rich_facts if family in _RICH else None,
+                                          credit=rich if family in _RICH else None)
                 if template:
                     templates.append(template)
             else:
@@ -439,7 +466,8 @@ class OptionsSnapshotService:
                         })
 
     def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None, thesis: ThesisFacts | None,
-                  expiry: datetime, *, rich: VolFacts | None = None) -> TemplateFacts | None:
+                  expiry: datetime, *, rich: VolFacts | None = None, credit: _RichVol | None = None) \
+            -> TemplateFacts | None:
         now, snapshot = self.clock(), self.ledger.last_snapshot()
         if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
                 or snapshot.quality != "live" or sel.underlying in snapshot.blocked_symbols):
@@ -487,5 +515,10 @@ class OptionsSnapshotService:
             evidence_quality=evidence_quality,
             event_expiry_buffer=buffer or 0, abs_net_delta=abs(delta) if delta is not None else None,
             worst_debit_fraction_of_spot=debit_fraction,
-            no_earnings_through_expiry=rich is not None,
+            no_earnings_through_expiry=credit is not None and (
+                credit.next_earnings is None or credit.next_earnings > sel.expiry
+            ),
+            credit_earnings_date=credit.next_earnings if credit else None,
+            credit_event_exit_at=credit.event_exit_at if credit else None,
+            credit_earnings_sessions=credit.earnings_sessions if credit else None,
         )

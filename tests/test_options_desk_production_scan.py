@@ -126,7 +126,15 @@ def test_scheduled_rich_vol_credit_lanes(world, family, macro_release):
     asyncio.run(_scheduled_credit(world, family, macro_release))
 
 
-async def _scheduled_credit(world, family, macro_release):
+@pytest.mark.parametrize(("earliest", "blocked"), [
+    (date(2026, 12, 3), True),   # seventh exchange session after Monday Nov 23
+    (date(2026, 12, 4), False),  # eighth, and still before the contract expiry
+])
+def test_scheduled_credit_r10_uses_earlier_source_session_boundary(world, earliest, blocked):
+    asyncio.run(_scheduled_credit(world, "put_credit_spread", False, earliest=earliest, blocked=blocked))
+
+
+async def _scheduled_credit(world, family, macro_release, *, earliest=None, blocked=False):
     etf = family == "iron_condor"
     symbol = "SPY" if etf else "ZZZ"
     expiry, earnings = date(2026, 12, 24), date(2027, 1, 14)
@@ -147,7 +155,10 @@ async def _scheduled_credit(world, family, macro_release):
         nextErn=earnings.isoformat(), nextErnTod=3, orIvXern20d=28, orFcst20d=19,
     )
     world.finnhub.on("GET", "/api/v1/calendar/earnings", {
-        "earningsCalendar": [{"symbol": symbol, "date": earnings.isoformat(), "hour": "amc"}],
+        # R10 exercises a timing-unknown, earlier independent date. ORATS
+        # still lists the later date: the nomination must never extend to it.
+        "earningsCalendar": [{"symbol": symbol, "date": (earliest or earnings).isoformat(),
+                              "hour": "" if earliest else "amc"}],
     })
     if etf:
         today = world.clock.now_et().date()
@@ -178,6 +189,8 @@ async def _scheduled_credit(world, family, macro_release):
     def choose(body):
         packet = json.loads(body["input"])
         assert packet["template_id"] == family and packet["proof_kind"] == "vol_rich"
+        if earliest is not None:
+            assert "ex_earnings_iv_pair" in packet["claims"]
         return LLMReply(json.dumps({
             "candidate_id": packet["candidate_id"], "template_id": family, "verdict": "nominate",
             "claim_ids": packet["claims"], "veto": "none", "priority": 2,
@@ -189,6 +202,11 @@ async def _scheduled_credit(world, family, macro_release):
         outcome, why = await _run_production_slot(sched, world, symbol)
         if macro_release:
             assert why == "macro_release_buffer", outcome
+            world.assert_no_orders()
+            assert not world.openai.prompts
+            return
+        if blocked:
+            assert why == "earnings_overlap", outcome
             world.assert_no_orders()
             assert not world.openai.prompts
             return

@@ -103,6 +103,22 @@ def test_credit_eligibility_ignores_optional_flow_but_rejects_missing_required_i
     assert not check(replace(s, condor_ranking=CondorRanking(REF, ("ZZZ",))), family="iron_condor", abs_net_delta=.121)
 
 
+def test_r10_funnel_requires_post_seventh_session_cutoff_and_matched_pair():
+    s = snapshot(vol=replace(RICH, ex_earnings_iv_pair=True))
+    cutoff = NOW + timedelta(days=11, hours=5)
+    inputs = {
+        "family": "put_credit_spread", "no_earnings_through_expiry": False,
+        "credit_earnings_date": (cutoff + timedelta(days=1)).date(),
+        "credit_event_exit_at": cutoff, "credit_earnings_sessions": 8,
+    }
+    got = check(s, **inputs)
+    assert got.credit_event_exit_at == cutoff and "ex_earnings_iv_pair" in got.predicates
+    assert not check(s, **(inputs | {"credit_earnings_sessions": 7}))
+    assert not check(s, **(inputs | {"credit_event_exit_at": None}))
+    assert not check(replace(s, vol=RICH), **inputs)
+    assert not check(s, **(inputs | {"family": "iron_condor"}))
+
+
 @pytest.mark.parametrize(("family", "trend", "view"), [
     ("put_credit_spread", .02, "bearish"),
     ("call_credit_spread", -.02, "bullish"),

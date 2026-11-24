@@ -125,6 +125,7 @@ class VolFacts:
     ex_event_iv60: float | None = None
     short_vol_halted: bool = False
     verified_delay_seconds: int = 0
+    ex_earnings_iv_pair: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,9 @@ class TemplateFacts:
     abs_net_delta: float | None = None
     worst_debit_fraction_of_spot: float | None = None
     no_earnings_through_expiry: bool = False
+    credit_earnings_date: date | None = None
+    credit_event_exit_at: datetime | None = None
+    credit_earnings_sessions: int | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +234,8 @@ class _Checked:
     predicates: tuple[str, ...]
     trigger: str
     score: float
+    credit_earnings_date: date | None = None
+    credit_event_exit_at: datetime | None = None
 
 
 class Strategist(Protocol):
@@ -485,7 +491,8 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
         return None
     condor = family == "iron_condor"
     floor, ratio, gap = (60, 1.15, .04) if condor else (55, 1.12, .03)
-    if (t.orats_greeks is not True or v.short_vol_halted is not False or t.no_earnings_through_expiry is not True
+    if (t.orats_greeks is not True or v.short_vol_halted is not False
+            or not (t.no_earnings_through_expiry is True or _credit_event_cutoff(s, t, now))
             or v.iv_pct_1y < floor or v.implied < max(v.forecast * ratio, v.forecast + gap)):
         return None
     trend = v.trend_vs_ma20
@@ -508,6 +515,14 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
     return ("vol_rich", refs, "rich_vol") if aligned else None
 
 
+def _credit_event_cutoff(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> bool:
+    return (t.family in {"put_credit_spread", "call_credit_spread"} and s.vol is not None
+            and s.vol.ex_earnings_iv_pair is True and type(t.credit_earnings_date) is date
+            and type(t.credit_earnings_sessions) is int and t.credit_earnings_sessions > 7
+            and _time(t.credit_event_exit_at) and now < t.credit_event_exit_at
+            and t.credit_event_exit_at.astimezone(_ET).date() < t.credit_earnings_date)
+
+
 def _check(n: NominationLike, s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> _Checked | None:
     if (not _fresh(t.evidence, now) or not all(x is True for x in (
             t.standard_tradable_contracts, t.quote_checks_passed, t.risk_book_fresh,
@@ -524,6 +539,9 @@ def _check(n: NominationLike, s: CandidateSnapshot, t: TemplateFacts, now: datet
         return None
     kind, refs, trigger = verified
     predicates = ["policy_preview", "conflict_clear", "typed_authority"]
+    cutoff = kind == "vol_rich" and _credit_event_cutoff(s, t, now)
+    if cutoff:
+        predicates.append("ex_earnings_iv_pair")
     if n.source == "news" or n.source == "uw_flow" and kind != "equity_thesis":
         news = s.news
         if (not news or not _fresh(news.evidence, now) or not news.canonical_story_id
@@ -555,7 +573,8 @@ def _check(n: NominationLike, s: CandidateSnapshot, t: TemplateFacts, now: datet
     # Same decision key across independent producers; no repeated model calls.
     raw = json.dumps((s.session.isoformat(), s.symbol, role, t.family, trigger), separators=(",", ":"))
     candidate_id = hashlib.sha1(raw.encode(), usedforsecurity=False).hexdigest()
-    return _Checked(candidate_id, t.family, role, view, kind, (t.evidence, *refs), tuple(predicates), trigger, score)
+    return _Checked(candidate_id, t.family, role, view, kind, (t.evidence, *refs), tuple(predicates), trigger, score,
+                    t.credit_earnings_date if cutoff else None, t.credit_event_exit_at if cutoff else None)
 
 
 def _strict_priority(packet: StrategistPacket, out: object) -> int | None:
@@ -653,6 +672,12 @@ class OptionsFunnel:
                     "event_move_asof": s.event.history_evidence.observed_at.isoformat(),
                     "event_implied_asof": s.event.implied_evidence.observed_at.isoformat(),
                     "event_move_expires_at": expiry.isoformat(),
+                }
+            if c.credit_earnings_date is not None and c.credit_event_exit_at is not None:
+                meta |= {
+                    "credit_earnings_date": c.credit_earnings_date.isoformat(),
+                    "credit_event_exit_at": c.credit_event_exit_at.isoformat(),
+                    "credit_ex_earnings_iv_pair": "true",
                 }
             proof = EntryProof(
                 kind=ProofKind(c.kind), version=1, underlying=s.symbol, view=View(c.view), families=(family,),
