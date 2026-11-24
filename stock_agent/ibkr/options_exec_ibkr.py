@@ -35,6 +35,39 @@ ALL_FAMILIES = "*"
 # is ambiguous and grants nothing.
 PERMISSION_CODES = frozenset({201})
 _OPTION_MULTIPLIER = Decimal(100)
+OPEN_ASK_MAX_AGE_S = 30.0  # same standard as every other live-open quote (lead ruling)
+
+
+def fresh_open_ask(snap: Mapping[str, Any] | None, *, now: datetime, connection_epoch: Any,
+                   max_age_s: float = OPEN_ASK_MAX_AGE_S) -> Decimal | None:
+    """The current ask of one option snapshot (options_data shape), or None unless it is a
+    realtime OPRA quote (market data type 1, gateway clock, initial cache cleared) from the
+    current connection and a live subscription, observed by the gateway within max_age_s.
+    Delayed, frozen, unverified, aged or previous-connection quotes give None."""
+    if not isinstance(snap, Mapping):
+        return None
+    meta = snap.get("ibkr_meta") or {}
+    q = snap.get("latestQuote") or {}
+    if (meta.get("grade") != "realtime" or meta.get("market_data_type") != 1
+            or meta.get("quote_clock_source") != "ibkr_gateway" or meta.get("initial_cache_cleared") is not True
+            or meta.get("exchange_observed_at") is not None):
+        return None
+    conn, sub = meta.get("connection_epoch"), meta.get("subscription_epoch")
+    if type(conn) is not int or type(connection_epoch) is not int or conn != connection_epoch:
+        return None
+    if type(sub) is not int or sub < 0:
+        return None
+    try:
+        at = datetime.fromisoformat(str(meta.get("ask_gateway_observed_at")))
+        ask = Decimal(str(q.get("ap")))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    if at.tzinfo is None:
+        return None
+    age = (now - at).total_seconds()
+    if not (-1.0 <= age <= max_age_s) or not ask.is_finite() or ask <= 0:
+        return None
+    return ask
 
 
 def _ny_day(now: datetime) -> date:
@@ -101,6 +134,9 @@ class IbkrOptions:
         self.what_if_timeout_s = 10.0
         # fee certification from the scan: root -> (per-contract bound, route, New York day)
         self._certified: dict[str, tuple[Decimal, str, date]] = {}
+        # NEW opens only: symbol -> current ask meeting fresh_open_ask, or None. Unset = no
+        # open passes the send-time fee check (exits use self.quotes, never this).
+        self.open_asks: Callable[[list[str]], Awaitable[Mapping[str, Decimal | None]]] | None = None
         self._swept_fp: str | None = None
         self._cid_family: dict[str, str] = {}
         self._order_ctx: dict[int, tuple[str, str, str, str]] = {}  # orderId -> (cid, fp, epoch, family)
@@ -169,13 +205,13 @@ class IbkrOptions:
         return BrokerError("guard", f"{why}; open refused (the next scan re-certifies)",
                            method="submit_raw_order", path="ibkr")
 
-    def _admitted_cap(self, contract: Any, body: Mapping[str, Any], quotes: Mapping[str, Quote] | None, *,
-                      guard: bool = True) -> float | None:
+    async def _admitted_cap(self, contract: Any, body: Mapping[str, Any], *, guard: bool = True) -> float | None:
         """The per-contract fee ceiling stored with the intent and later compared with real
         commissions. A new open fails closed: it needs the scan's certification for this
         root, route and New York day, the same bound still in force now, a live schedule, and
-        a finite positive current ask on every sell leg whose proceeds stay inside the flat
-        SEC reserve horizon. Exits (guard=False) are never refused here."""
+        a current realtime ask on every sell leg (fresh_open_ask: current connection and
+        subscription, gateway-observed within 30 s) whose proceeds stay inside the flat SEC
+        reserve horizon. Exits (guard=False) are never refused here."""
         from stock_agent.ibkr.fees import option_fee_bound, sell_proceeds_cap
 
         legs = body.get("legs") or [{"symbol": body.get("symbol"), "side": body.get("side")}]
@@ -209,12 +245,18 @@ class IbkrOptions:
             raise self._open_refused("no IBKR option fee schedule in force") from None
         if in_force != cap:  # never grow (or quietly change) the certified number at send
             raise self._open_refused(f"fee bound for {root} changed since certification")
-        for lg in legs:
-            if lg.get("side") != "sell":
-                continue
-            ask = (quotes or {}).get(str(lg.get("symbol")), (None, None))[1]
+        sells = [str(lg.get("symbol")) for lg in legs if lg.get("side") == "sell"]
+        asks: Mapping[str, Any] = {}
+        if sells:
+            if self.open_asks is None:
+                raise self._open_refused("a sell leg has no current ask")
             try:
-                a = Decimal(str(ask))
+                asks = await self.open_asks(sells) or {}
+            except Exception:  # noqa: BLE001 - no proof of a current ask
+                asks = {}
+        for sym in sells:
+            try:
+                a = Decimal(str(asks.get(sym)))
             except (InvalidOperation, ValueError):
                 a = Decimal("NaN")
             if not a.is_finite() or a <= 0:
@@ -435,7 +477,7 @@ class IbkrOptions:
         quotes = await self._quotes_for(body)
         contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
                                                    quotes=quotes, risk_reducing=risk_reducing)
-        cap = self._admitted_cap(contract, body, quotes, guard=not risk_reducing)
+        cap = await self._admitted_cap(contract, body, guard=not risk_reducing)
         if self.require_write is not None:  # final gate: nothing awaited between here and the send
             self.require_write("submit_raw_order", risk_reducing=risk_reducing)
         if not risk_reducing:  # a late 201 may have landed during the awaits above
@@ -541,6 +583,14 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
             return out
 
         opts.quotes = _quotes
+
+        async def _open_asks(symbols: list[str]) -> Mapping[str, Decimal | None]:
+            snaps = await data.get_option_snapshots(symbols)
+            now = opts.clock()
+            gen = getattr(client, "connection_generation", None)
+            return {sym: fresh_open_ask(snap, now=now, connection_epoch=gen) for sym, snap in (snaps or {}).items()}
+
+        opts.open_asks = _open_asks
     _wire_permission(client, opts)
     client.attach_options(opts)
     return opts
@@ -576,4 +626,4 @@ def _wire_permission(client: Any, opts: IbkrOptions) -> None:
         ev += opts.on_ib_error
 
 
-__all__ = ["IbkrOptions", "attach_ibkr_options"]
+__all__ = ["IbkrOptions", "attach_ibkr_options", "fresh_open_ask"]

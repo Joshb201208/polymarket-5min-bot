@@ -32,6 +32,17 @@ def gateway_quotes(gw):
     return quotes
 
 
+def gateway_open_asks(gw):
+    """Stands in for the production fresh_open_ask filter: the fake's latest ask is treated
+    as a realtime quote from the current connection (the filter has its own tests)."""
+    quotes = gateway_quotes(gw)
+
+    async def asks(symbols):
+        return {s: q[1] for s, q in (await quotes(symbols)).items()}
+
+    return asks
+
+
 def widen_schedule(monkeypatch, start: date = date(2026, 1, 1)) -> None:
     monkeypatch.setattr(fees, "SCHEDULES", (replace(fees.SCHEDULES[0], effective=start),))
 
@@ -39,6 +50,7 @@ def widen_schedule(monkeypatch, start: date = date(2026, 1, 1)) -> None:
 def ready_for_opens(monkeypatch, opts, gw, roots=("AAA",), *, fp: str = "fp0000") -> None:
     widen_schedule(monkeypatch)
     opts.quotes = gateway_quotes(gw)
+    opts.open_asks = gateway_open_asks(gw)
     if not opts.account_fp():
         opts.account_fp = lambda: fp
     for root in roots:
@@ -49,6 +61,7 @@ async def ready_for_opens_async(monkeypatch, opts, gw, roots=("AAA",), *, fp: st
     """Same as ready_for_opens, from inside a running event loop."""
     widen_schedule(monkeypatch)
     opts.quotes = gateway_quotes(gw)
+    opts.open_asks = gateway_open_asks(gw)
     if not opts.account_fp():
         opts.account_fp = lambda: fp
     for root in roots:

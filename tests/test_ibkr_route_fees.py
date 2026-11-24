@@ -19,7 +19,7 @@ from stock_agent.ibkr.options_exec_ibkr import IbkrOptions
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from tests.fakes.clock import SimClock
 from tests.fakes.ibkr import FakeGateway, FakeIbkr
-from tests.ibkr_fee_cert import gateway_quotes
+from tests.ibkr_fee_cert import gateway_open_asks, gateway_quotes
 
 EXP = date(2026, 12, 18)
 P50, P45 = "AAA261218P00050000", "AAA261218P00045000"
@@ -67,6 +67,7 @@ def world(tmp_path):
 
     ib.commissionReportEvent.connect(on_commission)
     opts.quotes = gateway_quotes(gw)
+    opts.open_asks = gateway_open_asks(gw)
     run(opts.option_fee_bound("AAA", now=clock.now()))  # the scan's certification
     return SimpleNamespace(gw=gw, ib=ib, opts=opts, alerts=alerts, clock=clock, store=store, journal=journal)
 
@@ -146,10 +147,10 @@ def test_sell_leg_proceeds_above_the_reserve_horizon_refuse_an_open_only(world):
     w = world
     horizon = fees.sell_proceeds_cap(w.clock.now())
 
-    async def quotes(symbols):  # sell leg ask x 100 above the horizon (synthetic)
-        return {s: (float(horizon) / 100 + 1, float(horizon) / 100 + 2) for s in symbols}
+    async def asks(symbols):  # sell leg ask x 100 above the horizon (synthetic)
+        return {s: horizon / 100 + 2 for s in symbols}
 
-    w.opts.quotes = quotes
+    w.opts.open_asks = asks
     with pytest.raises(BrokerError) as e:
         run(w.opts.submit_raw_order(body(OPEN, -1.05, "sa-rf-6")))
     assert "horizon" in e.value.message and w.opts.store.lookup("sa-rf-6") is None
@@ -174,21 +175,21 @@ def test_open_without_a_scan_certification_is_refused_and_an_exit_is_not(world):
     _exit_still_goes(w, "sa-fc-x1")
 
 
-@pytest.mark.parametrize("quote", [None, (2.0, None), (2.0, 0.0), (2.0, float("nan")), (2.0, float("inf"))])
-def test_open_needs_a_finite_positive_sell_leg_ask(world, quote):
+@pytest.mark.parametrize("ask", ["missing", None, 0.0, float("nan"), float("inf")])
+def test_open_needs_a_finite_positive_sell_leg_ask(world, ask):
     w = world
 
-    async def quotes(symbols):
-        return {} if quote is None else {s: quote for s in symbols}
+    async def asks(symbols):
+        return {} if ask == "missing" else {s: ask for s in symbols}
 
-    w.opts.quotes = quotes
+    w.opts.open_asks = asks
     assert "no current ask" in _no_new_open(w, "sa-fc-2")
     _exit_still_goes(w, "sa-fc-x2")
 
 
 def test_no_quote_source_refuses_an_open(world):
     w = world
-    w.opts.quotes = None
+    w.opts.quotes = w.opts.open_asks = None
     assert "no current ask" in _no_new_open(w, "sa-fc-3")
     _exit_still_goes(w, "sa-fc-x3")
 
@@ -317,3 +318,62 @@ def test_unproved_underlying_gives_no_smart_bound(world, monkeypatch):
     monkeypatch.setattr(w.ib, "reqContractDetailsAsync", nothing)
     with pytest.raises(BrokerError):
         run(w.opts.option_fee_bound("BBB", now=w.clock.now()))
+
+
+# ------------------------------------------------ send-time ask standard (fresh_open_ask)
+def _snap(now, **meta):
+    from datetime import timedelta
+
+    m = {"grade": "realtime", "market_data_type": 1, "quote_clock_source": "ibkr_gateway",
+         "initial_cache_cleared": True, "exchange_observed_at": None, "connection_epoch": 3,
+         "subscription_epoch": 1, "ask_gateway_observed_at": (now - timedelta(seconds=5)).isoformat()}
+    m.update(meta)
+    return {"latestQuote": {"bp": 2.0, "ap": 2.1}, "ibkr_meta": m}
+
+
+def test_fresh_realtime_ask_from_the_current_connection_is_used():
+    from stock_agent.ibkr.options_exec_ibkr import fresh_open_ask
+    from tests.fakes.clock import SimClock
+
+    now = SimClock.at_et(2026, 11, 24, 10, 0).now()
+    assert fresh_open_ask(_snap(now), now=now, connection_epoch=3) == Decimal("2.1")
+
+
+@pytest.mark.parametrize("meta", [
+    {"grade": "delayed", "market_data_type": 3},          # delayed
+    {"market_data_type": 2},                              # frozen
+    {"market_data_type": 4, "grade": "delayed"},          # delayed frozen
+    {"grade": "unavailable"},                             # unverified OPRA
+    {"initial_cache_cleared": False},                     # cached first tick
+    {"connection_epoch": 2},                              # previous connection
+    {"subscription_epoch": None},                         # no live subscription
+    {"ask_gateway_observed_at": None},                    # no gateway time
+    {"aged": 31},                                         # older than 30 s
+])
+def test_delayed_frozen_aged_or_stale_connection_asks_are_refused(meta):
+    from datetime import timedelta
+
+    from stock_agent.ibkr.options_exec_ibkr import fresh_open_ask
+    from tests.fakes.clock import SimClock
+
+    now = SimClock.at_et(2026, 11, 24, 10, 0).now()
+    if "aged" in meta:
+        meta = {"ask_gateway_observed_at": (now - timedelta(seconds=meta["aged"])).isoformat()}
+    assert fresh_open_ask(_snap(now, **meta), now=now, connection_epoch=3) is None
+
+
+def test_production_ask_source_refuses_a_delayed_sell_leg_but_the_exit_goes(world):
+    """attach_ibkr_options wires open_asks through fresh_open_ask; a delayed or aged sell
+    ask refuses the open, and the exit path never consults it."""
+    from stock_agent.ibkr.options_exec_ibkr import fresh_open_ask
+
+    w = world
+    now = w.clock.now()
+
+    async def asks(symbols):
+        return {s: fresh_open_ask(_snap(now, grade="delayed", market_data_type=3), now=now, connection_epoch=3)
+                for s in symbols}
+
+    w.opts.open_asks = asks
+    assert "no current ask" in _no_new_open(w, "sa-fc-9")
+    _exit_still_goes(w, "sa-fc-x9")
