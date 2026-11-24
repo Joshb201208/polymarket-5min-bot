@@ -80,3 +80,53 @@ def market_clock(server_time: datetime) -> MarketClock:
         day += _DAY
     return MarketClock(is_open=opened, timestamp=server_time.astimezone(UTC),
                        next_open=next_open, next_close=next_close)
+
+
+# ---------------------------------------------------------------- LiquidHours cross-check
+# (ibkr_equity_broker_engineer) The table above stays authoritative; this only compares.
+
+
+def parse_liquid_hours(text: str, tz_id: str) -> dict[date, list[tuple[datetime, datetime]] | None]:
+    """Parse ContractDetails.liquidHours in the TWS >= 970 form
+    '20261127:0930-20261127:1300;20261128:CLOSED' (times in timeZoneId):
+    https://interactivebrokers.github.io/tws-api/classIBApi_1_1ContractDetails.html
+    None marks a CLOSED day. Unparseable text raises bad_response."""
+    tz = ZoneInfo("America/New_York" if tz_id.startswith(("EST", "EDT")) or not tz_id else tz_id)
+    out: dict[date, list[tuple[datetime, datetime]] | None] = {}
+    for part in filter(None, (p.strip() for p in (text or "").split(";"))):
+        try:
+            if part.endswith(":CLOSED"):
+                out[datetime.strptime(part[:8], "%Y%m%d").date()] = None
+                continue
+            a, b = part.split("-")
+            start = datetime.strptime(a, "%Y%m%d:%H%M").replace(tzinfo=tz)
+            end = datetime.strptime(b, "%Y%m%d:%H%M").replace(tzinfo=tz)
+        except ValueError as e:
+            raise BrokerError("bad_response", f"unparseable liquidHours segment {part!r}") from e
+        bucket = out.setdefault(start.date(), [])
+        if bucket is not None:
+            bucket.append((start, end))
+    return out
+
+
+def check_liquid_hours(text: str, tz_id: str) -> list[str]:
+    """Disagreements between a contract's liquidHours and the table (empty = agree)."""
+    problems: list[str] = []
+    for day, sessions in sorted(parse_liquid_hours(text, tz_id).items()):
+        try:
+            want = _hours(day)
+        except BrokerError:
+            problems.append(f"{day}: outside table coverage")
+            continue
+        if not sessions:
+            if want is not None:
+                problems.append(f"{day}: IBKR says closed, table says {want[0]:%H:%M}-{want[1]:%H:%M}")
+            continue
+        if want is None:
+            problems.append(f"{day}: IBKR shows a session, table says closed")
+            continue
+        first = min(s for s, _ in sessions).astimezone(ET)
+        last = max(e for _, e in sessions).astimezone(ET)
+        if (first.time(), last.time()) != want or first.date() != day:
+            problems.append(f"{day}: IBKR {first:%H:%M}-{last:%H:%M}, table {want[0]:%H:%M}-{want[1]:%H:%M}")
+    return problems

@@ -1,0 +1,422 @@
+"""Focused tests: IBKR session layer + stock side (synthetic ids and prices only)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime, timezone
+
+import pytest
+
+from stock_agent.broker import BrokerError, OrderRequest
+from stock_agent.ibkr import calendar as cal
+from stock_agent.ibkr.client import IbkrClient
+from stock_agent.ibkr.ib_types import Contract
+from stock_agent.ibkr.mapping import StopExpectation, correction_key
+from stock_agent.ibkr.ports import MemoryOrderStore
+from stock_agent.ibkr.session import IbkrSettings
+from tests.ibkr_mini_fake import AccountValue, MiniIB, Position
+
+LIVE = "U0000001"
+PAPER = "DU0000001"
+
+
+class PersistentStore(MemoryOrderStore):
+    persistent = True
+
+
+def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
+    ib = MiniIB(accounts, **ib_kw)
+    s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0)
+    c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01)
+    return ib, c
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def stock(sym="SPYX"):
+    return Contract(secType="STK", symbol=sym, localSymbol=sym, conId=5)
+
+
+def req(**kw):
+    base = dict(symbol="SPYX", side="buy", qty=1, type="limit", time_in_force="day", client_order_id="sa-1",
+                position_intent="buy_to_open", limit_price=50.0)
+    base.update(kw)
+    return OrderRequest(**base)
+
+
+async def connected(c):
+    ok = await c.connect()
+    return ok
+
+
+# ------------------------------------------------------------------ settings / gate
+
+
+def test_settings_from_env_and_problems():
+    s = IbkrSettings.from_config(None, {"IBKR_PORT": "4002", "IBKR_CLIENT_ID": "17", "IBKR_ACCOUNT": " X ",
+                                        "IBKR_ALLOW_LIVE": "true"})
+    assert (s.port, s.client_id, s.account, s.allow_live) == (4002, 17, "X", True)
+    assert IbkrSettings(host="10.0.0.5").problem()
+    assert IbkrSettings(client_id=0).problem()
+    assert IbkrSettings(client_id=90).problem()
+    assert IbkrSettings().problem() is None
+
+
+@pytest.mark.parametrize("accounts,pin,allow,writable,reason", [
+    ((LIVE,), LIVE, True, True, None),
+    ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE"),
+    ((LIVE,), "", True, False, "not pinned"),
+    ((LIVE,), "U0000009", True, False, "does not match"),
+    ((PAPER,), PAPER, False, True, None),
+])
+def test_live_gate(accounts, pin, allow, writable, reason):
+    async def go():
+        ib, c = make(accounts, pin=pin, allow=allow)
+        assert await c.connect() is True
+        assert c.ready and c.writable is writable
+        assert c.is_paper is accounts[0].startswith("DU")
+        assert c.account_fingerprint and len(c.account_fingerprint) == 12
+        if not writable:
+            assert reason in c.write_reason
+            await c.get_positions()  # reads still work
+            with pytest.raises(BrokerError) as e:
+                await c.submit_order(req())
+            assert e.value.kind == "guard" and "read-only" in e.value.message
+            assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_memory_id_map_keeps_client_read_only():
+    async def go():
+        ib = MiniIB()
+        c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True))
+        await c.connect()
+        assert c.ready and not c.writable and "id map" in c.write_reason
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ connectivity
+
+
+def test_gateway_down_never_raises_and_supervisor_retries():
+    async def go():
+        ib, c = make(fail_connect=2)
+        c.session._rng = lambda: 0.0
+        c.session.settings = IbkrSettings(account=LIVE, allow_live=True, max_backoff=0.01, ack_timeout=0.2)
+        assert await c.connect() is False
+        assert not c.ready and "connect failed" in c.status_reason
+        with pytest.raises(BrokerError) as e:
+            await c.get_positions()
+        assert e.value.kind == "network"
+        for _ in range(200):
+            if c.ready:
+                break
+            await asyncio.sleep(0.01)
+        assert c.ready and ib.connect_calls == 3
+        await c.aclose()
+    run(go())
+
+
+def test_1100_bumps_generation_and_blocks_until_resync():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        g = c.connection_generation
+        ib.errorEvent.emit(-1, 1100, "lost", None)
+        assert c.connection_generation == g + 1 and not c.ready
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req())
+        assert e.value.kind == "network"
+        with pytest.raises(BrokerError):
+            await c.list_orders()
+        ib.errorEvent.emit(-1, 1102, "restored", None)
+        assert not c.ready  # restored but not yet reconciled
+        for _ in range(100):
+            if c.ready:
+                break
+            await asyncio.sleep(0.01)
+        assert c.ready and c.reconciled_generation == c.connection_generation
+        await c.aclose()
+    run(go())
+
+
+def test_socket_drop_reconnects_and_info_codes_ignored():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        ib.errorEvent.emit(-1, 2104, "farm ok", None)
+        assert c.ready
+        ib.disconnect()  # e.g. daily gateway restart
+        assert not c.ready
+        for _ in range(200):
+            if c.ready:
+                break
+            await asyncio.sleep(0.01)
+        assert c.ready and ib.connect_calls == 2
+        await c.aclose()
+        assert not ib.connected and ib.cancelled == []  # shutdown never cancels orders
+    run(go())
+
+
+def test_admission_and_generation_checked_right_before_send():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        c.set_write_admission(lambda: "scan stale")
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req())
+        assert e.value.kind == "guard" and "scan stale" in e.value.message and ib.placed == []
+        c.set_write_admission(None)
+
+        orig = c._stock_contract
+
+        async def bump_then(sym):
+            ct = await orig(sym)
+            ib.errorEvent.emit(-1, 1101, "restored, data lost", None)
+            return ct
+        c._stock_contract = bump_then
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req(client_order_id="sa-2"))
+        assert e.value.kind == "guard" and "connection changed" in e.value.message and ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ stock orders
+
+
+def test_whole_shares_and_hours_guards():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        for bad in (req(qty=1.5), req(type="stop", stop_price=40.0, limit_price=None, extended_hours=True),
+                    req(type="market", limit_price=None, extended_hours=True), req(time_in_force="cls")):
+            with pytest.raises(BrokerError) as e:
+                await c.submit_order(bad)
+            assert e.value.kind == "guard"
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_submit_limit_maps_fields_and_ids():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        o = await c.submit_order(req(extended_hours=True, limit_price=50.004))
+        contract, order = ib.placed[0]
+        assert (order.orderType, order.tif, order.outsideRth, order.lmtPrice) == ("LMT", "DAY", True, 50.0)
+        assert order.orderRef == "sa-1" and order.account == LIVE and order.totalQuantity == 1
+        assert contract.exchange == "SMART" and contract.conId
+        assert o.id == str(order.permId) and o.client_order_id == "sa-1" and o.status == "accepted"
+        assert c.orders.lookup("sa-1").perm_id == order.permId
+        # idempotent: same client id returns the existing order, nothing re-sent
+        again = await c.submit_order(req())
+        assert again.id == o.id and len(ib.placed) == 1
+        assert (await c.get_order_by_client_id("sa-1")).id == o.id
+        assert await c.get_order_by_client_id("sa-unknown") is None
+        await c.aclose()
+    run(go())
+
+
+def test_reject_and_ack_timeout():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        ib.reject_code = 201
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req())
+        assert e.value.kind == "rejected" and e.value.code == 201 and not e.value.uncertain
+        ib.reject_code, ib.ack = 0, ""
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req(client_order_id="sa-2"))
+        assert e.value.uncertain and e.value.kind == "timeout"
+        assert len(ib.placed) == 2  # never resubmitted on its own
+        await c.aclose()
+    run(go())
+
+
+def test_sell_guard_counts_resting_stop_and_refuses_short():
+    async def go():
+        ib, c = make()
+        ib.positions = [Position(LIVE, stock(), 3, 40.0)]
+        await c.connect()
+        ib.add_foreign(symbol="SPYX", action="SELL", qty=2, client_id=0)  # Josh's phone stop
+        p = await c.get_position("SPYX")
+        assert p.qty == 3 and p.qty_available == 1 and await c.free_shares("SPYX") == 1
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req(side="sell", qty=2, position_intent="sell_to_close"))
+        assert "exceeds available" in e.value.message
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(symbol="ZZZ", side="sell", position_intent="sell_to_close"))
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(side="sell", position_intent="sell_to_open"))
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_foreign_orders_are_watch_only_and_never_look_ours():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        manual = ib.add_foreign(symbol="SPYX", action="SELL", qty=1, client_id=0, ref="sa-9")
+        api = ib.add_foreign(symbol="SPYX", action="SELL", qty=1, client_id=33, order_id=4)
+        views = {o.id: o for o in await c.list_orders()}
+        m, a = views[str(manual.order.permId)], views[str(api.order.permId)]
+        assert m.source == "ibkr::external_manual" and m.client_order_id == "foreign:sa-9"
+        assert a.source == "ibkr::external_api"
+        for oid in (m.id, a.id):
+            with pytest.raises(BrokerError) as e:
+                await c.cancel_order(oid)
+            assert e.value.kind == "guard" and "watch-only" in e.value.message
+        assert ib.cancelled == []
+        await c.aclose()
+    run(go())
+
+
+def test_modify_error_does_not_fake_a_cancel():
+    async def go():
+        ib, c = make()
+        ib.positions = [Position(LIVE, stock(), 1, 40.0)]
+        await c.connect()
+        o = await c.submit_order(req(side="sell", type="stop", stop_price=30.0, limit_price=None,
+                                     time_in_force="gtc", position_intent="sell_to_close"))
+        ib.modify_error = 10148
+        with pytest.raises(BrokerError) as e:
+            await c.replace_order(o.id, stop_price=31.0)
+        assert e.value.code == 10148
+        # ib_async marked it Cancelled locally; the server still lists it as open
+        ib._trades[0].orderStatus.status = "PreSubmitted"  # server re-read (openOrder/orderStatus)
+        got = await c.get_order(o.id)
+        assert got.status == "accepted"
+        ib.modify_error = 0
+        r = await c.replace_order(o.id, stop_price=31.0)
+        assert r.id == o.id and r.stop_price == 31.0
+        with pytest.raises(BrokerError):
+            await c.replace_order(o.id, time_in_force="day")
+        await c.cancel_order(o.id)
+        assert ib.cancelled == [ib._trades[0].order.orderId]
+        assert (await c.wait_terminal(o.id, timeout_s=0.1, poll_s=0.01)).status == "canceled"
+        await c.aclose()
+    run(go())
+
+
+def test_verify_stops_proof():
+    async def go():
+        ib, c = make()
+        ib.positions = [Position(LIVE, stock(), 1, 40.0)]
+        await c.connect()
+        stop = req(side="sell", type="stop", stop_price=30.0, limit_price=None, time_in_force="gtc",
+                   position_intent="sell_to_close", client_order_id="sa-stop")
+        await c.submit_order(stop)
+        ib.add_foreign(symbol="SPYX", action="SELL", qty=1, client_id=0, ref="sa-phone", aux=30.0)
+        exp = [StopExpectation("SPYX", 1, 30.0, "sa-stop"), StopExpectation("SPYX", 1, 29.0, "sa-stop"),
+               StopExpectation("SPYX", 1, 30.0, "sa-missing"), StopExpectation("SPYX", 1, 30.0, "sa-phone")]
+        proofs = await c.verify_stops(exp)
+        assert [p.protecting for p in proofs] == [True, False, False, False]
+        assert proofs[0].status == "PreSubmitted" and proofs[0].order_id.isdigit()
+        assert "stop price" in proofs[1].reason and proofs[2].reason.startswith("missing")
+        assert "not our order" in proofs[3].reason
+        ib.errorEvent.emit(-1, 1100, "lost", None)
+        with pytest.raises(BrokerError):
+            await c.verify_stops(exp[:1])
+        await c.aclose()
+    run(go())
+
+
+def test_fills_journal_commission_and_corrections():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        o = await c.submit_order(req(qty=3))
+        t = ib._trades[0]
+        f1 = ib.fill(t, 1, 50.0, "0001.01")
+        ib.commissionReportEvent.emit(t, f1, type(f1.commissionReport)("0001.01", 1.09, "USD"))
+        ib.fill(t, 2, 50.1, "0002.01")
+        ib.executions[-1].execution.execId = "0002.02"  # correction of the same fill
+        ib.execDetailsEvent.emit(t, ib.executions[-1])
+        acts = await c.get_activities(order_id=o.id)
+        assert {a["correction_key"] for a in acts} == {"0001", "0002"}
+        first = [a for a in acts if a["correction_key"] == "0001"][0]
+        assert first["commission"] == 1.09 and first["commission_currency"] == "USD"
+        assert first["client_order_id"] == "sa-1" and first["source"] == "ibkr_execution" and not first["foreign"]
+        assert [a for a in acts if a["correction_key"] == "0002"][0]["id"] == "0002.02"
+        assert (await c.get_order(o.id)).status == "filled"
+        assert await c.get_activities(("TRANS",)) == []
+        assert correction_key("abc.def.03") == "abc.def"
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ account
+
+
+def test_get_account_passes_one_capture_to_mapper():
+    seen = {}
+
+    def mapper(rows, *, at, usd_ledger_cash=None, unsettled_usd_debits="x"):
+        seen.update(rows=rows, at=at, usd=usd_ledger_cash, unsettled=unsettled_usd_debits)
+        return "ACCOUNT"
+
+    async def go():
+        ib, c = make()
+        c._account_mapper = mapper
+        ib.values = [AccountValue(LIVE, "TotalCashValue", "1000.5", "USD"),
+                     AccountValue(LIVE, "CashBalance", "1000.5", "USD"),
+                     AccountValue(LIVE, "CashBalance", "20", "SGD"),
+                     AccountValue(LIVE, "CashBalance", "1015", "BASE"),
+                     AccountValue("U0000002", "CashBalance", "5", "USD")]
+        await c.connect()
+        assert await c.get_account() == "ACCOUNT"
+        assert seen["at"] == ib.now and str(seen["usd"]) == "1000.5" and seen["unsettled"] is None
+        assert all(r.account == LIVE for r in seen["rows"])
+        assert {k: str(v) for k, v in c.cash_by_currency().items()} == {"USD": "1000.5", "SGD": "20"}
+        cfg = await c.get_account_config()
+        assert cfg.no_shorting and cfg.fractional_trading is False
+        with pytest.raises(BrokerError):
+            await c.set_account_config(no_shorting=True)
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ calendar
+
+
+def test_calendar_thanksgiving_week():
+    days = {d.date: d for d in cal.calendar_days(date(2026, 11, 23), date(2026, 11, 29))}
+    assert date(2026, 11, 26) not in days
+    assert days[date(2026, 11, 27)].close == "13:00" and days[date(2026, 11, 25)].close == "16:00"
+    assert sorted(days) == [date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 27)]
+    with pytest.raises(BrokerError):
+        cal.calendar_days(date(2029, 1, 1), date(2029, 1, 3))
+
+
+def test_clock_and_liquid_hours_cross_check():
+    wed_evening = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
+    clk = cal.market_clock(wed_evening)
+    assert not clk.is_open
+    assert clk.next_open == datetime(2026, 11, 27, 14, 30, tzinfo=timezone.utc)
+    assert clk.next_close == datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    fri_noon = cal.market_clock(datetime(2026, 11, 27, 17, 0, tzinfo=timezone.utc))
+    assert fri_noon.is_open and fri_noon.next_close == datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    ok = "20261126:CLOSED;20261127:0930-20261127:1300"
+    assert cal.check_liquid_hours(ok, "US/Eastern") == []
+    bad = "20261126:0930-20261126:1600;20261127:0930-20261127:1600"
+    assert len(cal.check_liquid_hours(bad, "US/Eastern")) == 2
+
+    async def go():
+        ib, c = make()
+        await c.connect()
+        ib.now = wed_evening
+        assert (await c.get_clock()).next_open == clk.next_open
+        ib.liquid_hours = ok
+        assert await c.check_liquid_hours() == []
+        await c.aclose()
+        with pytest.raises(BrokerError):
+            await c.get_clock()
+    run(go())

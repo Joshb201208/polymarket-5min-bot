@@ -1,0 +1,401 @@
+"""IB Gateway session: connect, account validation, live gate, reconnect supervisor,
+connectivity codes, connection generations, pacing, health, clean shutdown.
+
+Never raises out of connect()/the supervisor: a down gateway leaves the bot running
+with ready=False and a reason. Sources:
+- handshake / nextValidId: https://ibkrcampus.com/docs/tws-api/doc/connectivity/establishing-an-api-connection
+- broken socket: https://ibkrcampus.com/docs/tws-api/doc/connectivity/broken-api-socket-connection
+- codes 1100/1101/1102/1300/2110/326/502/10197: https://www.interactivebrokers.com/docs/tws-api/doc/error/codes
+- daily restart / weekly sign-in: https://ibkrcampus.com/docs/tws-api/doc/tws-settings/daily-weekly-reauthentication
+- pacing (50 msg/s, error 100, 3 violations disconnect): https://www.interactivebrokers.com/docs/tws-api/doc/pacing-limitations
+- managed accounts: https://www.interactivebrokers.com/docs/tws-api/doc/accounts/managed-accounts
+- paper account ids start with "DU" (IBKR_BRIEF.md checked facts)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import random
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from stock_agent.broker import BrokerError
+from stock_agent.ibkr.mapping import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
+
+logger = logging.getLogger(__name__)
+
+LOCALHOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+HEALTH_CLIENT_ID = 90  # reserved by gateway ops for the health probe
+_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+@dataclass(frozen=True)
+class IbkrSettings:
+    """Interim shim until security_config_engineer's settings.py lands."""
+
+    host: str = "127.0.0.1"
+    port: int = 4001
+    client_id: int = 17
+    account: str = ""
+    allow_live: bool = False
+    connect_timeout: float = 8.0
+    request_timeout: float = 15.0
+    ack_timeout: float = 10.0
+    max_backoff: float = 60.0
+    pacing_per_s: float = 40.0
+
+    @classmethod
+    def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
+        env = os.environ if environ is None else environ
+
+        def pick(attr: str, var: str, default: Any) -> Any:
+            v = None
+            if config is not None:
+                v = getattr(config, attr, None)
+                if v is None or v == "":
+                    v = getattr(config, var, None)
+            if v is None or v == "":
+                v = env.get(var)
+            return default if v is None or v == "" else v
+
+        allow = pick("ibkr_allow_live", "IBKR_ALLOW_LIVE", False)
+        return cls(
+            host=str(pick("ibkr_host", "IBKR_HOST", cls.host)),
+            port=int(pick("ibkr_port", "IBKR_PORT", cls.port)),
+            client_id=int(pick("ibkr_client_id", "IBKR_CLIENT_ID", cls.client_id)),
+            account=str(pick("ibkr_account", "IBKR_ACCOUNT", "")).strip(),
+            allow_live=allow if isinstance(allow, bool) else str(allow).strip().lower() in _TRUE,
+        )
+
+    def problem(self) -> str | None:
+        if self.host not in LOCALHOSTS:
+            return "IBKR_HOST must be localhost"
+        if self.client_id == 0:
+            return "IBKR_CLIENT_ID 0 is the TWS master id and is not allowed"
+        if self.client_id == HEALTH_CLIENT_ID:
+            return "IBKR_CLIENT_ID 90 is reserved for the gateway health probe"
+        return None
+
+
+def fingerprint(account: str) -> str:
+    return hashlib.sha256(account.encode()).hexdigest()[:12]
+
+
+class IbkrSession:
+    """Owns the socket lifecycle. The client registers resync callbacks; a generation is
+    reconciled only after every callback succeeded on that same generation."""
+
+    def __init__(self, ib: Any, settings: IbkrSettings, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+                 rng: Callable[[], float] = random.random, monotonic: Callable[[], float] = time.monotonic):
+        self.ib = ib
+        self.settings = settings
+        self._sleep = sleep
+        self._rng = rng
+        self._mono = monotonic
+        self.connection_generation = 0
+        self.reconciled_generation = -1
+        self.upstream_lost = False
+        self.account: str | None = None
+        self.is_paper_account: bool | None = None
+        self.status_reason: str | None = "not connected yet"
+        self.last_error_code: int | None = None
+        self.pacing_violations = 0
+        self._gate_reason: str | None = "not connected yet"
+        self._blocks: dict[str, str] = {}
+        self._resync_cbs: list[Callable[[], Awaitable[None]]] = []
+        self._reconciled_cbs: list[Callable[[int], Any]] = []
+        self._lock = asyncio.Lock()
+        self._wake: asyncio.Event | None = None
+        self._supervisor: asyncio.Task | None = None
+        self._closed = False
+        self._failures = 0
+        self._tokens = settings.pacing_per_s
+        self._token_t = monotonic()
+        self._attach()
+
+    # ------------------------------------------------------------ wiring
+
+    def _attach(self) -> None:
+        for name, handler in (("errorEvent", self._on_error), ("disconnectedEvent", self._on_disconnected)):
+            ev = getattr(self.ib, name, None)
+            if ev is not None:
+                ev += handler
+
+    def add_resync(self, cb: Callable[[], Awaitable[None]]) -> None:
+        self._resync_cbs.append(cb)
+
+    def on_reconciled(self, cb: Callable[[int], Any]) -> None:
+        """Called with the generation each time one becomes reconciled (I23 stop re-verify)."""
+        self._reconciled_cbs.append(cb)
+
+    def set_write_block(self, key: str, reason: str | None) -> None:
+        """Boot-level write blocks (e.g. client id differs from the epoch stamp)."""
+        if reason:
+            self._blocks[key] = reason
+        else:
+            self._blocks.pop(key, None)
+
+    # ------------------------------------------------------------ state
+
+    def connected(self) -> bool:
+        try:
+            return bool(self.ib.isConnected())
+        except Exception:  # noqa: BLE001 - a broken client is "not connected"
+            return False
+
+    @property
+    def ready(self) -> bool:
+        return (not self._closed and self.connected() and not self.upstream_lost and self.account is not None
+                and self.reconciled_generation == self.connection_generation)
+
+    @property
+    def write_reason(self) -> str | None:
+        if self._gate_reason:
+            return self._gate_reason
+        if self._blocks:
+            return "; ".join(self._blocks[k] for k in sorted(self._blocks))
+        if not self.ready:
+            return f"not ready: {self.status_reason or 'unreconciled'}"
+        return None
+
+    @property
+    def writable(self) -> bool:
+        return self.write_reason is None
+
+    @property
+    def account_fingerprint(self) -> str | None:
+        return fingerprint(self.account) if self.account else None
+
+    def health(self) -> dict[str, Any]:
+        state = ("closed" if self._closed else "ready" if self.ready else
+                 "upstream_lost" if self.upstream_lost else "syncing" if self.connected() else "down")
+        return {
+            "state": state, "ready": self.ready, "reason": self.status_reason,
+            "writable": self.writable, "write_reason": self.write_reason,
+            "generation": self.connection_generation, "reconciled_generation": self.reconciled_generation,
+            "is_paper": self.is_paper_account, "account_fingerprint": self.account_fingerprint,
+            "last_error_code": self.last_error_code, "pacing_violations": self.pacing_violations,
+        }
+
+    def _bump(self, reason: str) -> None:
+        """Synchronous: every later read sees the new, unreconciled generation."""
+        self.connection_generation += 1
+        self.status_reason = reason
+        if self._wake is not None:
+            self._wake.set()
+
+    # ------------------------------------------------------------ guards
+
+    def require_read(self, op: str) -> int:
+        if not self.ready:
+            raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",
+                              path=f"ibkr:{op}")
+        return self.connection_generation
+
+    def require_write(self, op: str) -> int:
+        if self._gate_reason or self._blocks:
+            raise BrokerError("guard", f"IBKR read-only: {self.write_reason}", path=f"ibkr:{op}")
+        if not self.ready:
+            raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",
+                              path=f"ibkr:{op}")
+        return self.connection_generation
+
+    async def throttle(self) -> None:
+        """Token bucket under IBKR's 50 messages/second."""
+        rate = self.settings.pacing_per_s
+        while True:
+            now = self._mono()
+            self._tokens = min(rate, self._tokens + (now - self._token_t) * rate)
+            self._token_t = now
+            if self._tokens >= 1:
+                self._tokens -= 1
+                return
+            await self._sleep((1 - self._tokens) / rate)
+
+    # ------------------------------------------------------------ events
+
+    def _on_error(self, req_id: int, code: int, msg: str, contract: Any = None) -> None:
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            return
+        self.last_error_code = code
+        if code in CONNECTIVITY_LOST:
+            self.upstream_lost = True
+            self._bump(f"gateway lost IBKR servers ({code})")
+        elif code in CONNECTIVITY_RESTORED:
+            self.upstream_lost = False
+            self._bump(f"gateway reconnected to IBKR ({code}); resyncing")
+        elif code == 1300:
+            self._bump("gateway API port was changed (1300); endpoint needs review")
+            self._safe_disconnect()
+        elif code == 10197:
+            self._bump("competing IBKR session (10197)")
+        elif code == 100:
+            self.pacing_violations += 1
+            logger.warning("IBKR pacing violation (100), count %d", self.pacing_violations)
+
+    def _on_disconnected(self) -> None:
+        if not self._closed:
+            self._bump("API socket closed (gateway restart or outage)")
+
+    def _safe_disconnect(self) -> None:
+        try:
+            self.ib.disconnect()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("IBKR disconnect failed: %s", e)
+
+    # ------------------------------------------------------------ connect / resync
+
+    async def connect(self) -> bool:
+        """One bounded attempt now, and make sure the supervisor runs. Never raises."""
+        if self._closed:
+            return False
+        self._ensure_supervisor()
+        if not self.connected():
+            await self._attempt()
+        elif self.reconciled_generation != self.connection_generation:
+            await self._resync()
+        return self.ready
+
+    def _ensure_supervisor(self) -> None:
+        if self._supervisor is None or self._supervisor.done():
+            self._wake = asyncio.Event()
+            self._supervisor = asyncio.get_running_loop().create_task(self._supervise(), name="ibkr-supervisor")
+
+    async def _attempt(self) -> None:
+        async with self._lock:
+            if self._closed or self.connected():
+                return
+            problem = self.settings.problem()
+            if problem:
+                self.status_reason = problem
+                self._gate_reason = problem
+                return
+            s = self.settings
+            try:
+                await asyncio.wait_for(
+                    self.ib.connectAsync(s.host, s.port, clientId=s.client_id, timeout=s.connect_timeout,
+                                         readonly=False, account=s.account),
+                    timeout=s.connect_timeout + 5,
+                )
+            except Exception as e:  # noqa: BLE001 - 502/326/timeouts: retry later, never crash
+                self._failures += 1
+                self.status_reason = f"connect failed ({type(e).__name__}: {e})"[:300]
+                self._safe_disconnect()
+                return
+            if not self.connected():
+                self._failures += 1
+                self.status_reason = "connect returned without a live socket"
+                return
+            self._failures = 0
+            self.upstream_lost = False
+            self._bump("connected; validating account")
+            self._validate_account()
+        if self.account is not None:
+            await self._resync()
+
+    def _validate_account(self) -> None:
+        try:
+            accounts = [a for a in (self.ib.managedAccounts() or []) if a]
+        except Exception as e:  # noqa: BLE001
+            accounts = []
+            logger.warning("managedAccounts failed: %s", e)
+        pin = self.settings.account
+        prev = self.account
+        if pin and pin in accounts:
+            self.account = pin
+        elif len(accounts) == 1:
+            self.account = accounts[0]
+        else:
+            self.account = None
+        if prev is not None and self.account is not None and prev != self.account:
+            logger.error("IBKR account changed between connections")
+        if self.account is None:
+            self.status_reason = ("gateway reported no account" if not accounts
+                                  else "several managed accounts and no matching IBKR_ACCOUNT pin")
+            self.is_paper_account = None
+            self._gate_reason = self.status_reason
+            return
+        self.is_paper_account = self.account.startswith("DU")
+        if not pin:
+            self._gate_reason = "IBKR_ACCOUNT is not pinned"
+        elif pin != self.account:
+            self._gate_reason = "IBKR_ACCOUNT does not match the gateway's account"
+        elif not self.is_paper_account and not self.settings.allow_live:
+            self._gate_reason = "live account and IBKR_ALLOW_LIVE is not true"
+        else:
+            self._gate_reason = None
+
+    async def _resync(self) -> None:
+        gen = self.connection_generation
+        if not self.connected() or self.upstream_lost or self.account is None:
+            return
+        try:
+            for cb in list(self._resync_cbs):
+                await asyncio.wait_for(cb(), timeout=self.settings.request_timeout * 2)
+        except Exception as e:  # noqa: BLE001
+            self.status_reason = f"resync failed ({type(e).__name__}: {e})"[:300]
+            return
+        if gen == self.connection_generation and self.connected() and not self.upstream_lost:
+            self.reconciled_generation = gen
+            self.status_reason = None
+            for cb in list(self._reconciled_cbs):
+                try:
+                    res = cb(gen)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("on_reconciled callback failed: %s", e)
+
+    def backoff(self) -> float:
+        base = min(self.settings.max_backoff, 2.0 ** max(self._failures - 1, 0))
+        return base * (0.5 + 0.5 * self._rng())
+
+    async def _supervise(self) -> None:
+        while not self._closed:
+            try:
+                if not self.connected():
+                    if self._failures:
+                        await self._sleep(self.backoff())
+                    await self._attempt()
+                    continue
+                if not self.upstream_lost and self.account is not None and \
+                        self.reconciled_generation != self.connection_generation:
+                    await self._resync()
+                    if self.reconciled_generation != self.connection_generation:
+                        self._failures += 1
+                        await self._sleep(self.backoff())
+                    continue
+                assert self._wake is not None
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=5.0)
+                except TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - the supervisor never dies
+                logger.exception("IBKR supervisor error: %s", e)
+                await self._sleep(1.0)
+
+    async def aclose(self) -> None:
+        """Stop retrying and disconnect. Never cancels orders: resting orders stay at IBKR."""
+        self._closed = True
+        self.status_reason = "closed"
+        if self._supervisor is not None:
+            self._supervisor.cancel()
+            try:
+                await self._supervisor
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if self.connected():
+            self._safe_disconnect()
+
+
+__all__ = ["HEALTH_CLIENT_ID", "IbkrSession", "IbkrSettings", "fingerprint"]

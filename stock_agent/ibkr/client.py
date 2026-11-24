@@ -1,0 +1,710 @@
+"""IbkrClient: the Broker protocol over IB Gateway (stock side + shared core).
+
+Options entry points delegate to an attached options desk (broker_execution's
+combos.py / news_data's options_data.py). Design and doc sources:
+notes/ibkr/equity_broker.md, INTERFACES.md v1.1 §3/§5/§8. Every behaviour cited
+there; the main ones inline below.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from pathlib import Path
+from collections.abc import Callable
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any, Literal
+
+from stock_agent.broker import (
+    _OCC_RE,
+    AccountConfig,
+    BrokerError,
+    BrokerOrder,
+    BrokerPosition,
+    CalendarDay,
+    MarketClock,
+    OrderRequest,
+    round_price,
+)
+from stock_agent.ibkr import IBKR_CAPABILITIES
+from stock_agent.ibkr.fills import LIQUIDATION_SOURCE
+from stock_agent.ibkr import calendar as cal
+from stock_agent.ibkr.ib_types import Contract, Order
+from stock_agent.ibkr.mapping import (
+    OWN,
+    StopExpectation,
+    StopProof,
+    bot_symbol,
+    error_kind,
+    fill_activity,
+    ib_symbol,
+    last_error,
+    locally_cancelled_after_error,
+    num,
+    order_id_of,
+    order_origin,
+    parse_pending,
+    server_status,
+    stock_order_fields,
+    stop_proof,
+    to_broker_order,
+    to_position,
+    unset,
+    whole_shares,
+)
+from stock_agent.ibkr.ports import FillJournal, MemoryOrderStore, OrderStore
+from stock_agent.ibkr.session import IbkrSession, IbkrSettings
+
+logger = logging.getLogger(__name__)
+
+_ACK_STATES = frozenset({"PreSubmitted", "Submitted", "Filled", "Cancelled", "ApiCancelled", "Inactive",
+                         "PendingCancel", "PreCancelled"})
+
+
+def _dec(x: float) -> Decimal:
+    return Decimal(str(x))
+
+
+def _data_path(config: Any, name: str) -> Path | None:
+    d = getattr(config, "DATA_DIR", None) if config is not None else None
+    return Path(d) / name if d else None
+
+
+def _default_fill_journal(config: Any) -> Any:
+    """broker_execution's durable journal (gateway re-serves executions since midnight only)."""
+    from stock_agent.ibkr.fills import FillJournal as DurableJournal
+
+    path = _data_path(config, "ibkr_fills.sqlite3")
+    return DurableJournal(path if path is not None else ":memory:")
+
+
+def _default_order_store(config: Any) -> Any:
+    """broker_execution's write-ahead id map; without it the client stays read-only."""
+    try:
+        from stock_agent.ibkr.orders_store import make_order_store  # type: ignore[attr-defined]
+    except ImportError:
+        return MemoryOrderStore()
+    return make_order_store(config)
+
+
+class IbkrClient:
+    """BROKER=ibkr. Construct with `ib=None` for a lazy real ib_async.IB."""
+
+    capabilities = IBKR_CAPABILITIES
+
+    def __init__(self, config: Any = None, *, ib: Any = None, settings: IbkrSettings | None = None,
+                 order_store: OrderStore | None = None, fill_journal: FillJournal | None = None,
+                 account_mapper: Callable[..., Any] | None = None,
+                 environ: Any = None, poll_s: float = 0.05, **_ignored: Any):
+        if ib is None:
+            from stock_agent.ibkr.ib_api import make_ib
+
+            ib = make_ib()
+        self.ib = ib
+        self.config = config
+        self.settings = settings or IbkrSettings.from_config(config, environ)
+        self.session = IbkrSession(ib, self.settings)
+        self.session.add_resync(self._resync)
+        self.orders: OrderStore = order_store if order_store is not None else _default_order_store(config)
+        self.fills: Any = fill_journal if fill_journal is not None else _default_fill_journal(config)
+        if not getattr(self.orders, "persistent", False):
+            self.session.set_write_block("id_map", "order id map is not persistent")
+        self._account_mapper = account_mapper
+        self._poll_s = poll_s
+        self._admission: Callable[[], str | None] | None = None
+        self._seen: dict[str, int] = {}          # order id -> generation of last server re-read
+        self._completed: list[Any] = []
+        self._contracts: dict[str, Any] = {}
+        self.options: Any = None                  # attached by broker_execution (combos / options data)
+        for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission)):
+            ev = getattr(ib, name, None)
+            if ev is not None:
+                ev += handler
+
+    # ------------------------------------------------------------ lifecycle (INTERFACES §5)
+
+    async def connect(self) -> bool:
+        return await self.session.connect()
+
+    async def aclose(self) -> None:
+        await self.session.aclose()
+
+    async def close(self) -> None:
+        await self.aclose()
+
+    @property
+    def ready(self) -> bool:
+        return self.session.ready
+
+    @property
+    def status_reason(self) -> str | None:
+        return self.session.status_reason
+
+    @property
+    def writable(self) -> bool:
+        return self.session.writable
+
+    @property
+    def write_reason(self) -> str | None:
+        return self.session.write_reason
+
+    @property
+    def connection_generation(self) -> int:
+        return self.session.connection_generation
+
+    @property
+    def reconciled_generation(self) -> int:
+        return self.session.reconciled_generation
+
+    @property
+    def is_paper(self) -> bool:
+        """Truth from the gateway: False for a live account and before connect."""
+        return bool(self.session.is_paper_account)
+
+    @property
+    def account_fingerprint(self) -> str | None:
+        return self.session.account_fingerprint
+
+    def health(self) -> dict[str, Any]:
+        return self.session.health()
+
+    def set_write_admission(self, fn: Callable[[], str | None] | None) -> None:
+        """fn() is called synchronously right before any order message is sent; a
+        non-None string refuses the write (scheduler admission recheck)."""
+        self._admission = fn
+
+    def set_write_block(self, key: str, reason: str | None) -> None:
+        self.session.set_write_block(key, reason)
+
+    def attach_options(self, options: Any) -> None:
+        self.options = options
+
+    @property
+    def account(self) -> str:
+        return self.session.account or ""
+
+    # ------------------------------------------------------------ internals
+
+    def _origin(self, order: Any) -> str:
+        ref = getattr(order, "orderRef", "") or ""
+        rec = self.orders.lookup(ref) if ref else None
+        known = rec is not None and (not rec.perm_id or not order.permId or rec.perm_id == order.permId)
+        return order_origin(order, our_client_id=self.settings.client_id, known_ref=known)
+
+    def _in_account(self, order: Any) -> bool:
+        acct = getattr(order, "account", "") or ""
+        return not acct or acct == self.account
+
+    async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
+        await self.session.throttle()
+        try:
+            return await asyncio.wait_for(aw_fn(), timeout=self.settings.request_timeout)
+        except BrokerError:
+            raise
+        except TimeoutError as e:
+            raise BrokerError("timeout", f"IBKR {what} timed out", path=f"ibkr:{what}") from e
+        except Exception as e:  # noqa: BLE001
+            raise BrokerError("network", f"IBKR {what} failed: {type(e).__name__}: {e}", path=f"ibkr:{what}") from e
+
+    async def _refresh_open(self) -> list[Any]:
+        """Server re-read of every open order in the account (all clients; does not bind):
+        https://interactivebrokers.github.io/tws-api/open_orders.html"""
+        trades = await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders")
+        gen = self.session.connection_generation
+        out = []
+        for t in trades or []:
+            if not self._in_account(t.order):
+                continue
+            self._seen[order_id_of(t.order, t.orderStatus)] = gen
+            self._learn_perm(t)
+            out.append(t)
+        return out
+
+    def _learn_perm(self, trade: Any) -> None:
+        ref = getattr(trade.order, "orderRef", "") or ""
+        perm = int(trade.order.permId or trade.orderStatus.permId or 0)
+        if ref and perm and trade.order.clientId == self.settings.client_id:
+            rec = self.orders.lookup(ref)
+            if rec is not None and not rec.perm_id:
+                self.orders.record_ids(ref, order_id=trade.order.orderId, perm_id=perm)
+
+    async def _resync(self) -> None:
+        """After every (re)connect / restore: open orders, completed orders, executions,
+        positions, account/portfolio subscription (IBKR restart procedure)."""
+        await self._refresh_open()
+        self._completed = list(await self._req(lambda: self.ib.reqCompletedOrdersAsync(False),
+                                               "reqCompletedOrders") or [])
+        for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
+            self._journal(fill)
+        await self._req(self.ib.reqPositionsAsync, "reqPositions")
+        await self._req(lambda: self.ib.reqAccountUpdatesAsync(self.account), "reqAccountUpdates")
+
+    def _journal(self, fill: Any) -> None:
+        try:
+            ex = fill.execution
+            if ex.acctNumber and ex.acctNumber != self.account:
+                return
+            if getattr(fill.contract, "secType", "") == "BAG":
+                return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
+            self.fills.record_execution(fill.contract, ex)
+            rep = getattr(fill, "commissionReport", None)
+            if rep is not None and getattr(rep, "execId", ""):
+                self._on_commission(None, fill, rep)
+        except Exception as e:  # noqa: BLE001 - never let an event crash the loop
+            logger.exception("IBKR fill journal failed: %s", e)
+
+    def _on_exec(self, trade: Any, fill: Any) -> None:
+        self._journal(fill)
+
+    def _on_commission(self, trade: Any, fill: Any, report: Any) -> None:
+        try:
+            self.fills.record_commission(report)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("IBKR commission journal failed: %s", e)
+
+    def _all_trades(self) -> list[Any]:
+        seen: set[int] = set()
+        out = []
+        for t in list(self.ib.trades()) + list(self._completed):
+            if id(t) in seen or not self._in_account(t.order):
+                continue
+            seen.add(id(t))
+            out.append(t)
+        return out
+
+    def _find(self, order_id: str) -> Any | None:
+        pend = parse_pending(order_id)
+        best = None
+        for t in self._all_trades():
+            if pend is not None:
+                if (t.order.clientId, t.order.orderId) == pend:
+                    return t
+            elif order_id_of(t.order, t.orderStatus) == order_id:
+                if best is None or t in self.ib.trades():
+                    best = t
+        return best
+
+    def _view(self, trade: Any, *, open_ids: set[str] | None = None) -> BrokerOrder:
+        oid = order_id_of(trade.order, trade.orderStatus)
+        override = None
+        if locally_cancelled_after_error(trade):
+            if oid.startswith("pending:"):
+                override = "rejected"
+            elif open_ids is not None:
+                override = None if oid in open_ids else "canceled"
+        view = to_broker_order(trade, origin=self._origin(trade.order), status=override)
+        perm = int(trade.order.permId or trade.orderStatus.permId or 0)
+        if perm and perm in self._liquidated():
+            view.source = LIQUIDATION_SOURCE
+        return view
+
+    def _liquidated(self) -> set[int]:
+        fn = getattr(self.fills, "liquidated_perm_ids", None)
+        return fn() if fn is not None else set()
+
+    # ------------------------------------------------------------ account
+
+    async def get_account(self):
+        """One coherent reqAccountUpdates capture (completes at accountDownloadEnd), then
+        `at` from gateway time: https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        self.session.require_read("account")
+        await self._req(lambda: self.ib.reqAccountUpdatesAsync(self.account), "reqAccountUpdates")
+        at = await self._req(self.ib.reqCurrentTimeAsync, "reqCurrentTime")
+        if not isinstance(at, datetime) or at.utcoffset() is None:
+            raise BrokerError("bad_response", "gateway time was not timezone-aware", path="ibkr:reqCurrentTime")
+        rows = [v for v in self.ib.accountValues(self.account) if v.account == self.account]
+        if not rows:
+            raise BrokerError("bad_response", "account download returned no values", path="ibkr:accountValues")
+        mapper = self._account_mapper
+        if mapper is None:
+            from stock_agent.ibkr.account_map import map_account as mapper
+        kw: dict[str, Any] = {"at": at.astimezone(timezone.utc)}
+        params = inspect.signature(mapper).parameters
+        if "usd_ledger_cash" in params:
+            usd = [v for v in rows if v.tag == "TotalCashValue" and v.currency == "USD"]
+            kw["usd_ledger_cash"] = Decimal(usd[0].value) if usd and not unset(usd[0].value) else None
+        if "unsettled_usd_debits" in params:
+            kw["unsettled_usd_debits"] = None  # no documented tag carries it: unknown, never 0
+        return mapper(rows, **kw)
+
+    def cash_by_currency(self) -> dict[str, Decimal]:
+        """Per-currency CashBalance from the last account download (I16/I21)."""
+        self.session.require_read("cash")
+        out: dict[str, Decimal] = {}
+        for v in self.ib.accountValues(self.account):
+            if v.account == self.account and v.tag == "CashBalance" and v.currency not in ("", "BASE"):
+                if not unset(v.value):
+                    out[v.currency] = Decimal(v.value)
+        return out
+
+    async def get_account_config(self) -> AccountConfig:
+        """Synthesised: IBKR has no account-config API. Long-only is enforced by the
+        adapter's sell guard; fractional trading is unavailable through the API."""
+        return AccountConfig(no_shorting=True, fractional_trading=False, suspend_trade=not self.writable)
+
+    async def set_account_config(self, **fields: Any) -> AccountConfig:
+        raise BrokerError("rejected", "IBKR has no account-config API (capabilities.account_config_writable=False)",
+                          path="ibkr:account_config")
+
+    # ------------------------------------------------------------ positions
+
+    async def get_positions(self) -> list[BrokerPosition]:
+        self.session.require_read("positions")
+        positions = await self._req(self.ib.reqPositionsAsync, "reqPositions")
+        open_trades = await self._refresh_open()
+        portfolio = {getattr(p.contract, "conId", 0): p for p in self.ib.portfolio(self.account)}
+        out = []
+        for p in positions or []:
+            if p.account != self.account or not float(p.position):
+                continue
+            sym = bot_symbol(p.contract)
+            closing = "SELL" if float(p.position) > 0 else "BUY"
+            reserved = 0.0
+            for t in open_trades:
+                if t.contract.secType != "BAG" and bot_symbol(t.contract) == sym and t.order.action == closing \
+                        and server_status(t) not in ("Cancelled", "ApiCancelled", "Inactive", "Filled"):
+                    reserved += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
+            out.append(to_position(p, portfolio_item=portfolio.get(getattr(p.contract, "conId", 0)),
+                                   reserved=reserved))
+        return out
+
+    async def get_position(self, symbol: str) -> BrokerPosition | None:
+        for p in await self.get_positions():
+            if p.symbol == symbol:
+                return p
+        return None
+
+    async def free_shares(self, symbol: str) -> int:
+        pos = await self.get_position(symbol)
+        return pos.free_whole_qty if pos is not None and pos.is_long else 0
+
+    # ------------------------------------------------------------ orders: read
+
+    async def list_orders(self, status: Literal["open", "closed", "all"] = "open", *,
+                          symbols: list[str] | None = None, after: datetime | None = None, nested: bool = True,
+                          limit: int = 500, max_pages: int = 20) -> list[BrokerOrder]:
+        """Open = server re-read now. Closed = today's completed orders plus this
+        session's done trades (IBKR keeps completed orders for the current day only:
+        https://www.interactivebrokers.com/docs/tws-api/doc/order-management/completed-orders)."""
+        self.session.require_read("orders")
+        open_trades = await self._refresh_open()
+        open_ids = {order_id_of(t.order, t.orderStatus) for t in open_trades}
+        views: dict[str, BrokerOrder] = {}
+        if status in ("open", "all"):
+            for t in open_trades:
+                views[order_id_of(t.order, t.orderStatus)] = self._view(t, open_ids=open_ids)
+        if status in ("closed", "all"):
+            for t in self._all_trades():
+                oid = order_id_of(t.order, t.orderStatus)
+                if oid in open_ids or oid in views:
+                    continue
+                v = self._view(t, open_ids=open_ids)
+                if v.is_terminal:
+                    views[oid] = v
+        out = [v for v in views.values() if (not symbols or v.symbol in symbols)
+               and (after is None or (v.submitted_at or v.created_at or after) >= after)]
+        out = [v for v in out if (v.is_open if status == "open" else True)]
+        return out[:limit]
+
+    async def get_order(self, order_id: str) -> BrokerOrder:
+        self.session.require_read("order")
+        trade = self._find(order_id)
+        if trade is not None and locally_cancelled_after_error(trade) and not order_id.startswith("pending:"):
+            open_ids = {order_id_of(t.order, t.orderStatus) for t in await self._refresh_open()}
+            return self._view(trade, open_ids=open_ids)
+        if trade is None:
+            raise BrokerError("not_found", f"IBKR order {order_id} not found today", path="ibkr:order")
+        return self._view(trade)
+
+    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
+        """Id map -> open/session trades -> completed orders -> executions by orderRef.
+        None only when none of them knows the id (INTERFACES §8)."""
+        self.session.require_read("order_by_client_id")
+        rec = self.orders.lookup(client_order_id)
+        cands = [t for t in self._all_trades()
+                 if (t.order.orderRef or "") == client_order_id and t.order.clientId == self.settings.client_id]
+        if rec is not None and rec.perm_id:
+            cands += [t for t in self._all_trades() if order_id_of(t.order, t.orderStatus) == str(rec.perm_id)]
+        if cands:
+            live = [t for t in cands if t in self.ib.trades()]
+            trade = (live or cands)[-1]
+            if locally_cancelled_after_error(trade) and trade.order.permId:
+                open_ids = {order_id_of(t.order, t.orderStatus) for t in await self._refresh_open()}
+                return self._view(trade, open_ids=open_ids)
+            return self._view(trade)
+        acts = [a for a in self.fills.activities() if a.get("client_order_id") == client_order_id]
+        if acts:
+            qty = sum(float(a["qty"]) for a in acts)
+            px = sum(float(a["qty"]) * float(a["price"]) for a in acts) / qty if qty else None
+            return BrokerOrder(id=acts[0]["order_id"], client_order_id=client_order_id, symbol=acts[0]["symbol"],
+                               side=acts[0]["side"], status="filled" if rec is None else "partially_filled",
+                               qty=qty, filled_qty=qty, filled_avg_price=px)
+        if rec is not None:
+            raise BrokerError("server", f"order {client_order_id} is in the id map but not visible at IBKR today",
+                              uncertain=True, path="ibkr:order_by_client_id")
+        return None
+
+    # ------------------------------------------------------------ orders: write
+
+    def _final_admission(self, gen: int, op: str) -> None:
+        """No await between this check and the send."""
+        if self.session.connection_generation != gen:
+            raise BrokerError("guard", f"IBKR connection changed before {op}; not sent", path=f"ibkr:{op}")
+        self.session.require_write(op)
+        if self._admission is not None:
+            reason = self._admission()
+            if reason:
+                raise BrokerError("guard", f"write admission refused: {reason}", path=f"ibkr:{op}")
+
+    async def _stock_contract(self, symbol: str) -> Any:
+        """Stocks are SMART-routed with a primary exchange for disambiguation:
+        https://www.interactivebrokers.com/docs/tws-api/contracts/stocks"""
+        if symbol in self._contracts:
+            return self._contracts[symbol]
+        c = Contract(secType="STK", symbol=ib_symbol(symbol), exchange="SMART", currency="USD")
+        got = await self._req(lambda: self.ib.qualifyContractsAsync(c), "qualifyContracts")
+        got = [g for g in (got or []) if g is not None and getattr(g, "conId", 0)]
+        if len(got) != 1:
+            raise BrokerError("rejected", f"IBKR could not qualify one stock contract for {symbol}",
+                              path="ibkr:qualifyContracts")
+        self._contracts[symbol] = got[0]
+        return got[0]
+
+    async def submit_order(self, req: OrderRequest, *, skip_guard: bool = False) -> BrokerOrder:
+        """Raises BrokerError; uncertain=True means the order may exist under
+        req.client_order_id. Never resubmits by itself (the gateway may still deliver)."""
+        if _OCC_RE.match(req.symbol):
+            if self.options is None or not hasattr(self.options, "submit_order"):
+                raise BrokerError("guard", "IBKR options orders go through the options desk (not attached)",
+                                  path="ibkr:placeOrder")
+            self.session.require_write("submit")
+            return await self.options.submit_order(req)
+        gen = self.session.require_write("submit")
+        fields = stock_order_fields(req, account=self.account)
+        if not skip_guard:
+            await self._guard(req)
+        self.session.require_read("submit")
+        existing = await self.get_order_by_client_id(req.client_order_id)
+        if existing is not None:
+            return existing
+        contract = await self._stock_contract(req.symbol)
+        order = Order(**fields)
+        cid = req.client_order_id
+        self.orders.record_intent(cid, client_id=self.settings.client_id, submitted_at=datetime.now(timezone.utc))
+        self._final_admission(gen, "submit")
+        trade = self.ib.placeOrder(contract, order)
+        self.orders.record_ids(cid, order_id=trade.order.orderId)
+        return await self._await_ack(trade, cid)
+
+    async def _await_ack(self, trade: Any, cid: str) -> BrokerOrder:
+        waited = 0.0
+        while waited < self.settings.ack_timeout:
+            perm = int(trade.order.permId or trade.orderStatus.permId or 0)
+            if locally_cancelled_after_error(trade) and not perm:
+                code, msg = last_error(trade) or (0, "rejected")
+                raise BrokerError(error_kind(code), f"IBKR rejected {cid}: {code} {msg}", code=code,
+                                  path="ibkr:placeOrder")
+            if perm and (server_status(trade) in _ACK_STATES or trade.fills):
+                self.orders.record_ids(cid, perm_id=perm)
+                return self._view(trade)
+            await asyncio.sleep(self._poll_s)
+            waited += self._poll_s
+        found = None
+        try:
+            found = await self.get_order_by_client_id(cid)
+        except BrokerError as e:
+            logger.warning("lookup of %s after ack timeout failed: %s", cid, e)
+        if found is not None and not found.id.startswith("pending:"):
+            return found
+        raise BrokerError("timeout", f"IBKR did not acknowledge {cid} in {self.settings.ack_timeout:g}s",
+                          uncertain=True, path="ibkr:placeOrder")
+
+    async def _guard(self, req: OrderRequest) -> None:
+        """Same rules as AlpacaClient._guard: never open or enlarge a short, never sell
+        more than is free. IBKR itself would open a short, so this is the protection."""
+        if req.position_intent == "sell_to_open":
+            raise BrokerError("guard", f"refused: {req.symbol} sell_to_open would open a short", path="ibkr:placeOrder")
+        if req.side == "sell":
+            if req.position_intent != "sell_to_close":
+                raise BrokerError("guard", f"refused: equity sell must be sell_to_close ({req.symbol})",
+                                  path="ibkr:placeOrder")
+            pos = await self.get_position(req.symbol)
+            if pos is None or not pos.is_long:
+                raise BrokerError("guard", f"refused: no long position in {req.symbol}; selling would open a short",
+                                  path="ibkr:placeOrder")
+            if _dec(req.qty) > _dec(pos.qty_available):
+                raise BrokerError("guard", f"refused: sell {req.qty:g} {req.symbol} exceeds available "
+                                  f"{pos.qty_available:g} (held {pos.qty:g})", path="ibkr:placeOrder")
+            return
+        if req.position_intent not in ("buy_to_open", "buy_to_close"):
+            raise BrokerError("guard", f"refused: bad buy intent {req.position_intent}", path="ibkr:placeOrder")
+        if req.position_intent == "buy_to_close":
+            pos = await self.get_position(req.symbol)
+            if pos is None or not pos.is_short:
+                raise BrokerError("guard", f"refused: buy_to_close but no short in {req.symbol}",
+                                  path="ibkr:placeOrder")
+            if _dec(req.qty) > abs(_dec(pos.qty)):
+                raise BrokerError("guard", f"refused: cover {req.qty:g} exceeds short {abs(pos.qty):g}",
+                                  path="ibkr:placeOrder")
+
+    def _own_trade(self, order_id: str, op: str) -> Any:
+        trade = self._find(order_id)
+        if trade is None:
+            raise BrokerError("not_found", f"IBKR order {order_id} not found", path=f"ibkr:{op}")
+        origin = self._origin(trade.order)
+        if origin != OWN:
+            raise BrokerError("guard", f"refused: order {order_id} is not the bot's ({origin}); watch-only",
+                              path=f"ibkr:{op}")
+        return trade
+
+    async def cancel_order(self, order_id: str) -> None:
+        """Returns once sent; wait_terminal confirms. Only the placing clientId can
+        cancel: https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order"""
+        gen = self.session.require_write("cancel")
+        trade = self._own_trade(order_id, "cancel")
+        if self._view(trade).is_terminal and not locally_cancelled_after_error(trade):
+            return
+        self._final_admission(gen, "cancel")
+        self.ib.cancelOrder(trade.order)
+
+    async def replace_order(self, order_id: str, **fields: Any) -> BrokerOrder:
+        """Modify in place: placeOrder with the same orderId; only qty/limit/stop change.
+        The order keeps its id (IBKR has no replacement child):
+        https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order"""
+        gen = self.session.require_write("replace")
+        trade = self._own_trade(order_id, "replace")
+        allowed = {"qty", "limit_price", "stop_price"}
+        bad = set(k for k, v in fields.items() if v is not None) - allowed
+        if bad:
+            raise BrokerError("guard", f"refused: IBKR modify supports only {sorted(allowed)} (got {sorted(bad)})",
+                              path="ibkr:replace")
+        if self._view(trade).is_terminal:
+            raise BrokerError("conflict", f"order {order_id} is already terminal", path="ibkr:replace")
+        order = trade.order
+        if fields.get("qty") is not None:
+            order.totalQuantity = whole_shares(float(fields["qty"]))
+        if fields.get("limit_price") is not None:
+            order.lmtPrice = round_price(float(fields["limit_price"]))
+        if fields.get("stop_price") is not None:
+            order.auxPrice = round_price(float(fields["stop_price"]))
+        self._final_admission(gen, "replace")
+        n_log = len(trade.log)
+        self.ib.placeOrder(trade.contract, order)
+        waited = 0.0
+        while waited < self.settings.ack_timeout:
+            err = [e for e in trade.log[n_log:] if getattr(e, "errorCode", 0)]
+            if err:
+                code = int(err[-1].errorCode)
+                raise BrokerError(error_kind(code), f"IBKR modify of {order_id} refused: {code} {err[-1].message}",
+                                  code=code, path="ibkr:replace")
+            if len(trade.log) > n_log:
+                break
+            await asyncio.sleep(self._poll_s)
+            waited += self._poll_s
+        return self._view(trade)
+
+    async def wait_terminal(self, order_id: str, *, timeout_s: float, poll_s: float = 2.0) -> BrokerOrder:
+        waited = 0.0
+        order = await self.get_order(order_id)
+        while not order.is_terminal and waited < timeout_s:
+            await asyncio.sleep(poll_s)
+            waited += poll_s
+            order = await self.get_order(order_id)
+        return order
+
+    # ------------------------------------------------------------ protective stops (I23)
+
+    async def verify_stops(self, expected: list[StopExpectation]) -> list[StopProof]:
+        """One proof per expectation, after a fresh server re-read in this generation."""
+        self.session.require_read("verify_stops")
+        open_trades = await self._refresh_open()
+        gen = self.session.connection_generation
+        by_ref: dict[str, Any] = {}
+        for t in open_trades:
+            ref = t.order.orderRef or ""
+            if ref and server_status(t) not in ("Cancelled", "ApiCancelled", "Inactive", "Filled"):
+                by_ref[ref] = t
+        out = []
+        for exp in expected:
+            t = by_ref.get(exp.client_order_id)
+            if t is None:
+                out.append(stop_proof(None, exp, account=self.account, origin=OWN, seen_in_generation=False))
+                continue
+            seen = self._seen.get(order_id_of(t.order, t.orderStatus)) == gen == self.session.reconciled_generation
+            out.append(stop_proof(t, exp, account=self.account, origin=self._origin(t.order),
+                                  seen_in_generation=seen))
+        return out
+
+    # ------------------------------------------------------------ calendar
+
+    async def get_clock(self) -> MarketClock:
+        """Gateway time + the NYSE table (no Alpaca call under BROKER=ibkr)."""
+        if not self.session.connected():
+            raise BrokerError("network", "IBKR gateway not connected for the clock", path="ibkr:clock")
+        now = await self._req(self.ib.reqCurrentTimeAsync, "reqCurrentTime")
+        if not isinstance(now, datetime) or now.utcoffset() is None:
+            raise BrokerError("bad_response", "gateway time was not timezone-aware", path="ibkr:reqCurrentTime")
+        return cal.market_clock(now)
+
+    async def get_calendar(self, start: date, end: date) -> list[CalendarDay]:
+        return cal.calendar_days(start, end)
+
+    async def check_liquid_hours(self, symbol: str = "SPY") -> list[str]:
+        """Cross-check today/next day against SPY liquidHours (health warning on mismatch)."""
+        if not self.session.connected():
+            raise BrokerError("network", "IBKR gateway not connected", path="ibkr:contractDetails")
+        c = Contract(secType="STK", symbol=symbol, exchange="SMART", currency="USD")
+        details = await self._req(lambda: self.ib.reqContractDetailsAsync(c), "reqContractDetails")
+        if not details:
+            raise BrokerError("bad_response", f"no contract details for {symbol}", path="ibkr:contractDetails")
+        d = details[0]
+        return cal.check_liquid_hours(d.liquidHours, d.timeZoneId)
+
+    # ------------------------------------------------------------ activities
+
+    async def get_activities(self, activity_types: tuple[str, ...] | list[str] | None = ("FILL",), *,
+                             after: datetime | None = None, page_size: int = 100, max_pages: int = 20,
+                             order_id: str | None = None) -> list[dict]:
+        """FILL rows from the execution journal, newest first. The TWS API reports no
+        other activity types (deposits, interest, NTA): IBKR_BRIEF I27."""
+        self.session.require_read("activities")
+        if activity_types is not None and "FILL" not in activity_types:
+            return []
+        return self.fills.activities(after=after, order_id=order_id)
+
+    # ------------------------------------------------------------ options (delegated)
+
+    def _need_options(self, name: str) -> Any:
+        fn = getattr(self.options, name, None) if self.options is not None else None
+        if fn is None:
+            raise BrokerError("rejected", f"IBKR options desk not attached ({name})", path=f"ibkr:{name}")
+        return fn
+
+    async def submit_raw_order(self, body: dict[str, Any]) -> BrokerOrder:
+        fn = self._need_options("submit_raw_order")
+        self.session.require_write("submit_raw_order")
+        return await fn(body)
+
+    async def exercise(self, symbol: str) -> None:
+        fn = self._need_options("exercise")
+        self.session.require_write("exercise")
+        await fn(symbol)
+
+    async def do_not_exercise(self, symbol: str) -> None:
+        fn = self._need_options("do_not_exercise")
+        self.session.require_write("do_not_exercise")
+        await fn(symbol)
+
+    async def what_if(self, body: dict[str, Any]):
+        return await self._need_options("what_if")(body)
+
+    async def get_option_contracts(self, underlying: str, **kw: Any) -> list[dict]:
+        return await self._need_options("get_option_contracts")(underlying, **kw)
+
+    async def get_option_snapshots(self, symbols: list[str], *, feed: str | None = None) -> dict[str, dict]:
+        return await self._need_options("get_option_snapshots")(symbols, feed=feed)
+
+
+__all__ = ["IbkrClient", "num"]
