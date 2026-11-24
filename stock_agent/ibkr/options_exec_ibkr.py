@@ -183,7 +183,11 @@ class IbkrOptions:
             return PENDING
         if body.get("client_order_id"):
             self.register_option_family(str(body["client_order_id"]), family)
-        verdict, code, msg = await self._what_if_permission(body)
+        try:
+            verdict, code, msg = await self._what_if_permission(body)
+        except asyncio.CancelledError:  # the desk's tighter timeout: still one preview per session day
+            self._ambiguous[key] = today
+            raise
         if verdict == DENIED:
             self.latch_dark(family, code=code, reason=msg, account_fp=fp, epoch_id=epoch)
             return DENIED

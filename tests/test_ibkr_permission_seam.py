@@ -142,3 +142,22 @@ def test_a_family_that_turns_dark_during_the_build_is_not_sent(seam, monkeypatch
     with pytest.raises(BrokerError) as e:
         run(opts.submit_raw_order(body(OPEN_CREDIT, -1.05, "sa-late-1")))
     assert e.value.kind == "guard" and not gw.orders and opts.store.lookup("sa-late-1") is None
+
+
+def test_a_cancelled_preview_also_backs_off_for_the_session_day(seam):
+    gw, ib, opts, alerts, _ = seam
+    fam, _need = gw.option_strategy(*_built(opts, OPEN_CREDIT))
+    gw.behaviour.what_if_fault = {fam: "timeout"}
+    opts.what_if_timeout_s = 30
+    b = body(OPEN_CREDIT, -1.05, "sa-p5")
+
+    async def bounded():
+        try:
+            await asyncio.wait_for(opts.option_open_permission("credit_vertical", minimum_level=3, body=b), 0.05)
+        except TimeoutError:
+            pass
+        n = len(gw.what_if_requests)
+        assert await opts.option_open_permission("credit_vertical", minimum_level=3, body=b) == "pending"
+        assert len(gw.what_if_requests) == n
+
+    run(bounded())
