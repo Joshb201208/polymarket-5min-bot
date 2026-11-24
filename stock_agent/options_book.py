@@ -127,6 +127,10 @@ class Structure:
     leg_fills: list[dict[str, Any]] = field(default_factory=list)  # {cid, purpose, contract, qty(+/-), price, at}
     order_quotes: dict[str, dict[str, list[Any]]] = field(default_factory=dict)  # cid -> {occ: [bid, ask, at]}
     order_grades: dict[str, str] = field(default_factory=dict)  # cid -> quote grade the order was priced on
+    # R10: stock credit vertical spanning earnings; the cutoff only ever moves earlier
+    earnings_date: str | None = None  # earliest plausible release, NY ISO date
+    earnings_cutoff_at: str | None = None  # UTC ISO: last regular close before that release
+    earnings_session_distance: int | None = None  # sessions after entry through the release, at entry
 
     @property
     def st(self) -> StructState:

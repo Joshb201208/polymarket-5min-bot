@@ -119,6 +119,10 @@ class TradeIntent:
     option_idea_source: str | None = None
     option_worst_net_premium: Decimal | None = None
     option_risk_reservation: OptionOrderRisk | None = None
+    # R10 (A): stock credit verticals whose expiry spans earnings, held only to a pre-release close
+    option_earnings_date: date | None = None  # earliest plausible release (NY date)
+    option_earnings_session_distance: int | None = None  # sessions after entry through that release
+    option_event_exit_at: datetime | None = None  # last regular close before it (mandatory exit)
 
 
 @dataclass(frozen=True)

@@ -55,6 +55,9 @@ KIND_FAMILIES: Mapping[ProofKind, frozenset[Family]] = {
 # Every proof carries F's three base predicates; extras are corroboration only.
 BASE_PREDICATES: frozenset[str] = frozenset({"policy_preview", "conflict_clear", "typed_authority"})
 CORROBORATION_PREDICATES: frozenset[str] = frozenset({"material_news", "flow_plus_thesis", "flow_plus_news"})
+# Typed evidence facts the engine checks for one rule (R10: the rich-vol proof used the
+# ex-earnings IV pair). Never sufficient on their own.
+EVIDENCE_PREDICATES: frozenset[str] = frozenset({"ex_earnings_iv_pair"})
 
 
 @dataclass(frozen=True)
@@ -112,7 +115,7 @@ def validate_proof(p: EntryProof, now: datetime) -> str | None:
         return "proof_predicate_false"
     if not BASE_PREDICATES <= p.predicates.keys():
         return "proof_predicate_missing"
-    if not p.predicates.keys() <= BASE_PREDICATES | CORROBORATION_PREDICATES:
+    if not p.predicates.keys() <= BASE_PREDICATES | CORROBORATION_PREDICATES | EVIDENCE_PREDICATES:
         return "proof_predicate_unknown"
     if not p.evidence_ids:
         return "proof_no_evidence"

@@ -1173,25 +1173,30 @@ class OptionsLedger:
         for cid, g in (d.get("order_grades") or {}).items():
             if g in ("realtime", "delayed", "indicative"):
                 c.execute("UPDATE opt_orders SET quote_grade=? WHERE client_order_id=? AND structure_id=?", (g, cid, sid))
+        # A's records are fill slices with their proof (book_order_complete | book_activity |
+        # book_unproved); a pair re-proved later replaces its earlier book rows
+        pairs: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
         for f in d.get("leg_fills") or []:
-            if not self._one(c, "SELECT 1 AS x FROM opt_orders WHERE client_order_id=?", (f["cid"],)):
+            pairs.setdefault((str(f["cid"]), str(f["contract"])), []).append(f)
+        for (cid, contract), recs in pairs.items():
+            if not self._one(c, "SELECT 1 AS x FROM opt_orders WHERE client_order_id=?", (cid,)):
                 continue
-            # the carried record is the order's cumulative leg fill; store only the increment
-            rows = self._q(c, "SELECT source, qty, price FROM opt_fills WHERE client_order_id=? AND contract=?",
-                           (f["cid"], f["contract"]))
-            if any(r["source"] != "book_sync" for r in rows):
-                continue  # broker-event evidence already covers this leg
-            q_old = sum(int(r["qty"]) for r in rows)
-            v_old = sum(int(r["qty"]) * float(r["price"]) for r in rows)
-            q_new = int(f["qty"])
-            dq = q_new - q_old
-            if dq == 0 or abs(q_new) < abs(q_old) or (q_old and (q_new > 0) != (q_old > 0)):
-                continue
-            price = round((q_new * float(f["price"]) - v_old) / dq, 6)
-            c.execute("INSERT OR IGNORE INTO opt_fills(evidence_id, structure_id, client_order_id, contract, qty,"
-                      " price, at, source) VALUES (?,?,?,?,?,?,?,?)",
-                      (_sha(f["cid"], f["contract"], q_new, f["price"], f["at"]), sid, f["cid"], f["contract"],
-                       dq, price, str(f["at"]), "book_sync"))
+            rows = self._q(c, "SELECT evidence_id, source FROM opt_fills WHERE client_order_id=? AND contract=?",
+                           (cid, contract))
+            if any(not str(r["source"]).startswith("book_") and r["source"] != "book_sync" for r in rows):
+                continue  # broker-event evidence (record_fill) already covers this leg
+            keep = {_sha(cid, contract, str(f.get("slice_id") or f.get("at"))) for f in recs}
+            for r in rows:
+                if r["evidence_id"] not in keep:
+                    c.execute("DELETE FROM opt_fills WHERE evidence_id=?", (r["evidence_id"],))
+            for f in recs:
+                proof = str(f.get("proof") or "unproved")
+                source = {"order_complete": "book_order_complete", "activity": "book_activity"}.get(
+                    proof, "book_unproved")
+                c.execute("INSERT OR REPLACE INTO opt_fills(evidence_id, structure_id, client_order_id, contract, qty,"
+                          " price, at, source) VALUES (?,?,?,?,?,?,?,?)",  # book rows mirror the book exactly
+                          (_sha(cid, contract, str(f.get("slice_id") or f.get("at"))), sid, cid, contract,
+                           int(f["qty"]), float(f["price"]), str(f.get("at")), source))
 
     @staticmethod
     def _cid_units(d: Mapping[str, Any], cid: str) -> int:

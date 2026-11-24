@@ -21,7 +21,7 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -79,6 +79,10 @@ class DeskHooks:
     # snapshot used in the risk verdict, plus the immutable pre-fetched option marks.
     prepare: Callable[..., Any] | None = None
 
+
+# R10: stock credit verticals only; a release on or before this many sessions out is refused
+_R10_FAMILIES = (Family.PUT_CREDIT_SPREAD, Family.CALL_CREDIT_SPREAD)
+R10_MIN_SESSIONS = 7
 
 # exits that must happen even without a usable quote (market fallback, urgent on retry)
 _DEADLINE_EXITS = (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC, ExitReason.DTE_EXIT,
@@ -366,12 +370,20 @@ class DeskEngineMixin:
             except Exception:
                 dividends = None
         earnings_known, spanning = False, False
+        cal_next: date | None = None
         if hooks.earnings is not None:
             try:
-                earnings_known, nxt = await _maybe(hooks.earnings(sym))
-                spanning = bool(earnings_known and nxt is not None and nxt <= sel.expiry)
+                earnings_known, cal_next = await _maybe(hooks.earnings(sym))
+                spanning = bool(earnings_known and cal_next is not None and cal_next <= sel.expiry)
             except Exception:
-                earnings_known, spanning = False, False
+                earnings_known, spanning, cal_next = False, False, None
+        r10: dict[str, Any] | None = None
+        if f in _R10_FAMILIES:
+            r10, why = self._r10_admission(idea, sel, now, earnings_known, cal_next)
+            if why:
+                return ScanOutcome(sym, None, why)
+            if r10 is not None:
+                spanning = True  # expiry overlap stays visible: stress, reporting, earnings budget
         beta = Decimal(1)
         if hooks.beta is not None:
             try:
@@ -400,6 +412,9 @@ class DeskEngineMixin:
                 option_earnings_spanning=spanning, option_underlying=sym, option_legs=tuple(sel.legs),
                 option_stress_legs=stress, option_earnings_known=earnings_known, option_entry_proof=idea.proof,
                 option_dividend_event_known=bool(dividends), option_idea_source=idea.source.value,
+                option_earnings_date=None if r10 is None else r10["date"],
+                option_earnings_session_distance=None if r10 is None else r10["sessions"],
+                option_event_exit_at=None if r10 is None else r10["cutoff"],
                 structure_id=sid, signal_at=idea.proof.asof, quote_at=self._spot_at[sym],  # type: ignore[attr-defined]
                 analysis_price=Decimal(str(spot)),
             )
@@ -434,9 +449,15 @@ class DeskEngineMixin:
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
             now_at_reserve = self._now()  # type: ignore[attr-defined]
+            if r10 is not None and self._today(now_at_reserve) >= self._today(r10["cutoff"]):  # type: ignore[attr-defined]
+                return ScanOutcome(sym, None, "earnings cutoff reached before reserve", final=False)
             if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now_at_reserve) is None:
                 return ScanOutcome(sym, None, "event_move_unavailable", final=False)
             st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
+            if r10 is not None:
+                st.earnings_date = r10["date"].isoformat()
+                st.earnings_cutoff_at = r10["cutoff"].astimezone(timezone.utc).isoformat()
+                st.earnings_session_distance = r10["sessions"]
             for note in risk.notes:
                 st.note(note)
             st.open_client_id = _cid("open", st.id)
@@ -446,6 +467,104 @@ class DeskEngineMixin:
         st.order_grades[st.open_client_id] = sel.grade.value
         self._save()  # type: ignore[attr-defined]
         return await self._v2_submit(st, sel, intent_for, risk, idea=idea)
+
+    # ------------------------------------------------------------ R10 earnings
+    def _session_close_before(self, d: date) -> datetime | None:
+        """The last regular close strictly before NY date ``d`` (broker calendar, half-days
+        honoured). None when the calendar does not cover it."""
+        try:
+            prev = self.calendar.previous_session(d)  # type: ignore[attr-defined]
+        except Exception:
+            return None
+        close = getattr(prev, "closes_at", None) if prev is not None else None  # market_calendar.Session
+        return close if isinstance(close, datetime) and close.utcoffset() is not None else None
+
+    def _r10_admission(self, idea: DeskIdea, sel: Selection, now: datetime, known: bool,
+                       cal_next: date | None) -> tuple[dict[str, Any] | None, str | None]:
+        """R10 (lead ruling): a stock credit vertical may carry an expiry past earnings only if
+        the earliest plausible release (earlier of F's nomination and the fresh calendar;
+        unknown time of day = before that day's open) is after the seventh NY session from
+        entry, and the structure is forced out at the last regular close before it.
+
+        Returns (None, None) when the expiry does not span a release, (facts, None) when it
+        spans admissibly, and (None, reason) to refuse. Unknown evidence refuses."""
+        if not known:
+            return None, "earnings: calendar unknown"
+        meta = idea.meta or {}
+        dates: list[date] = [] if cal_next is None else [cal_next]
+        raw = meta.get("credit_earnings_date")
+        if raw not in (None, ""):
+            try:
+                dates.append(date.fromisoformat(str(raw)))
+            except ValueError:
+                return None, "earnings: nominated release date malformed"
+        if not dates:
+            return None, None  # trusted: no release scheduled
+        release = min(dates)
+        if release > sel.expiry:
+            return None, None
+        today = self._today(now)  # type: ignore[attr-defined]
+        if release <= today:
+            return None, "earnings: release on or before entry"
+        sessions = self._calendar_days(today, release)  # type: ignore[attr-defined]
+        if sessions is None:
+            return None, "earnings: session distance unknown"
+        if sessions <= R10_MIN_SESSIONS:
+            return None, f"earnings: release {sessions} sessions out (needs > {R10_MIN_SESSIONS})"
+        if idea.proof.predicates.get("ex_earnings_iv_pair") is not True:
+            return None, "earnings: rich-vol proof lacks the ex-earnings IV pair"
+        cutoff = self._session_close_before(release)
+        if cutoff is None:
+            return None, "earnings: pre-release close unknown"
+        nominated = meta.get("credit_event_exit_at")
+        if nominated not in (None, ""):
+            if raw in (None, ""):
+                return None, "earnings: nominated exit time without a nominated date"
+            try:
+                n = datetime.fromisoformat(str(nominated).replace("Z", "+00:00"))
+            except ValueError:
+                return None, "earnings: nominated exit time malformed"
+            if n.utcoffset() is None:
+                return None, "earnings: nominated exit time has no timezone"
+            if n != cutoff:  # F's close and the broker calendar must agree exactly
+                return None, "earnings: nominated exit time is not the pre-release close"
+        if cutoff <= now:
+            return None, "earnings: pre-release close already passed"
+        return {"date": release, "sessions": sessions, "cutoff": cutoff}, None
+
+    async def _r10_deadline(self, st: Structure, now: datetime, known: bool, nxt: date | None) -> bool:
+        """Revise the persisted cutoff (earlier only) and say whether the exit is due: from
+        the start of the cutoff session's NY day; a breach is surfaced at once."""
+        if not st.earnings_date and not st.earnings_cutoff_at:
+            return False
+        try:
+            stored = date.fromisoformat(st.earnings_date or "")
+            cutoff = datetime.fromisoformat(st.earnings_cutoff_at or "")
+        except ValueError:
+            return True  # one half missing or unreadable: malformed, close
+        if cutoff.utcoffset() is None:
+            return True
+        if known and nxt is not None and nxt < stored:
+            new_cut = self._session_close_before(nxt)
+            st.note(f"earnings revised earlier: {stored.isoformat()} -> {nxt.isoformat()}")
+            self._j("options.earnings_cutoff_revised", structure_id=st.id,  # type: ignore[attr-defined]
+                    previous=stored.isoformat(), release=nxt.isoformat(),
+                    cutoff=None if new_cut is None else new_cut.isoformat())
+            st.earnings_date = nxt.isoformat()
+            if new_cut is None:
+                st.earnings_cutoff_at = None  # date-only is malformed: urgent on every later cycle/restart
+                self._save()  # type: ignore[attr-defined]
+                return True  # cannot place the new cutoff: close now
+            if new_cut < cutoff:
+                cutoff = new_cut
+                st.earnings_cutoff_at = cutoff.astimezone(timezone.utc).isoformat()
+            self._save()  # type: ignore[attr-defined]
+        if now >= cutoff:
+            await self._alert("critical", f"Options earnings cutoff breached: {st.underlying}",  # type: ignore[attr-defined]
+                              f"{st.family} {st.id} is still open after its pre-earnings close "
+                              f"({cutoff.isoformat()}); closing now.", key=f"opt-r10-breach-{st.id}")
+            return True
+        return self._today(now) >= self._today(cutoff)  # type: ignore[attr-defined]
 
     async def _prepare_desk_risk(self, *, exclude: str | None = None) -> tuple[Any, str | None]:
         hooks = self._desk
@@ -585,6 +704,7 @@ class DeskEngineMixin:
             order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
             self._apply_open_order(st, order)  # type: ignore[attr-defined]  # applies _v2_after_fill
             self._save()  # type: ignore[attr-defined]
+            await self._prove_leg_fills(st, order)
             await self._credit_probe_on_fill(st, order)
             if st.st is not StructState.VOID:
                 break
@@ -699,28 +819,85 @@ class DeskEngineMixin:
         return out
 
     def _note_leg_fills(self, st: Structure, order: Any, purpose: str) -> None:
-        """Per-leg fill evidence from the broker order: one cumulative record per order and contract."""
+        """Per-leg fill evidence from a broker order snapshot (lead R6 provenance ruling).
+
+        Only broker timestamps count: the leg's ``filled_at``, or the parent's for an atomic
+        package that is complete. An order first seen complete with a broker time is one
+        slice per leg at that time and average price (the broker's statement). Anything
+        else - a partial, a cancel after partial, a leg seen growing across snapshots, or
+        no broker time - is ``unproved`` (at=None, unscorable) until FILL activities prove
+        the individual executions (``_prove_leg_fills``)."""
         cid = order.client_order_id or (st.open_client_id if purpose == "open" else st.close_client_id) or ""
-        idx = {(f.get("cid"), f.get("contract")): i for i, f in enumerate(st.leg_fills)}
         children = list(order.legs or ())
         if not children and len(st.legs) == 1:
             children = [order]
+        complete = str(order.status or "") == "filled"
         for bo in children:
             sym = bo.symbol or (st.legs[0].symbol if len(st.legs) == 1 else "")
             qty = int(round(bo.filled_qty or 0))
             if not sym or qty <= 0 or bo.filled_avg_price is None:
                 continue
-            at = bo.filled_at or order.filled_at or order.updated_at or self._now()  # type: ignore[attr-defined]
-            rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": qty if bo.side == "buy" else -qty,
-                   "price": float(bo.filled_avg_price), "at": at.isoformat()}
-            # broker leg fills are cumulative per order: keep the latest reading, the ledger
-            # records the increment as its own slice
-            i = idx.get((cid, sym))
-            if i is None:
-                idx[(cid, sym)] = len(st.leg_fills)
-                st.leg_fills.append(rec)
-            elif abs(rec["qty"]) > abs(int(st.leg_fills[i]["qty"])):
-                st.leg_fills[i] = rec
+            mine = [f for f in st.leg_fills if f.get("cid") == cid and f.get("contract") == sym]
+            if any(f.get("proof") == "activity" for f in mine):
+                continue  # already proved execution by execution
+            signed = qty if bo.side == "buy" else -qty
+            if any(f.get("proof") == "order_complete" and int(f["qty"]) == signed for f in mine):
+                continue
+            at = bo.filled_at or (order.filled_at if complete else None)
+            if not mine and complete and at is not None:
+                rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": signed,
+                       "price": float(bo.filled_avg_price), "at": at.isoformat(), "proof": "order_complete",
+                       "slice_id": "order"}
+            else:
+                rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": signed,
+                       "price": float(bo.filled_avg_price), "at": None, "proof": "unproved", "slice_id": "cumulative"}
+            st.leg_fills = [f for f in st.leg_fills if not (f.get("cid") == cid and f.get("contract") == sym)]
+            st.leg_fills.append(rec)
+
+    async def _prove_leg_fills(self, st: Structure, order: Any) -> None:
+        """Replace ``unproved`` leg records of this order with the broker's per-execution FILL
+        activities (https://docs.alpaca.markets/us/docs/account-activities). Each leg must
+        reconcile exactly - symbol, side, order association and total quantity - or it
+        stays unproved (unscorable). Never fabricates a slice."""
+        if order is None:
+            return
+        cid = order.client_order_id or ""
+        todo = {f["contract"]: f for f in st.leg_fills if f.get("cid") == cid and f.get("proof") == "unproved"}
+        if not todo:
+            return
+        ids = [i for i in dict.fromkeys([order.id, *(bo.id for bo in (order.legs or ()))]) if i]
+        acts: dict[str, dict] = {}
+        try:
+            for oid in ids:
+                for a in await self.broker.get_activities(("FILL",), order_id=oid):  # type: ignore[attr-defined]
+                    if a.get("activity_type", "FILL") == "FILL" and a.get("order_id") in ids and a.get("id"):
+                        acts[str(a["id"])] = a
+        except Exception as e:
+            self._j("options.fill_proof_unavailable", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
+                    error_class=type(e).__name__)
+            return
+        for sym, rec in todo.items():
+            side = "buy" if int(rec["qty"]) > 0 else "sell"
+            mine = [a for a in acts.values() if a.get("symbol") == sym and a.get("side") == side]
+            try:
+                slices = [(str(a["id"]), float(a["qty"]), float(a["price"]),
+                           datetime.fromisoformat(str(a["transaction_time"]).replace("Z", "+00:00")))
+                          for a in mine]
+            except (KeyError, TypeError, ValueError):
+                slices = []
+            total = sum(q for _, q, _, _ in slices)
+            if not slices or abs(total - abs(int(rec["qty"]))) > 1e-9 or any(
+                    q <= 0 or q != int(q) or t.tzinfo is None for _, q, _, t in slices):
+                st.note(f"fill proof failed for {sym}: activities do not reconcile")
+                self._j("options.fill_proof_mismatch", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
+                        contract=sym, activities=len(slices))
+                continue
+            sign = 1 if side == "buy" else -1
+            st.leg_fills = [f for f in st.leg_fills if not (f.get("cid") == cid and f.get("contract") == sym)]
+            for aid, q, px, t in sorted(slices, key=lambda x: x[3]):
+                st.leg_fills.append({"cid": cid, "purpose": rec["purpose"], "contract": sym, "qty": sign * int(q),
+                                     "price": px, "at": t.isoformat(), "proof": "activity", "slice_id": aid})
+        self._save()  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------ exits
     @staticmethod
@@ -860,6 +1037,8 @@ class DeskEngineMixin:
         if f in (Family.PUT_CREDIT_SPREAD, Family.CALL_CREDIT_SPREAD, Family.IRON_CONDOR):
             if known and nxt is not None and (nxt <= today or (nxt_session is not None and nxt <= nxt_session)):
                 deadline = True
+            if (st.earnings_cutoff_at or st.earnings_date) and await self._r10_deadline(st, now, known, nxt):
+                deadline = True
         return passed, deadline
 
     async def _close_v2(self, st: Structure, reason: ExitReason, now: datetime) -> str:
@@ -926,6 +1105,7 @@ class DeskEngineMixin:
             order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
             self._apply_close_order(st, order, now, fallback_state=StructState.OPEN,  # type: ignore[attr-defined]
                                     count_attempt=False)
+            await self._prove_leg_fills(st, order)
             self._save()  # type: ignore[attr-defined]
             await self._flush_closed(now)  # type: ignore[attr-defined]
             status = order.status

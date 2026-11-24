@@ -1880,6 +1880,8 @@ class FakeAlpaca(FakeService):
         now = self.now()
         acts = [a for a in self.activities if (not types or a["activity_type"] in types)
                 and a.get("_visible_at", a["_at"]) <= now]
+        if params.get("order_id"):
+            acts = [a for a in acts if a.get("order_id") == params["order_id"]]
         if params.get("date"):
             acts = [a for a in acts if a["_at"].astimezone(ET).date().isoformat() == params["date"][:10]]
         if params.get("after"):

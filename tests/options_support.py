@@ -49,6 +49,15 @@ class CalendarAdapter:
             d += timedelta(days=1)
         return None
 
+    def previous_session(self, day: date):
+        d = day - timedelta(days=1)
+        for _ in range(30):
+            s = self.cal.session(d)
+            if s:
+                return _Sess(s.day, s.open, s.close)
+            d -= timedelta(days=1)
+        return None
+
     def trading_days_between(self, a: date, b: date):
         if b < a:
             return None

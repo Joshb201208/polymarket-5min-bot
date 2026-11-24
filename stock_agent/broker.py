@@ -855,18 +855,23 @@ class AlpacaClient:
 
     async def get_activities(self, activity_types: tuple[str, ...] | list[str] | None = ("FILL",), *,
                              after: datetime | None = None, page_size: int = 100,
-                             max_pages: int = 20) -> list[dict]:
+                             max_pages: int = 20, order_id: str | None = None) -> list[dict]:
         """Account activities, newest first, following `page_token` paging.
 
-        `activity_types=None` omits the filter (all types). Raises
-        BrokerError("bad_response") if `max_pages` is used up with more to read."""
+        `activity_types=None` omits the filter (all types). `order_id` returns only that
+        order's activities (GET /v2/account/activities/{type}?order_id=..., Alpaca changelog
+        2026-07-29). Raises BrokerError("bad_response") if `max_pages` is used up with more to read."""
         out: list[dict] = []
         token: str | None = None
         path = "/v2/account/activities"
+        if order_id and activity_types and len(activity_types) == 1:
+            path = f"{path}/{activity_types[0]}"
         for _ in range(max_pages):
             params: dict[str, Any] = {"page_size": page_size, "direction": "desc"}
-            if activity_types:
+            if activity_types and not path.endswith(f"/{activity_types[0]}"):
                 params["activity_types"] = ",".join(activity_types)
+            if order_id:
+                params["order_id"] = order_id
             if after:
                 params["after"] = after.astimezone(timezone.utc).isoformat()
             if token:
