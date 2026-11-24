@@ -154,7 +154,8 @@ def index_settlement_proof(symbol: str, details: Any) -> tuple[bool, str]:
     """(proved, reason) that an index option leg is the PM-settled, European, cash-settled
     series (I20). `details` is an ib_async ContractDetails for exactly this OCC symbol.
 
-    Evidence used (all must hold): known root in INDEX_OPTIONS; qualified localSymbol
+    Evidence used (all must hold): settlementMethod, when the client populates it, equals
+    Cash (https://www.interactivebrokers.com/docs/tws-api/ref/contract-details); known root in INDEX_OPTIONS; qualified localSymbol
     equals `symbol`; tradingClass equals the spec's PM class; underSecType IND;
     multiplier 100; realExpirationDate equals the OCC expiry; lastTradeTime, when given,
     is in the afternoon (AM-settled series stop trading the day before). European style
@@ -180,6 +181,9 @@ def index_settlement_proof(symbol: str, details: Any) -> tuple[bool, str]:
         return False, "underlying is not an index"
     if str(getattr(c, "multiplier", "")) != str(spec.multiplier):
         return False, "multiplier differs"
+    method = str(getattr(details, "settlementMethod", "") or "")
+    if method and method.lower() != spec.settlement:
+        return False, f"settlementMethod {method} is not {spec.settlement}"
     real = str(getattr(details, "realExpirationDate", "") or "")
     if real != p.ymd:
         return False, f"real expiration {real or 'missing'} differs from {p.ymd}"

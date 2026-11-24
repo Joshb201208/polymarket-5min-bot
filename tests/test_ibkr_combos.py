@@ -183,3 +183,5 @@ def test_index_settlement_proof():
     assert not index_settlement_proof(X_P500, det(lastTradeTime="09:30:00"))[0]
     assert not index_settlement_proof(X_P500, det(localSymbol="XSP   261218P00495000"))[0]
     assert not index_settlement_proof(P95, det())[0]
+    assert not index_settlement_proof(X_P500, det(settlementMethod="Physical"))[0]
+    assert index_settlement_proof(X_P500, det(settlementMethod="Cash"))[0]
