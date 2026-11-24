@@ -717,3 +717,31 @@ def test_closing_a_bot_spread_is_risk_reducing_while_stale(tmp_path):
             await c.submit_raw_order(opening)
         await c.aclose()
     run(go())
+
+
+def test_pending_id_resolves_after_perm_id_and_202_cancel():
+    """B4: an order handed out as pending:<cid>:<oid> (ack timed out) later gets a permId;
+    the id map learns it, and error 202's local 'Cancelled' is confirmed by a server
+    re-read on the same pending id, so wait_terminal returns canceled."""
+    from tests.ibkr_mini_fake import LogEntry
+
+    async def go():
+        ib, c = make()
+        await c.connect()
+        ib.ack = ""
+        with pytest.raises(BrokerError) as e:
+            await c.submit_order(req(client_order_id="sa-pend"))
+        assert e.value.uncertain
+        t = ib.trades()[-1]
+        pid = f"pending:{t.order.clientId}:{t.order.orderId}"
+        assert (await c.get_order(pid)).id == pid
+        t.order.permId = t.orderStatus.permId = 4242          # late ack
+        t.orderStatus.status = "PreSubmitted"
+        t.log.append(LogEntry(ib.now, "PreSubmitted"))
+        assert (await c.get_order(pid)).status == "accepted"
+        assert c.orders.lookup("sa-pend").perm_id == 4242
+        t.orderStatus.status = "Cancelled"                      # ib_async's local write for error 202
+        t.log.append(LogEntry(ib.now, "Cancelled", "Order Canceled - reason:", 202))
+        assert (await c.wait_terminal(pid, timeout_s=0.05, poll_s=0.01)).status == "canceled"
+        await c.aclose()
+    run(go())

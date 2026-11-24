@@ -97,7 +97,8 @@ class IbkrClient:
     def __init__(self, config: Any = None, *, ib: Any = None, settings: IbkrSettings | None = None,
                  order_store: OrderStore | None = None, fill_journal: FillJournal | None = None,
                  account_mapper: Callable[..., Any] | None = None,
-                 environ: Any = None, poll_s: float = 0.05, **_ignored: Any):
+                 environ: Any = None, poll_s: float = 0.05,
+                 clock: Callable[[], datetime] | None = None, **_ignored: Any):
         if ib is None:
             from stock_agent.ibkr.ib_api import make_ib
 
@@ -115,12 +116,14 @@ class IbkrClient:
             self.session.set_write_block("id_map", "order id map is not persistent")
         self._account_mapper = account_mapper
         self._poll_s = poll_s
+        self._clock = clock
         self._admission: Callable[[], str | None] | None = None
         self._seen: dict[str, int] = {}          # order id -> generation of last server re-read
         self._completed: list[Any] = []
         self._contracts: dict[str, Any] = {}
         self.options: Any = None                  # attached by broker_execution (combos / options data)
-        for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission)):
+        for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission),
+                              ("openOrderEvent", self._on_order), ("orderStatusEvent", self._on_order)):
             ev = getattr(ib, name, None)
             if ev is not None:
                 ev += handler
@@ -270,6 +273,20 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
             logger.exception("IBKR fill journal failed: %s", e)
 
+    def now(self) -> datetime:
+        """Injected clock for id-map timestamps (tests), else wall clock in UTC."""
+        return self._clock() if self._clock is not None else datetime.now(timezone.utc)
+
+    def _on_order(self, trade: Any) -> None:
+        """openOrder/orderStatus update the Trade in place and carry the permId once TWS
+        assigns it (ib_async wrapper.openOrder/orderStatus:
+        https://github.com/ib-api-reloaded/ib_async/blob/main/ib_async/wrapper.py); record it
+        in the id map so a pending:<cid>:<oid> order (stock or combo) resolves to its permId."""
+        try:
+            self._learn_perm(trade)
+        except Exception as e:  # noqa: BLE001 - never let an event crash the loop
+            logger.exception("IBKR permId learn failed: %s", e)
+
     def _on_exec(self, trade: Any, fill: Any) -> None:
         self._journal(fill)
 
@@ -290,14 +307,20 @@ class IbkrClient:
         return out
 
     def _find(self, order_id: str) -> Any | None:
+        """Live (ib.trades()) beats completed; among equals the latest wins. A pending id
+        keeps resolving by (clientId, orderId) after the permId arrives, and a perm id also
+        matches the trade that was submitted under its pending id."""
         pend = parse_pending(order_id)
+        live_ids = {id(t) for t in self.ib.trades()}
         best = None
         for t in self._all_trades():
             if pend is not None:
-                if (t.order.clientId, t.order.orderId) == pend:
-                    return t
-            elif order_id_of(t.order, t.orderStatus) == order_id:
-                if best is None or t in self.ib.trades():
+                hit = (t.order.clientId, t.order.orderId) == pend
+            else:
+                hit = order_id_of(t.order, t.orderStatus) == order_id
+            if hit:
+                self._learn_perm(t)
+                if best is None or id(t) in live_ids or id(best) not in live_ids:
                     best = t
         return best
 
@@ -446,7 +469,11 @@ class IbkrClient:
         await self._started()
         self.session.require_read("order")
         trade = self._find(order_id)
-        if trade is not None and locally_cancelled_after_error(trade) and not order_id.startswith("pending:"):
+        # Decide on the trade's permId, not on the id form: a pending:<cid>:<oid> order that has
+        # since been given a permId is re-read like any other (ib_async writes a local
+        # 'Cancelled' for error 202 too; only the server re-read can say cancelled vs live).
+        if trade is not None and locally_cancelled_after_error(trade) \
+                and int(trade.order.permId or trade.orderStatus.permId or 0):
             open_ids = {order_id_of(t.order, t.orderStatus) for t in await self._refresh_open()}
             return self._view(trade, open_ids=open_ids)
         if trade is None:
@@ -673,7 +700,7 @@ class IbkrClient:
         return 0 < float(req.qty) <= await self.own_held_qty(req.symbol) - working + 1e-9
 
     def _record_intent(self, cid: str, qty: float) -> None:
-        kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": datetime.now(timezone.utc)}
+        kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": self.now()}
         try:
             if "qty" in inspect.signature(self.orders.record_intent).parameters:
                 kw["qty"] = qty
