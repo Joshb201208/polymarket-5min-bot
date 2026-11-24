@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from stock_agent.scheduler import StockAgentScheduler
+from tests.options_support import main_config
 
 
 @pytest.mark.parametrize(("enabled", "day", "weekly"), [
@@ -15,8 +16,9 @@ def test_options_close_reports_route_and_dedupe(world, enabled, day, weekly, mon
     async def check():
         # Friday after Thanksgiving is an early close. Wednesday is a normal non-week-end session.
         world.clock.set_et(2026, 11, day, 16, 20)
-        sched = StockAgentScheduler()
-        sched.config.OPTIONS_ENGINE_V2 = enabled
+        sched = StockAgentScheduler(main_config(OPTIONS_ENGINE_V2=enabled, OPTIONS_DESK_ENABLED=enabled,
+                                                OPTIONS_DESK_LEDGER=enabled, OPENAI_API_KEY=""))
+        assert (sched.options_ledger is not None) is enabled and (sched._desk_provider is not None) is enabled
         sched.discord.channels["options_desk"] = "synthetic-options-desk"
         batch, overflow = Mock(), Mock()
         monkeypatch.setattr(sched.alerts, "flush_options_card_batch", batch)

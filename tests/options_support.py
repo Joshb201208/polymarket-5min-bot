@@ -190,6 +190,12 @@ def main_config(**overrides):
 
     env = dict(os.environ)
     env["STOCK_DATA_DIR"] = str(Config.DATA_DIR)
+    from tests.fakes.world import PLACEHOLDER_CREDENTIALS
+
+    for name in PLACEHOLDER_CREDENTIALS:  # the test world's synthetic .env (installed on Config)
+        value = getattr(Config, name, None)
+        if isinstance(value, str) and value and not env.get(name):
+            env[name] = value
     for name, value in overrides.items():
         env[name] = ("true" if value else "false") if isinstance(value, bool) else str(value)
     settings = load_settings(environ=env, load_dotenv_file=False, require_runtime_secrets=False)
