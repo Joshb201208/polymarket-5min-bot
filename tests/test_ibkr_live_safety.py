@@ -60,7 +60,14 @@ def make(world, gw, monkeypatch, **env):
             monkeypatch.setenv(k, v)
     from stock_agent.config import Config  # the class; the world fixture patches it
 
-    return cls(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
+    client = cls(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
+    try:  # broker_execution's options desk, as the factory attaches it
+        from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
+    except ImportError:
+        pass
+    else:
+        attach_ibkr_options(client)
+    return client
 
 
 def buy(cid, qty=1, limit=50.05):
@@ -137,6 +144,204 @@ def test_marker_going_stale_mid_session_stops_writes(world, gw, monkeypatch, mar
         with pytest.raises(BrokerError):
             await b.submit_order(buy("ls-mk-stale"))
         assert len(gw.orders) == n
+    run(go())
+
+
+# Lead ruling (split gate): markers seen valid on THIS gateway generation and then stale or
+# missing block opening writes only; risk-reducing writes on bot-owned quantity (close or
+# reduce, protective stop no larger than held, non-growing modify, cancel own) still go,
+# with ONE critical alert. A fresh explicit read_only/unverified marker, an invalid marker,
+# or markers never seen valid on this generation block everything.
+
+def sell(cid, qty, *, typ="limit", limit=49.95, stop=None, tif="day"):
+    return OrderRequest(symbol="AAA", side="sell", qty=qty, type=typ, time_in_force=tif, client_order_id=cid,
+                        position_intent="sell_to_close", limit_price=limit if typ == "limit" else None,
+                        stop_price=stop)
+
+
+def _alerts(b):
+    out: list = []
+    b.session.alert = lambda *a: out.append(a)
+    return out
+
+
+async def _own_aaa(b, world, gw, qty, n):
+    o = await b.submit_order(buy(f"sa-own-{n}", qty=qty))
+    world.clock.advance(61)
+    await asyncio.sleep(0)
+    gw.pump()
+    done = await b.wait_terminal(o.id, timeout_s=60)
+    assert done.status == "filled" and done.filled_qty == qty
+
+
+def test_stale_after_latch_allows_only_risk_reducing_stock_writes(world, gw, monkeypatch, marker_dir):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        alerts = _alerts(b)
+        await _own_aaa(b, world, gw, 3, 1)
+        gw.manual_trade(gw.stock("AAA"), "BUY", 5, 50.0)              # 5 foreign shares on the symbol
+        write_gateway_marker(marker_dir, age_s=400.0)                  # health writer stopped
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):
+            await b.submit_order(buy("sa-open-2"))                     # opening: refused
+        with pytest.raises(BrokerError):
+            await b.submit_order(sell("sa-too-big", 4))                # > own 3 (5 are foreign)
+        assert len(gw.orders) == n
+        stop = await b.submit_order(sell("sa-stop-1", 3, typ="stop", stop=45.0, tif="gtc"))
+        assert len(gw.orders) == n + 1 and stop.client_order_id == "sa-stop-1"
+        with pytest.raises(BrokerError):
+            await b.submit_order(sell("sa-exit-extra", 1))             # own 3 are already under the stop
+        await b.cancel_order(stop.id)                                  # cancel own: allowed
+        world.clock.advance(5)
+        gw.pump()
+        assert (await b.wait_terminal(stop.id, timeout_s=30)).status == "canceled"
+        assert [a[0] for a in alerts] == ["critical"]                  # exactly one alert
+    run(go())
+
+
+def test_missing_marker_after_latch_still_lets_the_bot_exit(world, gw, monkeypatch, marker_dir):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        alerts = _alerts(b)
+        await _own_aaa(b, world, gw, 2, 2)
+        write_gateway_marker(marker_dir, status=None, mode=None, settings=None)
+        ex = await b.submit_order(sell("sa-exit-2", 2))
+        assert ex.client_order_id == "sa-exit-2"
+        with pytest.raises(BrokerError):
+            await b.submit_order(buy("sa-open-3"))
+        assert [a[0] for a in alerts] == ["critical"]
+    run(go())
+
+
+def test_stale_on_a_new_generation_without_latch_blocks_exits(world, gw, monkeypatch, marker_dir):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        await _own_aaa(b, world, gw, 2, 3)
+        b.ib.disconnect()                                              # reconnect = new generation
+        write_gateway_marker(marker_dir, age_s=400.0)
+        await b.connect()
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):
+            await b.submit_order(sell("sa-exit-nolatch", 2))
+        assert len(gw.orders) == n
+    run(go())
+
+
+@pytest.mark.parametrize("marker", [{"mode": "read_only\n"}, {"settings": "unverified\n"}],
+                         ids=["fresh-read-only", "fresh-unverified"])
+def test_fresh_explicit_stop_marker_blocks_exits_too(world, gw, monkeypatch, marker_dir, marker):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        alerts = _alerts(b)
+        await _own_aaa(b, world, gw, 2, 4)
+        write_gateway_marker(marker_dir, **marker)
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):
+            await b.submit_order(sell("sa-exit-ro", 2))
+        assert len(gw.orders) == n
+        assert alerts and "exits cannot submit" in alerts[0][1]
+    run(go())
+
+
+def test_invalid_marker_blocks_exits(world, gw, monkeypatch, marker_dir):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        await _own_aaa(b, world, gw, 2, 5)
+        (marker_dir / "mode").chmod(0o666)                             # group/world writable
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):
+            await b.submit_order(sell("sa-exit-inv", 2))
+        assert len(gw.orders) == n
+    run(go())
+
+
+@pytest.mark.xfail(strict=False, reason="split gate not applied to option combos yet: submit_raw_order refuses "
+                   "a closing (risk-reducing) BAG while stale-after-latch (IbkrOptions + session gate)")
+def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world, gw, monkeypatch, marker_dir):
+    from datetime import date
+
+    from stock_agent.options_exec import close_legs, open_legs, order_body
+
+    exp = date(2026, 12, 18)
+    short, long_ = gw.add_option("AAA", exp, 50, "P"), gw.add_option("AAA", exp, 45, "P")
+    gw.price(short, 2.00, 2.10)
+    gw.price(long_, 0.80, 0.90)
+    s_sym, l_sym = "AAA261218P00050000", "AAA261218P00045000"
+
+    async def go():
+        b = make(world, gw, monkeypatch)
+        if getattr(b, "options", None) is None:
+            pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        alerts = _alerts(b)
+        legs = open_legs([(s_sym, "sell", 1), (l_sym, "buy", 1)])
+        o = await b.submit_raw_order(order_body(legs, 1, -1.05, "sa-cs-open", expect="credit"))
+        world.clock.advance(61)
+        await asyncio.sleep(0)
+        gw.pump()
+        assert (await b.wait_terminal(o.id, timeout_s=60)).status == "filled"
+        write_gateway_marker(marker_dir, age_s=400.0)
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):                               # a second opening: refused
+            await b.submit_raw_order(order_body(legs, 1, -1.05, "sa-cs-open-2", expect="credit"))
+        assert len(gw.orders) == n
+        c = await b.submit_raw_order(order_body(close_legs(legs), 1, 0.90, "sa-cs-close", expect="debit"))
+        assert c.client_order_id == "sa-cs-close" and len(gw.orders) == n + 1
+        assert [a[0] for a in alerts] == ["critical"]
+    run(go())
+
+
+def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, gw, monkeypatch, marker_dir):
+    from datetime import date
+
+    from stock_agent.options_exec import open_legs, order_body
+
+    exp = date(2026, 12, 18)
+    for k, bid, ask in ((50, 2.00, 2.10), (45, 0.80, 0.90)):
+        gw.price(gw.add_option("AAA", exp, k, "P"), bid, ask)
+
+    async def go():
+        b = make(world, gw, monkeypatch)
+        if getattr(b, "options", None) is None:
+            pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        alerts = _alerts(b)
+        legs = open_legs([("AAA261218P00050000", "sell", 1), ("AAA261218P00045000", "buy", 1)])
+        o = await b.submit_raw_order(order_body(legs, 1, -1.60, "sa-cs-rest", expect="credit"))  # rests
+        world.clock.advance(5)
+        gw.pump()
+        o = await b.get_order_by_client_id("sa-cs-rest")              # permId has arrived by now
+        assert o is not None and not o.id.startswith("pending:")
+        write_gateway_marker(marker_dir, age_s=400.0)
+        await b.cancel_order(o.id)                                     # cancel own: allowed
+        world.clock.advance(5)
+        gw.pump()
+        assert (await b.wait_terminal(o.id, timeout_s=30)).status == "canceled"
+        assert [a[0] for a in alerts] == ["critical"]
+    run(go())
+
+
+@pytest.mark.xfail(strict=False, reason="a combo BrokerOrder keeps id pending:<clientId>:<orderId>; after the "
+                   "permId arrives cancel_order/wait_terminal on that id never reach Cancelled (IbkrOptions)")
+def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, gw, monkeypatch):
+    from datetime import date
+
+    from stock_agent.options_exec import open_legs, order_body
+
+    exp = date(2026, 12, 18)
+    for k, bid, ask in ((50, 2.00, 2.10), (45, 0.80, 0.90)):
+        gw.price(gw.add_option("AAA", exp, k, "P"), bid, ask)
+
+    async def go():
+        b = make(world, gw, monkeypatch)
+        if getattr(b, "options", None) is None:
+            pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        legs = open_legs([("AAA261218P00050000", "sell", 1), ("AAA261218P00045000", "buy", 1)])
+        o = await b.submit_raw_order(order_body(legs, 1, -1.60, "sa-cs-pend", expect="credit"))  # rests
+        world.clock.advance(5)
+        gw.pump()
+        await b.cancel_order(o.id)                                     # the id the caller was given
+        world.clock.advance(5)
+        gw.pump()
+        assert (await b.wait_terminal(o.id, timeout_s=30)).status == "canceled"
     run(go())
 
 
