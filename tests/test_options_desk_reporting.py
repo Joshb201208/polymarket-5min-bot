@@ -905,5 +905,33 @@ def test_report_builder_works_with_slice_d_options_ledger_interface_and_structur
     assert brief_data["open_count"] == 1
     assert brief_data["unmarked_count"] == 1  # honest unmarked count when live leg mark absent
     assert brief_data["realized_pnl_live_equiv_usd"] == 140.0
+    assert brief_data["recovery_line"] is None
     assert "awaiting trusted mark" in json.dumps(brief_embeds, ensure_ascii=False)
+
+
+def test_daily_options_brief_supports_dedicated_recovery_line_param_and_builder_attr(world, tmp_path):
+    cfg = _v2_config()
+    ledger = make_ledger(tmp_path, world)
+    rb = ReportBuilder(cfg, ledger=ledger, clock=lambda: NOW_UTC)
+    snap = _synthetic_snapshot(120_000)
+
+    # 1. Picked up automatically from self._options_recovery_line (Slice G SHA 951c669 contract)
+    rb._options_recovery_line = "session close missed, gap booked on 2026-11-24"
+    embeds, data = run(rb.build_daily_options_brief(snapshot=snap, session_date=SESSION_DATE))
+    assert data["recovery_line"] == "session close missed, gap booked on 2026-11-24"
+    assert data["assignment_cap_notes"] == []
+    field_map = {f["name"]: f["value"] for f in embeds[0]["fields"]}
+    assert field_map["Close Recovery"] == "⚠️ session close missed, gap booked on 2026-11-24"
+
+    # 2. Explicit recovery_line parameter overrides and multi-line strings are rejected cleanly
+    embeds_bad, data_bad = run(
+        rb.build_daily_options_brief(
+            snapshot=snap,
+            session_date=SESSION_DATE,
+            recovery_line="session close missed, gap booked on 2026-11-24\ninjected",
+        )
+    )
+    assert data_bad["recovery_line"] is None
+    assert "Close Recovery" not in {f["name"] for f in embeds_bad[0]["fields"]}
+
 

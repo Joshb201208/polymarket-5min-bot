@@ -3141,6 +3141,7 @@ class ReportBuilder:
         events_today: Sequence[Mapping[str, Any]] | None = None,
         blocked_counts: Mapping[str, int] | None = None,
         assignment_cap_notes: Sequence[str] = (),
+        recovery_line: str | None = None,
         upcoming_earnings: Mapping[str, date | str] | None = None,
         quote_grade: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -3175,6 +3176,11 @@ class ReportBuilder:
         for k, v in (blocked_counts or {}).items():
             merged_blocked[str(k)] = merged_blocked.get(str(k), 0) + int(v or 0)
         merged_notes = list(dict.fromkeys([*j_notes, *assignment_cap_notes]))
+        eff_recovery = (
+            recovery_line
+            if recovery_line is not None
+            else getattr(self, "_options_recovery_line", None)
+        )
 
         return render_daily_options_brief(
             session_date=sess_d,
@@ -3187,6 +3193,7 @@ class ReportBuilder:
             unknown_risk_count=unk_extra,
             blocked_counts=merged_blocked,
             assignment_cap_notes=merged_notes,
+            recovery_line=eff_recovery,
             upcoming_earnings=upcoming_earnings,
             health_registry=self.health_registry,
             default_quote_grade=quote_grade,

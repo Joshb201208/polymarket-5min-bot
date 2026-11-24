@@ -2188,6 +2188,7 @@ def render_daily_options_brief(
     unknown_risk_count: int = 0,
     blocked_counts: Mapping[str, int] | None = None,
     assignment_cap_notes: Sequence[str] = (),
+    recovery_line: str | None = None,
     upcoming_earnings: Mapping[str, date | str] | None = None,
     health_registry: Any | None = None,
     default_quote_grade: str | None = None,
@@ -2293,25 +2294,41 @@ def render_daily_options_brief(
         f"(paper fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
         f"**Open Mark-to-Market:** {open_pnl_str}"
     )
-    embed: dict[str, Any] = {
-        "title": f"🧭 Daily Options Desk Brief — {session_date.isoformat()}",
-        "description": desc,
-        "color": COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS,
-        "fields": [
-            {
-                "name": "Open Risk & Activity",
-                "value": (
-                    f"• **Open Max Loss:** {risk_str}\n"
-                    f"• **Open Structures:** {len(norm_live)}/{R3_MAX_OPEN_STRUCTURES}\n"
-                    f"• **Today's Counts:** {opens_n} opened • {closes_n} closed • {rolls_n} rolled • {assign_n} assigned"
-                ),
-                "inline": False,
-            },
+    clean_recovery: str | None = None
+    if isinstance(recovery_line, str):
+        stripped_rec = recovery_line.strip()
+        if stripped_rec and "\n" not in stripped_rec and "\r" not in stripped_rec:
+            from stock_agent.alerts import redact_secrets_in_text
+
+            clean_recovery = redact_secrets_in_text(stripped_rec)[:240]
+
+    fields: list[dict[str, Any]] = [
+        {
+            "name": "Open Risk & Activity",
+            "value": (
+                f"• **Open Max Loss:** {risk_str}\n"
+                f"• **Open Structures:** {len(norm_live)}/{R3_MAX_OPEN_STRUCTURES}\n"
+                f"• **Today's Counts:** {opens_n} opened • {closes_n} closed • {rolls_n} rolled • {assign_n} assigned"
+            ),
+            "inline": False,
+        },
+    ]
+    if clean_recovery:
+        fields.append({"name": "Close Recovery", "value": f"⚠️ {clean_recovery}", "inline": False})
+    fields.extend(
+        [
             {"name": "Today's Closed / Notable Trades", "value": "\n".join(trade_lines), "inline": False},
             {"name": "Why We Passed on Blocked Option Ideas", "value": blocked_txt[:1020], "inline": False},
             {"name": "Tomorrow's Mandatory Exits & Watchlist", "value": watch_txt[:1020], "inline": False},
             {"name": "Options Data Health (ORATS • Unusual Whales • Quote Grade)", "value": health_txt[:1020], "inline": False},
-        ],
+        ]
+    )
+
+    embed: dict[str, Any] = {
+        "title": f"🧭 Daily Options Desk Brief — {session_date.isoformat()}",
+        "description": desc,
+        "color": COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS,
+        "fields": fields,
     }
 
     payload = {
@@ -2329,6 +2346,7 @@ def render_daily_options_brief(
         "unknown_risk_count": unk_risk,
         "blocked_by_reason": b_counts,
         "assignment_cap_notes": list(notes_out),
+        "recovery_line": clean_recovery,
         "health_rows": health_rows,
     }
     return ([embed], payload)
