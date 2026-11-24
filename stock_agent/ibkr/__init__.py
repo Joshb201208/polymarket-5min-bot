@@ -24,6 +24,8 @@ IBKR_CAPABILITIES = BrokerCapabilities(
     min_commission_per_option_leg=Decimal("1.00"),
     session_recovery=True,
     option_permission_probe=True,
+    gtc_life_days=80,  # renew well inside IBKR's GTC lifetime (ASSUMPTIONS Boot-5 / gtc row)
+    gap_exit_on_unfilled_stop=True,
 )
 
 

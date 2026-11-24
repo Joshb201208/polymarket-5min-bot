@@ -803,7 +803,7 @@ def test_execution_engine_with_real_ibkr_client_end_to_end(world, tmp_path, monk
             now=world.clock.now,
             settings=ExecSettings(),
         )
-        assert eng_ro.s.gtc_life_days == 80
+        assert eng_ro._gtc_life_days() == 80
         _run(ledger.refresh("ro-boot"))
         st = _run(eng_ro.normalise_step())
         assert st.state == "waiting" and "read-only" in st.detail

@@ -1225,10 +1225,14 @@ def _protected(world, tmp_path, monkeypatch, sym="AAA", qty=10, px=50.0):
     return a, eng
 
 
-def test_gtc_life_is_80_days():
+def test_gtc_life_is_80_days_on_ibkr_and_90_on_alpaca(world, tmp_path, monkeypatch):
     from stock_agent.execution import ExecSettings
 
-    assert ExecSettings().gtc_life_days == 80
+    assert ExecSettings().gtc_life_days == 90  # 691e98a default
+    eng = make_engine(world, tmp_path, monkeypatch)
+    assert eng._gtc_life_days() == 90          # Alpaca path unchanged
+    _ibkr_caps(monkeypatch, eng)
+    assert eng._gtc_life_days() == 80
 
 
 def test_read_only_broker_holds_buys_and_protection_is_verify_only(world, tmp_path, monkeypatch):
@@ -1328,8 +1332,29 @@ def test_whole_share_broker_leaves_fraction_and_never_sets_account_config(world,
     assert calls == []
 
 
+def test_alpaca_path_never_gap_exits_and_waits_on_the_stop(world, tmp_path, monkeypatch):
+    """Flags-off parity with 691e98a (lead ruling A): no gap exit on Alpaca."""
+    a, eng = _protected(world, tmp_path, monkeypatch)
+    (stop,) = _stops(a, "AAA")
+    world.clock.set_et(2026, 11, 24, 9, 40)
+    real = eng.broker.get_positions
+
+    async def gapped():
+        return [p.model_copy(update={"current_price": stop.stop_price - 2}) if p.symbol == "AAA" else p
+                for p in await real()]
+
+    monkeypatch.setattr(eng.broker, "get_positions", gapped)
+    for _ in range(3):
+        assert run(eng.ensure_protection()).gap_exits == []
+        world.clock.advance(minutes=6)
+    assert not [t for s, t, _ in eng.alerts if "gapped" in t]
+    assert not [i for i in eng.ledger.due_intents(eng.now()) if i.symbol == "AAA"]
+    assert [o.id for o in _stops(a, "AAA")] == [stop.id]  # the resting stop is left to work
+
+
 def test_gap_through_stop_exits_after_the_window(world, tmp_path, monkeypatch):
     a, eng = _protected(world, tmp_path, monkeypatch)
+    _ibkr_caps(monkeypatch, eng)
     (stop,) = _stops(a, "AAA")
     world.clock.set_et(2026, 11, 24, 9, 40)
     real = eng.broker.get_positions

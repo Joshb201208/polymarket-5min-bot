@@ -39,6 +39,11 @@ class BrokerCapabilities:
     # broker.option_open_permission (IBKR); False = the desk keeps the Alpaca level check
     option_permission_probe: bool = False
     session_recovery: bool = False  # adapter reconnects itself and exposes connection_generation
+    # broker-side GTC lifetime; protective stops are renewed before it (Alpaca: 90 days)
+    gtc_life_days: int = 90
+    # a long at/below its own resting stop that has not filled after the open window gets a
+    # hard-stop exit (IBKR live safety). False = the stop alone handles it (Alpaca behaviour)
+    gap_exit_on_unfilled_stop: bool = False
 
 
 ALPACA_CAPABILITIES = BrokerCapabilities(name="alpaca")

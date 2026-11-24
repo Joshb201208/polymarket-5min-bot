@@ -57,7 +57,7 @@ class ExecSettings:
     stop_renew_days: int = 7                # renew GTC stops this close to their expiry
     # Alpaca cancels GTC orders after 90 days; IBKR's GTC life is shorter in practice
     # (I23: 80 days, renewed stop_renew_days before), so one value serves both brokers.
-    gtc_life_days: int = 80
+    gtc_life_days: int = 90                 # Alpaca cancels GTC orders after 90 days
     gap_exit_after_minutes: float = 5.0     # a long at/below its stop this long in session -> hard-stop exit
     max_model_exits_per_session: int = 4    # A8; hard stops / covers / normalise are uncapped
     uncapped_exit_rules: frozenset[str] = frozenset({"hard_stop", "cover_short", "normalise", "assignment",
@@ -237,6 +237,10 @@ class ExecutionEngine:
     # -------------------------------------------- broker capabilities / write state (I19, I22)
     def _caps(self):
         return getattr(self.broker, "capabilities", None) or ALPACA_CAPABILITIES
+
+    def _gtc_life_days(self) -> int:
+        """Settings cap the broker's GTC lifetime (Alpaca 90, IBKR 80)."""
+        return min(int(self.s.gtc_life_days), int(getattr(self._caps(), "gtc_life_days", 90)))
 
     def _writable(self) -> bool:
         """Opening writes allowed. Brokers without the notion (Alpaca) are always writable."""
@@ -1451,6 +1455,8 @@ class ExecutionEngine:
         """Gap at the open (lead ruling 4): a long trading at/below its own resting stop
         that has not filled within gap_exit_after_minutes of the regular session gets
         one critical alert and a hard-stop exit (the manager sells it)."""
+        if not getattr(self._caps(), "gap_exit_on_unfilled_stop", False):
+            return  # Alpaca path (691e98a behaviour): the resting stop alone handles a gap
         sym = pos.symbol
         key = f"exec.gap_seen.{sym}"
         stops = [o for o in orders if o.is_sell_stop and _is_own(o) and _f(o.stop_price) > 0]
@@ -1592,7 +1598,7 @@ class ExecutionEngine:
             s = stops[0]
             exp = s.expires_at
             if exp is None and s.created_at is not None:
-                exp = s.created_at + timedelta(days=self.s.gtc_life_days)
+                exp = s.created_at + timedelta(days=self._gtc_life_days())
             if abs(_f(s.remaining_qty) - coverable) < 1e-9 and s.time_in_force == "gtc" and (
                     exp is None or exp > renew_by):
                 if meta is not None and meta.stop_order_id != s.id:
@@ -1643,7 +1649,7 @@ class ExecutionEngine:
                            stop_price=round_price(price), client_order_id=cid, position_intent="sell_to_close")
         order = await self.broker.submit_order(req)
         self._kv_set(f"exec.stop_basis.{sym}", {"qty": str(pos2.qty), "avg": str(pos2.avg_entry_price)})
-        exp = order.expires_at or (now + timedelta(days=self.s.gtc_life_days))
+        exp = order.expires_at or (now + timedelta(days=self._gtc_life_days()))
         if meta is not None:
             self.ledger.set_stop(meta.position_id, order.stop_price or price, order.id, exp)
 
