@@ -204,7 +204,7 @@ except ImportError:
         tag: str
         value: str
         currency: str
-        modelCode: str = ""
+        modelCode: str
 
     @dataclass
     class Position:  # type: ignore[no-redef]
@@ -255,7 +255,7 @@ except ImportError:
 
     @dataclass
     class OptionComputation:  # type: ignore[no-redef]
-        tickAttrib: int = 0
+        tickAttrib: int
         impliedVol: float | None = None
         delta: float | None = None
         optPrice: float | None = None

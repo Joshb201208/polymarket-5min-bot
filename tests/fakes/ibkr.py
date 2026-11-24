@@ -322,7 +322,7 @@ class FakeGateway:
         self.pump()
 
     def set_greeks(self, contract: Contract, **fields) -> None:
-        self.greeks[contract.conId] = OptionComputation(**fields)
+        self.greeks[contract.conId] = OptionComputation(fields.pop("tickAttrib", 0), **fields)
 
     def set_bars(self, contract: Contract, what: str, bars: list[BarData]) -> None:
         self.bars[(contract.conId, what)] = list(bars)
