@@ -172,6 +172,23 @@ class IbkrBehaviour:
     # what-if faults per strategy family (option_strategy()[0]): "timeout" = no answer
     # ever; "error" = a non-permission request error (322) so the preview is ambiguous.
     what_if_fault: dict = field(default_factory=dict)
+    # Account-update rows TWS sends besides the balances (Account Updates tag list:
+    # https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates). AccountReady is
+    # "false" while IB's servers reset. TradingType-S is the securities-segment account type;
+    # the exact value IBSG sends is a first-contact check (ASSUMPTIONS FK-15).
+    account_ready: str = "true"
+    trading_type: str = "REGT"
+    # LookAheadNextChange: "auto" = "0" while nothing is margined (a flat account has no
+    # pending change; TWS sends 0) else the epoch second of the next 20:00 ET; any other str is
+    # sent verbatim; None omits the row.
+    lookahead_next_change: str | None = "auto"
+    # SettledCashByDate (cumulative "YYYYMMDD:amount;..." per currency plus BASE). "auto" =
+    # one entry today equal to the currency's cash when nothing is pending, else today's
+    # settled value then one cumulative entry per pending settlement date; None omits it.
+    settled_cash_by_date: str | None = "auto"
+    # currency -> [(settle date, signed change to settled cash on that date)] for the auto row:
+    # -500 = a purchase that settles then (trade-date cash is already down), +500 = sale proceeds.
+    pending_settlements: dict = field(default_factory=dict)
 
 
 try:  # ib_async's request error when IB.RaiseRequestErrors is set
@@ -441,7 +458,18 @@ class FakeGateway:
         }
         if self.behaviour.entity != "IBLLC":
             rows.pop("SettledCash")
+        b = self.behaviour
+        rows["AccountReady"] = (b.account_ready, "")
+        rows["TradingType-S"] = (b.trading_type, "")
+        if b.lookahead_next_change == "auto":
+            rows["LookAheadNextChange"] = (self._lookahead_next_change(init, maint), "")
+        elif b.lookahead_next_change is not None:
+            rows["LookAheadNextChange"] = (b.lookahead_next_change, "")
         out = [AccountValue(self.account, t, v, c, "") for t, (v, c) in rows.items()]
+        if b.settled_cash_by_date is not None:
+            for cur in [*sorted(self.cash), "BASE"]:
+                raw = b.settled_cash_by_date if b.settled_cash_by_date != "auto" else self._settled_by_date(cur)
+                out.append(AccountValue(self.account, "SettledCashByDate", raw, cur, ""))
         for cur, v in sorted(self.cash.items()):
             out.append(AccountValue(self.account, "CashBalance", _f(v), cur, ""))
             out.append(AccountValue(self.account, "TotalCashBalance", _f(v), cur, ""))
@@ -449,6 +477,31 @@ class FakeGateway:
         out.append(AccountValue(self.account, "CashBalance",
                                 _f(sum(v * self.fx.get(c, 1.0) for c, v in self.cash.items())), "BASE", ""))
         return out
+
+    def _lookahead_next_change(self, init: float, maint: float) -> str:
+        if not init and not maint:
+            return "0"
+        now = self.clock.now_et()
+        nxt = now.replace(hour=20, minute=0, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        return str(int(nxt.timestamp()))
+
+    def _settled_by_date(self, cur: str) -> str:
+        """Cumulative settled cash by date (docs: future dates are cumulative values)."""
+        if cur == "BASE":
+            cash = sum(v * self.fx.get(c, 1.0) for c, v in self.cash.items())
+            changes = [(d, a * self.fx.get(c, 1.0)) for c, lst in self.behaviour.pending_settlements.items()
+                       for d, a in lst]
+        else:
+            cash, changes = self.cash[cur], list(self.behaviour.pending_settlements.get(cur, []))
+        today = self.clock.now_et().date()
+        running = cash - sum(a for _d, a in changes)
+        parts = [(today, running)]
+        for d, a in sorted(changes):
+            running += a
+            parts.append((d, running))
+        return ";".join(f"{d:%Y%m%d}:{v:.2f}" for d, v in parts)
 
     # ------------------------------------------------------- connectivity
     def _emit(self, client_ids: set[int] | None, event: str, *args) -> None:

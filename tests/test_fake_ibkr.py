@@ -460,3 +460,38 @@ def test_real_order_after_the_level_drops_is_rejected_201_before_any_fill(gw):
     assert tr.orderStatus.status == "Cancelled" and tr.fills == []
     assert tr.log[-1].errorCode == 201 and "trading permissions" in tr.log[-1].message
     assert gw.positions == {}
+
+
+# ------------------------------------------- account-update rows (DEFECT-IBKR-SG-01)
+# https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates
+def _rows(gw):
+    return {(r.tag, r.currency): r.value for r in gw.account_rows()}
+
+
+def test_flat_ibsg_account_rows_are_realistic(gw):
+    r = _rows(gw)
+    assert r[("AccountReady", "")] == "true" and r[("TradingType-S", "")] == "REGT"
+    assert r[("LookAheadNextChange", "")] == "0"                     # nothing margined: no pending change
+    assert ("SettledCash", "USD") not in r                           # IBSG publishes no SettledCash
+    assert r[("SettledCashByDate", "USD")] == "20261123:10000.00" == r[("SettledCashByDate", "BASE")]
+    for tag in ("InitMarginReq", "MaintMarginReq", "FullInitMarginReq", "FullMaintMarginReq",
+                "LookAheadInitMarginReq", "LookAheadMaintMarginReq"):
+        assert float(r[(tag, "USD")]) == 0
+    assert r[("LookAheadAvailableFunds", "USD")] == r[("AvailableFunds", "USD")]
+
+
+def test_settled_cash_by_date_is_cumulative_and_rows_are_switchable(gw):
+    gw.behaviour.pending_settlements = {"USD": [(date(2026, 11, 24), -500.0)]}   # a buy settling T+1
+    assert _rows(gw)[("SettledCashByDate", "USD")] == "20261123:10500.00;20261124:10000.00"
+    gw.behaviour.settled_cash_by_date = None
+    gw.behaviour.lookahead_next_change = None
+    gw.behaviour.account_ready = "false"
+    r = _rows(gw)
+    assert ("SettledCashByDate", "USD") not in r and ("LookAheadNextChange", "") not in r
+    assert r[("AccountReady", "")] == "false"
+
+
+def test_lookahead_next_change_is_a_future_epoch_second_once_margined(gw):
+    gw.seed_position(gw.stock("AAA"), 10, 50.0)
+    raw = _rows(gw)[("LookAheadNextChange", "")]
+    assert raw.isdecimal() and int(raw) > gw.clock.now().timestamp()
