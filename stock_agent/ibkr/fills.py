@@ -90,7 +90,8 @@ def _symbol(contract: Any) -> str:
 
 class FillJournal:
     def __init__(self, path: str | Path = ":memory:", *, clock: Any = None) -> None:
-        if str(path) != ":memory:":
+        self.persistent = str(path) != ":memory:"
+        if self.persistent:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")

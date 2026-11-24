@@ -1,0 +1,83 @@
+"""Write-ahead id map: client_order_id -> (clientId, orderId, permId, submitted_at)
+(INTERFACES §8). `record_intent` is committed before the order is sent, so an order
+the bot sent is never unknown after a crash or restart; permId is filled on ack.
+
+permId is unique per account and survives sessions; orderRef carries our id
+(https://www.interactivebrokers.com/docs/tws-api/ref/order). Only the placing
+clientId may cancel/modify (https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order),
+so the stored clientId is checked against the configured one before any cancel.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+  client_order_id TEXT PRIMARY KEY,
+  client_id INTEGER NOT NULL,
+  submitted_at TEXT NOT NULL,
+  order_id INTEGER NOT NULL DEFAULT 0,
+  perm_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS orders_perm ON orders(perm_id);
+"""
+
+
+@dataclass
+class OrderRecord:
+    client_order_id: str
+    client_id: int
+    submitted_at: datetime
+    order_id: int = 0
+    perm_id: int = 0
+
+
+class SqliteOrderStore:
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.persistent = str(path) != ":memory:"
+        if self.persistent:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.executescript(_SCHEMA)
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        self._db.close()
+
+    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime) -> None:
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        at = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at) VALUES (?,?,?)",
+                             (client_order_id, int(client_id), at.isoformat()))
+
+    def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
+        with self._lock:
+            if order_id:
+                self._db.execute("UPDATE orders SET order_id=? WHERE client_order_id=?", (int(order_id), client_order_id))
+            if perm_id:
+                self._db.execute("UPDATE orders SET perm_id=? WHERE client_order_id=?", (int(perm_id), client_order_id))
+
+    def _row(self, where: str, arg: object) -> OrderRecord | None:
+        r = self._db.execute(f"SELECT client_order_id, client_id, submitted_at, order_id, perm_id FROM orders"
+                             f" WHERE {where}=?", (arg,)).fetchone()
+        if r is None:
+            return None
+        return OrderRecord(r[0], int(r[1]), datetime.fromisoformat(r[2]), int(r[3]), int(r[4]))
+
+    def lookup(self, client_order_id: str) -> OrderRecord | None:
+        return self._row("client_order_id", client_order_id)
+
+    def by_perm_id(self, perm_id: int) -> OrderRecord | None:
+        return self._row("perm_id", int(perm_id)) if perm_id else None
+
+
+__all__ = ["OrderRecord", "SqliteOrderStore"]
