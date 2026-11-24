@@ -1818,14 +1818,8 @@ class StockAgentScheduler:
     async def _drive_order_lane(self, now: datetime):
         if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:
             return
-        if self._session_broker():
-            generation = self._broker_read_generation()
-            session = self.calendar.session_on(now.date())
-            if generation is not None and session is not None and session.opens_at <= now < session.closes_at:
-                key = generation, session.date
-                if key != self._broker_protection_key and generation == self._stock_broker_generation:
-                    self._broker_protection_key = key
-                    self._last_monitor_time = None
+        if (key := self._session_protection_key(now)) is not None and key != self._broker_protection_key:
+            self._last_monitor_time = None
         if self._order_task is not None:
             if not self._order_task.done():
                 return
@@ -1837,6 +1831,34 @@ class StockAgentScheduler:
                 and not self._shutdown and self._should_monitor(now)):
             self._last_monitor_time = now
             self._order_task = asyncio.create_task(self._run_execution_cycle(), name="stock-agent:protection")
+
+    def _session_protection_key(self, now: datetime) -> tuple[int, date] | None:
+        if not self._session_broker() or (generation := self._broker_read_generation()) is None:
+            return None
+        session = self.calendar.session_on(now.date())
+        if (generation == self._stock_broker_generation and session is not None
+                and session.opens_at <= now < session.closes_at):
+            return generation, session.date
+        return None
+
+    async def _verify_session_protection(self) -> None:
+        key = self._session_protection_key(_now_et())
+        if key is None or key == self._broker_protection_key:
+            return
+        if not (await self.market_gate("protection")).allowed or key != self._session_protection_key(_now_et()):
+            return
+        try:
+            async with asyncio.timeout(15):
+                report = await self.engine.verify_protection()
+        except Exception as exc:
+            await self._alert(
+                "warning", "IBKR stop verification will retry",
+                f"Broker-held stop checks did not finish ({type(exc).__name__}).",
+                key=f"ibkr-stop-proof:{key[0]}:{key[1]}",
+            )
+            return
+        if not report.errors and not report.needs_write and key == self._session_protection_key(_now_et()):
+            self._broker_protection_key = key
 
     async def _run_options_job(self):
         outcomes = await self._run_options_scan()
@@ -2109,6 +2131,7 @@ class StockAgentScheduler:
                 return
         if self._shutdown:
             return
+        await self._verify_session_protection()
         try:
             async with asyncio.timeout(8):
                 await self._queue_delivery_trims(_now_et())
