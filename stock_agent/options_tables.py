@@ -75,9 +75,9 @@ class ExitRule:
 
 CREDIT_VERTICAL = SelectionRule(
     min_dte=24, max_dte=45, target_dte=32, short=DeltaBand(0.16, 0.27, 0.22), wing_max_delta=0.18,
-    min_delta_gap=0.04, max_width_pct=0.06, max_width_abs=10.0, min_credit_frac=0.22,
+    min_delta_gap=0.04, max_width_pct=0.06, max_width_abs=10.0, min_credit_frac=0.17,
     target_profit_frac=0.5, target_profit_of="credit")
-# K prelaunch adjustment: downside skew made 0.22 infeasible for puts; calls keep 0.22.
+# K prelaunch floors (playbook_rules.md): calls 0.17, puts 0.18 x width at the worst rung.
 PUT_CREDIT_VERTICAL = replace(CREDIT_VERTICAL, min_credit_frac=0.18)
 CREDIT_EXIT = ExitRule(take_profit_frac=0.5, take_profit_of="credit", stop_buyback_mult=2.0,
                        short_delta_exit=0.40, max_sessions=10, min_calendar_dte=7)

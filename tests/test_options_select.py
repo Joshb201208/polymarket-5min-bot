@@ -203,7 +203,7 @@ def _pair(kind: str, short_mid_bid: float, short_ask: float, wing_bid: float, wi
     return out
 
 
-def test_k_credit_floor_boundary_put_018_call_022():
+def test_k_credit_floor_boundary_put_018_call_017():
     # worst credit $0.90 on a $5 put spread: passes the 0.18 floor; friction $4.60 <= 0.15 * $45 = $6.75
     out = select(req(Family.PUT_CREDIT_SPREAD, View.BULLISH, _pair("put", 2.00, 2.01, 1.10, 1.11)))
     assert isinstance(out, Selection), out
@@ -213,8 +213,12 @@ def test_k_credit_floor_boundary_put_018_call_022():
     # $0.89 fails the put floor as credit_floor, not as friction
     low = select(req(Family.PUT_CREDIT_SPREAD, View.BULLISH, _pair("put", 1.99, 2.00, 1.10, 1.11)))
     assert isinstance(low, SelectReject) and low.reason == "credit_floor"
-    # a comparable call at $0.90 fails its unchanged 0.22 floor ($1.10)
+    # calls: 0.17 floor ($0.85) per playbook_rules.md: $0.85 worst rung passes, one cent less fails
     call = select(req(Family.CALL_CREDIT_SPREAD, View.BEARISH, _pair("call", 2.00, 2.01, 1.10, 1.11)))
+    assert isinstance(call, Selection), call
+    call = select(req(Family.CALL_CREDIT_SPREAD, View.BEARISH, _pair("call", 1.95, 1.96, 1.10, 1.11)))
+    assert isinstance(call, Selection) and call.ladder_ps[-1] == pytest.approx(-0.85), call
+    call = select(req(Family.CALL_CREDIT_SPREAD, View.BEARISH, _pair("call", 1.94, 1.95, 1.10, 1.11)))
     assert isinstance(call, SelectReject) and call.reason == "credit_floor"
 
 
@@ -263,8 +267,28 @@ def test_straddle_tracks():
     assert select(req(Family.LONG_STRADDLE, View.LONG_VOL, track="cheap")).reason == "vol_unavailable"
     # event track picks the earliest expiry >= 3 sessions after the release, 7-21 DTE
     ch = make_chain(dtes=(9, 14, 30))
-    out = select(req(Family.LONG_STRADDLE, View.LONG_VOL, ch, track="event", event_date=TODAY + timedelta(days=8)))
+    ev = dict(track="event", event_date=TODAY + timedelta(days=8))
+    out = select(req(Family.LONG_STRADDLE, View.LONG_VOL, ch, event_move=0.12, **ev))
     assert isinstance(out, Selection) and out.expiry == TODAY + timedelta(days=14)
+    # H >= 1.05 x worst debit (fees included) on the legs actually chosen
+    assert out.ladder_ps[-1] <= 100 * 0.12 / 1.05
+    # no historical move: the event track refuses rather than infer one
+    assert select(req(Family.LONG_STRADDLE, View.LONG_VOL, ch, **ev)).reason == "event_move_unavailable"
+    # a move too small for the debit leaves no eligible pair
+    assert not isinstance(select(req(Family.LONG_STRADDLE, View.LONG_VOL, ch, event_move=0.005, **ev)), Selection)
+
+
+def test_strangle_breakevens_inside_the_move():
+    vol = VolInputs(asof=NOW, fcst_atm_iv=0.6)
+    out = select(req(Family.LONG_STRANGLE, View.LONG_VOL, track="cheap", vol=vol))
+    assert isinstance(out, Selection), out
+    c, p = out.legs
+    move = 100 * 0.6 * (10 / 252) ** 0.5
+    debit = out.ladder_ps[-1]
+    assert c.strike + debit - 100 <= move + 1e-9 and 100 - (p.strike - debit) <= move + 1e-9
+    # a low forecast leaves no strangle whose breakevens fit
+    low = VolInputs(asof=NOW, fcst_atm_iv=0.05)
+    assert not isinstance(select(req(Family.LONG_STRANGLE, View.LONG_VOL, track="cheap", vol=low)), Selection)
 
 
 def test_strangle_must_be_cheaper_than_straddle():

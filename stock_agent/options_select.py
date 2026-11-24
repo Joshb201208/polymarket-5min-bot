@@ -79,6 +79,7 @@ class SelectionRequest:
     event_date: date | None = None  # event track: confirmed release date
     protected_shares: int = 0  # protective put
     condor_universe: frozenset[str] | None = None  # F's dated top-10 ranking; None = ETFs only
+    event_move: float | None = None  # event track: H, median historical abs move as a fraction of spot
 
 
 @dataclass(frozen=True)
@@ -113,7 +114,8 @@ class SelectReject:
 REASONS = frozenset({
     "not_registered", "not_wave1", "legacy_rejected", "no_spot", "no_expiry", "illiquid", "wide_leg",
     "needs_greeks", "no_strikes", "credit_floor", "max_debit", "reward_risk", "net_delta", "entry_friction",
-    "condor_universe", "index_only", "unbounded", "max_loss_cap", "quote_skew", "no_event", "vol_unavailable",
+    "condor_universe", "index_only", "unbounded", "max_loss_cap", "quote_skew", "no_event", "vol_unavailable", "event_move_unavailable",
+    "breakeven_beyond_move",
     "strangle_not_cheaper", "no_shares", "debit_vs_notional", "view_mismatch",
 })
 
@@ -433,7 +435,23 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
                 if f is None or f <= 0:
                     fails.append("vol_unavailable")
                     continue
-                cap = round(spot * f * math.sqrt(10 / 252), 2)
+                move = spot * f * math.sqrt(10 / 252)  # 10-session forecast move, dollars
+                cap = round(move, 2)
+            else:
+                h = req.event_move
+                if h is None or not math.isfinite(h) or h <= 0:
+                    fails.append("event_move_unavailable")
+                    continue
+                move = spot * h
+                # playbook long_vol_event_v1: H >= 1.05 C, C = worst debit incl. modeled fees / spot
+                cap = round(move / 1.05 - 2 * FEE_PER_CONTRACT / MULTIPLIER, 2)
+            # both expiry breakevens must sit inside the move: strike offset + debit <= move
+            offset = max(c.strike - spot, spot - p.strike, 0.0)
+            be_cap = round(move - offset, 2)
+            cap = be_cap if cap is None else min(cap, be_cap)
+            if cap <= 0:
+                fails.append("breakeven_beyond_move")
+                continue
             if not straddle:
                 straddle_debit = _straddle_debit(req, exp)
                 if straddle_debit is not None:
