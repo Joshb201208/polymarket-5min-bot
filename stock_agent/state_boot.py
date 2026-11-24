@@ -41,6 +41,9 @@ class Boot:
     ledger: Ledger
     health: StoreHealth
     migration: MigrationReport | None
+    # broker-epoch refusal at boot (wrong BROKER for this book, or Alpaca history under
+    # another broker).  The scheduler must refuse to start recovery/submits while set.
+    epoch_block: str | None = None
 
     @property
     def needs_rebuild(self) -> bool:
@@ -62,28 +65,34 @@ def build_ledger(data_dir: Path, *, broker: Any = None, alert: Callable[..., Any
                   clock=clock, alert=alert)
 
 
-def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = None) -> Boot:
+def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = None,
+                   broker_name: str | None = None) -> Boot:
     """Open the injected ledger's store (runs every registered migration) and
-    import legacy v0 JSON state if the store is new. Does not call the broker."""
+    import legacy v0 JSON state if the store is new. Does not call the broker.
+
+    ``broker_name`` is the configured broker from the loaded settings (``.env`` values
+    are not in ``os.environ``); without it the process environment is read."""
+    broker = (broker_name or broker_epoch.configured_broker()).strip().lower()
     health = ledger.store.open()
     migration = None
     # legacy v0 JSON is Alpaca-era state: it is never imported into another broker's epoch
     if health.created and not health.quarantined and has_legacy_state(Path(data_dir)) \
-            and broker_epoch.configured_broker() == broker_epoch.DEFAULT_BROKER:
+            and broker == broker_epoch.DEFAULT_BROKER:
         migration = migrate_v0(Path(data_dir), ledger.store, options_importer=options_importer)
         health.migrated_v0 = migration.ran
         health.notes.append(migration.summary())
-    reason = broker_epoch.boot_check(ledger.store, ledger.store.now())
+    reason = broker_epoch.boot_check(ledger.store, ledger.store.now(), broker=broker)
     if reason:
         ledger.store.block_for_session(reason)
         health.trading_block = ledger.store.trading_block()
         health.ok = False
         health.notes.append(reason)
-    return Boot(ledger=ledger, health=health, migration=migration)
+    return Boot(ledger=ledger, health=health, migration=migration, epoch_block=reason)
 
 
 def open_ledger(data_dir: Path, *, broker: Any = None, alert: Callable[..., Any] | None = None,
-                options_importer: Any = None, clock: Callable | None = None) -> Boot:
+                options_importer: Any = None, clock: Callable | None = None,
+                broker_name: str | None = None) -> Boot:
     """build_ledger + prepare_ledger, for standalone tools."""
     return prepare_ledger(build_ledger(data_dir, broker=broker, alert=alert, clock=clock), data_dir,
-                          options_importer=options_importer)
+                          options_importer=options_importer, broker_name=broker_name)

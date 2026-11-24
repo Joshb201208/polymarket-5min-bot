@@ -269,3 +269,46 @@ def test_restore_after_seven_days_reads_fills_since_the_archive(tmp_path):
     snap = run(led.refresh("restored"))
     closed = [d for d in snap.diffs if d.kind == DiffKind.CLOSED and d.symbol == "AAA"]
     assert closed and closed[0].explanation != "no activity explains it"
+
+
+# ------------------------------------------------------------------ boot seam (G review)
+def test_prepare_ledger_uses_explicit_broker_name_not_os_environ(tmp_path):
+    # BROKER=ibkr lives only in the loaded settings (.env), not os.environ
+    b = prepare_ledger(build_ledger(tmp_path, clock=Clock(T0)), tmp_path, broker_name="ibkr")
+    assert broker_epoch.read(b.ledger.store).broker == "ibkr" and b.epoch_block is None
+    b.ledger.store.close()
+    b2 = prepare_ledger(build_ledger(tmp_path, clock=Clock(T0)), tmp_path, broker_name="alpaca")
+    assert b2.epoch_block and "ibkr epoch" in b2.epoch_block
+
+
+class _B:
+    def __init__(self, fp, paper=False, writable=True):
+        self.account_fingerprint, self.is_paper, self.writable = fp, paper, writable
+
+
+def test_preflight_binds_only_a_writable_verified_broker(tmp_path):
+    led = live_ledger(tmp_path, None)
+    pf = broker_epoch.broker_preflight(led.store, _B(None))
+    assert not pf.ok and "not verified" in pf.reason
+    pf = broker_epoch.broker_preflight(led.store, _B("aaaaaaaaaaaa", writable=False))
+    assert not pf.ok and not pf.bound and broker_epoch.read(led.store).account_fp is None
+    assert broker_epoch.broker_preflight(led.store, _B("aaaaaaaaaaaa")).ok
+    assert broker_epoch.read(led.store).account_fp == "aaaaaaaaaaaa"
+    pf = broker_epoch.broker_preflight(led.store, _B("bbbbbbbbbbbb"))
+    assert not pf.ok and "differs" in pf.reason
+    assert broker_epoch.broker_preflight(led.store, _B("aaaaaaaaaaaa", paper=True)).ok is False
+
+
+def test_preflight_passes_implicit_alpaca_book(tmp_path):
+    led = make_ledger(tmp_path)
+    assert broker_epoch.broker_preflight(led.store, _B(None)).ok
+
+
+def test_unbound_stamped_epoch_still_treats_foreign_as_watch_only(tmp_path):
+    br = AccountBroker(fp="aaaaaaaaaaaa")
+    br.writable = False                           # read-only: never binds
+    br.pos("MMM", 5, 100)
+    led = live_ledger(tmp_path, br)
+    snap = run(led.refresh("read-only"))
+    assert broker_epoch.read(led.store).account_fp is None
+    assert snap.holding("MMM").watch_only

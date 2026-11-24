@@ -50,6 +50,11 @@ class Epoch:
     def live(self) -> bool:
         return self.account_kind == "live"
 
+    @property
+    def real_money(self) -> bool:
+        """Treated as real money: any stamped epoch not proved paper (unbound counts)."""
+        return not self.implicit and self.account_kind != "paper"
+
 
 def configured_broker() -> str:
     return (os.getenv("BROKER") or DEFAULT_BROKER).strip().lower() or DEFAULT_BROKER
@@ -121,7 +126,7 @@ def boot_check(store: Any, now: datetime, *, broker: str | None = None) -> str |
 
 
 def account_check(store: Any, *, account_id: str | None = None, account_fp: str | None = None,
-                  is_paper: bool | None = None) -> str | None:
+                  is_paper: bool | None = None, bind: bool = True) -> str | None:
     """After the first broker read: bind the epoch to the account, or refuse a different one.
 
     The first account seen is recorded (fingerprint and live/paper); afterwards any other
@@ -134,7 +139,11 @@ def account_check(store: Any, *, account_id: str | None = None, account_fp: str 
     if fp is None:
         return None if ep.account_fp is None else "broker did not report its account; cannot match the epoch"
     if ep.account_fp is None:
+        if not bind:
+            return None                     # not bound yet; a read-only/unverified broker never binds
         _write(store, Epoch(**{**ep.__dict__, "account_fp": fp, "account_kind": kind or ep.account_kind}))
+        if getattr(store, "journal", None) is not None:
+            store.journal.append("state_event", event="epoch_bound", epoch_id=ep.epoch_id, account_kind=kind)
         return None
     if ep.account_fp != fp:
         return "broker account differs from the one this book belongs to; read-only until resolved"
@@ -156,4 +165,38 @@ def watch_only_foreign(store: Any) -> bool:
     """Lead ruling: on a live account anything the bot did not create is watch-only."""
     if os.getenv("LEDGER_FOREIGN_WATCH_ONLY", "").strip().lower() in ("1", "true", "yes"):
         return True
-    return read(store).live
+    return read(store).real_money
+
+
+@dataclass(frozen=True)
+class Preflight:
+    ok: bool                 # False: refuse recovery, submits and stop placement
+    reason: str | None
+    bound: bool              # the epoch is bound to the broker's account
+
+
+def broker_preflight(store: Any, broker: Any) -> Preflight:
+    """Scheduler pre-resume check, after the broker handshake and BEFORE any engine
+    recovery (stop placement, cancels, resubmits) or the first reconcile.
+
+    Binds an unbound epoch to the broker's account only when the broker is writable
+    (verified, pinned, not read-only); a read-only broker never binds.  An implicit
+    (Alpaca, unstamped) book always passes, as today."""
+    ep = read(store)
+    if ep.implicit:
+        return Preflight(True, None, False)
+    fp = getattr(broker, "account_fingerprint", None)
+    paper = getattr(broker, "is_paper", None)
+    writable = bool(getattr(broker, "writable", True))
+    if not isinstance(fp, str):
+        fp = None
+    if not isinstance(paper, bool):
+        paper = None
+    reason = account_check(store, account_fp=fp, is_paper=paper, bind=writable)
+    if reason:
+        return Preflight(False, reason, ep.account_fp is not None)
+    now = read(store)
+    if now.account_fp is None:
+        why = "broker account not verified yet" if fp is None else "broker is read-only; epoch not bound"
+        return Preflight(False, why, False)
+    return Preflight(True, None, True)

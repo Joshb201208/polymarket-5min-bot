@@ -570,8 +570,10 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                             key="state:read_unusable")
         raise
 
-    bad_account = broker_epoch.account_check(store, account_fp=getattr(broker, "account_fingerprint", None),
-                                             is_paper=getattr(broker, "is_paper", None))
+    _fp, _paper = getattr(broker, "account_fingerprint", None), getattr(broker, "is_paper", None)
+    bad_account = broker_epoch.account_check(store, account_fp=_fp if isinstance(_fp, str) else None,
+                                             is_paper=_paper if isinstance(_paper, bool) else None,
+                                             bind=bool(getattr(broker, "writable", True)))
     if bad_account:
         # I8/I9: never reconcile one account's book against another account's positions
         store.block_for_session(bad_account)

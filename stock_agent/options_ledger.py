@@ -452,7 +452,7 @@ class OptionsLedger:
         """The book belongs to a live broker account (broker epoch stamp, I9/I10)."""
         try:
             from stock_agent import broker_epoch
-            return broker_epoch.read(self.store).live
+            return broker_epoch.read(self.store).real_money
         except Exception:
             return False
 
