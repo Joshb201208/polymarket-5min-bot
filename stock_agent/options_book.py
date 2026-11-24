@@ -133,6 +133,9 @@ class Structure:
     earnings_session_distance: int | None = None  # sessions after entry through the release, at entry
     # V2 deadline exits: set when an urgent (price-capped) close went unfilled; cleared on close
     close_breach: str | None = None
+    # live bounded exits: the last mid read with every leg passing the mark checks
+    last_mark_ps: float | None = None
+    last_mark_at: str | None = None
 
     @property
     def st(self) -> StructState:

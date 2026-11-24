@@ -9,6 +9,7 @@ stress readout); B's own suite proves the admission rules.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal as D
@@ -406,3 +407,32 @@ def test_stage_change_between_ladder_rungs_refuses_the_reprice(world, tmp_path):
     assert not out.opened and len(sent) == 1, (out, len(sent))
     st = next(s for s in m.structures if s.underlying == "AAA")
     assert st.st is StructState.VOID and any("family stage changed while repricing" in n for n in st.notes), st.notes
+
+
+def test_live_v1_urgent_close_is_a_bounded_limit_never_market(world, tmp_path):
+    """Lead ruling: on a live account the legacy (v1) urgent/expiry exit is a sell limit, never market."""
+    m, risk = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    a = world.alpaca
+    for k in (100, 105):
+        a.add_option_contract("AAA", EXP, "call", k, open_interest=1000)
+        sym = occ_symbol("AAA", EXP, "call", k)
+        a.set_option_quote(sym, 3.00 if k == 100 else 1.00, 3.05 if k == 100 else 1.04)
+        a.set_option_greeks(sym, 0.5 if k == 100 else 0.3, 0.3)
+    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,),
+                   {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
+                   ("thesis:t1",), now - timedelta(minutes=1), now + timedelta(minutes=30), thesis_id="t1",
+                   effective_conviction=9)
+    out = run(m.evaluate_idea(idea(now, proof=p, family_hint=Family.LONG_CALL, role=Role.DIRECTIONAL,
+                                   source=IdeaSource.EQUITY_RESEARCH), deadline=now + timedelta(seconds=10)))
+    assert out.opened, out.reason
+    st = m.get(out.opened)
+    assert not m.is_v2(st)
+    m.broker.capabilities = SimpleNamespace(name="ibkr", market_orders_for_options=False)
+    st.close_attempts = 2  # urgent: the paper path would sell at market
+    run(m._close(st, ExitReason.TIME_EXIT, world.clock.now()))
+    closes = [r.json for r in world.orders_sent() if isinstance(r.json, dict)
+              and str(r.json.get("client_order_id", "")).startswith("sa-opt-close-")]
+    assert closes and all(b["type"] == "limit" for b in closes), closes
+    assert st.st is StructState.CLOSED, st.notes
+    assert any(t.startswith("Options exit bounded") for _, t, _ in m.alerts.sent)

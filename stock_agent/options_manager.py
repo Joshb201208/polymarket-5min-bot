@@ -1257,6 +1257,8 @@ class OptionsManager(DeskEngineMixin):
         bad = {lg.symbol: mark_problem(quotes.get(lg.symbol), now, s) for lg in st.legs}
         bad = {k: v for k, v in bad.items() if v}
         value_mid = None if bad else self._value(st, quotes, "mid")
+        if value_mid is not None and value_mid > 0:
+            st.last_mark_ps, st.last_mark_at = value_mid, now.isoformat()  # bounded live exits start here
         if bad and st.id not in self._bad_marks:
             self._bad_marks.add(st.id)
             self._j("options.mark_rejected", structure_id=st.id, problems=bad)
@@ -1347,6 +1349,59 @@ class OptionsManager(DeskEngineMixin):
             body.update(type="limit", limit_price=f"{-limit:.2f}")
         return body
 
+    # ------------------------------------------------------------ real-money bounded exits
+    # Lead ruling: on a live account no exit goes out as an unbounded market order. A
+    # structure that can cost money to close is capped at its maximum value; one that
+    # only receives walks a short ladder from the last trusted mark to the minimum tick.
+    def _live_money(self) -> bool:
+        """Exits must be bounded: a live account (unknown counts as live), or a broker
+        whose capabilities say it takes no market option orders (IBKR)."""
+        caps = getattr(self.broker, "capabilities", None)
+        if caps is not None and getattr(caps, "market_orders_for_options", True) is False:
+            return True
+        return getattr(self.broker, "is_paper", None) is not True
+
+    async def _bounded_exit_prices(self, st: Structure, now: datetime) -> tuple[list[float], str]:
+        """Signed close values (+ receive, - pay) for a live exit that would otherwise go at market."""
+        from stock_agent.options_exec import close_value_floor
+
+        floor = close_value_floor(st.legs) if len(st.legs) > 1 else None
+        if floor is not None and floor < 0:
+            return [math.ceil(floor * 100 - 1e-6) / 100], f"capped at a {-floor:.2f} debit"
+        try:
+            quotes = await self._quotes([lg.symbol for lg in st.legs])
+        except BrokerError as e:
+            if e.uncertain or e.kind == "auth":
+                raise
+            quotes = {}
+        src, mark = "minimum tick", None
+        if all(not mark_problem(quotes.get(lg.symbol), now, self.settings) for lg in st.legs):
+            mark = self._value(st, quotes, "mid")
+            if mark is not None and mark > 0:
+                st.last_mark_ps, st.last_mark_at, src = mark, now.isoformat(), "live mid"
+        if (mark is None or mark <= 0) and st.last_mark_ps:
+            mark, src = st.last_mark_ps, f"last trusted mark ({st.last_mark_at})"
+        if mark is None or mark <= 0.01:
+            return [0.01], "minimum tick"
+        rungs = sorted({max(0.01, math.floor(mark * f * 100 + 1e-6) / 100) for f in (1.0, 2 / 3, 1 / 3, 0.0)},
+                       reverse=True)
+        return rungs, f"ladder from {src} {mark:.2f} to 0.01"
+
+    async def _bounded_exit_used(self, st: Structure, reason: ExitReason, how: str) -> None:
+        st.note(f"live exit bounded instead of market: {how}")
+        self._j("options.exit_bounded", structure_id=st.id, underlying=st.underlying, reason=reason.value, how=how)
+        await self._alert("warning", f"Options exit bounded: {st.underlying}",
+                          f"{st.id} {reason.value}: no market order on a live account; {how}",
+                          key=f"opt-exit-bounded-{st.id}-{st.close_attempts}")
+
+    async def _bounded_exit_unfilled(self, st: Structure, reason: ExitReason, how: str, status: str) -> None:
+        st.note(f"bounded live exit not filled ({status})")
+        self._j("options.exit_bounded_unfilled", structure_id=st.id, underlying=st.underlying,
+                reason=reason.value, how=how, status=status)
+        await self._alert("critical", f"Options exit not filled: {st.underlying}",
+                          f"{st.id} {reason.value}: bounded exit ({how}) not filled ({status}); "
+                          "resubmitting every monitor pass", key=f"opt-exit-bounded-unfilled-{st.id}")
+
     async def _close(self, st: Structure, reason: ExitReason, now: datetime) -> str:
         """Close a structure: limit rungs from mid towards the natural price, then
         market on later attempts or when getting out is urgent."""
@@ -1366,14 +1421,20 @@ class OptionsManager(DeskEngineMixin):
         fallback = StructState.REPAIR if reason is ExitReason.REPAIR else StructState.OPEN
         cap = await self._repair_cap(st) if reason is ExitReason.REPAIR and fracs == [None] else None
         status = "not sent"
-        for i, frac in enumerate(fracs):
+        rungs: list[Any] = list(fracs)  # a frac, None (market/cap) or ("px", value): a bounded live rung
+        bounded: str | None = None
+        i = -1
+        while (i := i + 1) < len(rungs):
+            frac = rungs[i]
             if i:
                 ok, _ = await self._gate("exit")
                 if not ok:
                     break
             limit: float | None = None
             natural = mid = None
-            if frac is not None:
+            if isinstance(frac, tuple):
+                limit = frac[1]
+            elif frac is not None:
                 try:
                     quotes = await self._quotes([lg.symbol for lg in st.legs])
                 except BrokerError as e:
@@ -1396,11 +1457,15 @@ class OptionsManager(DeskEngineMixin):
                         return "no usable quote"
             elif cap is not None:
                 limit = math.ceil(cap * 100 - 1e-6) / 100  # a whole cent, never a larger debit than the cap
+            if limit is None and self._live_money():
+                prices, bounded = await self._bounded_exit_prices(st, now)
+                limit, rungs[i + 1:i + 1] = prices[0], [("px", p) for p in prices[1:]]
+                await self._bounded_exit_used(st, reason, bounded)
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             if st.open_client_id and st.open_client_id in st.order_quotes:
                 # a desk-opened debit family (DEFECT-A-03): the exit records its own quote and
                 # grade like V2 so R6 can score it; legacy book structures stay NULL (ruling 3)
-                if frac is None:
+                if frac is None or isinstance(frac, tuple):
                     try:
                         quotes = await self._quotes([lg.symbol for lg in st.legs])
                     except BrokerError as e:
@@ -1442,6 +1507,8 @@ class OptionsManager(DeskEngineMixin):
                 return status
         st.close_attempts += 1
         self._save()
+        if bounded is not None:
+            await self._bounded_exit_unfilled(st, reason, bounded, status)
         return status
 
     async def _repair_cap(self, st: Structure) -> float | None:

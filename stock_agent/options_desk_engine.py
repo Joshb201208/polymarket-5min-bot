@@ -820,19 +820,43 @@ class DeskEngineMixin:
             return None
         if not (spec.credit and spec.legs > 1):
             return None
-        rec = self.meta.get(self.CREDIT_PROBE_KEY) or {}  # type: ignore[attr-defined]
-        return str(rec.get("state") or "pending")
+        return str(self._credit_probe_record().get("state") or "pending")
+
+    def _probe_broker(self) -> str:
+        """State key only (INTERFACES §7): each broker proves its own combo sign."""
+        caps = getattr(self.broker, "capabilities", None)  # type: ignore[attr-defined]
+        return str(getattr(caps, "name", None) or "alpaca")
+
+    def _credit_probe_records(self) -> dict[str, Any]:
+        raw = self.meta.get(self.CREDIT_PROBE_KEY) or {}  # type: ignore[attr-defined]
+        if "state" in raw:  # pre-IBKR flat record: it was Alpaca's
+            raw = {"alpaca": raw}
+        return dict(raw)
+
+    def _credit_probe_record(self) -> dict[str, Any]:
+        return dict(self._credit_probe_records().get(self._probe_broker()) or {})
+
+    def _set_credit_probe_record(self, rec: dict[str, Any] | None) -> dict[str, Any] | None:
+        recs = self._credit_probe_records()
+        prev = recs.pop(self._probe_broker(), None)
+        if rec is not None:
+            recs[self._probe_broker()] = rec
+        if recs:
+            self.meta[self.CREDIT_PROBE_KEY] = recs  # type: ignore[attr-defined]
+        else:
+            self.meta.pop(self.CREDIT_PROBE_KEY, None)  # type: ignore[attr-defined]
+        return prev
 
     def clear_credit_probe_latch(self, *, by: str) -> None:
         """Owner action after inspecting the broker: re-arms the one-lot probe."""
-        prev = self.meta.pop(self.CREDIT_PROBE_KEY, None)  # type: ignore[attr-defined]
+        prev = self._set_credit_probe_record(None)
         self._save()  # type: ignore[attr-defined]
         self._j("options.credit_probe_cleared", by=by, previous=prev)  # type: ignore[attr-defined]
 
     async def _credit_probe_latch(self, st: Structure, why: str) -> None:
-        self.meta[self.CREDIT_PROBE_KEY] = {  # type: ignore[attr-defined]
+        self._set_credit_probe_record({
             "state": "latched", "reason": why, "structure_id": st.id, "family": st.family,
-            "at": self._now().isoformat()}  # type: ignore[attr-defined]
+            "at": self._now().isoformat()})  # type: ignore[attr-defined]
         self._save()  # type: ignore[attr-defined]
         self._j("options.credit_probe_latched", structure_id=st.id, family=st.family,  # type: ignore[attr-defined]
                 underlying=st.underlying, reason=why)
@@ -870,8 +894,8 @@ class DeskEngineMixin:
         if r.net >= 0:
             await self._credit_probe_latch(st, f"credit order filled at net {r.net:+.4f} (paid, not received)")
             return
-        self.meta[self.CREDIT_PROBE_KEY] = {"state": "verified", "structure_id": st.id, "net": r.net,  # type: ignore[attr-defined]
-                                            "at": self._now().isoformat()}  # type: ignore[attr-defined]
+        self._set_credit_probe_record({"state": "verified", "structure_id": st.id, "net": r.net,
+                                       "at": self._now().isoformat()})  # type: ignore[attr-defined]
         self._save()  # type: ignore[attr-defined]
         self._j("options.credit_probe_verified", structure_id=st.id, net=r.net)  # type: ignore[attr-defined]
 
@@ -1169,7 +1193,11 @@ class DeskEngineMixin:
         # an urgent close of a structure that can cost money to close (credit vertical,
         # condor) is a marketable limit capped at the package's maximum value, never market
         cap = close_value_floor(st.legs) if fracs == [None] else None
-        for i, frac in enumerate(fracs):
+        rungs: list[Any] = list(fracs)  # a frac, None (market/cap) or ("px", value): a bounded live rung
+        bounded: str | None = None
+        i = -1
+        while (i := i + 1) < len(rungs):
+            frac = rungs[i]
             if i:
                 ok, _ = await self._gate("exit")  # type: ignore[attr-defined]
                 if not ok:
@@ -1182,7 +1210,9 @@ class DeskEngineMixin:
                 if e.uncertain or e.kind == "auth":
                     raise
                 quotes = {}
-            if frac is not None:
+            if isinstance(frac, tuple):
+                limit = frac[1]
+            elif frac is not None:
                 mid = self._value(st, quotes, "mid")  # type: ignore[attr-defined]
                 natural = self._value(st, quotes, "natural")  # type: ignore[attr-defined]
                 if mid is not None and natural is not None:
@@ -1200,6 +1230,10 @@ class DeskEngineMixin:
             elif cap is not None:
                 import math
                 limit = math.ceil(cap * 100 - 1e-6) / 100  # a whole cent, never a larger debit than the cap
+            if limit is None and self._live_money():  # type: ignore[attr-defined]
+                prices, bounded = await self._bounded_exit_prices(st, now)  # type: ignore[attr-defined]
+                limit, rungs[i + 1:i + 1] = prices[0], [("px", p) for p in prices[1:]]
+                await self._bounded_exit_used(st, reason, bounded)  # type: ignore[attr-defined]
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
             exit_grade = weakest(  # the exit's own grades, never the entry's
@@ -1244,15 +1278,17 @@ class DeskEngineMixin:
         st.close_attempts += 1
         self._save()  # type: ignore[attr-defined]
         if fracs == [None] and reason in _DEADLINE_EXITS:
-            await self._close_deadline_breach(st, reason, now, cap, status)
+            await self._close_deadline_breach(st, reason, now, cap, status, how=bounded)
+        elif bounded is not None:
+            await self._bounded_exit_unfilled(st, reason, bounded, status)  # type: ignore[attr-defined]
         return status
 
     async def _close_deadline_breach(self, st: Structure, reason: ExitReason, now: datetime,
-                                     cap: float | None, status: str) -> None:
+                                     cap: float | None, status: str, *, how: str | None = None) -> None:
         """An urgent deadline close went unfilled: persist it, journal it and page the
         owner now. The next monitor pass resubmits (at the same cap); nothing is
         carried through the event silently."""
-        price = f"capped at a {-cap:.2f} debit" if cap is not None else "at market"
+        price = f"capped at a {-cap:.2f} debit" if cap is not None else (f"bounded ({how})" if how else "at market")
         first = st.close_breach is None
         st.close_breach = f"{now.isoformat()} {reason.value}: urgent close {price} not filled ({status})"
         st.note(st.close_breach)

@@ -8,6 +8,7 @@ credit families and alerts the owner. Synthetic shapes only.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import asyncio
 
 from stock_agent.broker import BrokerError, BrokerOrder
@@ -29,7 +30,7 @@ def run(coro):
 
 
 def _probe(m):
-    return (m.meta.get("credit_probe") or {}).get("state", "pending")
+    return m._credit_probe_record().get("state", "pending")
 
 
 def _critical(m):
@@ -44,7 +45,7 @@ def test_first_credit_open_is_one_lot_and_verifies_the_sign(world, tmp_path):
     assert out.opened, out.reason
     st = m.get(out.opened)
     assert st.qty == 1
-    assert _probe(m) == "verified" and m.meta["credit_probe"]["net"] < 0
+    assert _probe(m) == "verified" and m._credit_probe_record()["net"] < 0
 
 
 def test_probe_does_not_apply_to_debit_or_single_leg_families(world, tmp_path):
@@ -95,7 +96,7 @@ def test_fill_on_the_wrong_side_of_zero_latches_and_alerts(world, tmp_path):
     m, st = _pcs_structure(world, tmp_path)
     short_first = [0.50 if lg.side == "sell" else 0.80 for lg in st.legs]  # paid 0.30 for a credit spread
     run(m._credit_probe_on_fill(st, _order(st, short_first)))
-    assert _probe(m) == "latched" and "paid" in m.meta["credit_probe"]["reason"]
+    assert _probe(m) == "latched" and "paid" in m._credit_probe_record()["reason"]
     assert "Options credit families paused" in _critical(m)
 
 
@@ -161,3 +162,21 @@ def test_vol_hook_failure_is_journaled_with_its_error_class(world, tmp_path):
     assert not out.opened
     ev = [f for k, f in m.journal.events if k == "options.desk_vol_unavailable"]
     assert ev and ev[0] == {"underlying": PCS.underlying, "error_class": "TypeError"}
+
+
+def test_probe_state_is_keyed_per_broker(world, tmp_path):
+    """INTERFACES §7: Alpaca's verified sign never carries to IBKR, which re-probes on BAG."""
+    seed(world, PCS)
+    m = manager(world, tmp_path, PCS)
+    out = evaluate(m, PCS, world)
+    assert out.opened and _probe(m) == "verified"
+    m.broker.capabilities = SimpleNamespace(name="ibkr", market_orders_for_options=False)
+    assert m._credit_probe_state("put_credit_spread") == "pending"
+    st = m.get(out.opened)
+    run(m._credit_probe_latch(st, "ibkr probe"))
+    assert m.meta["credit_probe"]["alpaca"]["state"] == "verified"
+    assert m.meta["credit_probe"]["ibkr"]["state"] == "latched"
+    m.clear_credit_probe_latch(by="owner")
+    assert set(m.meta["credit_probe"]) == {"alpaca"} and m._credit_probe_state("put_credit_spread") == "pending"
+    del m.broker.capabilities
+    assert m._credit_probe_state("put_credit_spread") == "verified"
