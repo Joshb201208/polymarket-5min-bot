@@ -545,6 +545,13 @@ class AlpacaClient:
     def is_paper(self) -> bool:
         return is_paper_url(self.base_url)
 
+    @property
+    def capabilities(self):
+        """Broker seam facts (notes/ibkr/INTERFACES.md §4)."""
+        from stock_agent.broker_protocol import ALPACA_CAPABILITIES
+
+        return ALPACA_CAPABILITIES
+
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()

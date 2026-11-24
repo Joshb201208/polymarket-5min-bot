@@ -1,0 +1,36 @@
+"""Interactive Brokers adapter (BROKER=ibkr). Imports nothing from ib_async at import
+time; stock_agent.ibkr.ib_async_port is the only module that does (lazily)."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from stock_agent.broker_protocol import BrokerCapabilities
+
+IBKR_CAPABILITIES = BrokerCapabilities(
+    name="ibkr",
+    combo_limit_sign="debit_positive",
+    native_combo_orders=True,
+    stock_option_combos=True,
+    what_if_margin=True,
+    per_execution_fills=True,
+    real_commissions=True,
+    fractional_shares=False,
+    option_quote_grades=("realtime", "delayed"),
+    native_vol_history=True,
+    account_config_writable=False,
+    activities_history_days=0,
+    market_orders_for_options=True,
+    min_commission_per_option_leg=Decimal("1.00"),
+)
+
+
+def __getattr__(name: str):
+    if name == "IbkrClient":
+        from stock_agent.ibkr.client import IbkrClient
+
+        return IbkrClient
+    raise AttributeError(name)
+
+
+__all__ = ["IBKR_CAPABILITIES", "IbkrClient"]

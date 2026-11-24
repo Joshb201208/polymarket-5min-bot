@@ -15,7 +15,7 @@ from stock_agent import close_trust, config as config_helpers, market_move
 from stock_agent.alerts import AlertService
 from stock_agent.analyst import Analyst
 from stock_agent.asset_registry import AssetRegistry, SymbolRenameEvent
-from stock_agent.broker import AlpacaClient
+from stock_agent.broker_factory import make_broker
 from stock_agent.config import Config
 from stock_agent.execution import ExecutionEngine
 from stock_agent.fundamentals_service import UNIVERSE_CATALOGUE, FundamentalsService
@@ -147,7 +147,7 @@ class StockAgentScheduler:
             supplied = getattr(services, name, None)
             return supplied if supplied is not None else factory()
 
-        self.broker = service("broker", lambda: AlpacaClient(config=self.config))
+        self.broker = service("broker", lambda: make_broker(self.config))
         self.ledger = service("ledger", lambda: build_ledger(
             self.config.DATA_DIR, broker=self.broker, alert=self._queue_ledger_alert, clock=_now_utc,
         ))
