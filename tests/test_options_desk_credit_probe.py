@@ -145,3 +145,19 @@ def test_event_exit_without_a_usable_quote_closes_at_market(world, tmp_path):
     assert status != "no usable quote"
     assert "no usable quote for a deadline exit; closing at market" in st.notes[-3:] or st.st is StructState.CLOSED
     assert not any("close skipped" in n for n in st.notes)
+
+
+def test_vol_hook_failure_is_journaled_with_its_error_class(world, tmp_path):
+    from dataclasses import replace
+
+    seed(world, PCS)
+    m = manager(world, tmp_path, PCS)
+
+    def broken(sym, quotes, now):
+        raise TypeError("get_chain_strikes() got an unexpected keyword argument 'dte_range'")
+
+    m._desk = replace(m._desk, vol=broken)
+    out = evaluate(m, PCS, world)
+    assert not out.opened
+    ev = [f for k, f in m.journal.events if k == "options.desk_vol_unavailable"]
+    assert ev and ev[0] == {"underlying": PCS.underlying, "error_class": "TypeError"}

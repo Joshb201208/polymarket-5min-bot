@@ -152,7 +152,11 @@ class DeskEngineMixin:
             try:
                 quotes, vol = await _maybe(self._desk.vol(sym, quotes, now))
             except Exception as e:  # ORATS unavailable: credit families reject on needs_greeks
-                logger.info("desk vol overlay unavailable for %s: %s", sym, e)
+                # a programming error (TypeError etc.) must be visible, not just a needs_greeks reject;
+                # only the exception type is recorded, never provider text
+                logger.warning("desk vol overlay unavailable for %s: %s", sym, type(e).__name__)
+                self._j("options.desk_vol_unavailable", underlying=sym,  # type: ignore[attr-defined]
+                        error_class=type(e).__name__)
         return ChainView(sym, spot, spot_at, today, dict(quotes), vol)
 
     def _held_shares(self, snap: Any, sym: str) -> int:

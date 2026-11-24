@@ -112,3 +112,32 @@ def test_preview_with_idea_uses_the_open_path_inputs(world, tmp_path):
     kw = run(m._selection_inputs(ev, Family.LONG_STRADDLE, "AAA", None))
     assert kw["track"] == "event" and kw["event_move"] == pytest.approx(0.08) and kw["event_date"] == ev.proof.event_at.date()
     assert len(world.orders_sent()) == before and not risk.intents
+
+
+def test_protective_put_lot_link_survives_restart_and_reconcile(world, tmp_path):
+    """K: the equity link (role protects, position_id, shares) must survive a restart and
+    a broker reconcile; coverage is judged against that original lot only."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from tests.options_desk_shapes import DESK_CASES
+    from tests.test_options_desk_engine_gates import evaluate, manager, seed
+
+    case = next(c for c in DESK_CASES if c.family == "protective_put")
+    seed(world, case)
+    m, _ = manager(world, tmp_path, case)
+    out = evaluate(m, case, world)
+    assert out.opened, out.reason
+    link = dict(m.get(out.opened).equity_link)
+    assert link["role"] == "protects" and link["position_id"] == "lot-1" and link["shares"] == 100
+
+    m2, _ = manager(world, tmp_path, case)  # restart on the same book
+    asyncio.run(m2.reconcile(world.clock.now()))
+    st = m2.get(out.opened)
+    assert st is not None and st.equity_link == link
+    now = world.clock.now()
+    assert asyncio.run(m2._exit_due_v2(st, now)) is None  # same lot: still covered
+
+    other = SimpleNamespace(qty=100, qty_available=100, meta=SimpleNamespace(position_id="lot-2"))
+    m2._snapshot = lambda: SimpleNamespace(holding=lambda s: other if s == case.underlying else None)
+    assert asyncio.run(m2._exit_due_v2(st, now)) is not None  # a different lot never inherits the hedge
