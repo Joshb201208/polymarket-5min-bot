@@ -71,14 +71,15 @@ def _book(world, gw, monkeypatch, tmp_path, *, epoch_age_days: int = 0):
 
 
 def _intents(now):
+    # one-lot debit vertical: 250 USD max loss, inside the 3% single-option budget on 10,000
     from stock_agent.risk_manager import TradeIntent, TradeKind
 
     stock = TradeIntent(TradeKind.BUY, "AAA", D(1), price=D(50), analysis_price=D(50), mark_price=D(50),
                         sector="Industrials", fee=D(1), raw_conviction=10, effective_conviction=10,
                         signal_at=now, quote_at=now, stop_distance=D(".08"))
     debit = TradeIntent(TradeKind.OPTION_OPEN, "AAA", D(1), raw_conviction=8, effective_conviction=8,
-                        signal_at=now, quote_at=now, fee=D(1), option_max_loss=D(350), option_cash_debit=D(350),
-                        option_net_premium=D(350), structure_id="sg01-debit", option_family="debit_vertical",
+                        signal_at=now, quote_at=now, fee=D(1), option_max_loss=D(250), option_cash_debit=D(250),
+                        option_net_premium=D(250), structure_id="sg01-debit", option_family="debit_vertical",
                         option_quote_grade="realtime", option_underlying="AAA")
     return stock, debit
 
@@ -105,6 +106,7 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
     if evidence == "derived":
         assert cap.settled_cash_source == "derived_usd_ledger"             # labelled, never hard-coded
     now = world.clock.now()
+    assert cap.project(now, borrowing=margin_enabled, flat=True) is not None   # usable, "0" is not 1970
     monkeypatch.setattr(Config, "MARGIN_ENABLED", margin_enabled, raising=False)
     risk = RiskManager(Config)
     stock, debit = _intents(now)
