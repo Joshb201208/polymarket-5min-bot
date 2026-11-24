@@ -423,3 +423,19 @@ def test_single_leg_sub_mid_fill_is_stripped_and_no_order_level_fallback(tmp_pat
     ledger.order_terminal(cid2, "filled", 1, -5.0)
     row2 = ledger.get(sid2)
     assert row2["pnl_live_equiv_usd"] is None and "no leg fills" in row2["live_equiv_reason"]
+
+
+def test_family_stage_decisions_returns_the_current_row_with_evidence(tmp_path):
+    clock = [T0]
+    store, led = make_store(tmp_path / "s.sqlite3", clock=lambda: clock[0])
+    assert led.family_stage_decisions() == {}
+    led.set_family_stage("long_call", "probation", "start", {"n": 0})
+    clock[0] = T0 + timedelta(days=30)
+    led.set_family_stage("long_call", "active", "R6 promote", {"n": 30, "lb_r": 0.12}, decided_by="rule")
+    led.set_family_stage("iron_condor", "paused", "bug check", {"ids": ["s1"]}, decided_by="owner")
+    d = led.family_stage_decisions()
+    assert d["long_call"]["stage"] == "active" and d["long_call"]["evidence"] == {"n": 30, "lb_r": 0.12}
+    assert d["long_call"]["rule_text"] == "R6 promote" and d["long_call"]["decided_by"] == "rule"
+    assert d["iron_condor"]["decided_by"] == "owner" and d["iron_condor"]["evidence"] == {"ids": ["s1"]}
+    assert {k: v["stage"] for k, v in d.items()} == led.family_stages()
+    store.close()

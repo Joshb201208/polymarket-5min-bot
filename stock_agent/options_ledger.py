@@ -1049,6 +1049,25 @@ class OptionsLedger:
         with self._txn() as c:
             return {r["family"]: r["stage"] for r in self._q(c, "SELECT * FROM v_opt_family_stage_current")}
 
+    def family_stage_decisions(self) -> dict[str, dict[str, Any]]:
+        """Current stage decision per family with its evidence (read-only, for G's
+        automatic lift/expiry): {family: {stage, rule_text, evidence (decoded JSON),
+        decided_at, decided_by}}.  Same "current" rule as v_opt_family_stage_current
+        (latest decided_at per family); read from the table so nothing is dropped."""
+        with self._txn() as c:
+            rows = self._q(c, "SELECT f.* FROM opt_family_stage f WHERE f.decided_at ="
+                              " (SELECT MAX(g.decided_at) FROM opt_family_stage g WHERE g.family = f.family)"
+                              " ORDER BY f.family")
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                ev = json.loads(r["evidence_json"] or "{}")
+            except ValueError:
+                ev = {"_undecodable": r["evidence_json"]}
+            out[r["family"]] = {"stage": r["stage"], "rule_text": r["rule_text"], "evidence": ev,
+                                "decided_at": r["decided_at"], "decided_by": r["decided_by"]}
+        return out
+
     def stage_of(self, family: str, default: str = "probation") -> str:
         return self.family_stages().get(family, default)
 
