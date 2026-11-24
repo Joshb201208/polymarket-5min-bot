@@ -101,7 +101,11 @@ def test_preview_with_idea_uses_the_open_path_inputs(world, tmp_path):
     assert isinstance(out, Selection), out
     kw = run(m._selection_inputs(idea(now), Family.PUT_CREDIT_SPREAD, "AAA", None))
     assert kw == {}  # no condor universe hook, no long-vol or lot inputs for this family
-    ev = idea(now, meta={"event_move": "0.08"})
+    ev = idea(now, meta={
+        "event_move": "0.08", "event_move_asof": (now - timedelta(days=1)).isoformat(),
+        "event_implied_asof": (now - timedelta(minutes=1)).isoformat(),
+        "event_move_expires_at": (now + timedelta(minutes=1)).isoformat(),
+    })
     from dataclasses import replace
     ev = replace(ev, proof=replace(ev.proof, kind=__import__("stock_agent.options_ideas", fromlist=["ProofKind"]).ProofKind.EVENT_VOL,
                                    event_at=now + timedelta(days=2)))

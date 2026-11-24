@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -214,15 +215,30 @@ class DeskEngineMixin:
         if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
             kw["track"] = "event" if proof.kind == ProofKind.EVENT_VOL else "cheap"
             if proof.event_at is not None:
-                kw["event_date"] = proof.event_at.date()
-            try:
-                h = float(idea.meta.get("event_move", "nan"))
-                kw["event_move"] = h if h == h else None
-            except (TypeError, ValueError):
-                kw["event_move"] = None
+                kw["event_date"] = self._today(proof.event_at)  # type: ignore[attr-defined]
+            kw["event_move"] = self._fresh_event_move(idea, self._now())  # type: ignore[attr-defined]
         if f is Family.PROTECTIVE_PUT and snap is not None:
             kw["protected_shares"] = self._lot_shares(snap, sym, proof.position_id)
         return kw
+
+    @staticmethod
+    def _fresh_event_move(idea: DeskIdea, now: datetime) -> float | None:
+        if idea.proof.kind is not ProofKind.EVENT_VOL:
+            return None
+        try:
+            h = float(idea.meta["event_move"])
+            history_at, implied_at, expiry = (
+                datetime.fromisoformat(idea.meta[key])
+                for key in ("event_move_asof", "event_implied_asof", "event_move_expires_at")
+            )
+            if (not math.isfinite(h) or not 0 < h <= 1
+                    or not all(t.utcoffset() is not None for t in (history_at, implied_at, expiry))
+                    or not max(history_at, implied_at) <= idea.proof.asof <= now < expiry
+                    or not expiry <= min(idea.proof.expires_at, idea.expires_at)):
+                return None
+            return h
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def _request(self, f: Family, v: View, chain: ChainView, now: datetime, **kw: Any) -> SelectionRequest:
         return SelectionRequest(f, v, chain, now, self.settings,  # type: ignore[attr-defined]
@@ -407,6 +423,9 @@ class DeskEngineMixin:
             ok, gate_why = await self._gate("entry")  # type: ignore[attr-defined]
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
+            now_at_reserve = self._now()  # type: ignore[attr-defined]
+            if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now_at_reserve) is None:
+                return ScanOutcome(sym, None, "event_move_unavailable", final=False)
             st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
             st.open_client_id = _cid("open", st.id)
             self.structures.append(st)  # type: ignore[attr-defined]
@@ -414,7 +433,7 @@ class DeskEngineMixin:
         st.order_quotes[st.open_client_id] = self._leg_quotes(chain.quotes, sel.legs)
         st.order_grades[st.open_client_id] = sel.grade.value
         self._save()  # type: ignore[attr-defined]
-        return await self._v2_submit(st, sel, intent_for, risk)
+        return await self._v2_submit(st, sel, intent_for, risk, idea=idea)
 
     async def _desk_verdict(self, intent: TradeIntent, exclude: str | None) -> tuple[Any, str | None]:
         hooks = self._desk
@@ -469,7 +488,7 @@ class DeskEngineMixin:
         )
 
     async def _v2_submit(self, st: Structure, sel: Selection, intent_for: Callable[..., TradeIntent],
-                         risk: Any) -> ScanOutcome:
+                         risk: Any, *, idea: DeskIdea) -> ScanOutcome:
         from stock_agent.options_manager import ScanOutcome, _cid
 
         self._j("options.open_submitted", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
@@ -497,6 +516,11 @@ class DeskEngineMixin:
                     st.order_grades[st.open_client_id] = st.quote_grade or QuoteGrade.INDICATIVE.value
                     st.state = StructState.PENDING.value
                     self._save()  # type: ignore[attr-defined]
+            if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, self._now()) is None:  # type: ignore[attr-defined]
+                st.state = StructState.VOID.value
+                st.note("event_move_unavailable")
+                self._save()  # type: ignore[attr-defined]
+                return ScanOutcome(st.underlying, None, "event_move_unavailable", final=False)
             st.limit_debit = limit
             try:
                 order = await self.broker.submit_raw_order(self._open_body(st, limit))  # type: ignore[attr-defined]

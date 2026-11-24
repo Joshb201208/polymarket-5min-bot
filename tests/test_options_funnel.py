@@ -145,13 +145,14 @@ def test_vol_uses_observation_clock_with_only_verified_lag_not_chain_expiry():
 
 def test_long_vol_requires_point_in_time_calendar_or_named_timed_event():
     event = EventFacts(REF, "event-1", NOW + timedelta(days=2), True, 2, 6, .08, .06,
-                       replace(REF, key="implied"))
+                       replace(REF, key="implied"), history_evidence=replace(REF, key="history"))
     s = snapshot(event=event)
     assert check(s, family="long_straddle").kind == "event_vol"
     assert not check(s, family="long_strangle", event_expiry_buffer=2)
     assert not check(s, family="long_strangle", worst_debit_fraction_of_spot=.078)
     assert not check(replace(s, event=replace(event, timing_confirmed=False)), family="long_straddle")
     assert not check(replace(s, event=replace(event, implied_evidence=None)), family="long_straddle")
+    assert not check(replace(s, event=replace(event, history_evidence=None)), family="long_straddle")
     assert check(snapshot(vol=CHEAP), family="long_straddle").kind == "vol_cheap"
     assert not check(snapshot(vol=replace(CHEAP, comparable_forecast=False)), family="long_straddle")
 

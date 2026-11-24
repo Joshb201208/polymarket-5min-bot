@@ -20,6 +20,7 @@ from stock_agent.uw_client import FlowAlert, PremiumTick
 
 if TYPE_CHECKING:
     from stock_agent.options_ideas import DeskIdea
+    from stock_agent.orats_client import OratsCoreRow, OratsSummaryRow
     from stock_agent.state_store import StateStore
 
 _ET = ZoneInfo("America/New_York")
@@ -42,6 +43,7 @@ _TEMPLATE = {
 }
 _DIRECTIONAL = frozenset(family for family, (role, _) in _TEMPLATE.items() if role == "directional")
 _BUCKET = "options.funnel.strategist.v1"
+_EVENT_HISTORY_MAX_AGE = timedelta(days=3)
 
 
 class NominationLike(Protocol):
@@ -137,6 +139,7 @@ class EventFacts:
     implied_move: float
     implied_evidence: EvidenceRef | None = None
     verified_delay_seconds: int = 0
+    history_evidence: EvidenceRef | None = None
 
 
 @dataclass(frozen=True)
@@ -310,6 +313,58 @@ def _market_ref(ref: EvidenceRef | None, now: datetime, delay_seconds: int) -> E
     return replace(ref, expires_at=expires)
 
 
+def _history_ref(ref: EvidenceRef | None, now: datetime) -> EvidenceRef | None:
+    if ref is None or not _fresh(ref, now) or now - ref.observed_at >= _EVENT_HISTORY_MAX_AGE:
+        return None
+    return replace(ref, expires_at=min(ref.expires_at, ref.observed_at + _EVENT_HISTORY_MAX_AGE))
+
+
+def event_facts_from_orats(
+    *, symbol: str, core: OratsCoreRow, summary: OratsSummaryRow,
+    core_fetched_at: datetime, summary_fetched_at: datetime,
+    calendar_evidence: EvidenceRef, event_id: str, confirmed_at: datetime,
+    confirmed_tod: str, sessions_until: int, now: datetime, verified_delay_seconds: int = 0,
+) -> EventFacts | None:
+    """Bind corroborated event identity to published ORATS history and true quote time.
+
+    The caller confirms the issuer release independently; a bundled VolInputs
+    timestamp or Core's updated time cannot establish freshness of implied E.
+    """
+    if (not _time(confirmed_at) or not _time(now) or not _fresh(calendar_evidence, now)
+            or not event_id or not now < confirmed_at or confirmed_tod not in {"bmo", "amc", "dmh"}
+            or not 1 <= sessions_until <= 3 or not (symbol == core.symbol == summary.symbol)
+            or core.next_ern != confirmed_at.astimezone(_ET).date() or core.next_ern_tod != confirmed_tod
+            or not _time(core.updated_at) or not _time(summary.quote_at)):
+        return None
+    history = _history_ref(EvidenceRef(
+        f"orats:earnings-history:{symbol}:{core.updated_at.isoformat()}", core.updated_at, core_fetched_at,
+        core.updated_at + _EVENT_HISTORY_MAX_AGE,
+    ), now)
+    if type(verified_delay_seconds) is not int or verified_delay_seconds not in {0, 900}:
+        return None
+    implied = _market_ref(EvidenceRef(
+        f"orats:implied-earnings:{symbol}:{summary.quote_at.isoformat()}", summary.quote_at, summary_fetched_at,
+        summary.quote_at + timedelta(seconds=verified_delay_seconds + 120),
+    ), now, verified_delay_seconds)
+    if not history or not implied or not _between(summary.implied_earnings_move, .0001, 1):
+        return None
+    cutoff = core.updated_at.astimezone(_ET).date()
+    moves: dict[date, float] = {}
+    for record in core.past_earnings:
+        value = record.abs_move
+        if record.earn_date >= cutoff or not _between(value, 0, 1):
+            continue
+        if record.earn_date in moves and moves[record.earn_date] != value:
+            return None
+        moves[record.earn_date] = value
+    if len(moves) < 6:
+        return None
+    return EventFacts(
+        calendar_evidence, event_id, confirmed_at, True, sessions_until, len(moves),
+        median(moves.values()), summary.implied_earnings_move, implied, verified_delay_seconds, history,
+    )
+
+
 def _condor_rank(s: CandidateSnapshot, now: datetime) -> EvidenceRef | None:
     ranking = s.condor_ranking
     if not ranking or not _fresh(ranking.evidence, now):
@@ -408,12 +463,14 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
     if family in {"long_straddle", "long_strangle"} and s.event:
         e = s.event
         implied_ref = _market_ref(e.implied_evidence, now, e.verified_delay_seconds)
+        history_ref = _history_ref(e.history_evidence, now)
         if (_fresh(e.evidence, now) and e.event_id and e.timing_confirmed is True and _time(e.event_at)
                 and now < e.event_at and 1 <= e.sessions_until <= 3 and t.event_expiry_buffer >= 3
                 and e.prior_comparable_count >= 6 and _between(e.median_abs_move, .0001, 1)
                 and _between(e.implied_move, .0001, e.median_abs_move / 1.10)
-                and _between(t.worst_debit_fraction_of_spot, .0001, e.median_abs_move / 1.05) and implied_ref):
-            return "event_vol", (e.evidence, implied_ref), e.event_id
+                and _between(t.worst_debit_fraction_of_spot, .0001, e.median_abs_move / 1.05)
+                and implied_ref and history_ref):
+            return "event_vol", (e.evidence, implied_ref, history_ref), e.event_id
         # The independent cheap track still requires its own clear calendar.
     v = s.vol
     vol_ref = _market_ref(v.evidence, now, v.verified_delay_seconds) if v else None
@@ -589,6 +646,14 @@ class OptionsFunnel:
             if now >= min(expiry, deadline):
                 continue
             family = Family(c.family)
+            meta = {}
+            if c.kind == "event_vol":
+                meta = {
+                    "event_move": str(s.event.median_abs_move),
+                    "event_move_asof": s.event.history_evidence.observed_at.isoformat(),
+                    "event_implied_asof": s.event.implied_evidence.observed_at.isoformat(),
+                    "event_move_expires_at": expiry.isoformat(),
+                }
             proof = EntryProof(
                 kind=ProofKind(c.kind), version=1, underlying=s.symbol, view=View(c.view), families=(family,),
                 predicates=MappingProxyType(dict.fromkeys(c.predicates, True)),
@@ -604,6 +669,7 @@ class OptionsFunnel:
                     idea_id=c.candidate_id, source=IdeaSource(n.source), underlying=s.symbol, role=Role(c.role),
                     proof=proof, score=c.score + priority * 2.5, nominated_at=s.nominated_at,
                     expires_at=expiry, story_id=n.story_id if n.source == "news" else None, family_hint=family,
+                    meta=MappingProxyType(meta),
                 ))
         # Same-symbol alternative templates compete before handoff. A stress-
         # reducing hedge stays eligible separately; A arbitrates against the book.

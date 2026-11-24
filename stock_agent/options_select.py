@@ -16,6 +16,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import ROUND_FLOOR, Decimal
 
 from stock_agent.options_families import INDEX_HEDGE_UNDERLYINGS, Family, View
 from stock_agent.options_payoff import MULTIPLIER, PayoffResult, payoff
@@ -439,12 +440,14 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
                 cap = round(move, 2)
             else:
                 h = req.event_move
-                if h is None or not math.isfinite(h) or h <= 0:
+                if h is None or not math.isfinite(h) or not 0 < h <= 1:
                     fails.append("event_move_unavailable")
                     continue
                 move = spot * h
                 # playbook long_vol_event_v1: H >= 1.05 C, C = worst debit incl. modeled fees / spot
-                cap = round(move / 1.05 - 2 * FEE_PER_CONTRACT / MULTIPLIER, 2)
+                exact_cap = (Decimal(str(spot)) * Decimal(str(h)) / Decimal("1.05")
+                             - 2 * Decimal(str(FEE_PER_CONTRACT)) / MULTIPLIER)
+                cap = float(exact_cap.quantize(Decimal(".01"), rounding=ROUND_FLOOR))
             # both expiry breakevens must sit inside the move: strike offset + debit <= move
             offset = max(c.strike - spot, spot - p.strike, 0.0)
             be_cap = round(move - offset, 2)
