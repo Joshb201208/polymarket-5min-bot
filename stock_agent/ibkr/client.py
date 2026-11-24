@@ -118,6 +118,10 @@ class IbkrClient:
         self._poll_s = poll_s
         self._clock = clock
         self._admission: Callable[[], str | None] | None = None
+        # set by the scheduler after broker_preflight binds the book epoch (None = unbound)
+        self.book_epoch_id: str | None = None
+        # scheduler wires this to a critical alert: (family, title, body)
+        self.on_option_permission_dark: Callable[[str, str, str], None] | None = None
         self._seen: dict[str, int] = {}          # order id -> generation of last server re-read
         self._completed: list[Any] = []
         self._contracts: dict[str, Any] = {}
@@ -899,6 +903,21 @@ class IbkrClient:
         await self._started()
         self.session.require_write("do_not_exercise")
         await fn(symbol)
+
+    # options permission seam (lead ruling): exits are never gated by it
+    async def option_open_permission(self, family: str, *, minimum_level: int, body: dict[str, Any] | None = None,
+                                     epoch_id: str | None = None) -> str:
+        if self.options is None or getattr(self.options, "option_open_permission", None) is None:
+            return "pending"
+        return await self.options.option_open_permission(family, minimum_level=minimum_level, body=body,
+                                                         epoch_id=epoch_id)
+
+    def option_permission_state(self, *, epoch_id: str | None = None) -> dict[str, dict]:
+        fn = getattr(self.options, "option_permission_state", None)
+        return fn(epoch_id=epoch_id) if fn is not None else {}
+
+    def register_option_family(self, client_order_id: str, family: str) -> None:
+        self._need_options("register_option_family")(client_order_id, family)
 
     async def option_fee_bound(self, symbol: str, *, now: datetime) -> Any:
         return self._need_options("option_fee_bound")(symbol, now=now)

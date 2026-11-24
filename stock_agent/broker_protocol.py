@@ -35,6 +35,9 @@ class BrokerCapabilities:
     activities_history_days: int | None = None  # None: unbounded re-read of fills
     market_orders_for_options: bool = True
     min_commission_per_option_leg: Decimal | None = None
+    # options open permission is proven per structure family through
+    # broker.option_open_permission (IBKR); False = the desk keeps the Alpaca level check
+    option_permission_probe: bool = False
     session_recovery: bool = False  # adapter reconnects itself and exposes connection_generation
 
 

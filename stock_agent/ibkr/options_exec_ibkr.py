@@ -8,7 +8,9 @@ pinned account. It never sends a market order, a NonGuaranteed combo or a global
 
 from __future__ import annotations
 
+import asyncio
 import math
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -19,9 +21,36 @@ from stock_agent.broker_protocol import WhatIfResult
 from stock_agent.ibkr.combos import Quote, build_option_order, exercise_args
 from stock_agent.ibkr.contracts import ConIdCache, occ_from_local_symbol
 from stock_agent.ibkr.fills import UNSET_DOUBLE, FillJournal
+from stock_agent.ibkr.mapping import last_error
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 
 QuoteSource = Callable[[list[str]], Awaitable[Mapping[str, Quote]]]
+
+PERMITTED, DENIED, PENDING = "permitted", "denied", "pending"
+ALL_FAMILIES = "*"
+# Error 201 "Order rejected - reason:..." with a trading-permission reason (IBKR message codes,
+# https://interactivebrokers.github.io/tws-api/message_codes.html). Anything else
+# is ambiguous and grants nothing.
+PERMISSION_CODES = frozenset({201})
+_LADDER_SUFFIX = re.compile(r"-\d+$")
+
+
+def is_permission_error(code: Any, message: Any) -> bool:
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return False
+    return c in PERMISSION_CODES and "permission" in str(message or "").lower()
+
+
+def permission_alert(family: str) -> tuple[str, str, str]:
+    """(key, title, body) of the one plain alert when a family turns dark."""
+    fam = "all option opens" if family == ALL_FAMILIES else family
+    return (f"ibkr_option_permission:{family}", f"IBKR options permission needed: {fam}",
+            f"IBKR refused {fam} for trading permissions. New {fam} opens stay off; exits are not "
+            "affected. In Client Portal, check Settings > Account Settings > Trading Permissions "
+            "(options, and the options level this structure needs) and request it; then record the "
+            "new attested options level.")
 
 
 def _dec(v: Any) -> Decimal | None:
@@ -55,6 +84,14 @@ class IbkrOptions:
         self.to_order = to_order or (lambda trade: trade)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.data: Any = None
+        # options permission seam (lead ruling): attested level + negative-only what-if latch
+        self.account_fp: Callable[[], str | None] = lambda: None
+        self.epoch_id: Callable[[], str | None] = lambda: None
+        self.attested_level: Callable[[str, str], int | None] = lambda epoch, fp: None
+        self.on_permission_dark: Callable[[str, str, str], None] | None = None
+        self.what_if_timeout_s = 10.0
+        self._cid_family: dict[str, str] = {}
+        self._order_ctx: dict[int, tuple[str, str, str, str]] = {}  # orderId -> (cid, fp, epoch, family)
         # the client's session gate, re-checked right at send (no await in between)
         self.require_write = require_write
         # the client's ack wait: learns the permId into the shared id map (B4)
@@ -90,10 +127,117 @@ class IbkrOptions:
         except Exception:  # the guard refuses when it needs quotes it cannot get
             return None
 
+    # ------------------------------------------------------------ permission seam
+    def register_option_family(self, client_order_id: str, family: str) -> None:
+        """Registration only: ties a client order id (ladder rungs -1, -2 included) to a family."""
+        self._cid_family[_LADDER_SUFFIX.sub("", str(client_order_id))] = str(family)
+
+    def family_of(self, client_order_id: str) -> str:
+        cid = str(client_order_id)
+        return self._cid_family.get(cid) or self._cid_family.get(_LADDER_SUFFIX.sub("", cid)) or ALL_FAMILIES
+
+    def option_permission_state(self, *, epoch_id: str | None = None) -> dict[str, dict]:
+        fp, epoch = self.account_fp(), epoch_id or self.epoch_id()
+        return self.store.dark_families(fp, epoch) if fp and epoch else {}
+
+    def latch_dark(self, family: str, *, code: int, reason: str, account_fp: str | None = None,
+                   epoch_id: str | None = None) -> bool:
+        fp, epoch = account_fp or self.account_fp(), epoch_id or self.epoch_id()
+        if not fp or not epoch:
+            return False
+        new = self.store.latch_dark(fp, epoch, family, code=code, reason=str(reason)[:200], at=self.clock())
+        if new and self.on_permission_dark is not None:
+            _key, title, text = permission_alert(family)
+            try:
+                self.on_permission_dark(family, title, text)
+            except Exception:  # an alert failure never undoes the latch
+                pass
+        return new
+
+    def _is_dark(self, family: str, fp: str, epoch: str) -> bool:
+        dark = self.store.dark_families(fp, epoch)
+        return family in dark or ALL_FAMILIES in dark
+
+    async def option_open_permission(self, family: str, *, minimum_level: int, body: dict[str, Any] | None = None,
+                                     epoch_id: str | None = None) -> str:
+        """permitted | denied | pending for a new open of `family`. The attested level grants;
+        the what-if preview (body) can only deny. Exits are never gated here."""
+        fp, epoch = self.account_fp(), epoch_id or self.epoch_id()
+        if not fp or not epoch:
+            return PENDING
+        if self._is_dark(family, fp, epoch):
+            return DENIED
+        level = self.attested_level(epoch, fp)
+        if level is None:
+            return PENDING
+        if int(level) < int(minimum_level):
+            return DENIED
+        if body is None:
+            return PERMITTED
+        if body.get("client_order_id"):
+            self.register_option_family(str(body["client_order_id"]), family)
+        verdict, code, msg = await self._what_if_permission(body)
+        if verdict == DENIED:
+            self.latch_dark(family, code=code, reason=msg, account_fp=fp, epoch_id=epoch)
+            return DENIED
+        return PERMITTED if verdict == PERMITTED else PENDING
+
+    async def _what_if_permission(self, body: dict[str, Any]) -> tuple[str, int, str]:
+        try:
+            contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
+                                                       quotes=await self._quotes_for(body))
+        except Exception:
+            return PENDING, 0, "preview could not be built"
+        order.whatIf = True
+        assert order.whatIf is True
+        errors: list[tuple[int, str]] = []
+
+        def on_error(req_id: Any, code: Any, msg: Any, err_contract: Any = None, *_: Any) -> None:
+            if err_contract is None or err_contract is contract or err_contract == contract:
+                errors.append((int(code), str(msg)))
+
+        ev = getattr(self.ib, "errorEvent", None)
+        if ev is not None:
+            ev += on_error
+        try:
+            st = await asyncio.wait_for(self.ib.whatIfOrderAsync(contract, order), timeout=self.what_if_timeout_s)
+        except TimeoutError:
+            return PENDING, 0, "preview timed out"
+        except Exception as e:  # RequestError when RaiseRequestErrors is set
+            code, msg = getattr(e, "code", 0), getattr(e, "message", str(e))
+            if is_permission_error(code, msg):
+                return DENIED, int(code), str(msg)
+            return PENDING, int(code or 0), "preview error"
+        finally:
+            if ev is not None:
+                ev -= on_error
+        for code, msg in errors:
+            if is_permission_error(code, msg):
+                return DENIED, code, msg
+        if not st or errors:
+            return PENDING, errors[0][0] if errors else 0, "preview ambiguous"
+        return PERMITTED, 0, ""
+
+    def on_ib_error(self, req_id: Any, code: Any, msg: Any, *_: Any) -> None:
+        """Late async 201 on one of our option orders: latch the family captured at send."""
+        try:
+            ctx = self._order_ctx.get(int(req_id))
+        except (TypeError, ValueError):
+            return
+        if ctx is not None and is_permission_error(code, msg):
+            _cid, fp, epoch, family = ctx
+            self.latch_dark(family, code=int(code), reason=str(msg), account_fp=fp, epoch_id=epoch)
+
+    # ------------------------------------------------------------ writes
     async def submit_raw_order(self, body: dict[str, Any], *, risk_reducing: bool = False) -> Any:
         cid = str(body.get("client_order_id") or "")
         if not cid:
             raise ValueError("client_order_id is required")
+        family = self.family_of(cid)
+        fp, epoch = self.account_fp() or "", self.epoch_id() or ""
+        if not risk_reducing and fp and epoch and self._is_dark(family, fp, epoch):
+            raise BrokerError("guard", f"IBKR options permission is dark for {family}; open refused",
+                              method="submit_raw_order", path="ibkr")
         if self.store.lookup(cid) is not None:
             raise BrokerError("guard", f"client_order_id {cid} was already sent; look it up instead",
                               method="submit_raw_order", path="ibkr")
@@ -110,9 +254,20 @@ class IbkrOptions:
                               method="submit_raw_order", path="ibkr") from e
         o = getattr(trade, "order", order)
         self.store.record_ids(cid, order_id=getattr(o, "orderId", 0) or None, perm_id=getattr(o, "permId", 0) or None)
-        if self.await_ack is not None:
+        if getattr(o, "orderId", 0):
+            self._order_ctx[int(o.orderId)] = (cid, fp, epoch, family)
+        err = last_error(trade)  # a synchronous rejection lands in the trade log
+        if err is not None and is_permission_error(*err):
+            self.latch_dark(family, code=err[0], reason=err[1], account_fp=fp or None, epoch_id=epoch or None)
+        if self.await_ack is None:
+            return self.to_order(trade)
+        try:
             return await self.await_ack(trade, cid)
-        return self.to_order(trade)
+        except BrokerError as e:
+            if is_permission_error(e.code, e.message):
+                self.latch_dark(family, code=int(e.code or 201), reason=e.message, account_fp=fp or None,
+                                epoch_id=epoch or None)
+            raise
 
     async def _long_qty(self, symbol: str) -> int:
         for p in self.ib.positions(self.account) if callable(getattr(self.ib, "positions", None)) else []:
@@ -186,8 +341,37 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
             return out
 
         opts.quotes = _quotes
+    _wire_permission(client, opts)
     client.attach_options(opts)
     return opts
+
+
+def _wire_permission(client: Any, opts: IbkrOptions) -> None:
+    opts.account_fp = lambda: getattr(client, "account_fingerprint", None)
+    opts.epoch_id = lambda: getattr(client, "book_epoch_id", None)
+
+    def attested(epoch: str, fp: str) -> int | None:
+        try:
+            from stock_agent.ibkr.settings import resolve_ibkr_options_level  # security_config
+        except ImportError:
+            return None
+        try:
+            att = resolve_ibkr_options_level(client.config, epoch_id=epoch, broker_account_fp=fp)
+        except Exception:
+            return None
+        return att.effective_level if getattr(att, "valid", False) else None
+
+    opts.attested_level = attested
+
+    def dark(family: str, title: str, text: str) -> None:
+        cb = getattr(client, "on_option_permission_dark", None)
+        if cb is not None:
+            cb(family, title, text)
+
+    opts.on_permission_dark = dark
+    ev = getattr(client.ib, "errorEvent", None)
+    if ev is not None:
+        ev += opts.on_ib_error
 
 
 __all__ = ["IbkrOptions", "attach_ibkr_options"]

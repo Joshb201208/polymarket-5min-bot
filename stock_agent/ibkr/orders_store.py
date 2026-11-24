@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS orders (
   perm_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS orders_perm ON orders(perm_id);
+CREATE TABLE IF NOT EXISTS option_permission (
+  account_fp TEXT NOT NULL,
+  epoch_id TEXT NOT NULL,
+  family TEXT NOT NULL,
+  code INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (account_fp, epoch_id, family)
+);
 """
 
 
@@ -38,7 +47,26 @@ class OrderRecord:
     qty: float | None = None   # ordered quantity (restart: a partial is not mistaken for the whole)
 
 
-class SqliteOrderStore:
+class _PermissionLatch:
+    """Negative-only options permission latch per (account fingerprint, epoch, family)."""
+
+    def latch_dark(self, account_fp: str, epoch_id: str, family: str, *, code: int, reason: str,
+                   at: datetime) -> bool:
+        """True when this call turned the family dark (first time: alert once)."""
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "INSERT OR IGNORE INTO option_permission (account_fp, epoch_id, family, code, reason, at)"
+                " VALUES (?,?,?,?,?,?)", (account_fp, epoch_id, family, int(code), reason, at.isoformat()))
+            return cur.rowcount == 1
+
+    def dark_families(self, account_fp: str, epoch_id: str) -> dict[str, dict]:
+        rows = self._db.execute(  # type: ignore[attr-defined]
+            "SELECT family, code, reason, at FROM option_permission WHERE account_fp=? AND epoch_id=?",
+            (account_fp, epoch_id)).fetchall()
+        return {r[0]: {"state": "dark", "code": int(r[1]), "reason": r[2], "at": r[3]} for r in rows}
+
+
+class SqliteOrderStore(_PermissionLatch):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:
