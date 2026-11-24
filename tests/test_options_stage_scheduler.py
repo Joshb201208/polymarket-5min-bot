@@ -7,9 +7,10 @@ import pytest
 
 from stock_agent.config import SettingsError, apply_operator_stage_override
 from stock_agent.options_families import Family
+from stock_agent.reporting import ReportBuilder
 from stock_agent.scheduler import StockAgentScheduler
 from tests.options_support import main_config
-from tests.test_options_ledger_provenance import _close_in_two_attempts, _open_struct
+from tests.test_options_ledger_provenance import _close_in_two_attempts, _open_struct, _rows
 
 
 def _scheduler():
@@ -168,6 +169,47 @@ def test_cut_stays_in_force_after_a_later_weekly_pause_expires(world):
             world.clock.advance(seconds=1)
             operator("promote")
             assert ledger.stage_of("long_call") == "active"
+            world.assert_no_orders()
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
+
+
+def test_real_weekly_scorecard_applies_proved_losses_not_raw_guesses(world, monkeypatch):
+    async def check():
+        world.clock.set_et(2026, 12, 18, 16, 20)
+        sched = _scheduler()
+        try:
+            await sched.startup()
+            ledger = sched.options_ledger
+            pause = _rows(8, "order_record", -300.0)
+            cut = [{**row, "family": "long_call"} for row in _rows(15, "activity", -60.0)]
+            unproved = [{**row, "family": "long_put", "pnl_live_equiv_usd": None}
+                        for row in _rows(15, None, -300.0)]
+            cleared = {**cut[0], "structure_id": "resolved-bug", "realised_usd": -420.01}
+            monkeypatch.setattr(ledger, "closed", lambda: [*pause, *cut[1:], cleared, *unproved])
+            sched.store.kv_set("options.r6.acknowledged_breach_ids", ["resolved-bug"])
+            builder = ReportBuilder(config=sched.config, ledger=sched.ledger, options_ledger=ledger,
+                                    health_registry=sched.health, clock=world.clock.now)
+            scorecard = builder.build_weekly_options_scorecard
+            received = {}
+
+            async def capture_scorecard(**kwargs):
+                embeds, payload = await scorecard(**kwargs)
+                received.update(payload)
+                return embeds, payload
+
+            monkeypatch.setattr(builder, "build_weekly_options_scorecard", capture_scorecard)
+            await sched._queue_options_close_reports(builder, sched.ledger.last_snapshot(), world.clock.now_et(),
+                                                     week_end=True)
+            assert sched._option_family_stage(Family.PUT_CREDIT_SPREAD) == "paused"
+            assert ledger.family_stage_decisions()["long_call"]["evidence"]["verdict"] == "CUT"
+            assert sched._option_family_stage(Family.LONG_CALL) == "probation"
+            assert "long_put" not in ledger.family_stage_decisions()
+            assert received["families"]["long_put"]["performance_verdict"] == "HOLD"
+            assert received["families"]["long_call"]["evidence"]["acknowledged_breach_ids"] == ["resolved-bug"]
+            assert any(ev.event.key == "weekly_options_scorecard:2026-50" for ev in sched.alerts.outbox)
             world.assert_no_orders()
         finally:
             await sched._cleanup()

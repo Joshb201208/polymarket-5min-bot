@@ -38,6 +38,7 @@ from stock_agent.options_manager import OptionCandidate, OptionsError, OptionsMa
 from stock_agent.options_provider_runtime import PROVIDER_TIMEOUT, OptionsProviderRuntime
 from stock_agent.options_settings import resolve_mode
 from stock_agent.options_stage_policy import (
+    acknowledged_breach_ids,
     apply_certified_loss_holds,
     apply_weekly_stage_decisions,
     release_review_pauses,
@@ -2649,9 +2650,15 @@ class StockAgentScheduler:
         if week_end:
             try:
                 grade = self._options_report_quote_grade()
-                async with asyncio.timeout(8):
-                    embeds, score = await builder.build_weekly_options_scorecard(as_of_date=day, quote_grade=grade)
                 options_ledger = getattr(self, "options_ledger", None)
+                review_context = {}
+                if self._desk_enabled() and options_ledger is not None:
+                    if acknowledged := acknowledged_breach_ids(options_ledger):
+                        review_context["acknowledged_breach_ids"] = acknowledged
+                async with asyncio.timeout(8):
+                    embeds, score = await builder.build_weekly_options_scorecard(
+                        as_of_date=day, quote_grade=grade, **review_context,
+                    )
                 if self._desk_enabled() and options_ledger is not None:
                     try:
                         apply_weekly_stage_decisions(options_ledger, self.calendar, day, score)

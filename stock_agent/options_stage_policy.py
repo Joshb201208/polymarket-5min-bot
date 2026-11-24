@@ -18,6 +18,11 @@ _COHORT_KEY = "options.r6.applied_performance_cohorts"
 _ACK_KEY = "options.r6.acknowledged_breach_ids"
 
 
+def acknowledged_breach_ids(ledger) -> tuple[str, ...]:
+    raw = ledger.store.kv_get(_ACK_KEY, [])
+    return tuple(x for x in raw if isinstance(x, str)) if isinstance(raw, list) else ()
+
+
 def _underlying_cut(row: Mapping) -> dict | None:
     evidence = row.get("evidence")
     if not isinstance(evidence, Mapping):
@@ -145,7 +150,7 @@ def apply_certified_loss_holds(ledger, rows, *, on_bug) -> None:
                 and actual < -R6_MAX_LOSS_BREACH_MULT * ceiling):
             continue
         with ledger.store.transaction():
-            if structure_id in ledger.store.kv_get(_ACK_KEY, []):
+            if structure_id in acknowledged_breach_ids(ledger):
                 continue  # A queued alert is not proof of an explicit override.
             _record_certified_hold(ledger, family, structure_id, row)
         if structure_id not in seen and on_bug(family, structure_id):
