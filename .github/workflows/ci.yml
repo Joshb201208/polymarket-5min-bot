@@ -22,6 +22,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # the R8 options rollback gate runs the 691e98a code from git history
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:

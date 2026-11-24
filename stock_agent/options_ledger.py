@@ -1,0 +1,1048 @@
+"""Options desk ledger (slice D): nine tables under migration owner ``options`` v1.
+
+Turned on by ``OPTIONS_DESK_LEDGER=1``; when it is off nothing here is
+registered and the 691e98a book (``KvOptionsStore``) is the only store.
+
+Every write is one ``BEGIN IMMEDIATE`` transaction that also rewrites the
+old-shape book ``kv['options.book.v1']`` (R8).  That mirror is what a rolled
+back 691e98a reads: every leg the desk holds is a claimed leg, so the old
+reconcile never adopts a lone short into REPAIR and never buys one back.
+
+Sign convention (INTERFACES.md): every ``*_net`` is per share, signed as the
+order net: ``+`` debit paid, ``-`` credit received.  An opening debit spread has
+``entry_net > 0``; selling it back has ``exit_net < 0``.  Realised dollars on
+``q`` units are ``-(entry_net + exit_net) * 100 * q``.  Money columns ending
+``_usd`` are whole-structure dollars.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+MULTIPLIER = 100
+FLAG = "OPTIONS_DESK_LEDGER"
+OWNER = "options"
+MIRROR_KEY = "options.book.v1"
+MIRROR_DIGEST_KEY = "options.desk.mirror_sha256"
+BRAKE_KEY = "options.desk.brake.v1"
+MIRROR_SCHEMA = 1  # options_book.SCHEMA_VERSION at 691e98a
+CLOSED_KEEP_DAYS = 30
+
+STATES = ("planned", "pending", "legging", "open", "closing", "closed", "void", "unknown", "repair")
+LIVE_STATES = ("planned", "pending", "legging", "open", "closing", "unknown", "repair")
+QUOTE_GRADES = ("realtime", "delayed", "indicative")
+PURPOSES = ("open", "close", "repair")
+ORDER_STATUSES = ("prepared", "submitted", "filled", "partially_filled", "canceled", "expired",
+                  "rejected", "failed")
+TERMINAL_ORDER = ("filled", "partially_filled", "canceled", "expired", "rejected", "failed")
+MARK_QUALITY = ("mid", "intrinsic", "untrusted")
+STAGES = ("probation", "active", "demoted", "paused", "killed")
+EVENT_KINDS = ("open", "partial_open", "partial_close", "close", "roll_out", "roll_in", "assignment",
+               "exercise", "expiry", "adopt", "unknown", "resolve", "void", "leg_abandoned", "state",
+               "desk_rolling_pause_latched", "desk_rolling_pause_released", "desk_session_loss_latched")
+
+# 691e98a Strategy strings for the four legacy families (INTERFACES.md §2 LEGACY_STRATEGY, inverted)
+LEGACY_STRATEGY_OF = {"long_call": "long_call", "long_put": "long_put",
+                      "call_debit_spread": "bull_call_spread", "put_debit_spread": "bear_put_spread"}
+FAMILY_OF_LEGACY = {"long_call": "long_call", "long_put": "long_put",
+                    "bull_call_spread": "call_debit_spread", "bear_put_spread": "put_debit_spread",
+                    "unknown": "custom"}
+VERTICALS = ("call_debit_spread", "put_debit_spread", "put_credit_spread", "call_credit_spread")
+# 691e98a StructState values; desk states the old code doesn't know are mapped
+_MIRROR_STATE = {"planned": "pending", "legging": "pending"}
+
+
+def ledger_enabled(env: Mapping[str, str] | None = None) -> bool:
+    v = (env if env is not None else os.environ).get(FLAG, "")
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+class LedgerError(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------ schema
+def migrate_v1(c: sqlite3.Connection) -> None:
+    # statement by statement: executescript() would COMMIT the migration transaction
+    for stmt in _SCHEMA_V1.split(";\n"):
+        if stmt.strip():
+            c.execute(stmt)
+
+
+_SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS opt_structures (
+    structure_id TEXT PRIMARY KEY,
+    underlying TEXT NOT NULL,
+    family TEXT NOT NULL,
+    family_rev INTEGER NOT NULL DEFAULT 1,
+    direction TEXT,
+    idea_source TEXT NOT NULL,
+    idea_ref TEXT,
+    thesis_id TEXT,
+    story_id TEXT,
+    conviction INTEGER,
+    state TEXT NOT NULL,
+    qty_initial INTEGER NOT NULL CHECK (qty_initial > 0),
+    qty_open INTEGER NOT NULL DEFAULT 0 CHECK (qty_open >= 0),
+    qty_closed INTEGER NOT NULL DEFAULT 0 CHECK (qty_closed >= 0),
+    first_expiry TEXT NOT NULL,
+    last_expiry TEXT NOT NULL,
+    entry_limit_net REAL,
+    entry_net REAL,
+    exit_net REAL,
+    width REAL,
+    max_loss_usd REAL NOT NULL CHECK (max_loss_usd >= 0),
+    max_loss_open_usd REAL NOT NULL DEFAULT 0,
+    max_profit_usd REAL,
+    cash_reserved_usd REAL NOT NULL DEFAULT 0,
+    budget_bucket TEXT,
+    stage_at_entry TEXT NOT NULL,
+    quote_grade TEXT NOT NULL CHECK (quote_grade IN ('realtime','delayed','indicative')),
+    parent_structure_id TEXT,
+    roll_id TEXT,
+    equity_position_id TEXT,
+    exit_reason TEXT,
+    realised_usd REAL NOT NULL DEFAULT 0,
+    pnl_live_equiv_usd REAL,
+    haircut_model TEXT,
+    created_at TEXT NOT NULL,
+    opened_at TEXT,
+    closed_at TEXT,
+    updated_at TEXT NOT NULL,
+    row_version INTEGER NOT NULL DEFAULT 0,
+    notes_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS ix_opt_structures_state ON opt_structures(state);
+CREATE INDEX IF NOT EXISTS ix_opt_structures_family ON opt_structures(family, closed_at);
+
+CREATE TABLE IF NOT EXISTS opt_legs (
+    structure_id TEXT NOT NULL REFERENCES opt_structures(structure_id),
+    leg_no INTEGER NOT NULL,
+    contract TEXT NOT NULL,
+    "right" TEXT NOT NULL CHECK ("right" IN ('call','put')),
+    strike REAL NOT NULL,
+    expiry TEXT NOT NULL,
+    open_side TEXT NOT NULL CHECK (open_side IN ('buy','sell')),
+    ratio INTEGER NOT NULL DEFAULT 1 CHECK (ratio > 0),
+    resolved_kind TEXT,
+    resolved_net REAL,
+    resolved_at TEXT,
+    PRIMARY KEY (structure_id, leg_no)
+);
+CREATE INDEX IF NOT EXISTS ix_opt_legs_contract ON opt_legs(contract);
+
+CREATE TABLE IF NOT EXISTS opt_orders (
+    client_order_id TEXT PRIMARY KEY,
+    structure_id TEXT NOT NULL REFERENCES opt_structures(structure_id),
+    purpose TEXT NOT NULL CHECK (purpose IN ('open','close','repair')),
+    attempt INTEGER NOT NULL,
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    status TEXT NOT NULL,
+    limit_net REAL,
+    mid_net REAL,
+    natural_net REAL,
+    quote_grade TEXT NOT NULL CHECK (quote_grade IN ('realtime','delayed','indicative')),
+    reason TEXT,
+    body_json TEXT NOT NULL DEFAULT '{}',
+    broker_order_id TEXT,
+    filled_qty INTEGER NOT NULL DEFAULT 0,
+    avg_net REAL,
+    prepared_at TEXT NOT NULL,
+    submitted_at TEXT,
+    terminal_at TEXT,
+    last_error TEXT,
+    UNIQUE (structure_id, purpose, attempt)
+);
+CREATE INDEX IF NOT EXISTS ix_opt_orders_structure ON opt_orders(structure_id);
+
+CREATE TABLE IF NOT EXISTS opt_fills (
+    evidence_id TEXT PRIMARY KEY,
+    structure_id TEXT NOT NULL REFERENCES opt_structures(structure_id),
+    client_order_id TEXT,
+    contract TEXT NOT NULL,
+    qty INTEGER NOT NULL,
+    price REAL NOT NULL,
+    at TEXT NOT NULL,
+    source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_opt_fills_order ON opt_fills(client_order_id);
+
+CREATE TABLE IF NOT EXISTS opt_events (
+    event_id TEXT PRIMARY KEY,
+    structure_id TEXT,
+    kind TEXT NOT NULL,
+    qty INTEGER,
+    at TEXT NOT NULL,
+    cash_usd REAL,
+    realised_usd REAL,
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ix_opt_events_structure ON opt_events(structure_id, at);
+
+CREATE TABLE IF NOT EXISTS opt_signals (
+    structure_id TEXT PRIMARY KEY REFERENCES opt_structures(structure_id),
+    captured_at TEXT NOT NULL,
+    quote_grade TEXT NOT NULL CHECK (quote_grade IN ('realtime','delayed','indicative')),
+    spot REAL, iv_rank REAL, iv_pctile REAL, iv30 REAL, hv20 REAL, hv60 REAL,
+    term_slope_30_90 REAL, skew_25d REAL, earn_implied_move REAL, earn_hist_move REAL,
+    fcst_vs_implied REAL, flow_score REAL, net_premium_1d REAL, market_tide REAL,
+    catalyst_kind TEXT, catalyst_at TEXT, dte INTEGER,
+    net_delta REAL, net_gamma REAL, net_theta REAL, net_vega REAL,
+    entry_mid REAL, entry_natural REAL, quote_age_s REAL,
+    provider_asof_json TEXT NOT NULL DEFAULT '{}',
+    signal_schema INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS opt_marks (
+    structure_id TEXT NOT NULL REFERENCES opt_structures(structure_id),
+    session_date TEXT NOT NULL,
+    mark_net REAL,
+    quality TEXT NOT NULL CHECK (quality IN ('mid','intrinsic','untrusted')),
+    unrealised_usd REAL,
+    taken_at TEXT NOT NULL,
+    PRIMARY KEY (structure_id, session_date)
+);
+
+CREATE TABLE IF NOT EXISTS opt_lot_links (
+    link_id TEXT PRIMARY KEY,
+    structure_id TEXT NOT NULL REFERENCES opt_structures(structure_id),
+    position_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('protects','covers','secures_cash')),
+    shares INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_opt_lot_links_position ON opt_lot_links(position_id);
+
+CREATE TABLE IF NOT EXISTS opt_family_stage (
+    family TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('probation','active','demoted','paused','killed')),
+    rule_text TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    decided_by TEXT NOT NULL DEFAULT 'rule',
+    PRIMARY KEY (family, decided_at)
+);
+
+CREATE VIEW IF NOT EXISTS v_opt_family_stage_current AS
+SELECT f.family, f.stage, f.decided_at, f.rule_text
+FROM opt_family_stage f
+WHERE f.decided_at = (SELECT MAX(g.decided_at) FROM opt_family_stage g WHERE g.family = f.family);
+
+CREATE VIEW IF NOT EXISTS v_opt_closed AS
+SELECT s.structure_id, s.underlying, s.family, s.family_rev, s.direction, s.idea_source, s.idea_ref,
+       s.thesis_id, s.story_id, s.stage_at_entry, s.quote_grade, s.budget_bucket, s.qty_initial,
+       s.first_expiry, s.entry_limit_net, s.entry_net, s.exit_net, s.width, s.max_loss_usd,
+       s.max_profit_usd, s.exit_reason, s.realised_usd, s.pnl_live_equiv_usd, s.haircut_model,
+       s.opened_at, s.closed_at,
+       julianday(s.closed_at) - julianday(s.opened_at) AS held_days,
+       CASE WHEN s.max_loss_usd > 0 THEN s.pnl_live_equiv_usd / s.max_loss_usd END AS r_multiple,
+       CASE WHEN s.max_loss_usd > 0 THEN s.realised_usd / s.max_loss_usd END AS r_multiple_raw,
+       s.entry_net - g.entry_mid AS slippage_entry_net,
+       (SELECT MIN(m.unrealised_usd) FROM opt_marks m WHERE m.structure_id = s.structure_id) AS mae_usd,
+       (SELECT MAX(m.unrealised_usd) FROM opt_marks m WHERE m.structure_id = s.structure_id) AS mfe_usd,
+       g.iv_rank, g.skew_25d, g.flow_score, g.catalyst_kind
+FROM opt_structures s LEFT JOIN opt_signals g ON g.structure_id = s.structure_id
+WHERE s.state = 'closed';
+"""
+
+
+# ------------------------------------------------------------------ inputs
+@dataclass(frozen=True)
+class LegRow:
+    contract: str
+    right: str  # call | put
+    strike: float
+    expiry: date | str
+    open_side: str  # buy | sell
+    ratio: int = 1
+
+    @property
+    def sign(self) -> int:
+        return 1 if self.open_side == "buy" else -1
+
+
+@dataclass(frozen=True)
+class StructureSpec:
+    underlying: str
+    family: str
+    direction: str | None
+    idea_source: str
+    qty: int
+    legs: Sequence[LegRow | tuple]
+    entry_limit_net: float
+    max_loss_usd: float
+    stage_at_entry: str
+    family_rev: int = 1
+    idea_ref: str | None = None
+    thesis_id: str | None = None
+    story_id: str | None = None
+    conviction: int | None = None
+    max_profit_usd: float | None = None
+    width: float | None = None
+    budget_bucket: str | None = None
+    cash_reserved_usd: float | None = None  # default: max loss
+    equity_position_id: str | None = None  # protective_put: the lot it protects
+    equity_shares: int | None = None
+    parent_structure_id: str | None = None
+    roll_id: str | None = None
+    structure_id: str | None = None
+
+
+@dataclass(frozen=True)
+class OrderSpec:
+    limit_net: float
+    quote_grade: str
+    body: Mapping[str, Any] = field(default_factory=dict)
+    mid_net: float | None = None
+    natural_net: float | None = None
+    qty: int | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SignalSnapshot:
+    quote_grade: str
+    captured_at: datetime | None = None
+    spot: float | None = None
+    iv_rank: float | None = None
+    iv_pctile: float | None = None
+    iv30: float | None = None
+    hv20: float | None = None
+    hv60: float | None = None
+    term_slope_30_90: float | None = None
+    skew_25d: float | None = None
+    earn_implied_move: float | None = None
+    earn_hist_move: float | None = None
+    fcst_vs_implied: float | None = None
+    flow_score: float | None = None
+    net_premium_1d: float | None = None
+    market_tide: float | None = None
+    catalyst_kind: str | None = None
+    catalyst_at: datetime | str | None = None
+    dte: int | None = None
+    net_delta: float | None = None
+    net_gamma: float | None = None
+    net_theta: float | None = None
+    net_vega: float | None = None
+    entry_mid: float | None = None
+    entry_natural: float | None = None
+    quote_age_s: float | None = None
+    provider_asof: Mapping[str, str] = field(default_factory=dict)
+    signal_schema: int = 1
+
+
+@dataclass(frozen=True)
+class FillEvidence:
+    evidence_id: str
+    client_order_id: str
+    contract: str
+    qty: int  # signed contracts: + bought, - sold
+    price: float  # per share, >= 0
+    at: datetime
+    source: str = "broker_fill"
+
+
+# -------------------------------------------------------- live-equivalent P&L
+@dataclass(frozen=True)
+class LiveEquivModel:
+    """R2 haircut: each filled order is moved ``haircut`` of the way from its fill
+    toward natural, plus a per-contract fee per side.  Placeholder numbers until
+    test_harness / strategy_analyst publish the model; ``name`` is stored on
+    every row so a later model can re-score history."""
+
+    name: str = "toward_natural_h50_fee065_v0"
+    haircut: float = 0.5
+    fee_per_contract: float = 0.65
+
+    def cost(self, orders: Iterable[Mapping[str, Any]], legs_per_unit: int) -> float:
+        usd = 0.0
+        for o in orders:
+            q = int(o["filled_qty"] or 0)
+            if q <= 0 or o["avg_net"] is None:
+                continue
+            if o["natural_net"] is not None:
+                usd += self.haircut * max(0.0, float(o["natural_net"]) - float(o["avg_net"])) * MULTIPLIER * q
+            usd += self.fee_per_contract * legs_per_unit * q
+        return round(usd, 2)
+
+
+# ------------------------------------------------------------------ helpers
+def _iso(v: Any) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.astimezone(timezone.utc).isoformat() if v.tzinfo else v.isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v)
+
+
+def _sha(*parts: Any) -> str:
+    return hashlib.sha1("|".join("" if p is None else str(p) for p in parts).encode()).hexdigest()
+
+
+def _cid(purpose: str, sid: str, attempt: int) -> str:
+    # same family of shape as 691e98a's sa-opt-{kind}-{id12}-{n}-{sha10}; 'dsk' marks the desk
+    return f"sa-dsk-{purpose}-{sid[-12:]}-{attempt}-{_sha(purpose, sid, attempt)[:10]}"
+
+
+def _as_leg(leg: LegRow | tuple) -> LegRow:
+    return leg if isinstance(leg, LegRow) else LegRow(*leg)
+
+
+def _canon(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def mirror_digest(blob: Any) -> str:
+    return hashlib.sha256(_canon(blob).encode()).hexdigest()
+
+
+# ------------------------------------------------------------------ ledger
+class OptionsLedger:
+    """Write API of INTERFACES.md §11.  Construct before ``store.open()`` (or call
+    ``store.apply_migrations()`` after) so the ``options`` v1 migration runs."""
+
+    def __init__(self, store: Any, clock: Callable[[], datetime] | None = None, *,
+                 live_equiv: LiveEquivModel | None = None, register: bool = True):
+        self.store = store
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.live_equiv = live_equiv or LiveEquivModel()
+        if register:
+            store.register_migration(1, OWNER, migrate_v1)
+            if getattr(store, "_conn", None) is not None:
+                store.apply_migrations()
+
+    # ------------------------------------------------------------ plumbing
+    def _now(self) -> str:
+        return _iso(self._clock())
+
+    def _txn(self):
+        return self.store.transaction()
+
+    def _q(self, c, sql: str, args: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        return [dict(r) for r in c.execute(sql, tuple(args)).fetchall()]
+
+    def _one(self, c, sql: str, args: Sequence[Any] = ()) -> dict[str, Any] | None:
+        r = c.execute(sql, tuple(args)).fetchone()
+        return dict(r) if r is not None else None
+
+    def _struct(self, c, sid: str) -> dict[str, Any]:
+        s = self._one(c, "SELECT * FROM opt_structures WHERE structure_id=?", (sid,))
+        if s is None:
+            raise LedgerError(f"unknown structure {sid}")
+        return s
+
+    def _event(self, c, sid: str | None, kind: str, *, key: Any, qty: int | None = None,
+               cash_usd: float | None = None, realised_usd: float | None = None,
+               evidence: Sequence[str] = (), detail: Mapping[str, Any] | None = None,
+               at: str | None = None) -> bool:
+        if kind not in EVENT_KINDS:
+            raise LedgerError(f"bad event kind {kind}")
+        eid = _sha(sid, kind, key)
+        cur = c.execute(
+            "INSERT OR IGNORE INTO opt_events(event_id, structure_id, kind, qty, at, cash_usd, realised_usd,"
+            " evidence_ids_json, detail_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (eid, sid, kind, qty, at or self._now(), cash_usd, realised_usd,
+             json.dumps(list(evidence)), _canon(dict(detail or {}))))
+        return cur.rowcount == 1
+
+    def _touch(self, c, sid: str, **cols: Any) -> None:
+        cols["updated_at"] = self._now()
+        sets = ", ".join(f"{k}=?" for k in cols)
+        c.execute(f"UPDATE opt_structures SET {sets}, row_version=row_version+1 WHERE structure_id=?",
+                  (*cols.values(), sid))
+
+    def _note(self, c, sid: str, text: str) -> None:
+        s = self._struct(c, sid)
+        notes = json.loads(s["notes_json"] or "[]")
+        notes.append(f"{self._now()} {text}")
+        self._touch(c, sid, notes_json=json.dumps(notes[-50:]))
+
+    # --------------------------------------------------------------- opens
+    def open_structure(self, spec: StructureSpec, order: OrderSpec, signal: SignalSnapshot) -> str:
+        legs = [_as_leg(lg) for lg in spec.legs]
+        if not legs:
+            raise LedgerError("structure without legs")
+        if spec.qty <= 0:
+            raise LedgerError("qty must be positive")
+        for g in (order.quote_grade, signal.quote_grade):
+            if g not in QUOTE_GRADES:
+                raise LedgerError(f"bad quote grade {g!r}")
+        if spec.stage_at_entry not in STAGES:
+            raise LedgerError(f"bad stage {spec.stage_at_entry!r}")
+        if spec.max_loss_usd is None or spec.max_loss_usd < 0:
+            raise LedgerError("max_loss_usd is required and >= 0")
+        sid = spec.structure_id or f"dsk-{uuid.uuid4().hex[:16]}"
+        now = self._now()
+        expiries = sorted(_iso(lg.expiry) for lg in legs)
+        cash = spec.max_loss_usd if spec.cash_reserved_usd is None else spec.cash_reserved_usd
+        with self._txn() as c:
+            c.execute(
+                "INSERT INTO opt_structures(structure_id, underlying, family, family_rev, direction, idea_source,"
+                " idea_ref, thesis_id, story_id, conviction, state, qty_initial, qty_open, first_expiry,"
+                " last_expiry, entry_limit_net, width, max_loss_usd, max_loss_open_usd, max_profit_usd,"
+                " cash_reserved_usd, budget_bucket, stage_at_entry, quote_grade, parent_structure_id, roll_id,"
+                " equity_position_id, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, spec.underlying, spec.family, spec.family_rev, spec.direction, spec.idea_source,
+                 spec.idea_ref, spec.thesis_id, spec.story_id, spec.conviction, spec.qty, expiries[0],
+                 expiries[-1], spec.entry_limit_net, spec.width, spec.max_loss_usd, spec.max_loss_usd,
+                 spec.max_profit_usd, cash, spec.budget_bucket, spec.stage_at_entry, signal.quote_grade,
+                 spec.parent_structure_id, spec.roll_id, spec.equity_position_id, now, now))
+            for i, lg in enumerate(legs):
+                c.execute('INSERT INTO opt_legs(structure_id, leg_no, contract, "right", strike, expiry,'
+                          " open_side, ratio) VALUES (?,?,?,?,?,?,?,?)",
+                          (sid, i, lg.contract, lg.right, float(lg.strike), _iso(lg.expiry), lg.open_side,
+                           int(lg.ratio)))
+            sig = asdict(signal)
+            sig["captured_at"] = _iso(signal.captured_at) or now
+            sig["catalyst_at"] = _iso(signal.catalyst_at)
+            sig["provider_asof_json"] = _canon(dict(sig.pop("provider_asof") or {}))
+            cols = ["structure_id", *sig]
+            c.execute(f"INSERT INTO opt_signals({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                      (sid, *sig.values()))
+            if spec.equity_position_id:
+                c.execute("INSERT INTO opt_lot_links(link_id, structure_id, position_id, role, shares, started_at)"
+                          " VALUES (?,?,?,?,?,?)",
+                          (_sha(sid, spec.equity_position_id, "protects"), sid, spec.equity_position_id,
+                           "protects", int(spec.equity_shares or 0), now))
+            self._prepare(c, sid, "open", order)
+            self._write_mirror(c)
+        return sid
+
+    # -------------------------------------------------------------- orders
+    def prepare_order(self, structure_id: str, purpose: str, limit_net: float, body: Mapping[str, Any],
+                      *, quote_grade: str = "indicative", mid_net: float | None = None,
+                      natural_net: float | None = None, qty: int | None = None,
+                      reason: str | None = None) -> str:
+        if purpose not in PURPOSES:
+            raise LedgerError(f"bad purpose {purpose!r}")
+        with self._txn() as c:
+            cid = self._prepare(c, structure_id, purpose,
+                                OrderSpec(limit_net, quote_grade, body, mid_net, natural_net, qty, reason))
+            self._write_mirror(c)
+        return cid
+
+    def _prepare(self, c, sid: str, purpose: str, o: OrderSpec) -> str:
+        if o.quote_grade not in QUOTE_GRADES:
+            raise LedgerError(f"bad quote grade {o.quote_grade!r}")
+        s = self._struct(c, sid)
+        live = self._one(c, "SELECT client_order_id FROM opt_orders WHERE structure_id=? AND status IN"
+                            " ('prepared','submitted')", (sid,))
+        if live:
+            raise LedgerError(f"{sid} already has a working order {live['client_order_id']}")
+        if purpose == "open":
+            qty = o.qty or (s["qty_initial"] - s["qty_open"])
+        else:
+            qty = o.qty or s["qty_open"]
+            if s["state"] not in ("open", "closing", "repair", "unknown"):
+                raise LedgerError(f"cannot {purpose} a structure in state {s['state']}")
+        if qty <= 0:
+            raise LedgerError("order qty must be positive")
+        n = self._one(c, "SELECT COALESCE(MAX(attempt), 0) AS n FROM opt_orders WHERE structure_id=? AND purpose=?",
+                      (sid, purpose))["n"] + 1
+        cid = _cid(purpose, sid, n)
+        c.execute("INSERT INTO opt_orders(client_order_id, structure_id, purpose, attempt, qty, status, limit_net,"
+                  " mid_net, natural_net, quote_grade, reason, body_json, prepared_at)"
+                  " VALUES (?,?,?,?,?,'prepared',?,?,?,?,?,?,?)",
+                  (cid, sid, purpose, n, qty, o.limit_net, o.mid_net, o.natural_net, o.quote_grade, o.reason,
+                   _canon(dict(o.body or {})), self._now()))
+        if purpose != "open":
+            self._touch(c, sid, state="closing" if purpose == "close" else s["state"],
+                        exit_reason=o.reason or s["exit_reason"])
+        return cid
+
+    def order_submitted(self, cid: str, broker_order_id: str) -> None:
+        with self._txn() as c:
+            c.execute("UPDATE opt_orders SET status='submitted', broker_order_id=?, submitted_at=?"
+                      " WHERE client_order_id=? AND status IN ('prepared','submitted')",
+                      (broker_order_id, self._now(), cid))
+            self._write_mirror(c)
+
+    def order_terminal(self, cid: str, status: str, filled_qty: int, avg_net: float | None,
+                       evidence_ids: Sequence[str] = ()) -> bool:
+        """Final state of an order.  ``avg_net`` is the cumulative signed average
+        per unit.  Replays are no-ops (returns False)."""
+        if status not in TERMINAL_ORDER:
+            raise LedgerError(f"bad terminal status {status!r}")
+        with self._txn() as c:
+            o = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
+            if o is None:
+                raise LedgerError(f"unknown order {cid}")
+            if o["status"] in TERMINAL_ORDER:
+                return False
+            self._progress(c, o, int(filled_qty), avg_net, list(evidence_ids))
+            c.execute("UPDATE opt_orders SET status=?, terminal_at=? WHERE client_order_id=?",
+                      (status, self._now(), cid))
+            s = self._struct(c, o["structure_id"])
+            if o["purpose"] == "open" and int(filled_qty) == 0 and s["qty_open"] == 0 and s["qty_closed"] == 0:
+                self._touch(c, s["structure_id"], state="void", closed_at=self._now(), cash_reserved_usd=0,
+                            max_loss_open_usd=0)
+                self._event(c, s["structure_id"], "void", key=cid, qty=0, evidence=evidence_ids)
+            elif o["purpose"] == "open":
+                self._touch(c, s["structure_id"], cash_reserved_usd=0)
+            elif s["state"] == "closing":  # close ended with contracts still open
+                self._touch(c, s["structure_id"], state="open")
+            self._write_mirror(c)
+        return True
+
+    def record_fill(self, ev: FillEvidence) -> bool:
+        """Per-leg fill evidence; complete units move the structure.  Idempotent."""
+        with self._txn() as c:
+            o = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (ev.client_order_id,))
+            if o is None:
+                raise LedgerError(f"fill for unknown order {ev.client_order_id}")
+            cur = c.execute("INSERT OR IGNORE INTO opt_fills(evidence_id, structure_id, client_order_id, contract,"
+                            " qty, price, at, source) VALUES (?,?,?,?,?,?,?,?)",
+                            (ev.evidence_id, o["structure_id"], ev.client_order_id, ev.contract, int(ev.qty),
+                             float(ev.price), _iso(ev.at), ev.source))
+            if cur.rowcount == 0:
+                return False
+            legs = self._unresolved_legs(c, o["structure_id"])
+            fills = self._q(c, "SELECT contract, SUM(qty) AS q, SUM(qty * price) AS v FROM opt_fills"
+                               " WHERE client_order_id=? GROUP BY contract", (ev.client_order_id,))
+            by = {f["contract"]: f for f in fills}
+            units, net = None, 0.0
+            for lg in legs:
+                f = by.get(lg["contract"])
+                done = 0 if f is None else abs(int(f["q"])) // int(lg["ratio"])
+                units = done if units is None else min(units, done)
+                if f is not None and f["q"]:
+                    net += float(f["v"]) / int(f["q"]) * (1 if int(f["q"]) > 0 else -1) * int(lg["ratio"])  # avg price, signed
+            if units and units > int(o["filled_qty"]) and o["status"] not in TERMINAL_ORDER:
+                self._progress(c, o, units, round(net, 4), [ev.evidence_id])
+            self._write_mirror(c)
+        return True
+
+    def _unresolved_legs(self, c, sid: str) -> list[dict[str, Any]]:
+        return self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? AND resolved_kind IS NULL ORDER BY leg_no",
+                       (sid,))
+
+    def _progress(self, c, o: Mapping[str, Any], filled: int, avg_net: float | None,
+                  evidence: list[str]) -> None:
+        prev = int(o["filled_qty"] or 0)
+        delta = filled - prev
+        if delta < 0:
+            raise LedgerError(f"filled qty went backwards on {o['client_order_id']}")
+        if delta == 0:
+            return
+        if avg_net is None:
+            raise LedgerError(f"fill without a price on {o['client_order_id']}")
+        prev_avg = float(o["avg_net"] or 0.0)
+        tranche = (float(avg_net) * filled - prev_avg * prev) / delta
+        c.execute("UPDATE opt_orders SET filled_qty=?, avg_net=? WHERE client_order_id=?",
+                  (filled, avg_net, o["client_order_id"]))
+        sid = o["structure_id"]
+        s = self._struct(c, sid)
+        now = self._now()
+        key = (o["client_order_id"], filled)
+        if o["purpose"] == "open":
+            q_open = s["qty_open"] + delta
+            entry = ((float(s["entry_net"] or 0.0) * s["qty_open"]) + tranche * delta) / q_open
+            whole = q_open >= s["qty_initial"]
+            per_unit_ml = s["max_loss_usd"] / s["qty_initial"]
+            self._touch(c, sid, qty_open=q_open, entry_net=round(entry, 4), state="open",
+                        opened_at=s["opened_at"] or now, max_loss_open_usd=round(per_unit_ml * q_open, 2))
+            self._event(c, sid, "open" if whole else "partial_open", key=key, qty=delta,
+                        cash_usd=round(-tranche * MULTIPLIER * delta, 2), evidence=evidence,
+                        detail={"net": round(tranche, 4), "client_order_id": o["client_order_id"]})
+            return
+        resolved = sum(float(r["resolved_net"] or 0.0) for r in
+                       self._q(c, "SELECT resolved_net FROM opt_legs WHERE structure_id=? AND resolved_kind IS"
+                                  " NOT NULL", (sid,)))
+        self._close_units(c, s, delta, tranche + resolved, key, evidence, o["client_order_id"])
+
+    def _close_units(self, c, s: Mapping[str, Any], qty: int, exit_unit: float, key: Any,
+                     evidence: Sequence[str], cid: str | None) -> None:
+        sid = s["structure_id"]
+        if qty > s["qty_open"]:
+            raise LedgerError(f"{sid}: closing {qty} of {s['qty_open']} open")
+        entry = float(s["entry_net"] or 0.0)
+        realised = round(-(entry + exit_unit) * MULTIPLIER * qty, 2)
+        q_left = s["qty_open"] - qty
+        closed = s["qty_closed"] + qty
+        exit_avg = ((float(s["exit_net"] or 0.0) * s["qty_closed"]) + exit_unit * qty) / closed
+        cols: dict[str, Any] = dict(qty_open=q_left, qty_closed=closed, exit_net=round(exit_avg, 4),
+                                    realised_usd=round(float(s["realised_usd"] or 0.0) + realised, 2),
+                                    max_loss_open_usd=round(s["max_loss_usd"] / s["qty_initial"] * q_left, 2))
+        if q_left == 0:
+            cols.update(state="closed", closed_at=self._now())
+        self._touch(c, sid, **cols)
+        self._event(c, sid, "close" if q_left == 0 else "partial_close", key=key, qty=qty,
+                    cash_usd=round(-exit_unit * MULTIPLIER * qty, 2), realised_usd=realised, evidence=evidence,
+                    detail={"net": round(exit_unit, 4), "client_order_id": cid})
+        if q_left == 0:
+            self._score(c, sid)
+
+    def _score(self, c, sid: str) -> None:
+        s = self._struct(c, sid)
+        orders = self._q(c, "SELECT * FROM opt_orders WHERE structure_id=?", (sid,))
+        legs = self._q(c, "SELECT ratio FROM opt_legs WHERE structure_id=?", (sid,))
+        cost = self.live_equiv.cost(orders, sum(int(x["ratio"]) for x in legs))
+        self._touch(c, sid, pnl_live_equiv_usd=round(float(s["realised_usd"]) - cost, 2),
+                    haircut_model=self.live_equiv.name)
+
+    # ---------------------------------------------------------- activities
+    def record_activity(self, activity: Mapping[str, Any], *, underlying_price: float | None = None) -> bool:
+        """OPEXP / OPASN / OPEXC on a desk leg.  The leg is resolved at 0 (expiry)
+        or intrinsic (assignment/exercise, from ``underlying_price`` or
+        ``activity['intrinsic']``).  OPTRD (the paired stock trade) belongs to the
+        core ledger and is ignored here.  Returns True when something changed."""
+        kind = str(activity.get("activity_type") or "").upper()
+        if kind == "OPTRD" or kind not in ("OPEXP", "OPASN", "OPEXC"):
+            return False
+        contract = activity.get("symbol")
+        aid = activity.get("id") or _sha(kind, contract, activity.get("date"), activity.get("qty"))
+        ek = {"OPEXP": "expiry", "OPASN": "assignment", "OPEXC": "exercise"}[kind]
+        with self._txn() as c:
+            row = self._one(
+                c, "SELECT l.*, s.qty_open FROM opt_legs l JOIN opt_structures s USING(structure_id)"
+                   " WHERE l.contract=? AND l.resolved_kind IS NULL AND s.state IN ('open','closing','repair',"
+                   "'unknown') ORDER BY s.opened_at, s.structure_id LIMIT 1", (contract,))
+            if row is None:
+                return False
+            sid = row["structure_id"]
+            if not self._event(c, sid, ek, key=aid, qty=int(abs(float(activity.get("qty") or 0))),
+                               evidence=[str(aid)], detail={"contract": contract, "activity_type": kind}):
+                return False
+            intrinsic = activity.get("intrinsic")
+            if intrinsic is None and kind == "OPEXP":
+                intrinsic = 0.0
+            if intrinsic is None and underlying_price is not None:
+                k = float(row["strike"])
+                intrinsic = max(0.0, (underlying_price - k) if row["right"] == "call" else (k - underlying_price))
+            want = int(row["ratio"]) * int(row["qty_open"])
+            got = int(abs(float(activity.get("qty") or 0)))
+            if intrinsic is None or got != want:
+                self._touch(c, sid, state="unknown")
+                self._note(c, sid, f"{kind} on {contract} qty {got} (expected {want}); needs evidence")
+                self._write_mirror(c)
+                return True
+            # value per structure unit, signed as an order net to dispose of the leg
+            sign = 1 if row["open_side"] == "buy" else -1
+            resolved = -sign * float(intrinsic) * int(row["ratio"])
+            c.execute("UPDATE opt_legs SET resolved_kind=?, resolved_net=?, resolved_at=? WHERE structure_id=? AND"
+                      " leg_no=?", (ek, round(resolved, 4), self._now(), sid, row["leg_no"]))
+            s = self._struct(c, sid)
+            left = self._unresolved_legs(c, sid)
+            if not left:
+                total = sum(float(r["resolved_net"]) for r in
+                            self._q(c, "SELECT resolved_net FROM opt_legs WHERE structure_id=?", (sid,)))
+                if s["exit_reason"] is None:
+                    self._touch(c, sid, exit_reason=ek)
+                    s = self._struct(c, sid)
+                self._close_units(c, s, s["qty_open"], total, ("resolve", aid), [str(aid)], None)
+            elif kind != "OPEXP" or any(r["open_side"] == "sell" for r in left):
+                # shares from an assignment/exercise, or a short left alone: slice A repairs it
+                self._touch(c, sid, state="repair")
+            self._write_mirror(c)
+        return True
+
+    # ------------------------------------------------------- state & marks
+    def set_state(self, structure_id: str, state: str, note: str) -> None:
+        if state not in STATES:
+            raise LedgerError(f"bad state {state!r}")
+        with self._txn() as c:
+            s = self._struct(c, structure_id)
+            cols: dict[str, Any] = {"state": state}
+            if state in ("closed", "void") and not s["closed_at"]:
+                cols["closed_at"] = self._now()
+            self._touch(c, structure_id, **cols)
+            self._note(c, structure_id, f"{s['state']}->{state}: {note}")
+            self._event(c, structure_id, "state", key=(s["row_version"], state),
+                        detail={"from": s["state"], "to": state, "note": note})
+            self._write_mirror(c)
+
+    def upsert_mark(self, structure_id: str, session_date: date | str, mark_net: float | None,
+                    quality: str) -> None:
+        """Daily mark: ``mark_net`` is the signed net to open the structure now
+        (a debit spread worth 3.00 is +3.00).  Untrusted marks keep no P&L."""
+        if quality not in MARK_QUALITY:
+            raise LedgerError(f"bad mark quality {quality!r}")
+        with self._txn() as c:
+            s = self._struct(c, structure_id)
+            unreal = None
+            if quality != "untrusted" and mark_net is not None and s["entry_net"] is not None:
+                unreal = round((float(mark_net) - float(s["entry_net"])) * MULTIPLIER * s["qty_open"]
+                               + float(s["realised_usd"] or 0.0), 2)
+            c.execute("INSERT INTO opt_marks(structure_id, session_date, mark_net, quality, unrealised_usd, taken_at)"
+                      " VALUES (?,?,?,?,?,?) ON CONFLICT(structure_id, session_date) DO UPDATE SET"
+                      " mark_net=excluded.mark_net, quality=excluded.quality,"
+                      " unrealised_usd=excluded.unrealised_usd, taken_at=excluded.taken_at",
+                      (structure_id, _iso(session_date), mark_net, quality, unreal, self._now()))
+
+    def set_family_stage(self, family: str, stage: str, rule_text: str, evidence: Mapping[str, Any],
+                         *, decided_by: str = "rule") -> None:
+        if stage not in STAGES:
+            raise LedgerError(f"bad stage {stage!r}")
+        with self._txn() as c:
+            c.execute("INSERT OR REPLACE INTO opt_family_stage(family, decided_at, stage, rule_text, evidence_json,"
+                      " decided_by) VALUES (?,?,?,?,?,?)",
+                      (family, self._now(), stage, rule_text, _canon(dict(evidence)), decided_by))
+
+    def end_lot_link(self, position_id: str) -> int:
+        with self._txn() as c:
+            return c.execute("UPDATE opt_lot_links SET ended_at=? WHERE position_id=? AND ended_at IS NULL",
+                             (self._now(), position_id)).rowcount
+
+    # ---------------------------------------------------------------- brake
+    def save_brake(self, state: Mapping[str, Any], events: Iterable[tuple[str, str, Mapping[str, Any]]]) -> None:
+        """Slice B's BrakeState record plus its latch/release events, atomically."""
+        with self._txn() as c:
+            c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?,?,?)",
+                      (BRAKE_KEY, _canon(dict(state)), self._now()))
+            for name, at, detail in events:
+                if not name.startswith("desk_"):
+                    raise LedgerError(f"not a desk event {name!r}")
+                self._event(c, None, name, key=(at, (detail or {}).get("session_index")), at=at, detail=detail)
+
+    def load_brake(self) -> dict[str, Any] | None:
+        return self.store.kv_get(BRAKE_KEY, None)
+
+    # ---------------------------------------------------------------- reads
+    def get(self, structure_id: str) -> dict[str, Any] | None:
+        with self._txn() as c:
+            s = self._one(c, "SELECT * FROM opt_structures WHERE structure_id=?", (structure_id,))
+            if s is not None:
+                s["legs"] = self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? ORDER BY leg_no", (structure_id,))
+        return s
+
+    def live(self) -> list[dict[str, Any]]:
+        ph = ",".join("?" * len(LIVE_STATES))
+        with self._txn() as c:
+            return self._q(c, f"SELECT * FROM opt_structures WHERE state IN ({ph}) ORDER BY created_at, structure_id",
+                           LIVE_STATES)
+
+    def events(self, structure_id: str | None = None) -> list[dict[str, Any]]:
+        with self._txn() as c:
+            if structure_id is None:
+                return self._q(c, "SELECT * FROM opt_events WHERE structure_id IS NULL ORDER BY at, event_id")
+            return self._q(c, "SELECT * FROM opt_events WHERE structure_id=? ORDER BY at, rowid", (structure_id,))
+
+    def marks(self, structure_id: str) -> list[dict[str, Any]]:
+        with self._txn() as c:
+            return self._q(c, "SELECT * FROM opt_marks WHERE structure_id=? ORDER BY session_date", (structure_id,))
+
+    def orders(self, structure_id: str) -> list[dict[str, Any]]:
+        with self._txn() as c:
+            return self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? ORDER BY prepared_at, attempt",
+                           (structure_id,))
+
+    def closed(self, since: datetime | str | None = None, family: str | None = None) -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM v_opt_closed WHERE 1=1", []
+        if since is not None:
+            sql += " AND closed_at >= ?"
+            args.append(_iso(since))
+        if family is not None:
+            sql += " AND family = ?"
+            args.append(family)
+        with self._txn() as c:
+            return self._q(c, sql + " ORDER BY closed_at, structure_id", args)
+
+    scorecard = closed
+
+    def family_stages(self) -> dict[str, str]:
+        with self._txn() as c:
+            return {r["family"]: r["stage"] for r in self._q(c, "SELECT * FROM v_opt_family_stage_current")}
+
+    def stage_of(self, family: str, default: str = "probation") -> str:
+        return self.family_stages().get(family, default)
+
+    def commitments(self) -> tuple:
+        """Same shape as OptionsManager.commitments(): max loss for every live
+        structure, plus the reserved cash and order ids while it is pending."""
+        from decimal import Decimal
+
+        from stock_agent.risk_manager import OptionCommitment
+        out = []
+        with self._txn() as c:
+            for s in self._q(c, f"SELECT * FROM opt_structures WHERE state IN ({','.join('?' * len(LIVE_STATES))})"
+                                " ORDER BY created_at, structure_id", LIVE_STATES):
+                pending = s["state"] in ("planned", "pending", "legging")
+                ml = s["max_loss_usd"] if pending and s["qty_open"] == 0 else s["max_loss_open_usd"]
+                ids: tuple[str, ...] = ()
+                cash = Decimal(0)
+                if pending:
+                    o = self._one(c, "SELECT * FROM opt_orders WHERE structure_id=? AND purpose='open' AND status IN"
+                                     " ('prepared','submitted') ORDER BY attempt DESC LIMIT 1", (s["structure_id"],))
+                    if o is not None:
+                        ids = tuple(i for i in (o["broker_order_id"], o["client_order_id"]) if i)
+                        cash = Decimal(str(round(s["cash_reserved_usd"], 2)))
+                out.append(OptionCommitment(s["structure_id"], Decimal(str(round(ml, 2))), cash, order_ids=ids))
+        return tuple(out)
+
+    # --------------------------------------------------------------- mirror
+    def _write_mirror(self, c) -> None:
+        row = c.execute("SELECT value_json FROM kv WHERE key=?", (MIRROR_KEY,)).fetchone()
+        blob = json.loads(row[0]) if row else {}
+        cutoff = _iso(self._clock() - timedelta(days=CLOSED_KEEP_DAYS))
+        mine = self._q(c, "SELECT * FROM opt_structures WHERE state NOT IN ('closed','void') OR closed_at >= ?"
+                          " ORDER BY created_at, structure_id", (cutoff,))
+        desk_ids = {s["structure_id"] for s in mine}
+        all_desk = {r[0] for r in c.execute("SELECT structure_id FROM opt_structures")}
+        # structures the old manager owned and the desk never imported are kept verbatim
+        kept = [d for d in blob.get("structures", []) if d.get("id") not in all_desk]
+        structs = kept + [self._old_shape(c, s) for s in mine if s["structure_id"] in desk_ids]
+        new = {"schema": MIRROR_SCHEMA, "structures": structs,
+               "cooldowns": blob.get("cooldowns", {}), "meta": blob.get("meta", {})}
+        now = self._now()
+        c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?,?,?)",
+                  (MIRROR_KEY, json.dumps(new, default=str), now))
+        c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?,?,?)",
+                  (MIRROR_DIGEST_KEY, json.dumps(mirror_digest(json.loads(json.dumps(new, default=str)))), now))
+
+    def _old_shape(self, c, s: Mapping[str, Any]) -> dict[str, Any]:
+        """One structure as 691e98a's options_book.Structure dict."""
+        legs = self._unresolved_legs(c, s["structure_id"])
+        if s["state"] in ("closed", "void"):
+            legs = self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? ORDER BY leg_no", (s["structure_id"],))
+        legacy = s["family"] in LEGACY_STRATEGY_OF
+        orders = self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? ORDER BY attempt", (s["structure_id"],))
+        last_open = next((o for o in reversed(orders) if o["purpose"] == "open"), None)
+        last_close = next((o for o in reversed(orders) if o["purpose"] != "open"), None)
+        state = _MIRROR_STATE.get(s["state"], s["state"])
+        qty = s["qty_open"] if s["qty_open"] > 0 else (s["qty_initial"] if state == "pending" else s["qty_closed"])
+        entry = s["entry_net"]
+        exit_credit = None if s["exit_net"] is None else round(-float(s["exit_net"]), 4)
+        d: dict[str, Any] = {
+            "id": s["structure_id"], "underlying": s["underlying"],
+            "strategy": LEGACY_STRATEGY_OF.get(s["family"], s["family"]),
+            # thesis exits and profit/loss limits only for the four legacy families: the
+            # old rules don't know credit or volatility shapes, so they get T-2 and ex-div only
+            "direction": s["direction"] if legacy and s["direction"] in ("bullish", "bearish") else None,
+            "qty": max(int(qty), 1), "expiry": s["first_expiry"],
+            "legs": [{"symbol": lg["contract"], "side": lg["open_side"], "type": lg["right"],
+                      "strike": float(lg["strike"]), "expiry": lg["expiry"], "ratio": int(lg["ratio"])}
+                     for lg in legs],
+            "state": state,
+            "source": "news" if s["idea_source"] == "news" else "scan",
+            "thesis_id": s["thesis_id"], "conviction": s["conviction"], "story_id": s["story_id"],
+            "opened_at": s["opened_at"],
+            "entry_debit": entry if legacy else None,
+            "width": s["width"] if legacy and s["family"] in VERTICALS else None,
+            "max_loss": s["max_loss_open_usd"] if s["qty_open"] > 0 else s["max_loss_usd"],
+            "limit_debit": s["entry_limit_net"] if legacy else None,
+            "open_client_id": last_open["client_order_id"] if last_open else None,
+            "open_order_id": last_open["broker_order_id"] if last_open else None,
+            "close_client_id": last_close["client_order_id"] if last_close else None,
+            "close_order_id": last_close["broker_order_id"] if last_close else None,
+            "close_attempts": sum(1 for o in orders if o["purpose"] != "open"),
+            "exit_reason": s["exit_reason"],
+            "exit_credit": exit_credit,
+            "realized_pnl": float(s["realised_usd"]) if s["state"] == "closed" else None,
+            "partial_pnl": float(s["realised_usd"]) if s["state"] != "closed" else 0.0,
+            "partial_qty": int(s["qty_closed"]) if s["state"] != "closed" else 0,
+            "closed_at": s["closed_at"],
+            "entry_greeks": {}, "notes": [],
+            # INTERFACES.md §3 optional fields (ignored by 691e98a's from_dict)
+            "family": s["family"], "net_open_ps": entry, "quote_grade": s["quote_grade"],
+            "stage_at_entry": s["stage_at_entry"], "idea_source": s["idea_source"], "idea_id": s["idea_ref"],
+            "max_profit": s["max_profit_usd"], "desk": True,
+        }
+        return d
+
+    def foreign_mirror(self) -> bool:
+        """True when ``kv['options.book.v1']`` changed since the desk last wrote it:
+        old code ran (a rollback) and the book must be reconciled before opens."""
+        blob = self.store.kv_get(MIRROR_KEY, None)
+        want = self.store.kv_get(MIRROR_DIGEST_KEY, None)
+        if blob is None and want is None:
+            return False
+        return want is None or blob is None or mirror_digest(blob) != want
+
+    def foreign_changes(self) -> dict[str, list[str]]:
+        """Per structure id, what old code changed in the mirror: ids it added
+        (adopted), and desk ids whose state or close order differ."""
+        blob = self.store.kv_get(MIRROR_KEY, None) or {}
+        out: dict[str, list[str]] = {"added": [], "changed": [], "missing": []}
+        with self._txn() as c:
+            desk = {s["structure_id"]: self._old_shape(c, s) for s in
+                    self._q(c, "SELECT * FROM opt_structures")}
+        seen = set()
+        for d in blob.get("structures", []):
+            sid = d.get("id")
+            seen.add(sid)
+            if sid not in desk:
+                if d.get("source") == "adopted":
+                    out["added"].append(sid)
+                continue
+            mine = desk[sid]
+            if any(d.get(k) != mine.get(k) for k in ("state", "qty", "close_client_id", "exit_credit")):
+                out["changed"].append(sid)
+        out["missing"] = sorted(k for k, v in desk.items() if k not in seen and v["state"] not in ("closed", "void")
+                                and not v["closed_at"])
+        return out
+
+    def acknowledge_mirror(self) -> None:
+        """After reconcile: rewrite the mirror from the tables."""
+        with self._txn() as c:
+            self._write_mirror(c)
+
+    # ------------------------------------------------------- legacy import
+    def import_book(self, *, stage: str = "active") -> list[str]:
+        """First switch-on: copy the live structures of the old book into the
+        tables (ids and client ids kept) so the desk owns them.  Only rows the
+        desk doesn't already have; quote grade is unknown so 'indicative'."""
+        blob = self.store.kv_get(MIRROR_KEY, None) or {}
+        done: list[str] = []
+        now = self._now()
+        with self._txn() as c:
+            have = {r[0] for r in c.execute("SELECT structure_id FROM opt_structures")}
+            for d in blob.get("structures", []):
+                if d.get("id") in have or d.get("state") not in ("pending", "open", "closing", "unknown", "repair"):
+                    continue
+                legs = d.get("legs") or []
+                if not legs:
+                    continue
+                qty = int(d.get("qty") or 0) or 1
+                fam = d.get("family") or FAMILY_OF_LEGACY.get(d.get("strategy") or "unknown", "custom")
+                exps = sorted(lg["expiry"] for lg in legs)
+                st = d["state"]
+                qopen = qty if st != "pending" else 0
+                ml = float(d.get("max_loss") or 0.0)
+                c.execute(
+                    "INSERT INTO opt_structures(structure_id, underlying, family, direction, idea_source, thesis_id,"
+                    " story_id, conviction, state, qty_initial, qty_open, first_expiry, last_expiry, entry_limit_net,"
+                    " entry_net, width, max_loss_usd, max_loss_open_usd, cash_reserved_usd, stage_at_entry,"
+                    " quote_grade, created_at, opened_at, updated_at, notes_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'indicative',?,?,?,?)",
+                    (d["id"], d["underlying"], fam, d.get("direction"),
+                     "legacy_adopted" if d.get("source") == "adopted" else (d.get("source") or "scan"),
+                     d.get("thesis_id"), d.get("story_id"), d.get("conviction"), st, qty, qopen, exps[0], exps[-1],
+                     d.get("limit_debit"), d.get("entry_debit"), d.get("width"), ml, ml if qopen else 0.0,
+                     ml if st == "pending" else 0.0, stage, now, d.get("opened_at"), now,
+                     json.dumps(["imported from options.book.v1"])))
+                for i, lg in enumerate(legs):
+                    c.execute('INSERT INTO opt_legs(structure_id, leg_no, contract, "right", strike, expiry, open_side,'
+                              " ratio) VALUES (?,?,?,?,?,?,?,?)",
+                              (d["id"], i, lg["symbol"], lg["type"], float(lg["strike"]), lg["expiry"], lg["side"],
+                               int(lg.get("ratio") or 1)))
+                c.execute("INSERT INTO opt_signals(structure_id, captured_at, quote_grade, signal_schema)"
+                          " VALUES (?,?,'indicative',0)", (d["id"], now))
+                for purpose, cid, oid in (("open", d.get("open_client_id"), d.get("open_order_id")),
+                                          ("close", d.get("close_client_id"), d.get("close_order_id"))):
+                    if not cid:
+                        continue
+                    working = (purpose == "open" and st == "pending") or (purpose == "close" and st == "closing")
+                    c.execute("INSERT OR IGNORE INTO opt_orders(client_order_id, structure_id, purpose, attempt, qty,"
+                              " status, limit_net, quote_grade, broker_order_id, filled_qty, avg_net, prepared_at)"
+                              " VALUES (?,?,?,1,?,?,?,'indicative',?,?,?,?)",
+                              (cid, d["id"], purpose, qty, "submitted" if working else "filled",
+                               d.get("limit_debit") if purpose == "open" else None, oid,
+                               0 if working else qty,
+                               None if working else (d.get("entry_debit") if purpose == "open" else None), now))
+                self._event(c, d["id"], "adopt", key="import", qty=qty, detail={"from": MIRROR_KEY})
+                done.append(d["id"])
+            self._write_mirror(c)
+        return done
