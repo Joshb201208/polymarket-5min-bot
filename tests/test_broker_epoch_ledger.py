@@ -312,3 +312,16 @@ def test_unbound_stamped_epoch_still_treats_foreign_as_watch_only(tmp_path):
     snap = run(led.refresh("read-only"))
     assert broker_epoch.read(led.store).account_fp is None
     assert snap.holding("MMM").watch_only
+
+
+def test_ibkr_epoch_refuses_state_paths_outside_data_dir(tmp_path, monkeypatch):
+    other = tmp_path / "elsewhere"
+    monkeypatch.setenv("STATE_DB_PATH", str(other / "state.db"))
+    d = tmp_path / "ibkr"
+    b = prepare_ledger(build_ledger(d, clock=Clock(T0)), d, broker_name="ibkr")
+    assert b.epoch_block and "STATE_DB_PATH" in b.epoch_block and b.health.trading_block
+    b.ledger.store.close()
+    monkeypatch.delenv("STATE_DB_PATH")
+    monkeypatch.setenv("JOURNAL_DIR", str(d / "journal"))         # inside DATA_DIR is fine
+    b = prepare_ledger(build_ledger(d, clock=Clock(T0)), d, broker_name="ibkr")
+    assert b.epoch_block is None

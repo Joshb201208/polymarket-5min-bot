@@ -82,12 +82,26 @@ def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = No
         health.migrated_v0 = migration.ran
         health.notes.append(migration.summary())
     reason = broker_epoch.boot_check(ledger.store, ledger.store.now(), broker=broker)
+    if reason is None and broker != broker_epoch.DEFAULT_BROKER:
+        reason = _epoch_paths_problem(ledger, Path(data_dir))
     if reason:
         ledger.store.block_for_session(reason)
         health.trading_block = ledger.store.trading_block()
         health.ok = False
         health.notes.append(reason)
     return Boot(ledger=ledger, health=health, migration=migration, epoch_block=reason)
+
+
+def _epoch_paths_problem(ledger: Ledger, data_dir: Path) -> str | None:
+    """A broker epoch is one DATA_DIR: its state.db and journal must live inside it, so a
+    global STATE_DB_PATH/JOURNAL_DIR override can never point one epoch at another's files."""
+    root = data_dir.resolve()
+    db = Path(ledger.store.path).resolve()
+    jdir = Path(getattr(ledger.journal, "directory", root / "journal")).resolve()
+    bad = [name for name, p in (("STATE_DB_PATH", db), ("JOURNAL_DIR", jdir)) if root not in (p, *p.parents)]
+    if bad:
+        return f"{' and '.join(bad)} point outside DATA_DIR; a broker epoch keeps its state in its own DATA_DIR"
+    return None
 
 
 def open_ledger(data_dir: Path, *, broker: Any = None, alert: Callable[..., Any] | None = None,
