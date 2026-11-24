@@ -866,6 +866,8 @@ class OptionsManager(DeskEngineMixin):
                 st.note("leg fill prices missing; entry debit from the limit price")
             st.max_loss = round((st.entry_debit or 0) * MULTIPLIER * filled, 2)
             st.state = StructState.OPEN.value
+            if st.reservation is not None or self.is_v2(st):
+                self._v2_after_fill(st)  # every fill path (submit, reconcile, restart): payoff max loss
         elif order.is_terminal:
             st.state = StructState.VOID.value
             st.note(f"open order ended {order.status} with no fill")

@@ -1,0 +1,110 @@
+"""Slice A lifecycle fixes: certified max loss, event exits, linked lot, preview inputs.
+
+Synthetic shapes only; reuses the desk engine fixture.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from stock_agent.options_book import Leg, Structure
+from stock_agent.options_families import Family
+from stock_agent.options_select import Selection
+from tests.test_options_desk_engine import desk_manager, idea, run
+
+ET = ZoneInfo("America/New_York")
+
+
+def test_certified_max_loss_survives_fill_and_persistence(world, tmp_path):
+    m, risk = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    out = run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
+    assert out.opened, out.reason
+    st = m.get(out.opened)
+    intent = risk.intents[0]
+    certified = float(500 - abs(intent.option_worst_net_premium) + 5)  # the stub's OptionOrderRisk.max_loss
+    assert st.certified_max_loss == pytest.approx(certified)
+    assert st.max_loss != pytest.approx(certified)  # live payoff max loss moved after the fill ...
+    m._v2_after_fill(st)
+    assert st.certified_max_loss == pytest.approx(certified)  # ... the certified figure never does
+    back = Structure.from_dict(asdict(st))
+    assert back.certified_max_loss == pytest.approx(certified)
+
+
+def _st(family: str, event_at: datetime | None) -> Structure:
+    exp = "2026-12-18"
+    legs = [Leg("AAA261218C00100000", "buy", "call", 100.0, exp), Leg("AAA261218P00100000", "buy", "put", 100.0, exp)]
+    g = {"event_at": event_at.isoformat()} if event_at else {}
+    return Structure("s1", "AAA", family, None, 1, exp, legs, family=family, entry_greeks=g)
+
+
+def _hooks(m, known, nxt):
+    from dataclasses import replace
+    m._desk = replace(m._desk, earnings=lambda s: (known, nxt))
+
+
+def test_event_long_vol_exits_from_the_first_session_after_release(world, tmp_path):
+    m, _ = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    after_close = datetime(2026, 11, 24, 16, 5, tzinfo=ET)  # Tue after the close -> Wed trades it
+    st = _st("long_straddle", after_close)
+    _hooks(m, True, date(2026, 11, 24))
+    assert run(m._event_state(st, Family.LONG_STRADDLE, now, date(2026, 11, 24))) == (False, False)
+    assert run(m._event_state(st, Family.LONG_STRADDLE, now, date(2026, 11, 25)))[0] is True
+    premarket = datetime(2026, 11, 24, 7, 0, tzinfo=ET)  # Tue before the open -> Tue trades it
+    assert run(m._event_state(_st("long_straddle", premarket), Family.LONG_STRADDLE, now, date(2026, 11, 24)))[0]
+    # rescheduled event: exit at the next permitted close
+    _hooks(m, True, date(2026, 12, 3))
+    assert run(m._event_state(st, Family.LONG_STRADDLE, now, date(2026, 11, 23))) == (False, True)
+
+
+def test_short_vol_exits_before_a_newly_confirmed_event(world, tmp_path):
+    m, _ = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    st = _st("put_credit_spread", None)
+    today = date(2026, 11, 23)
+    nxt = m._next_session_date(today)
+    _hooks(m, True, nxt)
+    assert run(m._event_state(st, Family.PUT_CREDIT_SPREAD, now, today)) == (None, True)
+    _hooks(m, True, today + timedelta(days=21))
+    assert run(m._event_state(st, Family.PUT_CREDIT_SPREAD, now, today)) == (None, False)
+    _hooks(m, False, None)
+    assert run(m._event_state(st, Family.PUT_CREDIT_SPREAD, now, today)) == (None, False)
+
+
+def _snap(qty, avail, position_id):
+    h = SimpleNamespace(qty=qty, qty_available=avail, meta=SimpleNamespace(position_id=position_id))
+    return SimpleNamespace(holding=lambda sym: h)
+
+
+def test_protection_follows_the_original_lot_only(world, tmp_path):
+    m, _ = desk_manager(world, tmp_path)
+    assert m._lot_shares(_snap(200, 200, "lot-1"), "AAA", "lot-1") == 200
+    # the original lot was sold and a different same-symbol lot bought: no coverage
+    assert m._lot_shares(_snap(200, 200, "lot-2"), "AAA", "lot-1") == 0
+    assert m._lot_shares(_snap(200, 200, "lot-1"), "AAA", None) == 0
+    # zero available is zero, not silently the total
+    assert m._held_shares(_snap(200, 0, "lot-1"), "AAA") == 0
+    assert m._held_shares(_snap(200, None, "lot-1"), "AAA") == 200
+
+
+def test_preview_with_idea_uses_the_open_path_inputs(world, tmp_path):
+    m, risk = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    before = len(world.orders_sent())
+    out = run(m.preview("AAA", "put_credit_spread", "bullish", idea=idea(now)))
+    assert isinstance(out, Selection), out
+    kw = run(m._selection_inputs(idea(now), Family.PUT_CREDIT_SPREAD, "AAA", None))
+    assert kw == {}  # no condor universe hook, no long-vol or lot inputs for this family
+    ev = idea(now, meta={"event_move": "0.08"})
+    from dataclasses import replace
+    ev = replace(ev, proof=replace(ev.proof, kind=__import__("stock_agent.options_ideas", fromlist=["ProofKind"]).ProofKind.EVENT_VOL,
+                                   event_at=now + timedelta(days=2)))
+    kw = run(m._selection_inputs(ev, Family.LONG_STRADDLE, "AAA", None))
+    assert kw["track"] == "event" and kw["event_move"] == pytest.approx(0.08) and kw["event_date"] == ev.proof.event_at.date()
+    assert len(world.orders_sent()) == before and not risk.intents

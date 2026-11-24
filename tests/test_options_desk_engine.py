@@ -205,24 +205,33 @@ def test_v2_credit_stop_loss_both_signs(world, tmp_path):
     assert run(m._exit_due_v2(st, world.clock.now())) is ExitReason.LOSS_LIMIT
 
 
-def test_legacy_family_idea_routes_through_the_legacy_open(world, tmp_path):
+def test_legacy_family_idea_goes_through_v2_admission(world, tmp_path):
+    """Legacy families named by an idea never bypass V2 admission (grade, R3/stress, source, 1 lot)."""
     m, risk = desk_manager(world, tmp_path)
     now = world.clock.now()
+    a = world.alpaca
+    for k in (100, 105):
+        a.add_option_contract("AAA", EXP, "call", k, open_interest=1000)
+        sym = occ_symbol("AAA", EXP, "call", k)
+        a.set_option_quote(sym, 3.00 if k == 100 else 1.00, 3.05 if k == 100 else 1.04)
+        a.set_option_greeks(sym, 0.5 if k == 100 else 0.3, 0.3)
     called = []
 
-    async def fake_try_open(c, now):
+    async def fake_try_open(c, now):  # must never run for desk ideas
         called.append(c)
-        from stock_agent.options_manager import ScanOutcome
-        return ScanOutcome(c.symbol, None, "legacy path")
 
     m._try_open = fake_try_open
-    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
+    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,),
+                   {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
                    ("thesis:t1",), now - timedelta(minutes=1), now + timedelta(minutes=30), thesis_id="t1",
                    effective_conviction=9)
     out = run(m.evaluate_idea(idea(now, proof=p, family_hint=Family.LONG_CALL, role=Role.DIRECTIONAL,
                                    source=IdeaSource.EQUITY_RESEARCH), deadline=now + timedelta(seconds=10)))
-    assert out.reason == "legacy path" and called[0].direction_hint == "bullish" and called[0].source == "research"
-    assert not risk.intents
+    assert not called
+    assert out.opened, out.reason
+    intent = risk.intents[0]
+    assert intent.option_family == "long_call" and intent.qty == 1 and intent.option_quote_grade == "indicative"
+    assert intent.option_idea_source == "equity_research" and risk.controls[0].options_desk == "ctx"
 
 
 def test_preview_prices_without_orders(world, tmp_path):

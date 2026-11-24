@@ -46,7 +46,6 @@ logger = logging.getLogger(__name__)
 
 _OVERLAY_ROLES = frozenset({Role.HEDGE, Role.OVERLAY})
 _DIRECTION_OF_VIEW = {View.BULLISH: "bullish", View.BEARISH: "bearish"}
-_LEGACY_SOURCE = {IdeaSource.NEWS: "news", IdeaSource.EQUITY_RESEARCH: "research"}
 
 
 @dataclass
@@ -61,6 +60,7 @@ class DeskHooks:
     condor_universe() -> frozenset[str]       (F's dated top-10 list)
     beta(underlying) -> Decimal
     mandate_active(structure) -> bool         (hedges; default True)
+    monetize_allowed(structure) -> bool       (protective put: mandate permits taking the gain; default False)
     """
 
     context: Callable[[datetime], Any]
@@ -71,6 +71,7 @@ class DeskHooks:
     condor_universe: Callable[[], Any] | None = None
     beta: Callable[[str], Any] | None = None
     mandate_active: Callable[[Structure], Any] | None = None
+    monetize_allowed: Callable[[Structure], Any] | None = None
     option_feed_grade: str = QuoteGrade.INDICATIVE.value  # Alpaca feed grade unless the account proves realtime
     quote_delay_s: int = 0  # only for a verified delayed feed
 
@@ -153,14 +154,31 @@ class DeskEngineMixin:
         if h is None:
             return 0
         try:
-            return int(Decimal(str(getattr(h, "qty_available", None) or h.qty)))
+            avail = getattr(h, "qty_available", None)
+            return int(Decimal(str(h.qty if avail is None else avail)))  # 0 available stays 0
         except Exception:
             return 0
 
+    def _lot_shares(self, snap: Any, sym: str, position_id: str | None) -> int:
+        """Shares of the exact linked lot; a different same-symbol lot never counts."""
+        if not position_id:
+            return 0
+        try:
+            h = snap.holding(sym)
+        except Exception:
+            return 0
+        meta = getattr(h, "meta", None) if h is not None else None
+        if meta is None or getattr(meta, "position_id", None) != position_id:
+            return 0
+        return self._held_shares(snap, sym)
+
     # ------------------------------------------------------------ preview
     async def preview(self, underlying: str, family: Family | str, view: View | str, *,
-                      now: datetime | None = None) -> Selection | SelectReject:
-        """Price a family on the live chain. No locks, no orders, no reservation."""
+                      now: datetime | None = None, idea: DeskIdea | None = None) -> Selection | SelectReject:
+        """Price a family on the live chain. No locks, no orders, no reservation.
+
+        With ``idea`` the preview uses exactly the inputs ``evaluate_idea`` would: the
+        long-vol track and event move, the linked lot's shares and F's dated universe."""
         now = now or self._now()  # type: ignore[attr-defined]
         f, v = Family(family), View(view)
         sym = underlying.upper()
@@ -170,7 +188,36 @@ class DeskEngineMixin:
         chain = await self._desk_chain(sym, REGISTRY[f], spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
         if chain is None:
             return SelectReject(f, sym, "no_expiry", "no listed contracts")
-        return select(self._request(f, v, chain, now))
+        snap = await _maybe(self._snapshot()) if idea is not None else None  # type: ignore[attr-defined]
+        kw = await self._selection_inputs(idea, f, sym, snap)
+        if idea is not None:
+            kw["conviction"] = idea.proof.effective_conviction
+        return select(self._request(f, v, chain, now, **kw))
+
+    async def _selection_inputs(self, idea: DeskIdea | None, f: Family, sym: str, snap: Any) -> dict[str, Any]:
+        """The idea-dependent selection inputs, shared by preview and the open path."""
+        kw: dict[str, Any] = {}
+        hooks = self._desk
+        if hooks is not None and hooks.condor_universe is not None:
+            try:
+                kw["condor_universe"] = frozenset(await _maybe(hooks.condor_universe()))
+            except Exception:
+                kw["condor_universe"] = None
+        if idea is None:
+            return kw
+        proof = idea.proof
+        if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
+            kw["track"] = "event" if proof.kind == ProofKind.EVENT_VOL else "cheap"
+            if proof.event_at is not None:
+                kw["event_date"] = proof.event_at.date()
+            try:
+                h = float(idea.meta.get("event_move", "nan"))
+                kw["event_move"] = h if h == h else None
+            except (TypeError, ValueError):
+                kw["event_move"] = None
+        if f is Family.PROTECTIVE_PUT and snap is not None:
+            kw["protected_shares"] = self._lot_shares(snap, sym, proof.position_id)
+        return kw
 
     def _request(self, f: Family, v: View, chain: ChainView, now: datetime, **kw: Any) -> SelectionRequest:
         return SelectionRequest(f, v, chain, now, self.settings,  # type: ignore[attr-defined]
@@ -178,7 +225,7 @@ class DeskEngineMixin:
 
     # ------------------------------------------------------------ evaluate
     async def evaluate_idea(self, idea: DeskIdea, *, deadline: datetime) -> ScanOutcome:
-        from stock_agent.options_manager import OptionCandidate, ScanOutcome
+        from stock_agent.options_manager import ScanOutcome
 
         sym = idea.underlying.upper()
         if not self._desk_on():
@@ -206,15 +253,8 @@ class DeskEngineMixin:
             for f in wanted:
                 if self._now() >= deadline:  # type: ignore[attr-defined]
                     return ScanOutcome(sym, None, "idea deadline passed", final=False)
-                if f in LEGACY_FAMILIES:
-                    if idea.proof.kind != ProofKind.EQUITY_THESIS:
-                        last = ScanOutcome(sym, None, "directional families need the equity thesis")
-                        continue
-                    direction = _DIRECTION_OF_VIEW.get(idea.proof.view)
-                    c = OptionCandidate(sym, _LEGACY_SOURCE.get(idea.source, "scan"), idea.story_id, direction)
-                    last = await self._try_open(c, now)  # type: ignore[attr-defined]
-                else:
-                    last = await self._desk_open(idea, f, deadline)
+                # legacy families too: one admission path (quote grade, R3/stress, source cap)
+                last = await self._desk_open(idea, f, deadline)
                 if last.opened:
                     return last
             assert last is not None
@@ -270,25 +310,15 @@ class DeskEngineMixin:
         probation = stage is not Stage.ACTIVE
         bps = PROBATION_BPS if probation else min(PROMOTED_BPS.get(f, PROBATION_BPS), HARD_CAP_BPS)
         snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
-        shares = self._held_shares(snap, sym) if f is Family.PROTECTIVE_PUT else 0
         chain = await self._desk_chain(sym, spec, spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
         if chain is None:
             return ScanOutcome(sym, None, "no listed contracts in the window")
-        event_date = idea.proof.event_at.date() if idea.proof.event_at else None
-        track = None
-        if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
-            track = "event" if idea.proof.kind == ProofKind.EVENT_VOL else "cheap"
-        universe = None
-        if hooks.condor_universe is not None:
-            try:
-                universe = frozenset(await _maybe(hooks.condor_universe()))
-            except Exception:
-                universe = None
+        kw = await self._selection_inputs(idea, f, sym, snap)
+        shares = int(kw.get("protected_shares", 0))
         ratios = (1,) * spec.legs
         cap = selection_max_loss_cap(equity * bps / 10_000, ratios)
         sel = select(self._request(
-            f, idea.proof.view, chain, now, conviction=idea.proof.effective_conviction, max_loss_cap=cap,
-            track=track, event_date=event_date, protected_shares=shares, condor_universe=universe))
+            f, idea.proof.view, chain, now, conviction=idea.proof.effective_conviction, max_loss_cap=cap, **kw))
         if isinstance(sel, SelectReject):
             return ScanOutcome(sym, None, f"select: {sel.reason}")
         if self._now() >= deadline:  # type: ignore[attr-defined]
@@ -362,7 +392,7 @@ class DeskEngineMixin:
             ok, gate_why = await self._gate("entry")  # type: ignore[attr-defined]
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
-            st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now)
+            st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
             st.open_client_id = _cid("open", st.id)
             self.structures.append(st)  # type: ignore[attr-defined]
             self._save()  # type: ignore[attr-defined]
@@ -390,20 +420,27 @@ class DeskEngineMixin:
             return None, f"risk check unavailable: {e}"
 
     def _v2_structure(self, sid: str, idea: DeskIdea, spec: FamilySpec, sel: Selection, lots: int,
-                      stage: Stage, risk: Any, now: datetime) -> Structure:
+                      stage: Stage, risk: Any, now: datetime, *, shares: int = 0) -> Structure:
         po = sel.payoff
         source = {IdeaSource.NEWS: "news", IdeaSource.EQUITY_RESEARCH: "research"}.get(idea.source, "scan")
         greeks: dict[str, Any] = {"spot": sel.spot, "mid_net": sel.mid_ps, "natural_net": sel.natural_ps}
         greeks.update(sel.greeks)
         if idea.proof.event_at is not None:
             greeks["event_at"] = idea.proof.event_at.isoformat()
+        width = None
+        if len(sel.legs) == 2 and sel.legs[0].type == sel.legs[1].type:
+            width = round(abs(sel.legs[0].strike - sel.legs[1].strike), 2)  # verticals: legacy exits read it
+        link = None
+        if spec.family is Family.PROTECTIVE_PUT and idea.proof.position_id:
+            link = {"role": "protects", "position_id": idea.proof.position_id, "shares": shares}
         return Structure(
             id=sid, underlying=sel.underlying, strategy=spec.family.value,
             direction=_DIRECTION_OF_VIEW.get(idea.proof.view), qty=lots, expiry=sel.expiry.isoformat(),
             legs=[Leg(lg.symbol, lg.side, lg.type, lg.strike, lg.expiry.isoformat(), lg.ratio) for lg in sel.legs],
             state=StructState.PENDING.value, source=source, thesis_id=idea.proof.thesis_id,
             conviction=idea.proof.effective_conviction, story_id=idea.story_id, opened_at=now.isoformat(),
-            width=None, max_loss=float(risk.max_loss), limit_debit=sel.ladder_ps[0], entry_greeks=greeks,
+            width=width, max_loss=float(risk.max_loss), certified_max_loss=float(risk.max_loss),
+            equity_link=link, limit_debit=sel.ladder_ps[0], entry_greeks=greeks,
             family=spec.family.value, view=idea.proof.view.value, role=spec.role.value,
             max_profit=None if po.max_profit is None else round(po.max_profit * lots, 2),
             breakevens=list(po.breakevens), bp_reserved=float(risk.options_bp_reserved),
@@ -450,13 +487,22 @@ class DeskEngineMixin:
                 st.state = StructState.VOID.value
                 st.note(f"open rejected: {e.message}")
                 self._save()  # type: ignore[attr-defined]
+                if self.settings.exec_v2:  # type: ignore[attr-defined]
+                    from stock_agent.options_exec import classify_error
+
+                    cls = classify_error(e)
+                    if not cls.alert:
+                        self._j("options.open_skipped", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
+                                error_class=cls.kind.value, message=e.message)
+                        return ScanOutcome(st.underlying, None, f"order rejected ({cls.kind.value}): {e.message}",
+                                           final=cls.final)
+                await self._rejected(st, "buy", st.qty, e.message, f"Options open rejected: {st.underlying}",  # type: ignore[attr-defined]
+                                     key=f"opt-open-{st.id}")
                 return ScanOutcome(st.underlying, None, f"order rejected: {e.message}")
             st.open_order_id = order.id
             self._save()  # type: ignore[attr-defined]
             order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
-            self._apply_open_order(st, order)  # type: ignore[attr-defined]
-            if st.st is StructState.OPEN:
-                self._v2_after_fill(st)
+            self._apply_open_order(st, order)  # type: ignore[attr-defined]  # applies _v2_after_fill
             self._save()  # type: ignore[attr-defined]
             if st.st is not StructState.VOID:
                 break
@@ -470,7 +516,8 @@ class DeskEngineMixin:
 
     @staticmethod
     def _v2_after_fill(st: Structure) -> None:
-        """Legacy fill handling sets max loss = debit x 100; V2 recomputes from the payoff."""
+        """Legacy fill handling sets max loss = debit x 100; V2 recomputes the live max loss
+        from the payoff. ``certified_max_loss`` (B's admission figure) is never touched."""
         net = st.entry_debit
         if net is None:
             return
@@ -542,13 +589,7 @@ class DeskEngineMixin:
                 broken = trusted and breaks_thesis(st.dir, getattr(el, "direction", None))
             except Exception:
                 broken = False
-        event_passed = None
-        ev = (st.entry_greeks or {}).get("event_at")
-        if ev:
-            try:
-                event_passed = today > datetime.fromisoformat(ev).date()
-            except ValueError:
-                event_passed = None
+        event_passed, event_deadline = await self._event_state(st, f, now, today)
         mandate = True
         if self._desk is not None and self._desk.mandate_active is not None:
             try:
@@ -556,11 +597,20 @@ class DeskEngineMixin:
             except Exception:
                 mandate = True  # an unreadable mandate never drops a hedge
         coverage = True
+        monetize = False
         if f is Family.PROTECTIVE_PUT:
             try:
-                coverage = self._held_shares(await _maybe(self._snapshot()), st.underlying) >= 100 * st.qty  # type: ignore[attr-defined]
+                snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
+                lot = (st.equity_link or {}).get("position_id")
+                held = self._lot_shares(snap, st.underlying, lot) if lot else self._held_shares(snap, st.underlying)
+                coverage = held >= 100 * st.qty  # the original lot, not any same-symbol holding
             except Exception:
                 coverage = True
+            if self._desk is not None and self._desk.monetize_allowed is not None:
+                try:
+                    monetize = bool(await _maybe(self._desk.monetize_allowed(st)))
+                except Exception:
+                    monetize = False  # never take a hedge gain on an unreadable mandate
         opened = st.opened_at
         held = 0
         if opened:
@@ -573,10 +623,54 @@ class DeskEngineMixin:
             value_ps=value, max_profit=None if st.max_profit is None else st.max_profit / max(st.qty, 1),
             max_loss=(st.max_loss or 0.0) / max(st.qty, 1), trading_days_to_expiry=days_left,
             calendar_dte=(st.expiry_date - today).days, sessions_held=held, short_deltas=short_deltas,
-            event_passed=event_passed, thesis_broken=broken, mandate_active=mandate, coverage_ok=coverage,
+            event_passed=event_passed, event_deadline=event_deadline, monetize_allowed=monetize,
+            thesis_broken=broken, mandate_active=mandate, coverage_ok=coverage,
             ex_div_risk=exdiv, short_extrinsic_breached=breached,
         )
         return exit_reason_v2(x, s)
+
+    async def _event_state(self, st: Structure, f: Family, now: datetime, today: date) -> tuple[bool | None, bool]:
+        """(event_passed, event_deadline) per playbook_rules.md.
+
+        Event long-vol: passed once the first regular session after the release has
+        begun (exit by 11:00 ET that session); a moved or vanished event is a deadline.
+        Short-vol (credit verticals, condor): a newly confirmed event on or before the
+        next session is a deadline, so the exit happens by the preceding regular close."""
+        from zoneinfo import ZoneInfo
+
+        ev_raw = (st.entry_greeks or {}).get("event_at")
+        ev: datetime | None = None
+        if ev_raw:
+            try:
+                ev = datetime.fromisoformat(ev_raw)
+            except ValueError:
+                ev = None
+        known, nxt = False, None
+        if self._desk is not None and self._desk.earnings is not None:
+            try:
+                known, nxt = await _maybe(self._desk.earnings(st.underlying))
+            except Exception:
+                known, nxt = False, None
+        nxt_session = self._next_session_date(today)  # type: ignore[attr-defined]
+        passed: bool | None = None
+        deadline = False
+        if ev is not None:
+            et = ZoneInfo("America/New_York")
+            local = ev.astimezone(et) if ev.tzinfo else ev
+            d = local.date()
+            # pre-open releases trade that session; anything later trades the next one
+            is_session = self._next_session_date(d - timedelta(days=1)) == d  # type: ignore[attr-defined]
+            premarket = (local.hour, local.minute) < (9, 30) and is_session
+            first = d if premarket else self._next_session_date(d)  # type: ignore[attr-defined]
+            passed = first is not None and today >= first
+            if known and nxt is not None and nxt != d and not passed:
+                deadline = True  # rescheduled: next permitted close
+            elif not known and not passed and today >= d:
+                deadline = True  # event vanished from the calendar around its date
+        if f in (Family.PUT_CREDIT_SPREAD, Family.CALL_CREDIT_SPREAD, Family.IRON_CONDOR):
+            if known and nxt is not None and (nxt <= today or (nxt_session is not None and nxt <= nxt_session)):
+                deadline = True
+        return passed, deadline
 
     async def _close_v2(self, st: Structure, reason: ExitReason, now: datetime) -> str:
         """Signed close: value_ps is + when we receive. Rungs walk from mid to natural;
@@ -606,6 +700,8 @@ class DeskEngineMixin:
                 if mid is not None and natural is not None:
                     import math
                     limit = math.floor((mid - max(mid - natural, 0.0) * frac) * 100 + 1e-6) / 100
+                    if abs(limit) < 0.005:
+                        limit = None  # never send a "-0.00" / zero-price limit
                 if limit is None:
                     if reason in (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC,
                                   ExitReason.DTE_EXIT):
@@ -630,6 +726,8 @@ class DeskEngineMixin:
                 st.close_attempts += 1
                 st.note(f"close rejected: {e.message}")
                 self._save()  # type: ignore[attr-defined]
+                await self._rejected(st, "close", st.qty, e.message, f"Options close rejected: {st.underlying}",  # type: ignore[attr-defined]
+                                     key=f"opt-close-{st.id}")
                 return f"rejected: {e.message}"
             st.close_order_id = order.id
             self._save()  # type: ignore[attr-defined]
@@ -681,4 +779,3 @@ class DeskEngineMixin:
         self.last_desk_stress = DeskStressReadout(now, reason, reasons)
         self._j("options.desk_stress", reason=reason, reasons=list(reasons))  # type: ignore[attr-defined]
         return self.last_desk_stress
-

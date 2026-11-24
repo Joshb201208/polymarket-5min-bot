@@ -122,6 +122,7 @@ class Structure:
     rolled_to: str | None = None
     policy_version: str | None = None
     reservation: dict[str, float] | None = None  # V2 write-ahead: cash / options_bp / maintenance
+    certified_max_loss: float | None = None  # V2: B's certified loss at admission; never rewritten (R6 denominator)
 
     @property
     def st(self) -> StructState:
