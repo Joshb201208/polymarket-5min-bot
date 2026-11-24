@@ -17,7 +17,7 @@ def flow(**changes):
         "ticker": "ZZZ", "created_at": "2030-01-08T15:59:00Z",
         "option_chain": "ZZZ300215C00100000", "total_premium": "120000",
         "total_ask_side_prem": "96000", "total_bid_side_prem": "12000",
-        "has_multileg": False, "alert_rule": "untrusted test words",
+        "has_multileg": False, "all_opening_trades": False, "alert_rule": "untrusted test words",
         **changes,
     }
 
@@ -39,7 +39,9 @@ def test_probe_latches_inferred_quota_and_flow_normalizes_without_text():
         calls.append(req)
         headers = {"x-uw-token-req-limit": "25000", "x-uw-daily-req-count": "3",
                    "x-uw-req-per-minute-remaining": "0"}
-        rows = [] if req.url.params["limit"] == "1" else [flow(), flow(alert_rule="duplicate"), flow(ticker="broken /")]
+        rows = []
+        if req.url.path == "/api/option-trades/flow-alerts" and req.url.params["limit"] != "1":
+            rows = [flow(), flow(alert_rule="duplicate"), flow(ticker="broken /")]
         return httpx.Response(200, json={"data": rows}, headers=headers)
 
     async def scenario(adapter):
@@ -50,14 +52,18 @@ def test_probe_latches_inferred_quota_and_flow_normalizes_without_text():
         (row,) = await adapter.flow_alerts(("ZZZ",), since=NOW - timedelta(minutes=5))
         assert row.symbol == "ZZZ" and row.observed_at.tzinfo is UTC
         assert row.premium == Decimal(120000) and row.ask_premium == Decimal(96000)
+        assert row.occ == "ZZZ300215C00100000" and row.opening_proxy is False
         assert "untrusted" not in repr(row)
         assert len(calls) == 2
         assert all(r.method == "GET" and r.url.host == "api.unusualwhales.com" for r in calls)
         assert calls[1].url.params["ticker_symbol"] == "ZZZ"
         assert calls[1].headers["authorization"] == "Bearer fixture-only"
         assert "fixture-only" not in repr(adapter)
+        for _ in range(4):
+            await adapter.market_tide(NOW.date())
         with pytest.raises(UWError, match="local_budget"):
             await adapter.market_tide(NOW.date())
+        assert len(calls) == 6
 
     run(handler, scenario)
 
@@ -92,6 +98,7 @@ def test_positioning_endpoints_typed_and_read_only(path, row, method):
         (observed,) = await (fn(date(2030, 1, 8)) if method == "market_tide" else fn("ZZZ", date(2030, 1, 8)))
         if method in {"market_tide", "net_premium"}:
             assert (observed.net_call, observed.net_put) == (Decimal(-20), Decimal(30))
+            assert observed.incremental is (True if method == "net_premium" else None)
         elif method == "greek_exposure":
             assert observed.session == NOW.date() and observed.put_gamma == Decimal(-30)
         else:

@@ -8,11 +8,12 @@ import json
 import re
 from collections import deque
 from collections.abc import Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from weakref import WeakValueDictionary
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -23,7 +24,18 @@ _MAX_BYTES = 2 * 1024 * 1024
 _DEADLINE_S = 6
 _TICKER = re.compile(r"[A-Z][A-Z0-9.-]{0,9}", re.ASCII)
 _OCC = re.compile(r"[A-Z0-9.]{1,10}[0-9]{6}[CP][0-9]{8}", re.ASCII)
-_SLOTS: WeakValueDictionary[int, asyncio.Semaphore] = WeakValueDictionary()
+_SLOT = Lock()
+
+
+@asynccontextmanager
+async def _process_slot():
+    # Non-blocking lock acquisition keeps the cap across clients and event loops.
+    while not _SLOT.acquire(blocking=False):
+        await asyncio.sleep(.01)
+    try:
+        yield
+    finally:
+        _SLOT.release()
 
 
 class QuotaClass(StrEnum):
@@ -64,16 +76,19 @@ class FlowAlert:
     ask_premium: Decimal | None
     bid_premium: Decimal | None
     multi_leg: bool | None
+    occ: str | None = None
+    opening_proxy: bool | None = None
 
 
 @dataclass(frozen=True)
 class PremiumTick:
-    """Incremental premium; summing the chronological ticks gives cumulative premium."""
+    """Ticker ticks are incremental; Market Tide semantics are unconfirmed."""
 
     symbol: str | None
     observed_at: datetime
     net_call: Decimal
     net_put: Decimal
+    incremental: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -162,18 +177,22 @@ def _flow(row: dict) -> FlowAlert:
     if ask is not None and bid is not None and ask + bid > premium + Decimal(".01"):
         raise ValueError("invalid premium sum")
     chain = row.get("option_chain")
-    occ = chain if isinstance(chain, str) and _OCC.fullmatch(chain) else None
+    occ = (chain if isinstance(chain, str) and _OCC.fullmatch(chain)
+           and chain[:-15].replace(".", "") == symbol.replace(".", "").replace("-", "") else None)
     multi = row.get("has_multileg")
     if type(multi) is not bool:
         multi = None
     # Provider alert names and optional IDs do not define independent economic events.
-    key = _identifier(symbol, observed, occ, premium.normalize(), ask, bid)
-    return FlowAlert(key, symbol, observed, premium, ask, bid, multi)
+    opening = row.get("all_opening_trades")
+    key = _identifier(symbol, observed, occ, premium.normalize(),
+                      ask.normalize() if ask is not None else None, bid.normalize() if bid is not None else None)
+    return FlowAlert(key, symbol, observed, premium, ask, bid, multi, occ,
+                     opening if type(opening) is bool else None)
 
 
 def _premium(row: dict, *, symbol: str | None, clock_field: str) -> PremiumTick:
     return PremiumTick(symbol, _at(row.get(clock_field)), _number(row.get("net_call_premium")),
-                       _number(row.get("net_put_premium")))
+                       _number(row.get("net_put_premium")), True if symbol is not None else None)
 
 
 def _exposure(row: dict, symbol: str) -> GreekExposure:
@@ -226,8 +245,10 @@ class UnusualWhalesClient:
 
     @classmethod
     def from_config(cls, config, **kwargs) -> UnusualWhalesClient:
+        enabled = (getattr(config, "OPTIONS_DESK_ENABLED", False) is True
+                   and getattr(config, "UNUSUAL_WHALES_ENABLED", False) is True)
         return cls(api_key=getattr(config, "UNUSUAL_WHALES_API_KEY", ""),
-                   enabled=getattr(config, "OPTIONS_DESK_ENABLED", False), **kwargs)
+                   enabled=enabled, **kwargs)
 
     async def close(self) -> None:
         if self._owns_http and self._http is not None:
@@ -338,7 +359,7 @@ class UnusualWhalesClient:
             self._budget_day, self._sent_today = today, 0
         while self._recent and now - self._recent[0] >= timedelta(minutes=1):
             self._recent.popleft()
-        if len(self._recent) >= 2 or self._sent_today >= _SESSION_LIMIT[self._cap]:
+        if len(self._recent) >= 6 or self._sent_today >= _SESSION_LIMIT[self._cap]:
             raise UWError("local_budget")
         self._sent_today += 1
         self._recent.append(now)
@@ -373,17 +394,13 @@ class UnusualWhalesClient:
 
     async def _rows(self, endpoint: str, path: str, params: dict) -> list[dict]:
         self._check(endpoint)
-        loop = asyncio.get_running_loop()
-        slot = _SLOTS.get(id(loop))
-        if slot is None:
-            slot = _SLOTS[id(loop)] = asyncio.Semaphore(1)
         try:
-            async with asyncio.timeout(_DEADLINE_S), slot:
+            async with asyncio.timeout(_DEADLINE_S), _process_slot():
                 self._check(endpoint)
                 now = self._clock()
                 self._charge_local(now)
                 if self._http is None:
-                    self._http = httpx.AsyncClient()
+                    self._http = httpx.AsyncClient(trust_env=False)
                 async with self._http.stream(
                     "GET", BASE + path, params=params, follow_redirects=False, auth=None,
                     headers={"Authorization": f"Bearer {self._key}", "Accept": "application/json",
