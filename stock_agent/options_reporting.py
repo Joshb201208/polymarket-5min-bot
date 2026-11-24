@@ -11,8 +11,8 @@ import logging
 import math
 import os
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -505,6 +505,13 @@ OPTION_BLOCK_REASON_LABELS: dict[str, str] = {
     "desk_session_loss": "2% single-session options loss brake active today (exits still run)",
     "desk_rolling_throttle": "4% 20-session rolling options loss throttle (1-lot probation size only)",
     "desk_rolling_pause": "7% 20-session rolling options loss pause (new opens paused 5 sessions)",
+    "orats_missing_key": "waiting for ORATS key (non-directional lane skipped; 4 directional lanes active)",
+    "orats_disabled": "ORATS feed disabled (non-directional lane skipped; 4 directional lanes active)",
+    "orats_surface_unavailable": "ORATS volatility surface unavailable (non-directional lane skipped)",
+    "orats_surface_stale": "ORATS volatility surface stale beyond freshness window",
+    "orats_earnings_unavailable": "ORATS implied earnings move unavailable",
+    "orats_event_stale_or_unmatched": "ORATS catalyst/earnings date unmatched or stale",
+    "finnhub_missing_key": "Finnhub earnings calendar key not configured",
 }
 
 _OPTION_BLOCK_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
@@ -596,6 +603,68 @@ def format_legs_plain(legs: Sequence[Any], qty: int = 1) -> str:
 # 1. Plain-Language Trade Lifecycle Cards (Open / Close / Roll / Assignment)
 # ---------------------------------------------------------------------------
 
+_UNSCORABLE_REASON_LABELS: dict[str, str] = {
+    "missing_quote": "missing leg quote at fill",
+    "missing_quote_at_fill": "missing leg quote at fill",
+    "stale_quote": "stale leg quote beyond freshness window",
+    "crossed_quote": "crossed/inverted leg quote at fill",
+    "unproved_fill_slice": "unproved broker fill slice (missing broker timestamp)",
+    "missing_broker_time": "missing broker fill timestamp",
+    "missing_certified_max_loss": "missing certified max loss denominator",
+    "incomplete_fills": "incomplete leg fill reconciliation",
+}
+
+
+def humanize_unscorable_reason(reason: Any) -> str:
+    """Turn an R6 live_equiv_reason code or phrase into readable plain English."""
+    raw = str(reason or "").strip()
+    if not raw:
+        return "missing/stale leg quote or unproved broker fill time"
+    key = raw.lower().strip()
+    if key in _UNSCORABLE_REASON_LABELS:
+        return f"{_UNSCORABLE_REASON_LABELS[key]} ({raw})"
+    return raw
+
+
+def format_r10_earnings_cutoff_line(
+    earnings_date: Any,
+    earnings_cutoff_at: Any,
+) -> str | None:
+    """Render one additive plain-English R10 line for an earnings-spanning credit vertical.
+
+    Preserves the prior-exchange-regular-close cutoff even for after-hours (AMC) releases,
+    and flags ``earnings_date`` with ``earnings_cutoff_at=None`` as an urgent unresolved
+    revision requiring immediate pre-print exit.
+    """
+    has_ed = earnings_date is not None and str(earnings_date).strip() != ""
+    has_cut = earnings_cutoff_at is not None and str(earnings_cutoff_at).strip() != ""
+    if not has_ed and not has_cut:
+        return None
+
+    ed_str = str(earnings_date).strip()[:10] if has_ed else "upcoming print"
+    cutoff_dt: datetime | None = None
+    if has_cut:
+        try:
+            parsed = datetime.fromisoformat(str(earnings_cutoff_at).strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            cutoff_dt = parsed
+        except ValueError:
+            cutoff_dt = None
+
+    if cutoff_dt is not None:
+        et_dt = cutoff_dt.astimezone(ET)
+        utc_dt = cutoff_dt.astimezone(timezone.utc)
+        cutoff_lbl = f"{et_dt.strftime('%Y-%m-%d %H:%M ET')} ({utc_dt.strftime('%Y-%m-%d %H:%M UTC')})"
+        return (
+            f"📅 **Earnings Overlap (R10):** Expiry spans `{ed_str}` earnings — mandatory exit by "
+            f"**prior regular close {cutoff_lbl}** (prior close enforced even for AMC; never held through print)."
+        )
+    return (
+        f"⚠️ **Earnings Overlap (R10 URGENT):** Expiry spans `{ed_str}` earnings and prior regular-close "
+        "cutoff is unresolved — mandatory immediate pre-print exit."
+    )
+
 
 def build_option_open_embed(
     *,
@@ -622,6 +691,8 @@ def build_option_open_embed(
     equity_usd: float | None = None,
     iv_pctile: float | None = None,
     notes: Sequence[str] | None = None,
+    earnings_date: str | date | None = None,
+    earnings_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
     """Build a plain-English Discord embed for an options open (debit or credit)."""
     sym = str(underlying or "?").upper()
@@ -689,13 +760,15 @@ def build_option_open_embed(
     why_txt = (reason or f"Setup from {humanize_idea_source(origin)}.").strip()
     triggers = list(exit_triggers) if exit_triggers else list(meta.default_exit_triggers)
     triggers_txt = "\n".join(f"• {t}" for t in triggers[:4])
+    r10_line = format_r10_earnings_cutoff_line(earnings_date, earnings_cutoff_at)
+    r10_desc = f"\n{r10_line}" if r10_line else ""
 
     desc = (
         f"Opened a **{meta.label}** on **{sym}** ({qty} lot{'s' if qty != 1 else ''}, {cash_sentence}) "
         f"via {humanize_idea_source(origin)}.{delayed_tag}\n\n"
         f"**Plain English:** This structure {meta.concept_blurb}.\n"
         f"**Why now:** {why_txt}{iv_note}\n"
-        f"**Worst-case max loss if completely wrong:** {max_loss_line}"
+        f"**Worst-case max loss if completely wrong:** {max_loss_line}{r10_desc}"
     )
 
     fields: list[dict[str, Any]] = [
@@ -710,6 +783,8 @@ def build_option_open_embed(
     if conviction is not None:
         fields.append({"name": "Conviction", "value": f"{conviction}/10", "inline": True})
     fields.append({"name": "What Makes Us Exit", "value": triggers_txt, "inline": False})
+    if r10_line:
+        fields.append({"name": "Earnings Cutoff (R10)", "value": r10_line, "inline": False})
     note_lines = humanize_option_order_notes(notes)
     if note_lines:
         fields.append({"name": "Risk Notes", "value": "\n".join(f"• {x}" for x in note_lines[:3]), "inline": False})
@@ -731,6 +806,7 @@ def build_option_close_embed(
     legs_summary: str = "",
     realized_pnl: float,
     pnl_live_equiv: float | None = None,
+    unscorable_reason: str | None = None,
     max_loss: float | None = None,
     exit_reason: str = "",
     realized_pnl_pct: float | None = None,
@@ -738,57 +814,83 @@ def build_option_close_embed(
     entry_net_ps: float | None = None,
     exit_net_ps: float | None = None,
     quote_grade: str | None = None,
+    earnings_date: str | date | None = None,
+    earnings_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
-    """Build a plain-English Discord embed for an options close, highlighting pnl_live_equiv and R."""
+    """Build a plain-English Discord embed for an options close, highlighting pnl_live_equiv and R.
+
+    Per R2/R6 (H-01): when ``pnl_live_equiv`` is ``None``, never fall back to raw paper P&L;
+    explicitly render ``unscorable: <reason>`` while still running the >1.05x max-loss check.
+    """
     sym = str(underlying or "?").upper()
     meta = get_family_meta(family or strategy)
-    primary_pnl = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
-    won = primary_pnl >= 0.0
-    word = "profit" if won else "loss"
+    is_scored = pnl_live_equiv is not None
+    scored_val = float(pnl_live_equiv) if is_scored else None
+    raw_val = float(realized_pnl)
+    won = (scored_val >= 0.0) if scored_val is not None else (raw_val >= 0.0)
 
     r_mult: float | None = None
     breach = False
     if max_loss is not None and float(max_loss) > 0:
         ml = float(max_loss)
-        r_mult = primary_pnl / ml
-        if primary_pnl < -R6_MAX_LOSS_BREACH_MULT * ml or float(realized_pnl) < -R6_MAX_LOSS_BREACH_MULT * ml:
+        if scored_val is not None:
+            r_mult = scored_val / ml
+        if raw_val < -R6_MAX_LOSS_BREACH_MULT * ml or (
+            scored_val is not None and scored_val < -R6_MAX_LOSS_BREACH_MULT * ml
+        ):
             breach = True
 
-    r_note = f" ({r_mult:+.2f}R)" if r_mult is not None else (
-        f" ({realized_pnl_pct:+.1%})" if realized_pnl_pct is not None else ""
+    r_note = (
+        f" ({r_mult:+.2f}R)"
+        if r_mult is not None
+        else (f" ({realized_pnl_pct:+.1%})" if is_scored and realized_pnl_pct is not None else "")
     )
     plain_exit = humanize_option_exit_reason(exit_reason)
     grade_norm = normalize_quote_grade(quote_grade)
     grade_badge = format_quote_grade_badge(grade_norm)
     delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+    r10_line = format_r10_earnings_cutoff_line(earnings_date, earnings_cutoff_at)
 
     breach_line = (
-        f"\n🚨 **Model Breach Check:** Realized/live-equiv loss exceeded 1.05x stated max loss ({_fmt_usd(max_loss)}) — "
-        "family auto-paused for review."
+        f"\n🚨 **Model Breach Check:** Loss exceeded 1.05x stated max loss ({_fmt_usd(max_loss)}) — "
+        "flagged for certified max-loss audit."
         if breach
         else ""
     )
 
-    pnl_label = "live-equivalent" if pnl_live_equiv is not None else "realized"
-    desc = (
-        f"Closed our **{meta.label}** on **{sym}** for a **{_fmt_usd(abs(primary_pnl), decimals=2)} {pnl_label} {word}**{r_note}.{delayed_tag}\n\n"
-        f"**Why we closed it:** {plain_exit}{breach_line}"
-    )
+    if scored_val is not None:
+        word = "profit" if scored_val >= 0.0 else "loss"
+        desc = (
+            f"Closed our **{meta.label}** on **{sym}** for a **{_fmt_usd(abs(scored_val), decimals=2)} "
+            f"live-equivalent {word}**{r_note}.{delayed_tag}\n\n"
+            f"**Why we closed it:** {plain_exit}{breach_line}"
+        )
+        scored_field_val = f"{'✅' if won else '❌'} {_fmt_usd(scored_val, signed=True, decimals=2)}{r_note}"
+    else:
+        reason_lbl = humanize_unscorable_reason(unscorable_reason)
+        desc = (
+            f"Closed our **{meta.label}** on **{sym}** (**unscorable: {reason_lbl}**; "
+            f"{_fmt_usd(raw_val, signed=True, decimals=2)} paper fill — excluded from R6 promotion).{delayed_tag}\n\n"
+            f"**Why we closed it:** {plain_exit}{breach_line}"
+        )
+        scored_field_val = f"⚪ unscorable: {reason_lbl}"
 
     fields: list[dict[str, Any]] = [
         {"name": "Contracts", "value": legs_summary or meta.label, "inline": False},
         {
             "name": "Live-Equiv Result (Scored)",
-            "value": f"{'✅' if won else '❌'} {_fmt_usd(primary_pnl, signed=True, decimals=2)}{r_note}",
+            "value": scored_field_val,
             "inline": True,
         },
         {
             "name": "Paper Fill Result",
-            "value": _fmt_usd(float(realized_pnl), signed=True, decimals=2),
+            "value": _fmt_usd(raw_val, signed=True, decimals=2),
             "inline": True,
         },
         {"name": "Exit Trigger", "value": plain_exit, "inline": False},
     ]
+    if r10_line:
+        fields.append({"name": "Earnings Cutoff (R10)", "value": r10_line, "inline": False})
     if entry_net_ps is not None and exit_net_ps is not None:
         fields.append(
             {
@@ -804,9 +906,9 @@ def build_option_close_embed(
     fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
 
     return {
-        "title": f"{'📈' if won else '📉'} Options Closed — {sym} ({meta.label}){delayed_tag}",
+        "title": f"{'📈' if (won and is_scored) else ('⚪' if not is_scored and not breach else '📉')} Options Closed — {sym} ({meta.label}){delayed_tag}",
         "description": desc,
-        "color": COLOR_LOSS if breach or not won else COLOR_PROFIT,
+        "color": COLOR_LOSS if breach or (is_scored and not won) else (COLOR_PROFIT if is_scored else COLOR_BRIEF),
         "fields": fields,
     }
 
@@ -819,6 +921,7 @@ def build_option_roll_embed(
     new_legs_summary: str = "",
     closed_realized_pnl: float,
     closed_pnl_live_equiv: float | None = None,
+    closed_unscorable_reason: str | None = None,
     new_net_premium_usd: float | None = None,
     new_max_loss: float | None = None,
     new_target_profit_usd: float | None = None,
@@ -833,14 +936,21 @@ def build_option_roll_embed(
     """Build a plain-English Discord embed for a 1-order atomic roll or 2-step close-then-open roll."""
     sym = str(underlying or "?").upper()
     meta = get_family_meta(family)
-    closed_scored = float(closed_pnl_live_equiv) if closed_pnl_live_equiv is not None else float(closed_realized_pnl)
     grade_norm = normalize_quote_grade(quote_grade)
     grade_badge = format_quote_grade_badge(grade_norm)
     delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+    if closed_pnl_live_equiv is not None:
+        closed_scored_str = f"{_fmt_usd(float(closed_pnl_live_equiv), signed=True, decimals=2)} live-equiv"
+        closed_field_str = _fmt_usd(float(closed_pnl_live_equiv), signed=True, decimals=2)
+    else:
+        reason_lbl = humanize_unscorable_reason(closed_unscorable_reason)
+        closed_scored_str = f"unscorable: {reason_lbl}"
+        closed_field_str = f"⚪ unscorable: {reason_lbl} (paper {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)})"
 
     if leg_abandoned:
         desc = (
-            f"Closed the outgoing **{meta.label}** on **{sym}** ({_fmt_usd(closed_scored, signed=True, decimals=2)} live-equiv) "
+            f"Closed the outgoing **{meta.label}** on **{sym}** ({closed_scored_str}; "
+            f"paper {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)}) "
             f"and **stayed flat** because the replacement leg did not clear liquidity/risk checks.{delayed_tag}\n\n"
             f"**Why:** {reason or 'Step 2 replacement did not meet entry filters, so we kept capital safe in cash.'}"
         )
@@ -850,7 +960,7 @@ def build_option_roll_embed(
             "color": COLOR_ROLL,
             "fields": [
                 {"name": "Step 1 Closed", "value": old_legs_summary, "inline": False},
-                {"name": "Locked Result", "value": _fmt_usd(closed_scored, signed=True, decimals=2), "inline": True},
+                {"name": "Locked Result", "value": closed_field_str, "inline": True},
                 {"name": "Step 2 Status", "value": "Skipped — flat & safe in cash", "inline": True},
                 {"name": "Quote Grade", "value": grade_badge, "inline": False},
             ],
@@ -870,14 +980,14 @@ def build_option_roll_embed(
     desc = (
         f"Rolled our **{meta.label}** on **{sym}** ({mode_lbl}).{delayed_tag}\n\n"
         f"**Why:** {reason or 'Extended time / adjusted strikes while keeping worst-case loss strictly capped.'}\n"
-        f"**Outgoing leg locked:** **{_fmt_usd(closed_scored, signed=True, decimals=2)}** live-equiv "
+        f"**Outgoing leg locked:** **{closed_scored_str}** "
         f"({_fmt_usd(closed_realized_pnl, signed=True, decimals=2)} paper fill)\n"
         f"**New worst-case max loss:** **{max_loss_txt}**"
     )
     fields: list[dict[str, Any]] = [
         {"name": "Closed Outgoing Leg", "value": old_legs_summary, "inline": False},
         {"name": "Opened Replacement Leg", "value": new_legs_summary or meta.label, "inline": False},
-        {"name": "Locked P&L (Step 1)", "value": _fmt_usd(closed_scored, signed=True, decimals=2), "inline": True},
+        {"name": "Locked P&L (Step 1)", "value": closed_field_str, "inline": True},
         {"name": "New Cash Flow", "value": net_txt, "inline": True},
         {"name": "New Max Loss", "value": max_loss_txt, "inline": True},
         {"name": "New Target", "value": target_txt, "inline": True},
@@ -1075,6 +1185,12 @@ class FamilyScorecardRow:
     # PROMOTE; CUT/PAUSE count both
     activity_trades: int = 0
     order_record_trades: int = 0
+    # Ordinary R6 performance track computed independently of >1.05x max-loss bug display
+    performance_verdict: str = "HOLD"
+    performance_stage_recommendation: str = "probation"
+    performance_plain_reason: str = ""
+    unscorable_reasons: dict[str, int] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1084,6 +1200,7 @@ class FamilyScorecardRow:
             "current_stage": self.current_stage,
             "closed_trades": self.closed_trades,
             "scorable_trades": self.scorable_trades,
+            "unscorable_trades": len(self.unscorable_structure_ids),
             "span_days": self.span_days,
             "cluster_weeks": self.cluster_weeks,
             "win_rate": round(self.win_rate, 4) if self.win_rate is not None else None,
@@ -1102,9 +1219,14 @@ class FamilyScorecardRow:
             "size_up_allowed": self.size_up_allowed,
             "effective_stage_recommendation": self.effective_stage_recommendation,
             "plain_reason": self.plain_reason,
+            "performance_verdict": self.performance_verdict,
+            "performance_stage_recommendation": self.performance_stage_recommendation,
+            "performance_plain_reason": self.performance_plain_reason,
             "unscorable_structure_ids": list(self.unscorable_structure_ids),
+            "unscorable_reasons": dict(self.unscorable_reasons),
             "activity_trades": self.activity_trades,
             "order_record_trades": self.order_record_trades,
+            "evidence": dict(self.evidence),
         }
 
 
@@ -1146,21 +1268,9 @@ def evaluate_family_verdict_r6(
     **kw: Any,
 ) -> FamilyScorecardRow:
     """R6 verdict for one family (see ``_evaluate_family_verdict_r6``) with the card's
-    provenance bucket counts: scored trades proved by FILL activities vs by the
-    broker's terminal order record (lead's R6 terminal-order ruling)."""
-    row = _evaluate_family_verdict_r6(family, closed_rows, **kw)
-    fam = canonical_family(family)
-    act = rec = 0
-    unscored = set(row.unscorable_structure_ids)
-    for r in closed_rows:
-        if canonical_family(r.get("family") or r.get("strategy")) != fam or _is_adopted_row(r):
-            continue
-        if str(r.get("structure_id") or r.get("id") or "?") in unscored:
-            continue  # the verdict's own eligibility: buckets + unscorable == closed
-        prov = r.get("fill_provenance")
-        act += prov == "activity"
-        rec += prov == "order_record"
-    return replace(row, activity_trades=act, order_record_trades=rec)
+    provenance bucket counts, unscorable reason breakdown, and independent
+    ``performance_verdict`` + ``evidence`` metadata."""
+    return _evaluate_family_verdict_r6(family, closed_rows, **kw)
 
 
 def _evaluate_family_verdict_r6(
@@ -1172,6 +1282,8 @@ def _evaluate_family_verdict_r6(
     as_of: datetime | date | None = None,
     hedge_budget_pct_used: float | None = None,
     hedge_stress_reduction_ok: bool = True,
+    acknowledged_breach_ids: Collection[str] = (),
+    since_closed_at: datetime | str | None = None,
 ) -> FamilyScorecardRow:
     """Evaluate a single family against authoritative R6 rules on pnl_live_equiv_usd.
 
@@ -1181,31 +1293,72 @@ def _evaluate_family_verdict_r6(
     order-record fallback slice makes the trade non-promotable.
     Hedge families (protective_put, index_put_hedge) are judged on book stress reduction
     and premium budget, NOT standalone expectancy (except >1.05x max-loss bug PAUSE).
+    ``performance_verdict`` / ``performance_plain_reason`` are always computed independently
+    of >1.05x max-loss bug rows so operator-overridden historical bugs never mask ongoing
+    performance PAUSE / CUT / PROMOTE decisions.
     """
     fam = canonical_family(family)
     meta = get_family_meta(fam)
     q_grade = normalize_quote_grade(quote_grade)
     stage_in = str(current_stage or "probation").strip().lower()
+    ack_set = {str(x) for x in (acknowledged_breach_ids or ())}
+    since_dt = _parse_iso_dt(since_closed_at) if since_closed_at is not None else None
 
     # Filter non-adopted rows for this family & sort deterministically by (closed_at, structure_id)
-    fam_rows = [
+    all_fam_rows = [
         r for r in closed_rows
         if canonical_family(r.get("family") or r.get("strategy")) == fam and not _is_adopted_row(r)
     ]
-    fam_rows.sort(
+    all_fam_rows.sort(
         key=lambda r: (
             str(r.get("closed_at") or r.get("updated_at") or ""),
             str(r.get("structure_id") or r.get("id") or ""),
         )
     )
 
+    all_breach_ids: list[str] = []
+    for r in all_fam_rows:
+        sid = str(r.get("structure_id") or r.get("id") or "?")
+        raw_pnl = r.get("realised_usd")
+        if raw_pnl is None:
+            raw_pnl = r.get("realized_pnl", 0.0)
+        raw_val = float(raw_pnl or 0.0)
+        live_eq = r.get("pnl_live_equiv_usd")
+        if live_eq is None:
+            live_eq = r.get("pnl_live_equiv")
+        ml_raw = r.get("certified_max_loss")
+        if ml_raw is None:
+            ml_raw = r.get("max_loss_usd")
+        if ml_raw is None:
+            ml_raw = r.get("max_loss")
+        ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
+        proved = r.get("fill_provenance") in R6_PROVED_PROVENANCE
+        if proved and ml is not None:
+            if raw_val < -R6_MAX_LOSS_BREACH_MULT * ml or (
+                live_eq is not None and float(live_eq) < -R6_MAX_LOSS_BREACH_MULT * ml
+            ):
+                all_breach_ids.append(sid)
+
+    if since_dt is not None:
+        fam_rows = [
+            r for r in all_fam_rows
+            if (
+                (_parse_iso_dt(r.get("closed_at") or r.get("updated_at")) or datetime.min.replace(tzinfo=timezone.utc))
+                > since_dt
+            )
+        ]
+    else:
+        fam_rows = all_fam_rows
+
     total_live_equiv = 0.0
     total_paper_raw = 0.0
     wins: list[float] = []
     losses: list[float] = []
-    scorable: list[tuple[float, tuple[int, int], datetime | None]] = []
-    breach_ids: list[str] = []
+    scorable: list[tuple[float, tuple[int, int], datetime | None, Any, str]] = []
     unscorable_ids: list[str] = []
+    unscorable_reasons: dict[str, int] = defaultdict(int)
+    act_count = 0
+    rec_count = 0
     n_live = 0
 
     for r in fam_rows:
@@ -1219,36 +1372,47 @@ def _evaluate_family_verdict_r6(
         if live_eq is None:
             live_eq = r.get("pnl_live_equiv")
         total_paper_raw += raw_val
-        ml_raw = r.get("max_loss_usd")
+        ml_raw = r.get("certified_max_loss")
+        if ml_raw is None:
+            ml_raw = r.get("max_loss_usd")
         if ml_raw is None:
             ml_raw = r.get("max_loss")
         ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
         proved = r.get("fill_provenance") in R6_PROVED_PROVENANCE
         if live_eq is None or not proved or ml is None:
             # R6: unscorable (missing quote, unproved fill slice, no certified loss) is
-            # listed, never scored with paper P&L.  A broker-proved raw loss still trips
-            # the max-loss bug check; an unproved raw number does not.
+            # listed, never scored with paper P&L.
             unscorable_ids.append(sid)
-            if proved and ml is not None and raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
-                breach_ids.append(sid)
+            reason_code = str(
+                r.get("live_equiv_reason")
+                or r.get("unscorable_reason")
+                or (
+                    "unproved_fill_slice"
+                    if not proved
+                    else ("missing_certified_max_loss" if live_eq is not None else "missing_live_equiv")
+                )
+            ).strip()
+            unscorable_reasons[reason_code] += 1
             continue
         live_val = float(live_eq)
         n_live += 1
         total_live_equiv += live_val
+        prov = r.get("fill_provenance")
+        if prov == "activity":
+            act_count += 1
+        elif prov == "order_record":
+            rec_count += 1
 
         if live_val > 0:
             wins.append(live_val)
         elif live_val < 0:
             losses.append(live_val)
 
-        if ml is not None:
-            if live_val < -R6_MAX_LOSS_BREACH_MULT * ml or raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
-                breach_ids.append(sid)
-            r_mult_col = r.get("r_multiple")
-            r_val = float(r_mult_col) if r_mult_col is not None and live_eq is not None else (live_val / ml)
-            entry_wk = _ny_iso_week(r.get("opened_at") or r.get("created_at") or r.get("closed_at"))
-            close_dt = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
-            scorable.append((r_val, entry_wk, close_dt, r.get("fill_provenance")))
+        r_mult_col = r.get("r_multiple")
+        r_val = float(r_mult_col) if r_mult_col is not None and live_eq is not None else (live_val / ml)
+        entry_wk = _ny_iso_week(r.get("opened_at") or r.get("created_at") or r.get("closed_at"))
+        close_dt = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
+        scorable.append((r_val, entry_wk, close_dt, prov, sid))
 
     n_closed = len(fam_rows)
     n_scorable = len(scorable)
@@ -1273,7 +1437,6 @@ def _evaluate_family_verdict_r6(
             span_days = max(0, (ref_d - first_d).days)
 
     win_mean_r, lb_r, g_weeks = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in scorable])
-    has_breach = len(breach_ids) > 0
 
     # PROMOTE evidence: activity-proved trades only, judged on their own sample
     promo = [x for x in scorable if x[3] == "activity"]
@@ -1291,47 +1454,24 @@ def _evaluate_family_verdict_r6(
         promo_span = max(0, (ref_p - first_p).days)
     promo_mean_r, promo_lb_r, _ = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in promo])
 
-    # Priority 1 (applies to ALL families including hedges): >1.05x max-loss breach = bug -> PAUSE + owner alert
-    if has_breach:
-        return FamilyScorecardRow(
-            family=fam,
-            unscorable_structure_ids=tuple(unscorable_ids),
-            label=meta.label,
-            is_hedge=meta.is_hedge,
-            current_stage=stage_in,
-            closed_trades=n_closed,
-            scorable_trades=n_scorable,
-            span_days=span_days,
-            cluster_weeks=g_weeks,
-            win_rate=win_rate,
-            avg_win_usd=avg_win,
-            avg_loss_usd=avg_loss,
-            expectancy_usd=expectancy_usd,
-            expectancy_r=expectancy_r,
-            window_mean_r=win_mean_r,
-            lower_bound_r=lb_r,
-            pnl_live_equiv_usd=total_live_equiv,
-            pnl_paper_raw_usd=total_paper_raw,
-            max_loss_breach=True,
-            breach_structure_ids=tuple(breach_ids),
-            quote_grade=q_grade,
-            verdict="PAUSE",
-            size_up_allowed=False,
-            effective_stage_recommendation="paused",
-            plain_reason=(
-                f"PAUSED (BUG CHECK): Trade(s) {', '.join(breach_ids)} lost more than 1.05x stated max loss — "
-                "owner alerted; family frozen until payoff/execution audit completes."
-            ),
-        )
+    # Ordinary R6 performance evaluation (always computed independently of >1.05x bug display)
+    expectancy_pause_triggered = False
+    hedge_pause_triggered = False
+    cut_triggered = False
+    promote_eligible = False
+    last_8_mean: float | None = None
+    last_15_mean: float | None = None
+    trailing_8_ids: list[str] = [x[4] for x in scorable[-R6_PAUSE_MIN_TRADES:]] if n_scorable >= R6_PAUSE_MIN_TRADES else []
+    trailing_15_ids: list[str] = [x[4] for x in scorable[-R6_CUT_MIN_TRADES:]] if n_scorable >= R6_CUT_MIN_TRADES else []
 
-    # Hedge Track (R6 / playbook_rules.md: judged on book stress reduction & 0.75% 30d premium budget, NOT standalone R)
     if meta.is_hedge:
-        stress_benefits: list[float] = []
+        stress_items: list[tuple[float, str]] = []
         promo_benefits: list[float] = []  # activity-proved hedges only
-        promo_dates: list[date] = []  # their close dates: the promotion cohort's span
+        hedge_promo_dates: list[date] = []  # their close dates: the promotion cohort's span
         unscored = set(unscorable_ids)
         for r in fam_rows:
-            if str(r.get("structure_id") or r.get("id") or "?") in unscored:
+            sid_h = str(r.get("structure_id") or r.get("id") or "?")
+            if sid_h in unscored:
                 continue
             sb = r.get("stress_benefit_pct")
             if sb is None and r.get("notes_json"):
@@ -1348,21 +1488,28 @@ def _evaluate_family_verdict_r6(
                     continue
                 if not math.isfinite(val_sb):
                     continue
-                # Normalise percentage e.g. 12.0 -> 0.12 if given in percent points > 1.5
-                stress_benefits.append(val_sb / 100.0 if abs(val_sb) > 1.5 else val_sb)
+                norm_sb = val_sb / 100.0 if abs(val_sb) > 1.5 else val_sb
+                stress_items.append((norm_sb, sid_h))
                 if r.get("fill_provenance") == "activity":
-                    promo_benefits.append(stress_benefits[-1])
+                    promo_benefits.append(norm_sb)
                     cd = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
                     if cd is not None:
-                        promo_dates.append(cd.astimezone(ET).date())
+                        hedge_promo_dates.append(cd.astimezone(ET).date())
+
+        stress_benefits = [v for v, _ in stress_items]
+        if len(stress_items) >= R6_PAUSE_MIN_TRADES:
+            trailing_8_ids = [sid_h for _, sid_h in stress_items[-R6_PAUSE_MIN_TRADES:]]
+        if len(stress_items) >= R6_CUT_MIN_TRADES:
+            trailing_15_ids = [sid_h for _, sid_h in stress_items[-R6_CUT_MIN_TRADES:]]
+
         hedge_span = 0
-        if promo_dates:
-            ref_h = max(promo_dates)
+        if hedge_promo_dates:
+            ref_h = max(hedge_promo_dates)
             if isinstance(as_of, datetime):
                 ref_h = max(ref_h, as_of.astimezone(ET).date())
             elif isinstance(as_of, date):
                 ref_h = max(ref_h, as_of)
-            hedge_span = max(0, (ref_h - min(promo_dates)).days)
+            hedge_span = max(0, (ref_h - min(hedge_promo_dates)).days)
 
         def _median(vals: Sequence[float]) -> float:
             s = sorted(vals)
@@ -1372,218 +1519,185 @@ def _evaluate_family_verdict_r6(
         over_budget = (
             hedge_budget_pct_used is not None and float(hedge_budget_pct_used) > R3_HEDGE_30D_BUDGET_PCT
         )
-        size_up_ok = False
+        perf_size_up_ok = False
         if not hedge_stress_reduction_ok or over_budget:
-            verdict = "PAUSE"
-            rec_stage = "paused"
-            reason_txt = (
+            hedge_pause_triggered = True
+            perf_verdict = "PAUSE"
+            perf_rec_stage = "paused"
+            perf_reason = (
                 f"30-day hedge spend ({hedge_budget_pct_used:.2f}% of equity) exceeded {R3_HEDGE_30D_BUDGET_PCT:.2f}% cap — "
                 "new hedges paused."
                 if over_budget
                 else "Hedge failed portfolio crash-stress reduction check — paused pending review."
             )
         elif len(stress_benefits) >= R6_PAUSE_MIN_TRADES and _median(stress_benefits[-R6_PAUSE_MIN_TRADES:]) <= 0.0:
+            hedge_pause_triggered = True
             med8 = _median(stress_benefits[-R6_PAUSE_MIN_TRADES:])
-            verdict = "PAUSE"
-            rec_stage = "paused"
-            reason_txt = f"Last {R6_PAUSE_MIN_TRADES} hedges had {med8:.1%} median crash-stress reduction (≤ 0%) — paused."
+            perf_verdict = "PAUSE"
+            perf_rec_stage = "paused"
+            perf_reason = f"Last {R6_PAUSE_MIN_TRADES} hedges had {med8:.1%} median crash-stress reduction (≤ 0%) — paused."
         elif len(stress_benefits) >= R6_CUT_MIN_TRADES and _median(stress_benefits[-R6_CUT_MIN_TRADES:]) < 0.10:
+            cut_triggered = True
             med15 = _median(stress_benefits[-R6_CUT_MIN_TRADES:])
-            verdict = "CUT"
-            rec_stage = "probation"
-            reason_txt = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
+            perf_verdict = "CUT"
+            perf_rec_stage = "probation"
+            perf_reason = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
         elif (
             len(promo_benefits) >= R6_PROMOTE_MIN_TRADES
             and hedge_span >= R6_PROMOTE_MIN_DAYS
             and _median(promo_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
         ):
-            # promotion is judged on activity-proved hedges alone; CUT/PAUSE above use both labels
+            promote_eligible = True
             med_all = _median(promo_benefits[-R6_PROMOTE_WINDOW_CAP:])
-            verdict = "PROMOTE"
-            size_up_ok = q_grade == "realtime"
-            rec_stage = "active" if size_up_ok else "probation"
-            reason_txt = (
+            perf_verdict = "PROMOTE"
+            perf_size_up_ok = q_grade == "realtime"
+            perf_rec_stage = "active" if perf_size_up_ok else "probation"
+            perf_reason = (
                 f"Hedge passed R6 ({len(promo_benefits)} broker-proved closes over {hedge_span}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
-                if size_up_ok
+                if perf_size_up_ok
                 else (
                     f"Hedge passed R6 ({med_all:.1%} median stress reduction ≥ 10%). "
                     "Ready to size up on real-time quotes; still one contract on delayed quotes."
                 )
             )
         else:
-            verdict = "HOLD"
-            rec_stage = stage_in
+            perf_verdict = "HOLD"
+            perf_rec_stage = stage_in
             budget_note = (
                 f"{hedge_budget_pct_used:.2f}%/{R3_HEDGE_30D_BUDGET_PCT:.2f}% 30d budget used"
                 if hedge_budget_pct_used is not None
                 else "within crash-insurance budget"
             )
-            reason_txt = f"Judged on portfolio crash protection & premium budget ({budget_note}), not standalone R."
+            perf_reason = f"Judged on portfolio crash protection & premium budget ({budget_note}), not standalone R."
+    else:
+        if n_scorable >= R6_PAUSE_MIN_TRADES:
+            last_8_mean = sum(x[0] for x in scorable[-R6_PAUSE_MIN_TRADES:]) / R6_PAUSE_MIN_TRADES
+        if n_scorable >= R6_CUT_MIN_TRADES:
+            last_15_mean = sum(x[0] for x in scorable[-R6_CUT_MIN_TRADES:]) / R6_CUT_MIN_TRADES
 
-        return FamilyScorecardRow(
-            family=fam,
-            unscorable_structure_ids=tuple(unscorable_ids),
-            label=meta.label,
-            is_hedge=True,
-            current_stage=stage_in,
-            closed_trades=n_closed,
-            scorable_trades=n_scorable,
-            span_days=span_days,
-            cluster_weeks=g_weeks,
-            win_rate=win_rate,
-            avg_win_usd=avg_win,
-            avg_loss_usd=avg_loss,
-            expectancy_usd=expectancy_usd,
-            expectancy_r=expectancy_r,
-            window_mean_r=win_mean_r,
-            lower_bound_r=lb_r,
-            pnl_live_equiv_usd=total_live_equiv,
-            pnl_paper_raw_usd=total_paper_raw,
-            max_loss_breach=False,
-            breach_structure_ids=(),
-            quote_grade=q_grade,
-            verdict=verdict,
-            size_up_allowed=size_up_ok,
-            effective_stage_recommendation=rec_stage,
-            plain_reason=reason_txt,
-        )
-
-    # Non-hedge R6 evaluation on scorable current-epoch closes
-    if n_scorable >= R6_PAUSE_MIN_TRADES:
-        last_8_mean = sum(x[0] for x in scorable[-R6_PAUSE_MIN_TRADES:]) / R6_PAUSE_MIN_TRADES
-        if last_8_mean <= R6_PAUSE_MEAN_R:
-            return FamilyScorecardRow(
-                family=fam,
-                unscorable_structure_ids=tuple(unscorable_ids),
-                label=meta.label,
-                is_hedge=False,
-                current_stage=stage_in,
-                closed_trades=n_closed,
-                scorable_trades=n_scorable,
-                span_days=span_days,
-                cluster_weeks=g_weeks,
-                win_rate=win_rate,
-                avg_win_usd=avg_win,
-                avg_loss_usd=avg_loss,
-                expectancy_usd=expectancy_usd,
-                expectancy_r=expectancy_r,
-                window_mean_r=win_mean_r,
-                lower_bound_r=lb_r,
-                pnl_live_equiv_usd=total_live_equiv,
-                pnl_paper_raw_usd=total_paper_raw,
-                max_loss_breach=False,
-                breach_structure_ids=(),
-                quote_grade=q_grade,
-                verdict="PAUSE",
-                size_up_allowed=False,
-                effective_stage_recommendation="paused",
-                plain_reason=(
-                    f"Last {R6_PAUSE_MIN_TRADES} trades averaged {last_8_mean:+.2f}R on live-equiv P&L "
-                    f"(below {R6_PAUSE_MEAN_R:+.2f}R floor) — new opens paused."
-                ),
+        perf_size_up_ok = False
+        if last_8_mean is not None and last_8_mean <= R6_PAUSE_MEAN_R:
+            expectancy_pause_triggered = True
+            perf_verdict = "PAUSE"
+            perf_rec_stage = "paused"
+            perf_reason = (
+                f"Last {R6_PAUSE_MIN_TRADES} trades averaged {last_8_mean:+.2f}R on live-equiv P&L "
+                f"(below {R6_PAUSE_MEAN_R:+.2f}R floor) — new opens paused for 5 full trading sessions, then 1-lot probation."
             )
-
-    if n_scorable >= R6_CUT_MIN_TRADES:
-        last_15_mean = sum(x[0] for x in scorable[-R6_CUT_MIN_TRADES:]) / R6_CUT_MIN_TRADES
-        if last_15_mean < 0.0:
-            return FamilyScorecardRow(
-                family=fam,
-                unscorable_structure_ids=tuple(unscorable_ids),
-                label=meta.label,
-                is_hedge=False,
-                current_stage=stage_in,
-                closed_trades=n_closed,
-                scorable_trades=n_scorable,
-                span_days=span_days,
-                cluster_weeks=g_weeks,
-                win_rate=win_rate,
-                avg_win_usd=avg_win,
-                avg_loss_usd=avg_loss,
-                expectancy_usd=expectancy_usd,
-                expectancy_r=expectancy_r,
-                window_mean_r=win_mean_r,
-                lower_bound_r=lb_r,
-                pnl_live_equiv_usd=total_live_equiv,
-                pnl_paper_raw_usd=total_paper_raw,
-                max_loss_breach=False,
-                breach_structure_ids=(),
-                quote_grade=q_grade,
-                verdict="CUT",
-                size_up_allowed=False,
-                effective_stage_recommendation="probation",
-                plain_reason=(
-                    f"Last {R6_CUT_MIN_TRADES} trades averaged {last_15_mean:+.2f}R (< 0R) on live-equiv P&L — "
-                    "cut back to 1-lot probation size."
-                ),
+        elif last_15_mean is not None and last_15_mean < 0.0:
+            cut_triggered = True
+            perf_verdict = "CUT"
+            perf_rec_stage = "probation"
+            perf_reason = (
+                f"Last {R6_CUT_MIN_TRADES} trades averaged {last_15_mean:+.2f}R (< 0R) on live-equiv P&L — "
+                "cut back to 1-lot probation size."
             )
-
-    if (
-        n_promo >= R6_PROMOTE_MIN_TRADES
-        and promo_span >= R6_PROMOTE_MIN_DAYS
-        and promo_mean_r is not None
-        and promo_mean_r >= R6_PROMOTE_MIN_MEAN_R
-        and promo_lb_r is not None
-        and promo_lb_r > 0.0
-    ):
-        realtime_ok = q_grade == "realtime"
-        rec_stage = "active" if realtime_ok else "probation"
-        reason_txt = (
-            f"Passed R6 promotion ({n_promo} broker-proved trades over {promo_span}d, {promo_mean_r:+.2f}R mean, "
-            f"{promo_lb_r:+.2f}R cluster lower bound > 0) — eligible for active 1%–2% sizing."
-            if realtime_ok
-            else (
-                f"Passed R6 statistical edge ({n_promo} broker-proved trades over {promo_span}d, "
-                f"{promo_mean_r:+.2f}R mean, {promo_lb_r:+.2f}R lower bound > 0). Ready to size up on real-time quotes; still one contract on delayed quotes."
+        elif (
+            n_promo >= R6_PROMOTE_MIN_TRADES
+            and promo_span >= R6_PROMOTE_MIN_DAYS
+            and promo_mean_r is not None
+            and promo_mean_r >= R6_PROMOTE_MIN_MEAN_R
+            and promo_lb_r is not None
+            and promo_lb_r > 0.0
+        ):
+            promote_eligible = True
+            perf_size_up_ok = q_grade == "realtime"
+            perf_verdict = "PROMOTE"
+            perf_rec_stage = "active" if perf_size_up_ok else "probation"
+            perf_reason = (
+                f"Passed R6 promotion ({n_promo} broker-proved trades over {promo_span}d, {promo_mean_r:+.2f}R mean, "
+                f"{promo_lb_r:+.2f}R cluster lower bound > 0) — recommendation eligible for active 1%–2% sizing."
+                if perf_size_up_ok
+                else (
+                    f"Passed R6 statistical edge ({n_promo} broker-proved trades over {promo_span}d, "
+                    f"{promo_mean_r:+.2f}R mean, {promo_lb_r:+.2f}R lower bound > 0). "
+                    "Ready to size up on real-time quotes; still one contract on delayed quotes (recommendation only)."
+                )
             )
-        )
-        return FamilyScorecardRow(
-            family=fam,
-            unscorable_structure_ids=tuple(unscorable_ids),
-            label=meta.label,
-            is_hedge=False,
-            current_stage=stage_in,
-            closed_trades=n_closed,
-            scorable_trades=n_scorable,
-            span_days=span_days,
-            cluster_weeks=g_weeks,
-            win_rate=win_rate,
-            avg_win_usd=avg_win,
-            avg_loss_usd=avg_loss,
-            expectancy_usd=expectancy_usd,
-            expectancy_r=expectancy_r,
-            window_mean_r=win_mean_r,
-            lower_bound_r=lb_r,
-            pnl_live_equiv_usd=total_live_equiv,
-            pnl_paper_raw_usd=total_paper_raw,
-            max_loss_breach=False,
-            breach_structure_ids=(),
-            quote_grade=q_grade,
-            verdict="PROMOTE",
-            size_up_allowed=realtime_ok,
-            effective_stage_recommendation=rec_stage,
-            plain_reason=reason_txt,
-        )
+        else:
+            perf_verdict = "HOLD"
+            perf_rec_stage = stage_in
+            if n_scorable == 0 and unscorable_ids:
+                top_ur = ", ".join(f"{k}×{v}" for k, v in sorted(unscorable_reasons.items()))
+                perf_reason = (
+                    f"{len(unscorable_ids)} closed trade(s), 0 scorable (unscorable: {top_ur}) — "
+                    "staying on 1-lot probation; raw paper fills are never scored."
+                )
+            elif n_scorable == 0:
+                perf_reason = "No closed trades yet — staying on 1-lot probation while sample builds."
+            elif n_scorable < R6_PROMOTE_MIN_TRADES or span_days < R6_PROMOTE_MIN_DAYS:
+                perf_reason = (
+                    f"Learning sample ({n_scorable}/{R6_PROMOTE_MIN_TRADES} trades, {span_days}/{R6_PROMOTE_MIN_DAYS} days, "
+                    f"{(expectancy_r or 0.0):+.2f}R live-equiv) — holding 1-lot probation."
+                )
+            elif n_promo < R6_PROMOTE_MIN_TRADES or promo_span < R6_PROMOTE_MIN_DAYS:
+                perf_reason = (
+                    f"Scored sample positive ({n_scorable} trades, {(win_mean_r or 0.0):+.2f}R), but promotion requires "
+                    f"≥{R6_PROMOTE_MIN_TRADES} broker-activity-proved trades over ≥{R6_PROMOTE_MIN_DAYS}d "
+                    f"(have {n_promo} activity-proved over {promo_span}d; order-record fills count toward CUT/PAUSE only)."
+                )
+            else:
+                lb_txt = f"{promo_lb_r:+.2f}R" if promo_lb_r is not None else "N/A (<2 entry weeks)"
+                perf_reason = (
+                    f"Sample complete ({n_promo} activity-proved trades, {(promo_mean_r or 0.0):+.2f}R mean, lower bound {lb_txt}) "
+                    "— positive edge not yet clear enough to promote; holding current stage."
+                )
 
-    # Default: HOLD
-    if n_scorable == 0:
-        hold_reason = "No closed trades yet — staying on 1-lot probation while sample builds."
-    elif n_scorable < R6_PROMOTE_MIN_TRADES or span_days < R6_PROMOTE_MIN_DAYS:
-        hold_reason = (
-            f"Learning sample ({n_scorable}/{R6_PROMOTE_MIN_TRADES} trades, {span_days}/{R6_PROMOTE_MIN_DAYS} days, "
-            f"{(expectancy_r or 0.0):+.2f}R live-equiv) — holding 1-lot probation."
+    unack_breach_ids = [sid for sid in all_breach_ids if sid not in ack_set]
+    ack_breach_list = [sid for sid in all_breach_ids if sid in ack_set]
+    has_breach = len(unack_breach_ids) > 0
+
+    evidence: dict[str, Any] = {
+        "rule_version": "r6_live_equiv_v2",
+        "recent_sample_ids": [x[4] for x in scorable[-R6_PROMOTE_WINDOW_CAP:]],
+        "activity_sample_ids": [x[4] for x in promo[-R6_PROMOTE_WINDOW_CAP:]],
+        "trailing_8_ids": trailing_8_ids,
+        "trailing_15_ids": trailing_15_ids,
+        "closed_trades": n_closed,
+        "scorable_trades": n_scorable,
+        "activity_trades": act_count,
+        "order_record_trades": rec_count,
+        "unscorable_trades": len(unscorable_ids),
+        "unscorable_reasons": dict(unscorable_reasons),
+        "breach_structure_ids": list(unack_breach_ids),
+        "acknowledged_breach_ids": ack_breach_list,
+        "window_mean_r": round(win_mean_r, 4) if win_mean_r is not None else None,
+        "lower_bound_r": round(lb_r, 4) if lb_r is not None else None,
+        "trailing_8_mean_r": round(last_8_mean, 4) if last_8_mean is not None else None,
+        "trailing_15_mean_r": round(last_15_mean, 4) if last_15_mean is not None else None,
+        "promo_mean_r": round(promo_mean_r, 4) if promo_mean_r is not None else None,
+        "promo_lower_bound_r": round(promo_lb_r, 4) if promo_lb_r is not None else None,
+        "promo_span_days": promo_span,
+        "cluster_weeks": g_weeks,
+        "span_days": span_days,
+        "expectancy_pause_triggered": expectancy_pause_triggered,
+        "hedge_pause_triggered": hedge_pause_triggered,
+        "cut_triggered": cut_triggered,
+        "promote_eligible": promote_eligible,
+        "pause_cooldown_sessions": 5 if (expectancy_pause_triggered or hedge_pause_triggered) else None,
+    }
+
+    if has_breach:
+        final_verdict = "PAUSE"
+        final_size_up = False
+        final_stage = "paused"
+        final_reason = (
+            f"PAUSED (BUG CHECK — indefinite until explicit operator override): Trade(s) {', '.join(unack_breach_ids)} "
+            "lost more than 1.05x certified max loss — owner alerted; family frozen until payoff/execution audit completes."
         )
     else:
-        lb_txt = f"{lb_r:+.2f}R" if lb_r is not None else "N/A (<2 entry weeks)"
-        hold_reason = (
-            f"Sample complete ({n_scorable} trades, {(win_mean_r or 0.0):+.2f}R mean, lower bound {lb_txt}) "
-            "— positive edge not yet clear enough to promote; holding current stage."
-        )
+        final_verdict = perf_verdict
+        final_size_up = perf_size_up_ok
+        final_stage = perf_rec_stage
+        final_reason = perf_reason
 
     return FamilyScorecardRow(
         family=fam,
         unscorable_structure_ids=tuple(unscorable_ids),
+        activity_trades=act_count,
+        order_record_trades=rec_count,
         label=meta.label,
-        is_hedge=False,
+        is_hedge=meta.is_hedge,
         current_stage=stage_in,
         closed_trades=n_closed,
         scorable_trades=n_scorable,
@@ -1598,19 +1712,41 @@ def _evaluate_family_verdict_r6(
         lower_bound_r=lb_r,
         pnl_live_equiv_usd=total_live_equiv,
         pnl_paper_raw_usd=total_paper_raw,
-        max_loss_breach=False,
-        breach_structure_ids=(),
+        max_loss_breach=has_breach,
+        breach_structure_ids=tuple(unack_breach_ids),
         quote_grade=q_grade,
-        verdict="HOLD",
-        size_up_allowed=False,
-        effective_stage_recommendation=stage_in,
-        plain_reason=hold_reason,
+        verdict=final_verdict,
+        size_up_allowed=final_size_up,
+        effective_stage_recommendation=final_stage,
+        plain_reason=final_reason,
+        performance_verdict=perf_verdict,
+        performance_stage_recommendation=perf_rec_stage,
+        performance_plain_reason=perf_reason,
+        unscorable_reasons=dict(unscorable_reasons),
+        evidence=evidence,
     )
 
 
 # ---------------------------------------------------------------------------
-# 3. Options Data-Health Rows (ORATS, Unusual Whales, Quote Grade)
+# 3. Options Data-Health Rows & Day-One Lane Coverage (ORATS, UW, Quote Grade)
 # ---------------------------------------------------------------------------
+
+DIRECTIONAL_WAVE_1_FAMILIES: tuple[str, ...] = (
+    "long_call",
+    "long_put",
+    "call_debit_spread",
+    "put_debit_spread",
+)
+
+NON_DIRECTIONAL_WAVE_1_FAMILIES: tuple[str, ...] = (
+    "put_credit_spread",
+    "call_credit_spread",
+    "iron_condor",
+    "long_straddle",
+    "long_strangle",
+    "protective_put",
+    "index_put_hedge",
+)
 
 OPTIONS_HEALTH_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("alpaca", "options_quotes", "Options Quote Grade (Alpaca/OPRA)", "prices & bid/ask execution ladder"),
@@ -1623,31 +1759,146 @@ OPTIONS_HEALTH_SPECS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+def _read_health_map(health_registry: Any | None) -> dict[tuple[str, str], dict[str, Any]]:
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    if health_registry is None:
+        return by_key
+    try:
+        raw_rows: list[dict[str, Any]] = []
+        if hasattr(health_registry, "summary_rows"):
+            raw_rows = list(health_registry.summary_rows() or [])
+        elif hasattr(health_registry, "get_input_health"):
+            statuses = health_registry.get_input_health() or {}
+            raw_rows = [
+                st.to_dict() if hasattr(st, "to_dict") else dict(st)
+                for st in statuses.values()
+            ]
+        for r in raw_rows:
+            p = str(r.get("provider") or "").strip().lower()
+            c = str(r.get("capability") or "").strip().lower()
+            if p and c:
+                by_key[(p, c)] = dict(r)
+    except Exception as exc:
+        logger.warning("Could not read options health rows (%s)", type(exc).__name__)
+    return by_key
+
+
+def classify_vendor_health_reason(row: Mapping[str, Any] | None) -> str:
+    """Classify a vendor health row into healthy | missing_key | rejected | unexpected_shape | degraded."""
+    if row is None:
+        return "missing_key"
+    state = str(row.get("state") or "unknown").strip().lower()
+    latched = str(row.get("latched_reason") or "").strip().lower()
+    err = str(row.get("last_error_summary") or "").strip().lower()
+    status_code = row.get("last_status_code")
+
+    if state in {"healthy", "ok"}:
+        return "healthy"
+    if state == "degraded" and str(row.get("tier") or "").strip().lower() == "live_derived":
+        return "healthy"
+    if latched == "missing_key" or state in {"absent", "disabled"}:
+        return "missing_key"
+    if any(tok in err for tok in ("missing_key", "not configured", "unconfigured", "orats disabled", "disabled")):
+        return "missing_key"
+    if (
+        latched == "rejected_key"
+        or state == "plan_blocked"
+        or status_code in {401, 402, 403}
+        or any(tok in err for tok in ("unauthorized", "rejected", "forbidden", "invalid key", "invalid token", "http 401", "http 403"))
+    ):
+        return "rejected"
+    if (
+        latched == "unexpected_shape"
+        or any(tok in err for tok in ("unexpected", "shape", "schema", "malformed", "parse", "invalid json", "missing field", "payload"))
+    ):
+        return "unexpected_shape"
+    if state == "unknown" and not err:
+        return "missing_key"
+    return "degraded"
+
+
+def format_options_lane_coverage_summary(
+    health_registry: Any | None,
+    *,
+    blocked_counts: Mapping[str, int] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Summarize active directional lanes vs ORATS-gated non-directional lanes in plain words."""
+    by_key = _read_health_map(health_registry)
+    orats_candidates = [
+        by_key[k]
+        for k in (
+            ("orats", "options_data"),
+            ("orats", "vol_surface"),
+            ("orats", "quotes_greeks"),
+            ("orats", "tier"),
+        )
+        if k in by_key
+    ]
+    b_map = {str(k).lower(): int(v or 0) for k, v in (blocked_counts or {}).items()}
+    orats_row: dict[str, Any] | None = None
+    if orats_candidates:
+        priority = {"rejected": 4, "unexpected_shape": 3, "missing_key": 2, "degraded": 1, "healthy": 0}
+        ranked = sorted(
+            ((classify_vendor_health_reason(r), r) for r in orats_candidates),
+            key=lambda pair: -priority.get(pair[0], 1),
+        )
+        reason_code, orats_row = ranked[0]
+    elif b_map.get("orats_missing_key", 0) > 0:
+        reason_code = "missing_key"
+    else:
+        reason_code = "missing_key"
+
+    dir_labels = [get_family_meta(f).label for f in DIRECTIONAL_WAVE_1_FAMILIES]
+    nondir_labels = [get_family_meta(f).label for f in NON_DIRECTIONAL_WAVE_1_FAMILIES]
+
+    if reason_code == "healthy":
+        nondir_status_short = "active"
+        nondir_plain = "active (ORATS volatility surface & Greeks healthy)"
+    elif reason_code == "missing_key":
+        nondir_status_short = "waiting for ORATS key"
+        nondir_plain = "waiting for ORATS key"
+    elif reason_code == "rejected":
+        code = (orats_row or {}).get("last_status_code") or 401
+        nondir_status_short = "paused (ORATS key/plan rejected)"
+        nondir_plain = f"paused — ORATS API key or plan rejected (HTTP {code})"
+    elif reason_code == "unexpected_shape":
+        nondir_status_short = "paused (ORATS unexpected response shape)"
+        nondir_plain = "paused — ORATS returned an unexpected payload shape"
+    else:
+        err_s = str((orats_row or {}).get("last_error_summary") or "ORATS feed degraded").strip()[:90]
+        nondir_status_short = "paused (ORATS feed degraded)"
+        nondir_plain = f"paused — {err_s}"
+
+    if reason_code == "healthy":
+        text_out = (
+            f"• **Directional Lanes (4 active):** {', '.join(dir_labels)}\n"
+            f"• **Non-Directional / Volatility & Hedge Lanes (7 active):** {', '.join(nondir_labels)}"
+        )
+    else:
+        per_lane_str = " • ".join(f"{lbl}: {nondir_status_short}" for lbl in nondir_labels)
+        text_out = (
+            f"• **Directional Lanes (4 active):** {', '.join(dir_labels)}\n"
+            f"• **Non-Directional Lanes (7 — {nondir_plain}):** {per_lane_str}"
+        )
+
+    info: dict[str, Any] = {
+        "directional_active_count": len(DIRECTIONAL_WAVE_1_FAMILIES),
+        "directional_lanes": {f: "active" for f in DIRECTIONAL_WAVE_1_FAMILIES},
+        "non_directional_count": len(NON_DIRECTIONAL_WAVE_1_FAMILIES),
+        "non_directional_reason_code": reason_code,
+        "non_directional_status": nondir_status_short,
+        "non_directional_lanes": {f: nondir_status_short for f in NON_DIRECTIONAL_WAVE_1_FAMILIES},
+    }
+    return (text_out, info)
+
+
 def format_options_data_health_rows(
     health_registry: Any | None,
     *,
     default_quote_grade: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Build plain-English health rows for ORATS, Unusual Whales, and Quote Grade (R2 & R7)."""
-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    if health_registry is not None:
-        try:
-            raw_rows: list[dict[str, Any]] = []
-            if hasattr(health_registry, "summary_rows"):
-                raw_rows = list(health_registry.summary_rows() or [])
-            elif hasattr(health_registry, "get_input_health"):
-                statuses = health_registry.get_input_health() or {}
-                raw_rows = [
-                    st.to_dict() if hasattr(st, "to_dict") else dict(st)
-                    for st in statuses.values()
-                ]
-            for r in raw_rows:
-                p = str(r.get("provider") or "").strip().lower()
-                c = str(r.get("capability") or "").strip().lower()
-                if p and c:
-                    by_key[(p, c)] = dict(r)
-        except Exception as exc:
-            logger.warning("Could not read options health rows (%s)", type(exc).__name__)
+    by_key = _read_health_map(health_registry)
 
     icon_map = {
         "healthy": "✅",
@@ -1658,7 +1909,7 @@ def format_options_data_health_rows(
         "unhealthy": "🚨",
         "dead": "🚨",
         "disabled": "⏸️",
-        "absent": "•",
+        "absent": "⏸️",
         "unknown": "•",
     }
 
@@ -1667,6 +1918,17 @@ def format_options_data_health_rows(
 
     for prov, cap, label, role_desc in OPTIONS_HEALTH_SPECS:
         row = by_key.get((prov, cap))
+        if row is None and prov == "orats":
+            parent = by_key.get(("orats", "options_data")) or by_key.get(("orats", "tier"))
+            if parent is not None:
+                row = dict(parent)
+                row["capability"] = cap
+        elif row is None and prov == "unusual_whales":
+            parent = by_key.get(("unusual_whales", "flow")) or by_key.get(("unusual_whales", "options_flow"))
+            if parent is not None and classify_vendor_health_reason(parent) in {"missing_key", "rejected", "unexpected_shape"}:
+                row = dict(parent)
+                row["capability"] = cap
+
         if row is None and prov == "alpaca" and cap == "options_quotes":
             g = normalize_quote_grade(default_quote_grade)
             badge = format_quote_grade_badge(g)
@@ -1684,13 +1946,20 @@ def format_options_data_health_rows(
             continue
 
         if row is None:
-            lines.append(f"⏸️ **{label}**: disabled — API key not configured yet ({role_desc}; stock trading unaffected)")
+            wait_lbl = (
+                "missing_key — waiting for ORATS key (4 directional lanes active)"
+                if prov == "orats"
+                else "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
+            )
+            lines.append(f"⏸️ **{label}**: {wait_lbl}")
             structured.append(
                 {
                     "provider": prov,
                     "capability": cap,
                     "label": label,
-                    "state": "disabled",
+                    "state": "absent",
+                    "reason_code": "missing_key",
+                    "plain_reason": wait_lbl,
                     "required_for_trading": False,
                 }
             )
@@ -1704,48 +1973,60 @@ def format_options_data_health_rows(
         q_used = row.get("quota_used")
         q_limit = row.get("quota_limit")
         err = str(row.get("last_error_summary") or "").strip()
-        latched_reason = str(row.get("latched_reason") or "").strip().lower()
 
-        extras: list[str] = []
-        if tier:
-            extras.append(f"tier `{tier}`")
-        if q_grade:
-            extras.append(format_quote_grade_badge(q_grade, quote_age_s=q_age))
-        elif q_age is not None:
-            extras.append(f"quote age {float(q_age):.0f}s")
-        if q_used is not None and q_limit and int(q_limit) > 0:
-            pct = (float(q_used) / float(q_limit)) * 100.0
-            warn = " ⚠️ near daily cap" if pct >= 80.0 else ""
-            extras.append(f"quota {int(q_used):,}/{int(q_limit):,} ({pct:.1f}%){warn}")
-        if latched_reason == "missing_key":
-            if prov == "orats":
-                extras.append(
-                    "missing_key — waiting for ORATS key (4 directional families active; other lanes waiting for ORATS key)"
-                )
+        vendor_reason = classify_vendor_health_reason(row) if prov in {"orats", "unusual_whales"} else None
+        plain_reason_txt: str | None = None
+
+        if prov in {"orats", "unusual_whales"} and vendor_reason == "missing_key":
+            plain_reason_txt = (
+                "missing_key — waiting for ORATS key (4 directional lanes active)"
+                if prov == "orats"
+                else "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
+            )
+            lines.append(f"⏸️ **{label}**: {plain_reason_txt}")
+        elif prov in {"orats", "unusual_whales"} and vendor_reason == "rejected":
+            code = row.get("last_status_code") or (403 if state == "plan_blocked" else 401)
+            if state == "plan_blocked" or code in {402, 403}:
+                plain_reason_txt = f"rejected_key — endpoint not in current subscription plan (HTTP {code}; suppressed 24h)"
             else:
-                extras.append(
-                    "missing_key — waiting for Unusual Whales key (4 directional families active; stock trading unaffected)"
-                )
-        elif latched_reason == "rejected_key":
-            code = row.get("last_status_code") or 401
-            extras.append(f"rejected_key — credential rejected (HTTP {code}; latched until restart)")
-        elif latched_reason == "unexpected_shape":
-            extras.append("unexpected_shape — payload shape invalid (latched until restart)")
-        elif state == "plan_blocked":
-            code = row.get("last_status_code") or 403
-            extras.append(f"endpoint not in current subscription plan (HTTP {code}; suppressed 24h)")
-        elif state == "disabled":
-            if prov == "orats":
-                extras.append("disabled — waiting for ORATS key (4 directional families active; stock trading unaffected)")
-            else:
+                plain_reason_txt = f"rejected_key — credential rejected (HTTP {code}; non-directional lanes paused)"
+            lines.append(f"🔒 **{label}**: {plain_reason_txt}")
+        elif prov in {"orats", "unusual_whales"} and vendor_reason == "unexpected_shape":
+            from stock_agent.alerts import redact_secrets_in_text
+
+            safe_err = redact_secrets_in_text(err)[:60] if err else ""
+            err_tail = f" ({safe_err})" if safe_err else ""
+            plain_reason_txt = f"unexpected_shape — payload failed validation{err_tail}; lane paused"
+            lines.append(f"⚠️ **{label}**: {plain_reason_txt}")
+        else:
+            extras: list[str] = []
+            if tier:
+                extras.append(f"tier `{tier}`")
+            if q_grade:
+                extras.append(format_quote_grade_badge(q_grade, quote_age_s=q_age))
+            elif q_age is not None:
+                extras.append(f"quote age {float(q_age):.0f}s")
+            if q_used is not None and q_limit and int(q_limit) > 0:
+                pct = (float(q_used) / float(q_limit)) * 100.0
+                warn = " ⚠️ near daily cap" if pct >= 80.0 else ""
+                extras.append(f"quota {int(q_used):,}/{int(q_limit):,} ({pct:.1f}%){warn}")
+            if state == "plan_blocked":
+                code = row.get("last_status_code") or 403
+                extras.append(f"endpoint not in current subscription plan (HTTP {code}; suppressed 24h)")
+            elif state == "disabled":
                 extras.append("disabled — key not configured (stock trading unaffected)")
-        elif err and state in {"degraded", "stale", "unhealthy", "dead"}:
-            extras.append(err[:90])
+            elif err and state in {"degraded", "stale", "unhealthy", "dead"}:
+                extras.append(err[:90])
 
-        detail_str = " — " + "; ".join(extras) if extras else ""
-        lines.append(f"{icon} **{label}**: {state}{detail_str}")
+            detail_str = " — " + "; ".join(extras) if extras else ""
+            lines.append(f"{icon} **{label}**: {state}{detail_str}")
+
         merged = dict(row)
         merged["label"] = label
+        if vendor_reason is not None:
+            merged["reason_code"] = vendor_reason
+        if plain_reason_txt is not None:
+            merged["plain_reason"] = plain_reason_txt
         if q_grade:
             merged["quote_grade"] = normalize_quote_grade(q_grade)
         structured.append(merged)
@@ -1759,7 +2040,17 @@ def format_options_data_health_rows(
 
 
 def read_closed_rows_from_ledger(ledger: Any | None, options_ledger: Any | None = None) -> list[dict[str, Any]]:
-    """Read v_opt_closed rows via OptionsLedger.closed() or raw SQLite query on ledger.store."""
+    """Read v_opt_closed rows via OptionsLedger.closed() or raw SQLite query on ledger.store.
+
+    Per Lead's R6 ruling, retries live-equivalent scoring at report time when
+    ``options_ledger.rescore_unscorable`` is available.
+    """
+    if options_ledger is not None and hasattr(options_ledger, "rescore_unscorable"):
+        try:
+            options_ledger.rescore_unscorable()
+        except Exception as exc:
+            logger.warning("OptionsLedger.rescore_unscorable() failed (%s)", type(exc).__name__)
+
     if options_ledger is not None and hasattr(options_ledger, "closed"):
         try:
             return [dict(r) if isinstance(r, Mapping) else r.__dict__ for r in (options_ledger.closed() or ())]
@@ -1983,7 +2274,9 @@ def _extract_struct_dict(s: Any) -> dict[str, Any]:
     """Normalize either an options_book.Structure object or an opt_structures SQLite row dict."""
     if isinstance(s, Mapping):
         d = dict(s)
-        ml = d.get("max_loss_usd") if "max_loss_usd" in d else d.get("max_loss")
+        ml = d.get("certified_max_loss")
+        if ml is None:
+            ml = d.get("max_loss_usd") if "max_loss_usd" in d else d.get("max_loss")
         return {
             "structure_id": str(d.get("structure_id") or d.get("id") or ""),
             "underlying": str(d.get("underlying") or "?").upper(),
@@ -2001,11 +2294,15 @@ def _extract_struct_dict(s: Any) -> dict[str, Any]:
             "net_theta": d.get("net_theta"),
             "catalyst_kind": d.get("catalyst_kind"),
             "catalyst_at": d.get("catalyst_at"),
+            "earnings_date": _parse_date_safe(d.get("earnings_date")),
+            "earnings_cutoff_at": d.get("earnings_cutoff_at"),
             "unrealised_usd": d.get("unrealised_usd"),
             "idea_source": d.get("idea_source") or d.get("source") or "scan",
         }
     greeks = getattr(s, "entry_greeks", None) or getattr(s, "greeks", None) or {}
-    ml = getattr(s, "max_loss", None)
+    ml = getattr(s, "certified_max_loss", None)
+    if ml is None:
+        ml = getattr(s, "max_loss", None)
     return {
         "structure_id": str(getattr(s, "id", "") or ""),
         "underlying": str(getattr(s, "underlying", "?") or "?").upper(),
@@ -2023,6 +2320,8 @@ def _extract_struct_dict(s: Any) -> dict[str, Any]:
         "net_theta": greeks.get("theta") if isinstance(greeks, Mapping) else None,
         "catalyst_kind": None,
         "catalyst_at": None,
+        "earnings_date": _parse_date_safe(getattr(s, "earnings_date", None)),
+        "earnings_cutoff_at": getattr(s, "earnings_cutoff_at", None),
         "unrealised_usd": None,
         "idea_source": getattr(s, "idea_source", None) or getattr(s, "source", "scan"),
     }
@@ -2151,13 +2450,21 @@ def render_options_live_risk_panel(
             )
     expiries_txt = "\n".join(exp_lines[:6]) if exp_lines else "None expiring in the next 10 days."
 
-    # Upcoming earnings (<= 10 calendar days) on held underlyings
+    # Upcoming earnings (<= 10 calendar days) + R10 earnings-spanning cutoffs on held structures
     earn_lines: list[str] = []
+    r10_seen_syms: set[str] = set()
+    for s in active:
+        r10_txt = format_r10_earnings_cutoff_line(s.get("earnings_date"), s.get("earnings_cutoff_at"))
+        if r10_txt:
+            r10_seen_syms.add(s["underlying"])
+            earn_lines.append(f"• **{s['underlying']}** {get_family_meta(s['family']).label}: {r10_txt}")
     earn_map = dict(upcoming_earnings or {})
     for s in active:
         if s["catalyst_kind"] == "earnings" and s["catalyst_at"] and s["underlying"] not in earn_map:
             earn_map[s["underlying"]] = s["catalyst_at"]
     for sym, ed_raw in sorted(earn_map.items()):
+        if sym in r10_seen_syms:
+            continue
         ed = _parse_date_safe(ed_raw)
         if ed is None:
             continue
@@ -2207,6 +2514,7 @@ def render_options_live_risk_panel(
         "greeks": greeks_dict,
         "health_rows": health_rows,
         "brake_status": brake_status,
+        "r10_earnings_spanning_count": len(r10_seen_syms),
     }
     return ([embed], payload)
 
@@ -2233,11 +2541,17 @@ def render_daily_options_brief(
 
     realized_live_equiv = 0.0
     realized_paper_raw = 0.0
+    scored_closed_count = 0
+    unscorable_closed_count = 0
     for r in closed_today_rows:
         raw_v = float(r.get("realised_usd") if r.get("realised_usd") is not None else (r.get("realized_pnl") or 0.0))
-        eq_v = float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else raw_v)
+        eq_raw = r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else r.get("pnl_live_equiv")
         realized_paper_raw += raw_v
-        realized_live_equiv += eq_v
+        if eq_raw is not None:
+            realized_live_equiv += float(eq_raw)
+            scored_closed_count += 1
+        else:
+            unscorable_closed_count += 1
 
     known_max_loss = sum(float(s["max_loss_usd"]) for s in norm_live if s["max_loss_usd"] is not None)
     unk_risk = int(unknown_risk_count) + sum(1 for s in norm_live if s["max_loss_usd"] is None)
@@ -2268,12 +2582,20 @@ def render_daily_options_brief(
     for r in list(closed_today_rows)[:5]:
         sym = str(r.get("underlying") or "?").upper()
         fam_lbl = get_family_meta(r.get("family") or r.get("strategy")).label
-        eq_v = float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else (r.get("realised_usd") or 0.0))
+        eq_raw = r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else r.get("pnl_live_equiv")
+        raw_v = float(r.get("realised_usd") if r.get("realised_usd") is not None else (r.get("realized_pnl") or 0.0))
         qg = normalize_quote_grade(r.get("quote_grade") or default_quote_grade)
-        trade_lines.append(
-            f"• Closed **{sym}** {fam_lbl}: **{_fmt_usd(eq_v, signed=True, decimals=2)}** live-equiv "
-            f"({humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
-        )
+        if eq_raw is not None:
+            trade_lines.append(
+                f"• Closed **{sym}** {fam_lbl}: **{_fmt_usd(float(eq_raw), signed=True, decimals=2)}** live-equiv "
+                f"({humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
+            )
+        else:
+            ur = humanize_unscorable_reason(r.get("live_equiv_reason") or r.get("unscorable_reason"))
+            trade_lines.append(
+                f"• Closed **{sym}** {fam_lbl}: **unscorable: {ur}** "
+                f"(paper {_fmt_usd(raw_v, signed=True, decimals=2)}; {humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
+            )
     if not trade_lines:
         trade_lines.append(
             f"• Opened {opens_n} • Closed {closes_n} • Rolled {rolls_n} • Assigned/Exercised {assign_n}"
@@ -2302,9 +2624,14 @@ def render_daily_options_brief(
     if notes_out:
         blocked_txt += "\n" + "\n".join(f"ℹ️ {n}" for n in notes_out[:2])
 
-    # Tomorrow's T-2 watchlist
+    # Tomorrow's T-2 watchlist + R10 earnings-spanning cutoffs
     next_watch: list[str] = []
+    r10_watch_syms: set[str] = set()
     for s in sorted(norm_live, key=lambda x: x["first_expiry"] or date.max):
+        r10_txt = format_r10_earnings_cutoff_line(s.get("earnings_date"), s.get("earnings_cutoff_at"))
+        if r10_txt:
+            r10_watch_syms.add(s["underlying"])
+            next_watch.append(f"• **{s['underlying']}** {get_family_meta(s['family']).label}: {r10_txt}")
         exp_d = s["first_expiry"]
         if exp_d is not None:
             t2 = _approx_t_minus_2(exp_d)
@@ -2313,19 +2640,29 @@ def render_daily_options_brief(
                     f"• **{s['underlying']}** {get_family_meta(s['family']).label}: mandatory T-2 exit window (`{t2.isoformat()}` before `{exp_d.isoformat()}` expiry)"
                 )
     for sym, ed_raw in sorted((upcoming_earnings or {}).items()):
+        if sym in r10_watch_syms:
+            continue
         ed = _parse_date_safe(ed_raw)
         if ed is not None and 0 <= (ed - session_date).days <= 3:
             next_watch.append(f"• **{sym}** earnings on `{ed.isoformat()}`")
     watch_txt = "\n".join(next_watch[:5]) if next_watch else "No mandatory T-2 option exits or imminent earnings tomorrow."
 
+    lane_txt, lane_info = format_options_lane_coverage_summary(health_registry, blocked_counts=b_counts)
     health_txt, health_rows = format_options_data_health_rows(
         health_registry,
         default_quote_grade=default_quote_grade,
     )
 
+    if unscorable_closed_count > 0 and scored_closed_count == 0:
+        scored_summary_str = f"**unscorable ({unscorable_closed_count} close(s) missing live-equiv quote)**"
+    elif unscorable_closed_count > 0:
+        scored_summary_str = f"**{_fmt_usd(realized_live_equiv, signed=True, decimals=2)}** (+{unscorable_closed_count} unscorable)"
+    else:
+        scored_summary_str = f"**{_fmt_usd(realized_live_equiv, signed=True, decimals=2)}**"
+
     desc = (
         f"Plain-English recap of our Options Desk for **{session_date.isoformat()}**.\n"
-        f"**Today's Scored Desk P&L (Live-Equiv):** **{_fmt_usd(realized_live_equiv, signed=True, decimals=2)}** "
+        f"**Today's Scored Desk P&L (Live-Equiv):** {scored_summary_str} "
         f"(paper fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
         f"**Open Mark-to-Market:** {open_pnl_str}"
     )
@@ -2347,6 +2684,11 @@ def render_daily_options_brief(
             ),
             "inline": False,
         },
+        {
+            "name": "Strategy Lane Status",
+            "value": lane_txt[:1020],
+            "inline": False,
+        },
     ]
     if clean_recovery:
         fields.append({"name": "Close Recovery", "value": f"⚠️ {clean_recovery}", "inline": False})
@@ -2362,7 +2704,11 @@ def render_daily_options_brief(
     embed: dict[str, Any] = {
         "title": f"🧭 Daily Options Desk Brief — {session_date.isoformat()}",
         "description": desc,
-        "color": COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS,
+        "color": (
+            COLOR_BRIEF
+            if (unscorable_closed_count > 0 and scored_closed_count == 0)
+            else (COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS)
+        ),
         "fields": fields,
     }
 
@@ -2371,9 +2717,11 @@ def render_daily_options_brief(
         "open_count": len(norm_live),
         "opened_today": opens_n,
         "closed_today": closes_n,
+        "scored_closed_today": scored_closed_count,
+        "unscorable_closed_today": unscorable_closed_count,
         "rolled_today": rolls_n,
         "assigned_today": assign_n,
-        "realized_pnl_live_equiv_usd": round(realized_live_equiv, 2),
+        "realized_pnl_live_equiv_usd": round(realized_live_equiv, 2) if (scored_closed_count > 0 or closes_n == 0) else None,
         "realized_pnl_paper_raw_usd": round(realized_paper_raw, 2),
         "unrealized_pnl_usd": round(float(unrealized_pnl_usd), 2) if unrealized_pnl_usd is not None and unmarked_count == 0 else None,
         "unmarked_count": unmarked_count,
@@ -2382,9 +2730,19 @@ def render_daily_options_brief(
         "blocked_by_reason": b_counts,
         "assignment_cap_notes": list(notes_out),
         "recovery_line": clean_recovery,
+        "r10_earnings_spanning_count": len(r10_watch_syms),
+        "lane_status": lane_info,
         "health_rows": health_rows,
     }
     return ([embed], payload)
+
+
+R6_STAGE_GOVERNANCE_POLICY_TEXT = (
+    "• **Expectancy PAUSE (`≤ −0.50R` over last 8):** Automatic 5 full trading sessions paused, then returns to 1-lot probation.\n"
+    "• **Max-Loss Bug PAUSE (`> 1.05×` certified max loss):** Indefinite freeze + critical alert until explicit operator override.\n"
+    "• **CUT (`< 0R` over last 15):** Automatic cut back to 1-lot probation (indefinite until promoted).\n"
+    "• **PROMOTE (`≥ 30` broker-activity-proved trades, `≥ 45d`, `≥ +0.15R`, LB90 `> 0`):** Recommendation only — never auto-sizes up without operator/realtime confirmation."
+)
 
 
 def render_weekly_options_scorecard(
@@ -2396,9 +2754,12 @@ def render_weekly_options_scorecard(
     hedge_budget_pct_used: float | None = None,
     hedge_stress_reduction_ok: bool = True,
     health_registry: Any | None = None,
+    acknowledged_breach_ids: Collection[str] = (),
+    since_by_family: Mapping[str, datetime | str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Render the Weekly Per-Family Options Scorecard with authoritative R6 verdicts on pnl_live_equiv."""
     stages = {canonical_family(k): str(v).lower() for k, v in (family_stages or {}).items()}
+    since_map = {canonical_family(k): v for k, v in (since_by_family or {}).items()}
     q_grade = normalize_quote_grade(quote_grade)
 
     # Include all 11 Wave-1 families plus any non-adopted family with closed rows
@@ -2422,6 +2783,8 @@ def render_weekly_options_scorecard(
             as_of=as_of_date,
             hedge_budget_pct_used=hedge_budget_pct_used if fam in HEDGE_FAMILIES else None,
             hedge_stress_reduction_ok=hedge_stress_reduction_ok if fam in HEDGE_FAMILIES else True,
+            acknowledged_breach_ids=acknowledged_breach_ids,
+            since_closed_at=since_map.get(fam),
         )
         family_cards.append(row_eval)
         if row_eval.max_loss_breach:
@@ -2434,13 +2797,18 @@ def render_weekly_options_scorecard(
 
     # Separate Adopted / Legacy bucket (never mixed into strategy edge verdicts!)
     adopted_rows = [r for r in closed_rows if _is_adopted_row(r)]
-    adopted_pnl = sum(
-        float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else (r.get("realised_usd") or r.get("realized_pnl") or 0.0))
+    adopted_scored_pnl = sum(
+        float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else r.get("pnl_live_equiv"))
+        for r in adopted_rows
+        if (r.get("pnl_live_equiv_usd") is not None or r.get("pnl_live_equiv") is not None)
+    )
+    adopted_paper_pnl = sum(
+        float(r.get("realised_usd") if r.get("realised_usd") is not None else (r.get("realized_pnl") or 0.0))
         for r in adopted_rows
     )
 
     verdict_icons = {
-        "PROMOTE": "🟢 PROMOTE",
+        "PROMOTE": "🟢 PROMOTE (Rec)",
         "HOLD": "🔵 HOLD",
         "CUT": "🟠 CUT → Probation",
         "PAUSE": "🛑 PAUSE",
@@ -2453,6 +2821,12 @@ def render_weekly_options_scorecard(
         v_badge = verdict_icons.get(fc.verdict, fc.verdict)
         if fc.closed_trades == 0:
             stats_str = "0 trades • Win rate N/A • Avg win/loss N/A • Expectancy N/A"
+        elif fc.scorable_trades == 0:
+            ur_summary = ", ".join(f"{k}×{v}" for k, v in sorted(fc.unscorable_reasons.items())) or "unscorable"
+            stats_str = (
+                f"{fc.closed_trades} tr (0 scorable; unscorable: {ur_summary}) | "
+                f"Live-Equiv unscorable (paper {_fmt_usd(fc.pnl_paper_raw_usd, signed=True, decimals=0)})"
+            )
         else:
             wr_s = f"{fc.win_rate * 100.0:.0f}%" if fc.win_rate is not None else "N/A"
             aw_s = _fmt_usd(fc.avg_win_usd, decimals=0) if fc.avg_win_usd is not None else "N/A"
@@ -2466,13 +2840,21 @@ def render_weekly_options_scorecard(
                 f"(paper {_fmt_usd(fc.pnl_paper_raw_usd, signed=True, decimals=0)})"
             )
         entry_line = f"**{fc.label}** — {v_badge}\n  {stats_str}\n  ↳ {fc.plain_reason}"
+        if fc.max_loss_breach and fc.performance_verdict != "HOLD":
+            entry_line += f"\n  ↳ Underlying R6 track: **{fc.performance_verdict}** ({fc.performance_plain_reason})"
         if fc.closed_trades:
-            entry_line += (f"\n  Fill proof: {fc.activity_trades} broker activity (count toward promotion), "
-                           f"{fc.order_record_trades} order record (cut/pause only), "
-                           f"{len(fc.unscorable_structure_ids)} unscorable")
+            entry_line += (
+                f"\n  Fill proof: {fc.activity_trades} broker activity (count toward promotion), "
+                f"{fc.order_record_trades} order record (cut/pause only), "
+                f"{len(fc.unscorable_structure_ids)} unscorable"
+            )
         if fc.unscorable_structure_ids:
-            entry_line += (f"\n  Unscorable, not counted: {len(fc.unscorable_structure_ids)} "
-                           f"({', '.join(fc.unscorable_structure_ids)})")
+            ur_txt = ", ".join(f"{k}×{v}" for k, v in sorted(fc.unscorable_reasons.items()))
+            ur_suffix = f" [{ur_txt}]" if ur_txt else ""
+            entry_line += (
+                f"\n  Unscorable, not counted: {len(fc.unscorable_structure_ids)} "
+                f"({', '.join(fc.unscorable_structure_ids[:6])}){ur_suffix}"
+            )
         if fc.is_hedge:
             hedge_lines.append(entry_line)
         else:
@@ -2481,6 +2863,10 @@ def render_weekly_options_scorecard(
     total_live_eq = sum(fc.pnl_live_equiv_usd for fc in family_cards)
     total_paper = sum(fc.pnl_paper_raw_usd for fc in family_cards)
     total_trades = sum(fc.closed_trades for fc in family_cards)
+    total_scorable = sum(fc.scorable_trades for fc in family_cards)
+    total_unscorable = sum(len(fc.unscorable_structure_ids) for fc in family_cards)
+    total_activity = sum(fc.activity_trades for fc in family_cards)
+    total_order_record = sum(fc.order_record_trades for fc in family_cards)
 
     # Split speculative lines across 2 fields if >1024 chars so nothing truncates
     spec_fields: list[dict[str, Any]] = []
@@ -2504,7 +2890,14 @@ def render_weekly_options_scorecard(
     fields.append(
         {
             "name": "Portfolio Hedges (Scored on Crash Stress Reduction & 0.75% Budget, Not Standalone R)",
-            "value": "\n".join(hedge_lines) if hedge_lines else "No hedge families registered.",
+            "value": "\n".join(hedge_lines)[:1020] if hedge_lines else "No hedge families registered.",
+            "inline": False,
+        }
+    )
+    fields.append(
+        {
+            "name": "Stage Governance Policy (R6)",
+            "value": R6_STAGE_GOVERNANCE_POLICY_TEXT,
             "inline": False,
         }
     )
@@ -2512,7 +2905,10 @@ def render_weekly_options_scorecard(
         fields.append(
             {
                 "name": "Adopted / Inherited Positions (Excluded from Strategy Edge Stats)",
-                "value": f"{len(adopted_rows)} closed structure(s) • Net {_fmt_usd(adopted_pnl, signed=True, decimals=2)}",
+                "value": (
+                    f"{len(adopted_rows)} closed structure(s) • Live-Equiv {_fmt_usd(adopted_scored_pnl, signed=True, decimals=2)} "
+                    f"(paper {_fmt_usd(adopted_paper_pnl, signed=True, decimals=2)})"
+                ),
                 "inline": False,
             }
         )
@@ -2529,7 +2925,8 @@ def render_weekly_options_scorecard(
     desc = (
         f"Weekly plain-English review of every options family as of **{as_of_date.isoformat()}**.\n"
         f"**All verdicts use `pnl_live_equiv` (after spread haircut & regulatory fees per R2/R6)** — never raw paper fills.\n"
-        f"**Total Closed Trades:** {total_trades} • **Live-Equiv P&L:** **{_fmt_usd(total_live_eq, signed=True, decimals=2)}** "
+        f"**Closed Trades:** {total_trades} ({total_activity} activity-proved • {total_order_record} order-record • {total_unscorable} unscorable) • "
+        f"**Scored Live-Equiv P&L:** **{_fmt_usd(total_live_eq, signed=True, decimals=2)}** "
         f"(raw paper: {_fmt_usd(total_paper, signed=True, decimals=2)}) • **Quote Grade:** `{q_grade}`"
     )
     embed: dict[str, Any] = {
@@ -2543,11 +2940,24 @@ def render_weekly_options_scorecard(
         "as_of_date": as_of_date.isoformat(),
         "quote_grade": q_grade,
         "total_closed_trades": total_trades,
+        "total_scorable_trades": total_scorable,
+        "total_activity_trades": total_activity,
+        "total_order_record_trades": total_order_record,
+        "total_unscorable_trades": total_unscorable,
         "total_pnl_live_equiv_usd": round(total_live_eq, 2),
         "total_pnl_paper_raw_usd": round(total_paper, 2),
+        "acknowledged_breach_ids": sorted({str(x) for x in (acknowledged_breach_ids or ())}),
+        "stage_governance_policy": {
+            "expectancy_pause_sessions": 5,
+            "expectancy_pause_resume_stage": "probation",
+            "max_loss_breach_pause": "indefinite_until_override",
+            "cut_duration": "indefinite_probation",
+            "promote_mode": "recommendation_only",
+        },
         "families": {fc.family: fc.to_dict() for fc in family_cards},
         "adopted_closed_count": len(adopted_rows),
-        "adopted_pnl_usd": round(adopted_pnl, 2),
+        "adopted_pnl_usd": round(adopted_scored_pnl, 2),
+        "adopted_paper_pnl_usd": round(adopted_paper_pnl, 2),
         "max_loss_breaches": breaches,
         "health_rows": health_rows,
     }
@@ -2556,12 +2966,14 @@ def render_weekly_options_scorecard(
 
 __all__ = [
     "BLOCKED_OPTION_IDEA_SESSION_CAP",
+    "DIRECTIONAL_WAVE_1_FAMILIES",
     "FAMILY_META",
     "FamilyMeta",
     "FamilyScorecardRow",
     "HEDGE_FAMILIES",
     "LEGACY_TO_FAMILY",
     "LIVE_PANEL_KV_KEY",
+    "NON_DIRECTIONAL_WAVE_1_FAMILIES",
     "OPTIONS_COALESCE_WINDOW_SEC",
     "OPTIONS_HEALTH_SPECS",
     "OPTIONS_MAX_EMBEDS_PER_BATCH",
@@ -2593,22 +3005,27 @@ __all__ = [
     "R6_PROMOTE_MIN_MEAN_R",
     "R6_PROMOTE_MIN_TRADES",
     "R6_PROMOTE_WINDOW_CAP",
+    "R6_STAGE_GOVERNANCE_POLICY_TEXT",
     "WAVE_1_FAMILIES",
     "build_option_assignment_embed",
     "build_option_close_embed",
     "build_option_open_embed",
     "build_option_roll_embed",
     "canonical_family",
+    "classify_vendor_health_reason",
     "compute_weekly_cluster_lower_bound",
     "evaluate_family_verdict_r6",
     "format_legs_plain",
     "format_options_data_health_rows",
+    "format_options_lane_coverage_summary",
     "format_quote_grade_badge",
+    "format_r10_earnings_cutoff_line",
     "get_family_meta",
     "humanize_idea_source",
     "humanize_option_block_reason",
     "humanize_option_exit_reason",
     "humanize_option_order_notes",
+    "humanize_unscorable_reason",
     "normalize_quote_grade",
     "options_v2_enabled",
     "read_blocked_ideas_from_journal",

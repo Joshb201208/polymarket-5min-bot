@@ -1261,15 +1261,32 @@ class AlertService:
         equity_usd: float | None = None,
         iv_pctile: float | None = None,
         notes: Sequence[str] | None = None,
+        earnings_date: str | date | None = None,
+        earnings_cutoff_at: str | None = None,
         coalesce: bool = False,
         session_date: date | str | None = None,
     ) -> bool:
         """Plain-English message when an options trade opens, highlighting exact max loss."""
         from stock_agent.options_reporting import build_option_open_embed, options_v2_enabled
 
-        has_v2_args = any(
-            x is not None for x in (family, net_premium_usd, target_profit_usd, exit_triggers, quote_grade, stage, notes)
-        ) or bool(breakevens) or bool(legs)
+        has_v2_args = (
+            any(
+                x is not None
+                for x in (
+                    family,
+                    net_premium_usd,
+                    target_profit_usd,
+                    exit_triggers,
+                    quote_grade,
+                    stage,
+                    notes,
+                    earnings_date,
+                    earnings_cutoff_at,
+                )
+            )
+            or bool(breakevens)
+            or bool(legs)
+        )
         if options_v2_enabled(self.config) or has_v2_args:
             embed = build_option_open_embed(
                 underlying=underlying,
@@ -1295,6 +1312,8 @@ class AlertService:
                 equity_usd=equity_usd,
                 iv_pctile=iv_pctile,
                 notes=notes,
+                earnings_date=earnings_date,
+                earnings_cutoff_at=earnings_cutoff_at,
             )
             card_key = f"opt_open:{structure_id}" if structure_id else None
             return self.queue_option_card(
@@ -1359,10 +1378,14 @@ class AlertService:
         structure_id: str | None = None,
         family: str | None = None,
         pnl_live_equiv: float | None = None,
+        unscorable_reason: str | None = None,
         max_loss: float | None = None,
         entry_net_ps: float | None = None,
         exit_net_ps: float | None = None,
         quote_grade: str | None = None,
+        earnings_date: str | date | None = None,
+        earnings_cutoff_at: str | None = None,
+        emit_breach_alert: bool = True,
         coalesce: bool = False,
         session_date: date | str | None = None,
     ) -> bool:
@@ -1374,7 +1397,18 @@ class AlertService:
         )
 
         has_v2_args = any(
-            x is not None for x in (family, pnl_live_equiv, max_loss, entry_net_ps, exit_net_ps, quote_grade)
+            x is not None
+            for x in (
+                family,
+                pnl_live_equiv,
+                unscorable_reason,
+                max_loss,
+                entry_net_ps,
+                exit_net_ps,
+                quote_grade,
+                earnings_date,
+                earnings_cutoff_at,
+            )
         )
         if options_v2_enabled(self.config) or has_v2_args:
             embed = build_option_close_embed(
@@ -1384,6 +1418,7 @@ class AlertService:
                 legs_summary=legs_summary,
                 realized_pnl=realized_pnl,
                 pnl_live_equiv=pnl_live_equiv,
+                unscorable_reason=unscorable_reason,
                 max_loss=max_loss,
                 exit_reason=exit_reason,
                 realized_pnl_pct=realized_pnl_pct,
@@ -1391,19 +1426,23 @@ class AlertService:
                 entry_net_ps=entry_net_ps,
                 exit_net_ps=exit_net_ps,
                 quote_grade=quote_grade,
+                earnings_date=earnings_date,
+                earnings_cutoff_at=earnings_cutoff_at,
             )
             # R6 mandatory owner bug alert if loss exceeds 1.05x stated max loss
-            if max_loss is not None and float(max_loss) > 0:
+            # (skipped when emit_breach_alert=False so certified_loss_breaches telemetry owns it)
+            if emit_breach_alert and max_loss is not None and float(max_loss) > 0:
                 ml = float(max_loss)
-                scored = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
-                if float(realized_pnl) < -R6_MAX_LOSS_BREACH_MULT * ml or scored < -R6_MAX_LOSS_BREACH_MULT * ml:
+                raw_f = float(realized_pnl)
+                scored_breach = pnl_live_equiv is not None and float(pnl_live_equiv) < -R6_MAX_LOSS_BREACH_MULT * ml
+                if raw_f < -R6_MAX_LOSS_BREACH_MULT * ml or scored_breach:
                     self.alert_option_max_loss_breach(
                         underlying=underlying,
                         family=family or strategy,
                         structure_id=structure_id or "unknown",
                         stated_max_loss=ml,
-                        realized_pnl=float(realized_pnl),
-                        pnl_live_equiv=scored,
+                        realized_pnl=raw_f,
+                        pnl_live_equiv=float(pnl_live_equiv) if pnl_live_equiv is not None else None,
                     )
             card_key = f"opt_close:{structure_id}" if structure_id else None
             return self.queue_option_card(
@@ -1460,6 +1499,7 @@ class AlertService:
         new_legs_summary: str = "",
         closed_realized_pnl: float,
         closed_pnl_live_equiv: float | None = None,
+        closed_unscorable_reason: str | None = None,
         new_net_premium_usd: float | None = None,
         new_max_loss: float | None = None,
         new_target_profit_usd: float | None = None,
@@ -1484,6 +1524,7 @@ class AlertService:
             new_legs_summary=new_legs_summary,
             closed_realized_pnl=closed_realized_pnl,
             closed_pnl_live_equiv=closed_pnl_live_equiv,
+            closed_unscorable_reason=closed_unscorable_reason,
             new_net_premium_usd=new_net_premium_usd,
             new_max_loss=new_max_loss,
             new_target_profit_usd=new_target_profit_usd,
@@ -1565,12 +1606,12 @@ class AlertService:
     ) -> bool:
         """Critical R6 bug alert when any closed option trade loses >1.05x stated max loss."""
         sym = str(underlying).upper()
-        live_val = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
-        worst = min(float(realized_pnl), live_val)
+        worst = min(float(realized_pnl), float(pnl_live_equiv)) if pnl_live_equiv is not None else float(realized_pnl)
+        live_str = f"`${float(pnl_live_equiv):+,.2f}`" if pnl_live_equiv is not None else "`unscorable`"
         mult = abs(worst) / float(stated_max_loss) if stated_max_loss > 0 else 0.0
         body = (
             f"Closed **{family}** (`{structure_id}`) on **{sym}** lost **${abs(worst):,.2f}** "
-            f"(paper `${realized_pnl:+,.2f}`, live-equiv `${live_val:+,.2f}`), which is **{mult:.2f}x** "
+            f"(paper `${realized_pnl:+,.2f}`, live-equiv {live_str}), which is **{mult:.2f}x** "
             f"our stated worst-case max loss of **${stated_max_loss:,.2f}** (> 1.05x R6 bug threshold).\n\n"
             f"**Action taken:** Strategy family `{family}` is immediately **PAUSED** pending payoff/execution investigation."
         )

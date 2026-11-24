@@ -22,7 +22,7 @@ import logging
 import statistics
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -3208,6 +3208,8 @@ class ReportBuilder:
         quote_grade: str = "indicative",
         hedge_budget_pct_used: float | None = None,
         hedge_stress_reduction_ok: bool = True,
+        acknowledged_breach_ids: Collection[str] = (),
+        since_by_family: Mapping[str, datetime | str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Build the Weekly Per-Family Options Scorecard with authoritative R6 verdicts on pnl_live_equiv."""
         from stock_agent.options_reporting import (
@@ -3228,6 +3230,8 @@ class ReportBuilder:
             hedge_budget_pct_used=hedge_budget_pct_used,
             hedge_stress_reduction_ok=hedge_stress_reduction_ok,
             health_registry=self.health_registry,
+            acknowledged_breach_ids=acknowledged_breach_ids,
+            since_by_family=since_by_family,
         )
 
 

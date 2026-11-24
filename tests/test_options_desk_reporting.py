@@ -935,3 +935,209 @@ def test_daily_options_brief_supports_dedicated_recovery_line_param_and_builder_
     assert "Close Recovery" not in {f["name"] for f in embeds_bad[0]["fields"]}
 
 
+def test_defect_h01_unscorable_never_falls_back_to_paper_and_emit_breach_alert_toggle(tmp_path):
+    svc = AlertService(_v2_config(), outbox_path=tmp_path / "outbox.json", clock=lambda: NOW_UTC)
+
+    # 1. Close embed with pnl_live_equiv=None must show unscorable (never +$240 paper as scored P&L)
+    close_embed = build_option_close_embed(
+        underlying="XYZ",
+        family="long_call",
+        legs_summary="Buy 1x XYZ 2026-12-18 $200 Call",
+        realized_pnl=240.0,
+        pnl_live_equiv=None,
+        unscorable_reason="missing_quote",
+        max_loss=300.0,
+        exit_reason="profit_target",
+        quote_grade="delayed",
+    )
+    close_json = json.dumps(close_embed, ensure_ascii=False)
+    assert "unscorable: missing leg quote at fill (missing_quote)" in close_json
+    assert "+$240.00** (" not in close_json  # paper fill is never rendered as the bold scored headline
+
+    # 2. Roll embed with closed_pnl_live_equiv=None must also show unscorable
+    roll_embed = build_option_roll_embed(
+        underlying="XYZ",
+        family="put_credit_spread",
+        old_legs_summary="1x Nov $190/$185 Put Spread",
+        new_legs_summary="1x Dec $190/$185 Put Spread",
+        closed_realized_pnl=-110.0,
+        closed_pnl_live_equiv=None,
+        closed_unscorable_reason="stale_quote",
+        new_max_loss=350.0,
+        quote_grade="delayed",
+    )
+    assert "unscorable: stale leg quote beyond freshness window (stale_quote)" in json.dumps(
+        roll_embed, ensure_ascii=False
+    )
+
+    # 3. V2 engine close call with emit_breach_alert=False skips duplicate max-loss breach sub-alert
+    svc.send_option_structure_closed(
+        underlying="XYZ",
+        strategy="long_call",
+        family="long_call",
+        legs_summary="Buy 1x XYZ $200 Call",
+        realized_pnl=-340.0,  # > 1.05 * 300
+        pnl_live_equiv=None,
+        unscorable_reason="missing_broker_time",
+        max_loss=300.0,
+        exit_reason="stop_loss",
+        structure_id="st_breach_skip",
+        emit_breach_alert=False,
+        coalesce=False,
+        session_date=SESSION_DATE,
+    )
+    risk_events = [item.event for item in svc.outbox if item.event.channel_key == "risk"]
+    assert risk_events == []
+
+
+def test_r6_independent_performance_verdict_ack_breaches_since_cutoff_and_rescore(world, tmp_path):
+    base_dt = datetime(2026, 9, 1, 14, 30, tzinfo=timezone.utc)
+    # 15 losing trades (-0.20R) + 1 max-loss breach (-1.20R) => max-loss bug hold AND underlying CUT
+    rows = [
+        _make_closed_trade(
+            i,
+            "call_credit_spread",
+            opened_at=base_dt + timedelta(days=i * 2),
+            closed_at=base_dt + timedelta(days=i * 2 + 1),
+            max_loss_usd=400.0,
+            pnl_live_equiv_usd=-480.0 if i == 14 else -80.0,
+            realised_usd=-480.0 if i == 14 else -70.0,
+        )
+        for i in range(15)
+    ]
+    breach_sid = rows[14]["structure_id"]
+
+    # Unacknowledged breach => top-level PAUSE, but independent performance_verdict == "CUT"
+    unack = evaluate_family_verdict_r6("call_credit_spread", rows, current_stage="active", quote_grade="realtime")
+    assert unack.verdict == "PAUSE"
+    assert unack.max_loss_breach is True
+    assert unack.performance_verdict == "CUT"
+    assert unack.performance_stage_recommendation == "probation"
+    assert unack.evidence["cut_triggered"] is True
+    assert unack.evidence["expectancy_pause_triggered"] is False
+    assert len(unack.evidence["trailing_8_ids"]) == 8
+    assert len(unack.evidence["trailing_15_ids"]) == 15
+
+    # Once operator acknowledges breach_sid, bug freeze lifts and underlying CUT surfaces cleanly
+    acked = evaluate_family_verdict_r6(
+        "call_credit_spread",
+        rows,
+        current_stage="active",
+        quote_grade="realtime",
+        acknowledged_breach_ids={breach_sid},
+    )
+    assert acked.max_loss_breach is False
+    assert acked.verdict == "CUT"
+
+    # Cohort reset via since_by_family + report-time rescore_unscorable() via ReportBuilder
+    rescored_called = []
+    fake_ledger_obj = NS(
+        rescore_unscorable=lambda: rescored_called.append(True),
+        closed=lambda: rows,
+        family_stages=lambda: {"call_credit_spread": "probation"},
+    )
+    cfg = _v2_config()
+    ledger = make_ledger(tmp_path, world)
+    rb = ReportBuilder(cfg, ledger=ledger, options_ledger=fake_ledger_obj, clock=lambda: NOW_UTC)
+    cutoff_iso = (base_dt + timedelta(days=40)).isoformat()
+    sc_embeds, sc_payload = run(
+        rb.build_weekly_options_scorecard(
+            as_of_date=SESSION_DATE,
+            quote_grade="realtime",
+            acknowledged_breach_ids={breach_sid},
+            since_by_family={"call_credit_spread": cutoff_iso},
+        )
+    )
+    assert rescored_called == [True]
+    assert sc_payload["acknowledged_breach_ids"] == [breach_sid]
+    assert sc_payload["families"]["call_credit_spread"]["verdict"] == "HOLD"
+    assert "Stage Governance Policy (R6)" in {f["name"] for f in sc_embeds[0]["fields"]}
+
+
+def test_r10_earnings_cutoff_and_day_one_no_key_lane_coverage(world, tmp_path):
+    from stock_agent.options_reporting import build_option_open_embed
+
+    cfg = Config(
+        DATA_DIR=tmp_path,
+        OPTIONS_V2=True,
+        OPTIONS_ENGINE_V2=True,
+        OPTIONS_DESK_ENABLED=True,
+        ORATS_ENABLED=True,
+        ORATS_API_TOKEN="",
+        UNUSUAL_WHALES_ENABLED=True,
+        UNUSUAL_WHALES_API_KEY="",
+    )
+    reg = ProviderHealthRegistry(cfg, now=lambda: NOW_UTC)
+    reg.probe_options_provider_keys(at=NOW_UTC)
+
+    # 1. Open card includes R10 earnings cutoff line when provided
+    open_embed = build_option_open_embed(
+        underlying="XYZ",
+        family="long_straddle",
+        legs_summary="Buy 1x XYZ $200 Call + Buy 1x XYZ $200 Put",
+        max_loss=450.0,
+        net_premium_usd=-450.0,
+        expiry="2026-12-04",
+        quote_grade="delayed",
+        earnings_date="2026-11-26",
+        earnings_cutoff_at="2026-11-27T17:00:00+00:00",
+    )
+    assert "spans `2026-11-26` earnings" in json.dumps(open_embed, ensure_ascii=False)
+
+    # 2. Live risk panel + Daily brief render R10 cutoff AND day-one 4 active directional / 7 waiting ORATS lanes
+    ledger = make_ledger(tmp_path, world)
+    rb = ReportBuilder(cfg, ledger=ledger, health_registry=reg, clock=lambda: NOW_UTC)
+    snap = _synthetic_snapshot(120_000)
+    live_rows = [
+        {
+            "structure_id": "st_r10",
+            "underlying": "XYZ",
+            "family": "long_call",
+            "state": "open",
+            "qty_open": 1,
+            "first_expiry": "2026-12-04",
+            "certified_max_loss": 320.0,
+            "quote_grade": "delayed",
+            "earnings_date": "2026-11-26",
+            "earnings_cutoff_at": "2026-11-25T20:45:00+00:00",
+        }
+    ]
+    unscorable_close = [
+        {
+            "structure_id": "st_unsc_1",
+            "underlying": "ABC",
+            "family": "put_debit_spread",
+            "state": "closed",
+            "realised_usd": 125.0,
+            "pnl_live_equiv_usd": None,
+            "live_equiv_reason": "missing_quote",
+            "exit_reason": "profit_target",
+            "quote_grade": "delayed",
+            "closed_at": "2026-11-24T19:00:00+00:00",
+        }
+    ]
+    panel_embeds, panel_data = run(
+        rb.build_options_live_risk_panel(snapshot=snap, session_date=SESSION_DATE, live_structures=live_rows)
+    )
+    assert panel_data["r10_earnings_spanning_count"] == 1
+    assert "Earnings Overlap (R10)" in json.dumps(panel_embeds, ensure_ascii=False)
+
+    brief_embeds, brief_data = run(
+        rb.build_daily_options_brief(
+            snapshot=snap,
+            session_date=SESSION_DATE,
+            live_structures=live_rows,
+            closed_today_rows=unscorable_close,
+        )
+    )
+    brief_json = json.dumps(brief_embeds, ensure_ascii=False)
+    assert brief_data["realized_pnl_live_equiv_usd"] is None
+    assert brief_data["unscorable_closed_today"] == 1
+    assert "unscorable: missing leg quote at fill (missing_quote)" in brief_json
+    assert brief_data["lane_status"]["directional_active_count"] == 4
+    assert brief_data["lane_status"]["non_directional_status"] == "waiting for ORATS key"
+    assert "Directional Lanes (4 active)" in brief_json
+    assert "waiting for ORATS key" in brief_json
+
+
+
