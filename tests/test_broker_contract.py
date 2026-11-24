@@ -63,6 +63,9 @@ class AlpacaDriver:
         await _maybe_close(self.broker)
         self.broker = self._client()
 
+    async def certify_option_opens(self, *roots: str) -> None:
+        """Alpaca has no fee certification step before an option open."""
+
     real_money_epoch = False  # the implicit Alpaca book: managed_qty stays None (ruling 3)
 
     def foreign_buy(self, sym: str, qty: float, price: float) -> None:
@@ -161,6 +164,13 @@ class IbkrDriver:
         await _maybe_close(self.broker)
         self.gw.restart()
         self.broker = self._client()
+
+    async def certify_option_opens(self, *roots: str) -> None:
+        """The desk's scan-time fee certification (IbkrOptions.option_fee_bound) before an open."""
+        from tests.ibkr_fee_cert import ready_for_opens_async
+
+        await self.broker.connect()  # the desk certifies on a live session, before the send
+        await ready_for_opens_async(self.monkeypatch, self.broker.options, self.gw, roots)
 
     real_money_epoch = True   # BROKER=ibkr is the live (real-money) epoch
 
@@ -305,6 +315,7 @@ def test_credit_spread_opens_with_negative_limit_and_closes_with_positive(d):
     async def go():
         d.stock("AAA", 49.99, 50.01)
         short, long_ = _put_spread(d)
+        await d.certify_option_opens("AAA")
         legs = open_legs([(short, "sell", 1), (long_, "buy", 1)])
         body = order_body(legs, 1, -1.05, "ct-cs-open", expect="credit")
         o = await d.broker.submit_raw_order(body)
@@ -334,6 +345,7 @@ def test_leg_fills_are_activities_with_order_id(d):
     async def go():
         d.stock("AAA", 49.99, 50.01)
         short, long_ = _put_spread(d)
+        await d.certify_option_opens("AAA")
         legs = open_legs([(short, "sell", 1), (long_, "buy", 1)])
         o = await d.broker.submit_raw_order(order_body(legs, 1, -1.05, "ct-cs-act", expect="credit"))
         await d.settle()
