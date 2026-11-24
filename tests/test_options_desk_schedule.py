@@ -219,7 +219,7 @@ def test_gate_keeps_regular_exit_window_and_resamples_entry_boundary(tmp_path, m
     monkeypatch.setattr(scheduler, "_now_et", lambda: now[0])
     sched._options_window_open = lambda time: START <= time < END
 
-    async def gate(purpose):
+    async def gate(purpose, *, rule=None):
         now[0] = END
         return GateDecision(True, purpose)
 

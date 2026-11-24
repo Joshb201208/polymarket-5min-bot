@@ -783,6 +783,8 @@ class StockAgentScheduler:
                 and not self._desk_options_paused() and self._options_window_open(now))
 
     async def _option_order_gate(self, purpose: str) -> GateDecision:
+        if purpose == "exit" and self._desk_enabled():
+            return await self.market_gate(purpose, rule="options_regular_exit")
         if purpose != "entry" or not self._desk_enabled():
             return await self.market_gate(purpose)
         if not self._desk_entry_open(_now_et()):
