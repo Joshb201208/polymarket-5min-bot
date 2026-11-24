@@ -11,11 +11,21 @@ Sources:
 
 from __future__ import annotations
 
-import hashlib
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from stock_agent.config import (
+    IBKR_FAMILY_MIN_OPTIONS_LEVEL,
+    IbkrAttestedOptionsLevel,
+    IbkrOptionsLevelAttestation,
+    _parse_ibkr_options_attestation_spec,
+    _parse_ibkr_options_level,
+    ibkr_account_fingerprint,
+    ibkr_family_min_options_level,
+    resolve_ibkr_options_level,
+)
 
 LOCALHOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 HEALTH_CLIENT_ID = 90  # reserved for ibkr-gateway-health probe
@@ -26,9 +36,7 @@ _TRUE: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 def fingerprint(account: str) -> str:
     """Return a 12-hex SHA-256 account fingerprint safe for logs, alerts, and epochs."""
-    if not account:
-        return ""
-    return hashlib.sha256(account.strip().encode("utf-8")).hexdigest()[:12]
+    return ibkr_account_fingerprint(account)
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,9 @@ class IbkrSettings:
     read_only: bool = False
     market_data_type: str = "realtime"
     gateway_mode_file: str = DEFAULT_GATEWAY_MODE_FILE
+    options_level: IbkrAttestedOptionsLevel = "unknown"
+    options_level_account_fp: str = ""
+    options_level_epoch_id: str = ""
     connect_timeout: float = 8.0
     request_timeout: float = 15.0
     ack_timeout: float = 10.0
@@ -73,6 +84,23 @@ class IbkrSettings:
                 return raw
             return str(raw).strip().lower() in _TRUE
 
+        compact_att = pick("ibkr_options_level_attestation", "IBKR_OPTIONS_LEVEL_ATTESTATION", "")
+        raw_lvl = pick("ibkr_options_level", "IBKR_OPTIONS_LEVEL", "")
+        raw_fp = pick("ibkr_options_level_account_fp", "IBKR_OPTIONS_LEVEL_ACCOUNT_FP", "")
+        raw_ep = pick("ibkr_options_level_epoch_id", "IBKR_OPTIONS_LEVEL_EPOCH_ID", "")
+        if compact_att and raw_lvl == "" and raw_fp == "" and raw_ep == "":
+            try:
+                opt_lvl, opt_fp, opt_ep = _parse_ibkr_options_attestation_spec(str(compact_att))
+            except ValueError:
+                opt_lvl, opt_fp, opt_ep = "unknown", "", ""
+        else:
+            try:
+                opt_lvl = _parse_ibkr_options_level("unknown" if raw_lvl == "" else raw_lvl)
+            except ValueError:
+                opt_lvl = "unknown"
+            opt_fp = str(raw_fp).strip().lower()
+            opt_ep = str(raw_ep).strip()
+
         return cls(
             host=str(pick("ibkr_host", "IBKR_HOST", cls.host)).strip(),
             port=int(pick("ibkr_port", "IBKR_PORT", cls.port)),
@@ -88,11 +116,28 @@ class IbkrSettings:
             gateway_mode_file=str(
                 pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)
             ).strip(),
+            options_level=opt_lvl,
+            options_level_account_fp=opt_fp,
+            options_level_epoch_id=opt_ep,
         )
 
     @property
     def account_fingerprint(self) -> str:
         return fingerprint(self.account)
+
+    def resolve_options_level(
+        self,
+        *,
+        store: Any = None,
+        epoch_id: str | None = None,
+        broker_account_fp: str | None = None,
+    ) -> IbkrOptionsLevelAttestation:
+        return resolve_ibkr_options_level(
+            self,
+            store=store,
+            epoch_id=epoch_id,
+            broker_account_fp=broker_account_fp,
+        )
 
     def problem(self) -> str | None:
         if self.host not in LOCALHOSTS:
@@ -154,8 +199,14 @@ class IbkrSettings:
 __all__ = [
     "DEFAULT_GATEWAY_MODE_FILE",
     "HEALTH_CLIENT_ID",
+    "IBKR_FAMILY_MIN_OPTIONS_LEVEL",
     "IBKR_MARKET_DATA_TYPES",
+    "IbkrAttestedOptionsLevel",
+    "IbkrOptionsLevelAttestation",
     "IbkrSettings",
     "LOCALHOSTS",
     "fingerprint",
+    "ibkr_account_fingerprint",
+    "ibkr_family_min_options_level",
+    "resolve_ibkr_options_level",
 ]

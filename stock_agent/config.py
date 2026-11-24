@@ -20,7 +20,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -100,6 +102,37 @@ NON_WAVE1_FAMILIES: frozenset[str] = frozenset({
 })
 
 ALL_KNOWN_FAMILIES: frozenset[str] = WAVE1_OPEN_FAMILIES | NON_WAVE1_FAMILIES
+
+# Official IBKR Options Trading Permission Levels mapping:
+# https://www.interactivebrokers.com/lib/cstools/faq/content/1421263358
+# - Level 1: Covered Call / Buy-Write
+# - Level 2: Long Call/Put, Protective Put, Long Straddle/Strangle, Long Debit Spreads, Collar
+# - Level 3: Short Put, Credit Spreads, Short Iron Condor, Butterfly, Debit Calendar, Diagonal (short leg first)
+# - Level 4: Uncapped / Custom strategies
+IBKR_FAMILY_MIN_OPTIONS_LEVEL: dict[str, int] = {
+    "covered_call": 1,
+    "long_call": 2,
+    "long_put": 2,
+    "protective_put": 2,
+    "index_put_hedge": 2,
+    "long_straddle": 2,
+    "long_strangle": 2,
+    "call_debit_spread": 2,
+    "put_debit_spread": 2,
+    "collar": 2,
+    "cash_secured_put": 3,
+    "put_credit_spread": 3,
+    "call_credit_spread": 3,
+    "iron_condor": 3,
+    "iron_butterfly": 3,
+    "calendar": 3,
+    "diagonal": 3,
+    "custom": 4,
+}
+
+IbkrAttestedOptionsLevel = Literal["unknown", 0, 1, 2, 3, 4]
+_IBKR_ACCOUNT_FP_RE = re.compile(r"^[0-9a-f]{12}$")
+_IBKR_EPOCH_ID_RE = re.compile(r"^ep-[0-9a-f]{8,32}$")
 
 _LEGACY_FAMILY_ALIASES: dict[str, str] = {
     "bull_call_spread": "call_debit_spread",
@@ -348,6 +381,292 @@ def normalize_option_family(raw_family: str) -> str:
     return cleaned
 
 
+def ibkr_account_fingerprint(account: str) -> str:
+    """Return the 12-hex SHA-256 prefix of an IBKR account id (safe for logs, state, and .env)."""
+    cleaned = str(account or "").strip()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+
+
+def ibkr_family_min_options_level(family: str) -> int:
+    """Return the minimum IBKR Options Trading Permission Level (1..4) for ``family``."""
+    canonical = normalize_option_family(family)
+    return IBKR_FAMILY_MIN_OPTIONS_LEVEL[canonical]
+
+
+def _parse_ibkr_options_level(value: Any) -> IbkrAttestedOptionsLevel:
+    if isinstance(value, bool):
+        raise ValueError(
+            "IBKR_OPTIONS_LEVEL must be 'unknown' or an integer level 0..4, not a boolean"
+        )
+    if value is None:
+        return "unknown"
+    if isinstance(value, int):
+        if 0 <= value <= 4:
+            return value  # type: ignore[return-value]
+        raise ValueError(f"IBKR_OPTIONS_LEVEL must be 'unknown' or 0..4 (got {value})")
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"", "unknown"}:
+            return "unknown"
+        if cleaned in {"none", "0", "level_0", "level0"}:
+            return 0
+        for lvl in (1, 2, 3, 4):
+            if cleaned in {str(lvl), f"level_{lvl}", f"level{lvl}"}:
+                return lvl  # type: ignore[return-value]
+    raise ValueError(f"IBKR_OPTIONS_LEVEL must be 'unknown' or 0..4 (got {value!r})")
+
+
+def _parse_ibkr_options_attestation_spec(
+    raw: str,
+) -> tuple[IbkrAttestedOptionsLevel, str, str]:
+    cleaned = str(raw or "").strip()
+    if cleaned.lower() in {"", "unknown"}:
+        return "unknown", "", ""
+    parts = cleaned.split(":")
+    if len(parts) != 3:
+        raise ValueError(
+            "IBKR_OPTIONS_LEVEL_ATTESTATION must be 'unknown' or '<level>:<12hex_fp>:<epoch_id>'"
+        )
+    lvl_s, fp_s, ep_s = (p.strip() for p in parts)
+    lvl = _parse_ibkr_options_level(lvl_s)
+    fp = fp_s.lower()
+    if lvl == "unknown":
+        if fp or ep_s:
+            raise ValueError(
+                "IBKR_OPTIONS_LEVEL_ATTESTATION with 'unknown' level must not include binding tokens"
+            )
+        return "unknown", "", ""
+    if not _IBKR_ACCOUNT_FP_RE.fullmatch(fp):
+        raise ValueError(
+            "IBKR_OPTIONS_LEVEL_ATTESTATION account fingerprint must be 12 lowercase hex chars"
+        )
+    if not _IBKR_EPOCH_ID_RE.fullmatch(ep_s):
+        raise ValueError(
+            "IBKR_OPTIONS_LEVEL_ATTESTATION epoch_id must match 'ep-<hex>'"
+        )
+    return lvl, fp, ep_s
+
+
+@dataclass(frozen=True)
+class IbkrOptionsLevelAttestation:
+    """Evaluated operator options-level attestation bound to pinned account fingerprint and epoch."""
+
+    attested_level: IbkrAttestedOptionsLevel
+    effective_level: int | None
+    valid: bool
+    reason: str
+    attested_account_fp: str = ""
+    attested_epoch_id: str = ""
+
+    def check_minimum_level(
+        self, minimum_level: int
+    ) -> Literal["permitted", "denied", "pending"]:
+        if not self.valid or self.effective_level is None:
+            return "pending"
+        if int(self.effective_level) < int(minimum_level):
+            return "denied"
+        return "permitted"
+
+    def required_level(self, family: str) -> int:
+        return ibkr_family_min_options_level(family)
+
+    def check_family(self, family: str) -> Literal["permitted", "denied", "pending"]:
+        return self.check_minimum_level(self.required_level(family))
+
+    def allowed_family(self, family: str) -> bool:
+        return self.check_family(family) == "permitted"
+
+    def permission_to_request(self, family: str) -> str:
+        return f"IBKR Options Level {self.required_level(family)}"
+
+
+def _pick_attr(target: Any, *names: str) -> Any:
+    for name in names:
+        val = getattr(target, name, None)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def resolve_ibkr_options_level(
+    config: Any = None,
+    *,
+    store: Any = None,
+    epoch_id: str | None = None,
+    pinned_account_fp: str | None = None,
+    broker_account_fp: str | None = None,
+) -> IbkrOptionsLevelAttestation:
+    """Resolve the operator-attested IBKR options level against pinned account and active epoch.
+
+    Changing ``IBKR_ACCOUNT``, connecting to a different broker account, or cutting a new
+    ``broker_epoch`` invalidates the attestation immediately (``valid=False``, ``effective_level=None``)
+    without raising during config load so existing equity stops and option exits stay operational.
+    """
+    target = Config if config is None else config
+
+    compact_raw = _pick_attr(
+        target, "IBKR_OPTIONS_LEVEL_ATTESTATION", "ibkr_options_level_attestation"
+    )
+    raw_level = _pick_attr(target, "IBKR_OPTIONS_LEVEL", "ibkr_options_level", "options_level")
+    raw_fp = _pick_attr(
+        target,
+        "IBKR_OPTIONS_LEVEL_ACCOUNT_FP",
+        "ibkr_options_level_account_fp",
+        "options_level_account_fp",
+    )
+    raw_ep = _pick_attr(
+        target,
+        "IBKR_OPTIONS_LEVEL_EPOCH_ID",
+        "ibkr_options_level_epoch_id",
+        "options_level_epoch_id",
+    )
+
+    if compact_raw is not None and raw_level is None and raw_fp is None and raw_ep is None:
+        try:
+            parsed_level, att_fp, att_epoch = _parse_ibkr_options_attestation_spec(str(compact_raw))
+        except ValueError:
+            return IbkrOptionsLevelAttestation(
+                attested_level="unknown",
+                effective_level=None,
+                valid=False,
+                reason="ibkr_options_level_invalid",
+            )
+    else:
+        try:
+            parsed_level = _parse_ibkr_options_level(
+                "unknown" if raw_level is None else raw_level
+            )
+        except ValueError:
+            return IbkrOptionsLevelAttestation(
+                attested_level="unknown",
+                effective_level=None,
+                valid=False,
+                reason="ibkr_options_level_invalid",
+            )
+        att_fp = "" if raw_fp is None else str(raw_fp).strip().lower()
+        att_epoch = "" if raw_ep is None else str(raw_ep).strip()
+
+    if parsed_level == "unknown":
+        return IbkrOptionsLevelAttestation(
+            attested_level="unknown",
+            effective_level=None,
+            valid=False,
+            reason="ibkr_options_level_unattested",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+
+    if not _IBKR_ACCOUNT_FP_RE.fullmatch(att_fp) or not _IBKR_EPOCH_ID_RE.fullmatch(att_epoch):
+        return IbkrOptionsLevelAttestation(
+            attested_level=parsed_level,
+            effective_level=None,
+            valid=False,
+            reason="ibkr_options_level_missing_binding",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+
+    if pinned_account_fp is not None:
+        clean_pinned_fp = str(pinned_account_fp).strip().lower()
+    else:
+        raw_acct = _pick_attr(target, "IBKR_ACCOUNT", "ibkr_account", "account")
+        clean_pinned_fp = ibkr_account_fingerprint(str(raw_acct or ""))
+    if not clean_pinned_fp:
+        return IbkrOptionsLevelAttestation(
+            attested_level=parsed_level,
+            effective_level=None,
+            valid=False,
+            reason="ibkr_account_not_pinned",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+    if clean_pinned_fp != att_fp:
+        return IbkrOptionsLevelAttestation(
+            attested_level=parsed_level,
+            effective_level=None,
+            valid=False,
+            reason="ibkr_options_level_pinned_account_mismatch",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+
+    if broker_account_fp is not None:
+        clean_broker_fp = str(broker_account_fp).strip().lower()
+        if not clean_broker_fp or clean_broker_fp != att_fp:
+            return IbkrOptionsLevelAttestation(
+                attested_level=parsed_level,
+                effective_level=None,
+                valid=False,
+                reason="ibkr_options_level_broker_account_mismatch",
+                attested_account_fp=att_fp,
+                attested_epoch_id=att_epoch,
+            )
+
+    resolved_epoch_id = str(epoch_id).strip() if epoch_id is not None else ""
+    if not resolved_epoch_id and store is not None:
+        from stock_agent import broker_epoch
+
+        ep = broker_epoch.read(store)
+        if ep.implicit or ep.broker != "ibkr" or not ep.epoch_id:
+            return IbkrOptionsLevelAttestation(
+                attested_level=parsed_level,
+                effective_level=None,
+                valid=False,
+                reason="ibkr_epoch_uninitialized",
+                attested_account_fp=att_fp,
+                attested_epoch_id=att_epoch,
+            )
+        if not ep.account_fp:
+            return IbkrOptionsLevelAttestation(
+                attested_level=parsed_level,
+                effective_level=None,
+                valid=False,
+                reason="ibkr_epoch_unbound",
+                attested_account_fp=att_fp,
+                attested_epoch_id=att_epoch,
+            )
+        if str(ep.account_fp).strip().lower() != att_fp:
+            return IbkrOptionsLevelAttestation(
+                attested_level=parsed_level,
+                effective_level=None,
+                valid=False,
+                reason="ibkr_options_level_epoch_account_mismatch",
+                attested_account_fp=att_fp,
+                attested_epoch_id=att_epoch,
+            )
+        resolved_epoch_id = str(ep.epoch_id).strip()
+
+    if not resolved_epoch_id:
+        return IbkrOptionsLevelAttestation(
+            attested_level=parsed_level,
+            effective_level=None,
+            valid=False,
+            reason="ibkr_epoch_unverified",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+    if resolved_epoch_id != att_epoch:
+        return IbkrOptionsLevelAttestation(
+            attested_level=parsed_level,
+            effective_level=None,
+            valid=False,
+            reason="ibkr_options_level_epoch_mismatch",
+            attested_account_fp=att_fp,
+            attested_epoch_id=att_epoch,
+        )
+
+    return IbkrOptionsLevelAttestation(
+        attested_level=parsed_level,
+        effective_level=int(parsed_level),
+        valid=True,
+        reason="verified",
+        attested_account_fp=att_fp,
+        attested_epoch_id=att_epoch,
+    )
+
+
 def _validate_family_stage_overrides(raw: Mapping[str, Any]) -> dict[str, str]:
     normalized: dict[str, str] = {}
     for raw_family, raw_stage in raw.items():
@@ -449,6 +768,9 @@ class Settings(BaseModel):
     IBKR_READ_ONLY: bool = False
     IBKR_MARKET_DATA_TYPE: Literal["auto", "realtime"] = "realtime"
     IBKR_GATEWAY_MODE_FILE: str = DEFAULT_IBKR_GATEWAY_MODE_FILE
+    IBKR_OPTIONS_LEVEL: IbkrAttestedOptionsLevel = "unknown"
+    IBKR_OPTIONS_LEVEL_ACCOUNT_FP: str = ""
+    IBKR_OPTIONS_LEVEL_EPOCH_ID: str = ""
 
     # ── Research pipeline & LLM routes (owned by research_pipeline) ────────────────
     PERPLEXITY_API_KEY: str = ""
@@ -675,6 +997,30 @@ class Settings(BaseModel):
             return value.strip()
         return value
 
+    @field_validator("IBKR_OPTIONS_LEVEL", mode="before")
+    @classmethod
+    def _validate_ibkr_options_level(cls, value: Any) -> IbkrAttestedOptionsLevel:
+        return _parse_ibkr_options_level(value)
+
+    @field_validator("IBKR_OPTIONS_LEVEL_ACCOUNT_FP", mode="before")
+    @classmethod
+    def _validate_ibkr_options_level_account_fp(cls, value: Any) -> str:
+        cleaned = "" if value is None else str(value).strip().lower()
+        if cleaned and not _IBKR_ACCOUNT_FP_RE.fullmatch(cleaned):
+            raise ValueError(
+                "IBKR_OPTIONS_LEVEL_ACCOUNT_FP must be a 12-character lowercase hex SHA-256 "
+                "account fingerprint (never a raw account id)"
+            )
+        return cleaned
+
+    @field_validator("IBKR_OPTIONS_LEVEL_EPOCH_ID", mode="before")
+    @classmethod
+    def _validate_ibkr_options_level_epoch_id(cls, value: Any) -> str:
+        cleaned = "" if value is None else str(value).strip()
+        if cleaned and not _IBKR_EPOCH_ID_RE.fullmatch(cleaned):
+            raise ValueError("IBKR_OPTIONS_LEVEL_EPOCH_ID must match 'ep-<hex>'")
+        return cleaned
+
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: Any) -> Any:
@@ -795,6 +1141,13 @@ class Settings(BaseModel):
             )
         if not self.IBKR_GATEWAY_MODE_FILE:
             raise ValueError("IBKR_GATEWAY_MODE_FILE must be a non-empty path.")
+        if self.IBKR_OPTIONS_LEVEL != "unknown" and (
+            not self.IBKR_OPTIONS_LEVEL_ACCOUNT_FP or not self.IBKR_OPTIONS_LEVEL_EPOCH_ID
+        ):
+            raise ValueError(
+                f"IBKR_OPTIONS_LEVEL={self.IBKR_OPTIONS_LEVEL} requires both "
+                "IBKR_OPTIONS_LEVEL_ACCOUNT_FP and IBKR_OPTIONS_LEVEL_EPOCH_ID."
+            )
 
         if self.BROKER == "alpaca":
             if self.MODE == "PAPER":
@@ -985,10 +1338,36 @@ class Settings(BaseModel):
         return self.IBKR_GATEWAY_MODE_FILE
 
     @property
+    def ibkr_options_level(self) -> IbkrAttestedOptionsLevel:
+        return self.IBKR_OPTIONS_LEVEL
+
+    @property
+    def ibkr_options_level_account_fp(self) -> str:
+        return self.IBKR_OPTIONS_LEVEL_ACCOUNT_FP
+
+    @property
+    def ibkr_options_level_epoch_id(self) -> str:
+        return self.IBKR_OPTIONS_LEVEL_EPOCH_ID
+
+    @property
     def ibkr_account_fingerprint(self) -> str:
-        if not self.IBKR_ACCOUNT:
-            return ""
-        return hashlib.sha256(self.IBKR_ACCOUNT.encode("utf-8")).hexdigest()[:12]
+        return ibkr_account_fingerprint(self.IBKR_ACCOUNT)
+
+    def resolve_ibkr_options_level(
+        self,
+        *,
+        store: Any = None,
+        epoch_id: str | None = None,
+        pinned_account_fp: str | None = None,
+        broker_account_fp: str | None = None,
+    ) -> IbkrOptionsLevelAttestation:
+        return resolve_ibkr_options_level(
+            self,
+            store=store,
+            epoch_id=epoch_id,
+            pinned_account_fp=pinned_account_fp,
+            broker_account_fp=broker_account_fp,
+        )
 
     def is_trading_paused(self, data_dir: Path | None = None) -> bool:
         """True when new entries are paused by env switch or local PAUSED file."""
@@ -1081,6 +1460,14 @@ class Settings(BaseModel):
                 "market_data_type": self.IBKR_MARKET_DATA_TYPE,
                 "gateway_mode_file": self.IBKR_GATEWAY_MODE_FILE,
                 "options_risk_profile": self.IBKR_OPTIONS_RISK_PROFILE,
+                "options_level": self.IBKR_OPTIONS_LEVEL,
+                "options_level_account_fp": self.IBKR_OPTIONS_LEVEL_ACCOUNT_FP,
+                "options_level_epoch_id": self.IBKR_OPTIONS_LEVEL_EPOCH_ID,
+                "options_level_pinned_account_matches": bool(
+                    self.IBKR_OPTIONS_LEVEL != "unknown"
+                    and self.ibkr_account_fingerprint
+                    and self.ibkr_account_fingerprint == self.IBKR_OPTIONS_LEVEL_ACCOUNT_FP
+                ),
             },
             "providers_configured": {
                 "alpaca": bool(self.ALPACA_API_KEY and self.ALPACA_SECRET_KEY),
@@ -1187,6 +1574,36 @@ def load_settings(
         merged["IBKR_OPTIONS_CORRELATED_DIRECTIONAL_CLUSTER_MAX_OPEN_LOSS_PCT"] = merged[
             "IBKR_OPTIONS_CORRELATED_DIRECTIONAL_MAX_OPEN_LOSS_PCT"
         ]
+
+    # Support compact IBKR_OPTIONS_LEVEL_ATTESTATION="<level>:<12hex_fp>:<epoch_id>".
+    raw_attestation = merged.get("IBKR_OPTIONS_LEVEL_ATTESTATION", "").strip()
+    if raw_attestation:
+        try:
+            att_lvl, att_fp, att_ep = _parse_ibkr_options_attestation_spec(raw_attestation)
+        except ValueError as exc:
+            raise SettingsError(f"Invalid configuration: IBKR_OPTIONS_LEVEL_ATTESTATION: {exc}") from exc
+        if merged.get("IBKR_OPTIONS_LEVEL", "").strip():
+            try:
+                explicit_lvl = _parse_ibkr_options_level(merged["IBKR_OPTIONS_LEVEL"])
+            except ValueError as exc:
+                raise SettingsError(f"Invalid configuration: IBKR_OPTIONS_LEVEL: {exc}") from exc
+            if explicit_lvl != att_lvl:
+                raise SettingsError(
+                    "Invalid configuration: IBKR_OPTIONS_LEVEL disagrees with IBKR_OPTIONS_LEVEL_ATTESTATION."
+                )
+        if merged.get("IBKR_OPTIONS_LEVEL_ACCOUNT_FP", "").strip():
+            if merged["IBKR_OPTIONS_LEVEL_ACCOUNT_FP"].strip().lower() != att_fp:
+                raise SettingsError(
+                    "Invalid configuration: IBKR_OPTIONS_LEVEL_ACCOUNT_FP disagrees with IBKR_OPTIONS_LEVEL_ATTESTATION."
+                )
+        if merged.get("IBKR_OPTIONS_LEVEL_EPOCH_ID", "").strip():
+            if merged["IBKR_OPTIONS_LEVEL_EPOCH_ID"].strip() != att_ep:
+                raise SettingsError(
+                    "Invalid configuration: IBKR_OPTIONS_LEVEL_EPOCH_ID disagrees with IBKR_OPTIONS_LEVEL_ATTESTATION."
+                )
+        merged["IBKR_OPTIONS_LEVEL"] = str(att_lvl)
+        merged["IBKR_OPTIONS_LEVEL_ACCOUNT_FP"] = att_fp
+        merged["IBKR_OPTIONS_LEVEL_EPOCH_ID"] = att_ep
 
     raw_values: dict[str, Any] = {}
 
@@ -1703,6 +2120,22 @@ class _ConfigMeta(type):
     def ibkr_gateway_mode_file(cls) -> str:
         return str(getattr(cls, "IBKR_GATEWAY_MODE_FILE", DEFAULT_IBKR_GATEWAY_MODE_FILE))
 
+    @property
+    def ibkr_options_level(cls) -> IbkrAttestedOptionsLevel:
+        return getattr(cls, "IBKR_OPTIONS_LEVEL", "unknown")
+
+    @property
+    def ibkr_options_level_account_fp(cls) -> str:
+        return str(getattr(cls, "IBKR_OPTIONS_LEVEL_ACCOUNT_FP", ""))
+
+    @property
+    def ibkr_options_level_epoch_id(cls) -> str:
+        return str(getattr(cls, "IBKR_OPTIONS_LEVEL_EPOCH_ID", ""))
+
+    @property
+    def ibkr_account_fingerprint(cls) -> str:
+        return ibkr_account_fingerprint(str(getattr(cls, "IBKR_ACCOUNT", "")))
+
 
 class Config(metaclass=_ConfigMeta):
     """Backward-compatible wrapper around ``Settings``.
@@ -1804,10 +2237,24 @@ class Config(metaclass=_ConfigMeta):
         return str(self.IBKR_GATEWAY_MODE_FILE)
 
     @property
+    def ibkr_options_level(self) -> IbkrAttestedOptionsLevel:
+        return self.IBKR_OPTIONS_LEVEL
+
+    @property
+    def ibkr_options_level_account_fp(self) -> str:
+        return str(self.IBKR_OPTIONS_LEVEL_ACCOUNT_FP)
+
+    @property
+    def ibkr_options_level_epoch_id(self) -> str:
+        return str(self.IBKR_OPTIONS_LEVEL_EPOCH_ID)
+
+    @property
     def ibkr_account_fingerprint(self) -> str:
-        if not self.IBKR_ACCOUNT:
-            return ""
-        return hashlib.sha256(str(self.IBKR_ACCOUNT).encode("utf-8")).hexdigest()[:12]
+        return ibkr_account_fingerprint(str(self.IBKR_ACCOUNT))
+
+    resolve_ibkr_options_level = _ClassOrInstanceMethod(
+        lambda target, **kwargs: resolve_ibkr_options_level(target, **kwargs)
+    )
 
     is_trading_paused = _ClassOrInstanceMethod(
         lambda target, data_dir=None: (
@@ -1905,6 +2352,9 @@ __all__ = [
     "DEFAULT_IBKR_GATEWAY_MODE_FILE",
     "DEFAULT_OPTIONS_FAMILIES",
     "FORBIDDEN_IBKR_ENV_CREDENTIALS",
+    "IBKR_FAMILY_MIN_OPTIONS_LEVEL",
+    "IbkrAttestedOptionsLevel",
+    "IbkrOptionsLevelAttestation",
     "LIVE_ALPACA_BASE_URL",
     "NON_WAVE1_FAMILIES",
     "OPTIONS_HARD_MAX_LOSS_TOTAL_PCT",
@@ -1919,9 +2369,12 @@ __all__ = [
     "WAVE1_OPEN_FAMILIES",
     "acknowledged_loss_bug_breach_ids",
     "apply_operator_stage_override",
+    "ibkr_account_fingerprint",
+    "ibkr_family_min_options_level",
     "is_options_paused",
     "latest_family_stage_record",
     "load_settings",
     "normalize_option_family",
     "resolve_family_stage_override",
+    "resolve_ibkr_options_level",
 ]

@@ -1674,7 +1674,8 @@ def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None 
 
 _IBKR_KEYS = {"IBKR_HOST": str, "IBKR_PORT": int, "IBKR_CLIENT_ID": int, "IBKR_ACCOUNT": str,
               "IBKR_ALLOW_LIVE": bool, "IBKR_READ_ONLY": bool, "IBKR_MARKET_DATA_TYPE": str,
-              "IBKR_GATEWAY_MODE_FILE": str}
+              "IBKR_GATEWAY_MODE_FILE": str, "IBKR_OPTIONS_LEVEL": str,
+              "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": str, "IBKR_OPTIONS_LEVEL_EPOCH_ID": str}
 
 
 def sync_ibkr_config(monkeypatch: object, config_cls: object) -> None:
@@ -1683,14 +1684,27 @@ def sync_ibkr_config(monkeypatch: object, config_cls: object) -> None:
     import must set the same values on Config too."""
     import os
 
-    from stock_agent.config import Settings
+    from stock_agent.config import (
+        Settings,
+        _parse_ibkr_options_attestation_spec,
+        _parse_ibkr_options_level,
+    )
 
     for key, typ in _IBKR_KEYS.items():
         raw = os.environ.get(key)
         if raw is None or raw == "":
             val = Settings.model_fields[key].default
+        elif key == "IBKR_OPTIONS_LEVEL":
+            val = _parse_ibkr_options_level(raw)
         elif typ is bool:
             val = raw.strip().lower() in {"1", "true", "yes", "on"}
         else:
             val = typ(raw)
         monkeypatch.setattr(config_cls, key, val, raising=False)
+
+    compact_raw = os.environ.get("IBKR_OPTIONS_LEVEL_ATTESTATION", "").strip()
+    if compact_raw and not os.environ.get("IBKR_OPTIONS_LEVEL", "").strip():
+        lvl, fp, ep = _parse_ibkr_options_attestation_spec(compact_raw)
+        monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL", lvl, raising=False)
+        monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL_ACCOUNT_FP", fp, raising=False)
+        monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL_EPOCH_ID", ep, raising=False)

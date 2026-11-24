@@ -281,3 +281,202 @@ def test_requirements_ibkr_separate_and_hash_pinned() -> None:
     for pkg in ("ib-async==2.1.0", "aeventkit==2.1.0", "nest-asyncio==1.6.0", "tzdata==2025.3", "numpy==2.4.4"):
         assert pkg in ibkr_reqs
     assert "--hash=sha256:f6d8b991bdbd6dd38e700c61b3dced06ebe0f14be4e5263e2ef10ba10b88d434" in ibkr_reqs
+
+
+def test_ibkr_options_level_default_unknown_leaves_all_families_dark() -> None:
+    from stock_agent.config import ALL_KNOWN_FAMILIES, IBKR_FAMILY_MIN_OPTIONS_LEVEL, resolve_ibkr_options_level
+
+    assert set(IBKR_FAMILY_MIN_OPTIONS_LEVEL) == set(ALL_KNOWN_FAMILIES)
+    s = load_settings({"BROKER": "ibkr", "IBKR_ACCOUNT": "U0000001"})
+    assert s.IBKR_OPTIONS_LEVEL == "unknown"
+    att = resolve_ibkr_options_level(
+        s, epoch_id="ep-000000000001", broker_account_fp=s.ibkr_account_fingerprint
+    )
+    assert not att.valid and att.effective_level is None
+    assert att.reason == "ibkr_options_level_unattested"
+    for fam in ALL_KNOWN_FAMILIES:
+        assert not att.allowed_family(fam)
+        assert att.check_family(fam) == "pending"
+
+
+def test_ibkr_options_level_requires_valid_fingerprint_and_epoch_binding() -> None:
+    from stock_agent.config import ibkr_account_fingerprint
+
+    fp = ibkr_account_fingerprint("U0000001")
+
+    # Numeric level without binding tokens is rejected at config load:
+    with pytest.raises(SettingsError, match="requires both IBKR_OPTIONS_LEVEL_ACCOUNT_FP and IBKR_OPTIONS_LEVEL_EPOCH_ID"):
+        load_settings({"BROKER": "ibkr", "IBKR_ACCOUNT": "U0000001", "IBKR_OPTIONS_LEVEL": "3"})
+
+    # Raw account ID in IBKR_OPTIONS_LEVEL_ACCOUNT_FP is rejected (must be 12-hex SHA-256 prefix):
+    with pytest.raises(SettingsError, match="12-character lowercase hex SHA-256"):
+        load_settings(
+            {
+                "BROKER": "ibkr",
+                "IBKR_ACCOUNT": "U0000001",
+                "IBKR_OPTIONS_LEVEL": "3",
+                "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": "U0000001",
+                "IBKR_OPTIONS_LEVEL_EPOCH_ID": "ep-000000000001",
+            }
+        )
+
+    # Out-of-range level is rejected:
+    with pytest.raises(SettingsError, match="IBKR_OPTIONS_LEVEL"):
+        load_settings(
+            {
+                "BROKER": "ibkr",
+                "IBKR_ACCOUNT": "U0000001",
+                "IBKR_OPTIONS_LEVEL": "5",
+                "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": fp,
+                "IBKR_OPTIONS_LEVEL_EPOCH_ID": "ep-000000000001",
+            }
+        )
+
+
+def test_ibkr_options_level_family_mapping_and_invalidation_on_account_or_epoch_change(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    from datetime import UTC, datetime
+
+    from stock_agent import broker_epoch
+    from stock_agent.config import ibkr_account_fingerprint, resolve_ibkr_options_level
+    from stock_agent.state_store import StateStore
+
+    now = datetime(2026, 11, 24, 13, 0, tzinfo=UTC)
+    store = StateStore(tmp_path / "state.db")
+    store.open()
+    request.addfinalizer(store.close)
+    ep = broker_epoch.stamp_new(store, "ibkr", now)
+    fp1 = ibkr_account_fingerprint("U0000001")
+
+    # Before the epoch in state.db is bound to U0000001, store-based resolution stays pending:
+    s_l2 = load_settings(
+        {
+            "BROKER": "ibkr",
+            "IBKR_ACCOUNT": "U0000001",
+            "IBKR_OPTIONS_LEVEL": "level_2",
+            "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": fp1,
+            "IBKR_OPTIONS_LEVEL_EPOCH_ID": ep.epoch_id,
+        }
+    )
+    att_unbound = resolve_ibkr_options_level(s_l2, store=store, broker_account_fp=fp1)
+    assert not att_unbound.valid and att_unbound.reason == "ibkr_epoch_unbound"
+
+    # Bind epoch to U0000001 via broker_epoch.account_check:
+    assert broker_epoch.account_check(store, account_id="U0000001", is_paper=False, bind=True) is None
+    assert broker_epoch.read(store).account_fp == fp1
+
+    # Level 2 bound to U0000001 and ep.epoch_id:
+    att2 = resolve_ibkr_options_level(s_l2, store=store, broker_account_fp=fp1)
+    assert att2.valid and att2.effective_level == 2 and att2.reason == "verified"
+    for allowed_l2 in (
+        "covered_call",
+        "long_call",
+        "long_put",
+        "protective_put",
+        "index_put_hedge",
+        "long_straddle",
+        "long_strangle",
+        "call_debit_spread",
+        "put_debit_spread",
+        "collar",
+    ):
+        assert att2.allowed_family(allowed_l2)
+        assert att2.check_family(allowed_l2) == "permitted"
+    for denied_l3 in ("put_credit_spread", "call_credit_spread", "iron_condor", "cash_secured_put"):
+        assert not att2.allowed_family(denied_l3)
+        assert att2.check_family(denied_l3) == "denied"
+        assert att2.permission_to_request(denied_l3) == "IBKR Options Level 3"
+
+    # Compact IBKR_OPTIONS_LEVEL_ATTESTATION for Level 3 permits credit spreads & iron condors:
+    s_l3 = load_settings(
+        {
+            "BROKER": "ibkr",
+            "IBKR_ACCOUNT": "U0000001",
+            "IBKR_OPTIONS_LEVEL_ATTESTATION": f"3:{fp1}:{ep.epoch_id}",
+        }
+    )
+    att3 = resolve_ibkr_options_level(s_l3, store=store, broker_account_fp=fp1)
+    assert att3.valid and att3.effective_level == 3
+    assert att3.allowed_family("iron_condor") and att3.allowed_family("put_credit_spread")
+    assert not att3.allowed_family("custom") and att3.check_family("custom") == "denied"
+
+    # Changing the pinned IBKR_ACCOUNT still boots (so exits keep running) and invalidates the attestation:
+    s_changed_pin = load_settings(
+        {
+            "BROKER": "ibkr",
+            "IBKR_ACCOUNT": "U0000002",
+            "IBKR_OPTIONS_LEVEL": "3",
+            "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": fp1,
+            "IBKR_OPTIONS_LEVEL_EPOCH_ID": ep.epoch_id,
+        }
+    )
+    assert s_changed_pin.redacted_summary()["ibkr"]["options_level_pinned_account_matches"] is False
+    att_bad_pin = resolve_ibkr_options_level(s_changed_pin, store=store)
+    assert not att_bad_pin.valid and att_bad_pin.effective_level is None
+    assert att_bad_pin.reason == "ibkr_options_level_pinned_account_mismatch"
+    assert att_bad_pin.check_family("long_call") == "pending"
+
+    # Broker reporting a different account fingerprint invalidates it:
+    fp2 = ibkr_account_fingerprint("U0000002")
+    att_bad_broker = resolve_ibkr_options_level(s_l3, store=store, broker_account_fp=fp2)
+    assert not att_bad_broker.valid and att_bad_broker.reason == "ibkr_options_level_broker_account_mismatch"
+
+    # Calling without store or epoch_id fails closed:
+    att_no_epoch = resolve_ibkr_options_level(s_l3, broker_account_fp=fp1)
+    assert not att_no_epoch.valid and att_no_epoch.reason == "ibkr_epoch_unverified"
+
+    # Cutting a new epoch invalidates the old attestation immediately:
+    ep_new = broker_epoch.stamp_new(store, "ibkr", now)
+    assert broker_epoch.account_check(store, account_id="U0000001", is_paper=False, bind=True) is None
+    assert ep_new.epoch_id != ep.epoch_id
+    att_old_epoch = resolve_ibkr_options_level(s_l3, store=store, broker_account_fp=fp1)
+    assert not att_old_epoch.valid and att_old_epoch.effective_level is None
+    assert att_old_epoch.reason == "ibkr_options_level_epoch_mismatch"
+
+
+def test_ibkr_client_permission_seam_integrates_with_attested_level(tmp_path: Path) -> None:
+    import asyncio
+
+    from stock_agent.broker_factory import make_broker
+    from stock_agent.config import ibkr_account_fingerprint, load_settings
+    from tests.fakes.clock import SimClock
+    from tests.fakes.ibkr import FakeGateway, FakeIbkr, write_gateway_marker
+
+    acct = "U0000001"
+    fp = ibkr_account_fingerprint(acct)
+    epoch = "ep-112233445566"
+    clock = SimClock.at_et(2026, 11, 24, 10, 0)
+    mode_file = write_gateway_marker(tmp_path / "gw")
+
+    gw = FakeGateway(clock, cash=10_000.0, account=acct)
+    cfg = load_settings(
+        {
+            "BROKER": "ibkr",
+            "IBKR_ACCOUNT": acct,
+            "IBKR_ALLOW_LIVE": "true",
+            "IBKR_GATEWAY_MODE_FILE": mode_file,
+            "IBKR_OPTIONS_LEVEL": "2",
+            "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": fp,
+            "IBKR_OPTIONS_LEVEL_EPOCH_ID": epoch,
+            "STOCK_AGENT_DATA_DIR": str(tmp_path / "data"),
+        }
+    )
+    client = make_broker(cfg, ib=FakeIbkr(gw))
+    asyncio.run(client.connect())
+    try:
+        # Before book_epoch_id is bound -> pending:
+        assert asyncio.run(client.option_open_permission("long_call", minimum_level=2)) == "pending"
+
+        # Bound to matching epoch -> Level 2 permitted, Level 3 denied:
+        client.book_epoch_id = epoch
+        assert asyncio.run(client.option_open_permission("long_call", minimum_level=2)) == "permitted"
+        assert asyncio.run(client.option_open_permission("iron_condor", minimum_level=3)) == "denied"
+
+        # Bound to a different epoch -> pending:
+        client.book_epoch_id = "ep-999999999999"
+        assert asyncio.run(client.option_open_permission("long_call", minimum_level=2)) == "pending"
+    finally:
+        asyncio.run(client.close())
+
