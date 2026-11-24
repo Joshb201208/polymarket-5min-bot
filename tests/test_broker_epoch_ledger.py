@@ -1,0 +1,252 @@
+"""IBKR slice D: broker epoch stamp, account binding, fill corrections, watch-only foreign
+positions/orders on a live book, MarginCapacity pass-through, rollback lookback.
+
+All data are hand-written synthetic shapes (round numbers, made-up ids); no vendor data."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from stock_agent import broker_epoch
+from stock_agent.ledger import DiffKind
+from stock_agent.reconcile import ReconcileError
+from stock_agent.state_boot import build_ledger, prepare_ledger
+from tests.ledger_helpers import Clock, StubBroker, make_ledger, run
+
+T0 = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    for k in ("BROKER", "STATE_DB_PATH", "JOURNAL_DIR", "LEDGER_FOREIGN_WATCH_ONLY"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def boot(tmp_path, broker=None):
+    return prepare_ledger(build_ledger(tmp_path, broker=broker, clock=Clock(T0)), tmp_path)
+
+
+class AccountBroker(StubBroker):
+    """StubBroker that reports an account fingerprint and live/paper, and honours ``after``."""
+
+    def __init__(self, fp: str | None = "aaaaaaaaaaaa", is_paper: bool = False):
+        super().__init__(cash=10000.0)
+        self.account_fingerprint = fp
+        self.is_paper = is_paper
+
+    async def get_activities(self, activity_types=None, *, after=None, page_size=100, max_pages=20):
+        self._check("get_activities")
+        acts = list(reversed(self.activities))
+        if after is not None:
+            acts = [a for a in acts if (a.get("transaction_time") or a.get("date") or "") >= after.isoformat()[:10]]
+        return acts
+
+
+def live_ledger(tmp_path, broker, alerts=None, clock=None):
+    led = make_ledger(tmp_path, broker=broker, alerts=alerts, clock=clock)
+    broker_epoch.stamp_new(led.store, "ibkr", T0, previous={"broker": "alpaca", "until": T0.isoformat()})
+    return led
+
+
+# ------------------------------------------------------------------ boot stamp / guard
+def test_alpaca_default_boot_writes_no_stamp(tmp_path):
+    b = boot(tmp_path)
+    assert b.health.trading_block is None
+    assert b.ledger.store.get_meta(broker_epoch.META_KEY) is None
+    assert broker_epoch.read(b.ledger.store).implicit
+
+
+def test_ibkr_fresh_book_is_stamped_and_wrong_broker_blocks_for_session_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("BROKER", "ibkr")
+    b = boot(tmp_path)
+    assert b.health.trading_block is None
+    ep = broker_epoch.read(b.ledger.store)
+    assert ep.broker == "ibkr" and ep.epoch_id and not ep.implicit
+    b.ledger.store.close()
+    monkeypatch.setenv("BROKER", "alpaca")
+    b2 = boot(tmp_path)
+    assert "ibkr epoch" in (b2.health.trading_block or "")
+    assert b2.ledger.store.get_meta("trading_block") is None       # not persisted
+    b2.ledger.store.close()
+    monkeypatch.setenv("BROKER", "ibkr")
+    assert boot(tmp_path).health.trading_block is None              # fixed setting clears it
+
+
+def test_ibkr_on_alpaca_history_is_refused(tmp_path, monkeypatch):
+    sb = StubBroker()
+    sb.pos("AAA", 10, 100)
+    sb.fill("AAA", "buy", 10, 100)
+    led = make_ledger(tmp_path, broker=sb)
+    run(led.refresh("alpaca era"))
+    led.store.close()
+    monkeypatch.setenv("BROKER", "ibkr")
+    b = boot(tmp_path)
+    assert "cut-over" in (b.health.trading_block or "")
+    assert broker_epoch.read(b.ledger.store).implicit               # nothing stamped onto Alpaca history
+
+
+def test_legacy_v0_json_is_never_imported_into_an_ibkr_epoch(tmp_path, monkeypatch):
+    (tmp_path / "positions.json").write_text(json.dumps({"AAA": {"qty": 10, "entry_price": 100}}))
+    monkeypatch.setenv("BROKER", "ibkr")
+    b = boot(tmp_path)
+    assert b.migration is None and not b.health.migrated_v0
+    assert b.health.trading_block is None
+
+
+# ------------------------------------------------------------------ account binding
+def test_first_account_binds_and_another_account_is_read_only(tmp_path):
+    br = AccountBroker(fp="aaaaaaaaaaaa", is_paper=False)
+    br.pos("AAA", 10, 100)
+    led = live_ledger(tmp_path, br)
+    run(led.refresh("first"))
+    ep = broker_epoch.read(led.store)
+    assert ep.account_fp == "aaaaaaaaaaaa" and ep.account_kind == "live"
+    br.account_fingerprint = "bbbbbbbbbbbb"
+    br.positions = {}
+    with pytest.raises(ReconcileError):
+        run(led.refresh("other account"))
+    assert led.open_position_meta("AAA") is not None                # nothing closed against the wrong account
+    assert "differs" in (led.store.trading_block() or "")
+
+
+def test_fingerprint_never_stores_the_account_id():
+    fp = broker_epoch.account_fingerprint("ZZ0000000")
+    assert fp and len(fp) == 12 and "0000000" not in fp
+
+
+def test_history_line_names_previous_broker(tmp_path):
+    led = live_ledger(tmp_path, AccountBroker())
+    assert broker_epoch.history_line(led.store) == "History before 2026-12-01 was on alpaca."
+
+
+# ------------------------------------------------------------------ fill corrections
+def _exec_fill(br, exec_id, qty, price, ts="2026-12-01T15:00:00Z"):
+    a = br.act("FILL", "AAA", ts, side="buy", qty=str(qty), price=str(price), order_id="1001",
+               client_order_id="sa-000000000000000000000001")
+    a["id"] = exec_id
+    a["correction_key"] = exec_id.rsplit(".", 1)[0]
+    return a
+
+
+def test_correction_replaces_the_fill_and_is_not_a_new_event(tmp_path):
+    br = AccountBroker()
+    br.pos("AAA", 10, 100)
+    led = live_ledger(tmp_path, br)
+    _exec_fill(br, "0000e0a1.00000001.01.01", 10, 100)
+    run(led.refresh("first"))
+    br.activities = []
+    _exec_fill(br, "0000e0a1.00000001.01.02", 10, 99.5)
+    run(led.refresh("corrected"))
+    rows = led.store.query("SELECT activity_id, price FROM broker_activities WHERE activity_type='FILL'")
+    assert [(r[0], r[1]) for r in rows] == [("0000e0a1.00000001.01.02", 99.5)]
+    # a late re-delivery of the original does not come back
+    br.activities = []
+    _exec_fill(br, "0000e0a1.00000001.01.01", 10, 100)
+    run(led.refresh("stale"))
+    rows = led.store.query("SELECT activity_id FROM broker_activities WHERE activity_type='FILL'")
+    assert [r[0] for r in rows] == ["0000e0a1.00000001.01.02"]
+
+
+def test_alpaca_fills_without_correction_key_are_unchanged(tmp_path):
+    sb = StubBroker()
+    sb.pos("AAA", 20, 100)
+    sb.fill("AAA", "buy", 10, 100)
+    sb.fill("AAA", "buy", 10, 100)
+    led = make_ledger(tmp_path, broker=sb)
+    run(led.refresh("x"))
+    assert len(led.store.query("SELECT 1 FROM broker_activities WHERE activity_type='FILL'")) == 2
+
+
+# ------------------------------------------------------------------ watch-only (live)
+def test_live_foreign_position_is_watch_only_counted_and_alerted_once(tmp_path):
+    br = AccountBroker()
+    br.pos("MMM", 5, 100)                       # opened by hand in TWS: no sa- order
+    br.pos("BOT", 10, 50)
+    a = br.fill("BOT", "buy", 10, 50)
+    a["client_order_id"] = "sa-000000000000000000000002"
+    alerts: list = []
+    led = live_ledger(tmp_path, br, alerts=alerts)
+    snap = run(led.refresh("first"))
+    assert snap.holding("MMM").watch_only and not snap.holding("BOT").watch_only
+    assert snap.watch_only_symbols == frozenset({"MMM"})
+    assert "MMM" in snap.blocked_symbols
+    assert snap.equity == 10000 + 500 + 500    # still counted in account money
+    assert any(d.kind == DiffKind.IMPORTED and d.action == "watch-only: left alone" for d in snap.diffs)
+    foreign = [x for x in alerts if "did not open" in x[2]]
+    assert len(foreign) == 1 and "leaving it alone" in foreign[0][2]
+    snap2 = run(led.refresh("again"))
+    assert snap2.holding("MMM").watch_only
+    assert len([x for x in alerts if "did not open" in x[2]]) == 1
+
+
+def test_live_foreign_option_leg_is_watch_only(tmp_path):
+    br = AccountBroker()
+    br.pos("AAA261224P00095000", -1, 1.0)
+    led = live_ledger(tmp_path, br)
+    snap = run(led.refresh("first"))
+    assert snap.legs[0].watch_only and "AAA261224P00095000" in snap.watch_only_symbols
+
+
+def test_live_foreign_open_order_alerts_once(tmp_path):
+    br = AccountBroker()
+    br.orders = [{"id": "2001", "client_order_id": "", "symbol": "MMM", "side": "sell", "qty": "5", "type": "limit"},
+                 {"id": "2002", "client_order_id": "sa-000000000000000000000003", "symbol": "BOT", "side": "sell",
+                  "qty": "10", "type": "stop"}]
+    alerts: list = []
+    led = live_ledger(tmp_path, br, alerts=alerts)
+    snap = run(led.refresh("first"))
+    assert snap.foreign_order_ids == frozenset({"2001"})
+    run(led.refresh("again"))
+    assert len([x for x in alerts if "did not place" in x[2]]) == 1
+
+
+def test_pending_own_intent_is_not_mistaken_for_foreign(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    led = live_ledger(tmp_path, br)
+    with led.store.transaction() as c:
+        c.execute("INSERT INTO order_intents(intent_id, client_order_id, dedupe_key, symbol, side, status,"
+                  " created_at, updated_at, kind) VALUES ('i1','sa-000000000000000000000004','k1','BOT','buy',"
+                  "'submitted', ?, ?, 'entry')", (T0.isoformat(), T0.isoformat()))
+    snap = run(led.refresh("first"))
+    assert not snap.holding("BOT").watch_only
+
+
+def test_alpaca_book_never_marks_watch_only(tmp_path):
+    sb = StubBroker()
+    sb.pos("MMM", 5, 100)
+    sb.orders = [{"id": "2001", "client_order_id": "", "symbol": "MMM", "side": "sell", "qty": "5"}]
+    led = make_ledger(tmp_path, broker=sb)
+    snap = run(led.refresh("x"))
+    assert not snap.holding("MMM").watch_only
+    assert snap.watch_only_symbols == frozenset() and snap.foreign_order_ids == frozenset()
+
+
+# ------------------------------------------------------------------ I7 pass-through
+def test_margin_capacity_passes_through_unchanged(tmp_path):
+    sentinel = object()
+    sb = StubBroker()
+    sb.account_extra = {"margin_capacity": sentinel}
+    led = make_ledger(tmp_path, broker=sb)
+    assert run(led.refresh("x")).margin_capacity is sentinel
+    sb.account_extra = {}
+    assert run(led.refresh("y")).margin_capacity is None
+
+
+# ------------------------------------------------------------------ rollback window
+def test_restore_after_seven_days_reads_fills_since_the_archive(tmp_path):
+    clock = Clock(T0)
+    sb = AccountBroker(fp=None)
+    sb.pos("AAA", 10, 100)
+    sb.fill("AAA", "buy", 10, 100, ts="2026-11-20T15:00:00Z")
+    led = make_ledger(tmp_path, broker=sb, clock=clock)
+    run(led.refresh("before archive"))
+    # seven days on IBKR; meanwhile the resting Alpaca stop filled on day five
+    clock.t = T0 + timedelta(days=7)
+    sb.fill("AAA", "sell", 10, 95, ts="2026-12-06T15:00:00Z")
+    del sb.positions["AAA"]
+    snap = run(led.refresh("restored"))
+    closed = [d for d in snap.diffs if d.kind == DiffKind.CLOSED and d.symbol == "AAA"]
+    assert closed and closed[0].explanation != "no activity explains it"

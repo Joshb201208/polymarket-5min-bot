@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import broker_epoch
 from .journal import Journal
 from .ledger import Ledger
 from .migrate_v0 import MigrationReport, has_legacy_state, migrate_v0
@@ -66,10 +67,18 @@ def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = No
     import legacy v0 JSON state if the store is new. Does not call the broker."""
     health = ledger.store.open()
     migration = None
-    if health.created and not health.quarantined and has_legacy_state(Path(data_dir)):
+    # legacy v0 JSON is Alpaca-era state: it is never imported into another broker's epoch
+    if health.created and not health.quarantined and has_legacy_state(Path(data_dir)) \
+            and broker_epoch.configured_broker() == broker_epoch.DEFAULT_BROKER:
         migration = migrate_v0(Path(data_dir), ledger.store, options_importer=options_importer)
         health.migrated_v0 = migration.ran
         health.notes.append(migration.summary())
+    reason = broker_epoch.boot_check(ledger.store, ledger.store.now())
+    if reason:
+        ledger.store.block_for_session(reason)
+        health.trading_block = ledger.store.trading_block()
+        health.ok = False
+        health.notes.append(reason)
     return Boot(ledger=ledger, health=health, migration=migration)
 
 

@@ -374,6 +374,13 @@ class StateStore:
         self.set_meta("trading_block", reason)
         self._journal("state_event", event="trading_block", reason=reason)
 
+    def block_for_session(self, reason: str) -> None:
+        """Block trading for this process only (not persisted): for conditions that a
+        restart with the right setting clears by itself, e.g. a broker-epoch mismatch."""
+        if self._block_reason is None:
+            self._block_reason = reason
+        self._journal("state_event", event="trading_block", reason=reason, persisted=False)
+
     def clear_trading_block(self, by: str) -> None:
         if self._block_reason is None:
             return

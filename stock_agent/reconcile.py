@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
+from stock_agent import broker_epoch
 from stock_agent.ledger import (
     BookSnapshot,
     Diff,
@@ -190,12 +191,43 @@ async def _read_broker(broker: Any, after: datetime | None) -> tuple[Any, list, 
     return account, list(positions), list(orders), list(acts)
 
 
+def _correction_rank(aid: str) -> tuple:
+    """Order of fills sharing a ``correction_key``: the segment after the final period,
+    numerically when it is a number (a later correction replaces an earlier report)."""
+    tail = str(aid).rsplit(".", 1)[-1]
+    return (0, int(tail), "") if tail.isdigit() else (1, 0, tail)
+
+
+def _supersede(c, ledger: Ledger, a: dict, aid: str) -> bool:
+    """Apply a broker fill correction.  Activities that carry the same ``correction_key``
+    are one fill: the newest replaces the stored row (never a second fill).  Returns False
+    when ``a`` is itself older than (or the same as) what is stored."""
+    key = a.get("correction_key")
+    if not key:
+        return True
+    rows = c.execute("SELECT activity_id, raw_json FROM broker_activities WHERE activity_type=?"
+                     " AND json_extract(raw_json, '$.correction_key')=?", (a.get("activity_type", ""), key)).fetchall()
+    older = [r[0] for r in rows if r[0] != aid and _correction_rank(r[0]) < _correction_rank(aid)]
+    if any(r[0] == aid or _correction_rank(r[0]) > _correction_rank(aid) for r in rows):
+        return False
+    for old in older:
+        c.execute("DELETE FROM broker_activities WHERE activity_id=?", (old,))
+        ledger.journal.append("state_event", event="fill_corrected", activity_id=aid, replaces=old,
+                              correction_key=key, symbol=a.get("symbol"), qty=a.get("qty"),
+                              price=a.get("price"), order_id=a.get("order_id"))
+    if older:
+        a["_replaces"] = older
+    return True
+
+
 def _ingest_activities(ledger: Ledger, acts: list[dict]) -> list[dict]:
     new: list[dict] = []
     with ledger.store.transaction() as c:
         for a in acts:
             aid = a.get("id")
             if not aid:
+                continue
+            if not _supersede(c, ledger, a, str(aid)):
                 continue
             cur = c.execute(
                 "INSERT OR IGNORE INTO broker_activities(activity_id, activity_type, ts, symbol, qty, price,"
@@ -205,6 +237,8 @@ def _ingest_activities(ledger: Ledger, acts: list[dict]) -> list[dict]:
                  a.get("side"), a.get("order_id"),
                  float(_dec(a.get("net_amount")) or 0) if a.get("net_amount") is not None else None,
                  json.dumps(a, default=str)))
+            if cur.rowcount and a.get("_replaces"):
+                continue      # a correction of a fill already seen: not a new broker event
             if cur.rowcount:
                 new.append(a)
                 ledger.journal.append("fill" if a.get("activity_type") == "FILL" else "broker_activity",
@@ -428,6 +462,35 @@ def _own_intent_for(ledger: Ledger, open_activity_id: str | None) -> dict | None
     return {"intent_id": r["intent_id"], "thesis_id": tids[0] if tids else None, "sector": meta.get("sector")}
 
 
+def _desk_claims(c, symbol: str, option: bool) -> bool:
+    """The bot's options book holds this contract, or (for shares) a leg on this underlying
+    that is open or was resolved by assignment/exercise: the position is the bot's doing."""
+    try:
+        if option:
+            return c.execute("SELECT 1 FROM opt_legs WHERE contract=? LIMIT 1", (symbol,)).fetchone() is not None
+        rows = c.execute("SELECT contract FROM opt_legs WHERE contract LIKE ? AND (resolved_kind IS NULL"
+                         " OR resolved_kind IN ('assignment','exercise'))", (f"{symbol}%",)).fetchall()
+    except Exception:          # no options book in this database
+        return False
+    return any((parse_occ(str(r[0])) or ("",))[0] == symbol for r in rows)
+
+
+def _is_foreign(c, symbol: str, option: bool, open_activity: dict | None) -> bool:
+    """Lead ruling (live): a position the bot did not create.  Anything with a sign of the
+    bot - its own client order id on the opening fill, an un-settled own intent for the
+    symbol, or the options book - is not foreign."""
+    if open_activity and str(open_activity.get("client_order_id") or "").startswith("sa-"):
+        return False
+    if _desk_claims(c, symbol, option):
+        return False
+    if not option and c.execute(
+            "SELECT 1 FROM order_intents WHERE symbol=? AND client_order_id LIKE 'sa-%' AND status IN"
+            " ('submitting','submitted','ambiguous','partially_filled','filled') AND position_id IS NULL LIMIT 1",
+            (symbol,)).fetchone():
+        return False
+    return True
+
+
 def _new_meta(c, symbol: str, asset_class: str, opened_at: datetime | None, source: str,
               sector: str | None = None, open_activity_id: str | None = None) -> str:
     pid = new_id("pos")
@@ -483,6 +546,16 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                             key="state:read_unusable")
         raise
 
+    bad_account = broker_epoch.account_check(store, account_fp=getattr(broker, "account_fingerprint", None),
+                                             is_paper=getattr(broker, "is_paper", None))
+    if bad_account:
+        # I8/I9: never reconcile one account's book against another account's positions
+        store.block_for_session(bad_account)
+        journal.append("reconcile", ok=False, reason=reason, error=bad_account)
+        ledger._raise_alert(Severity.CRITICAL, "Broker account does not match this book; read-only",
+                            bad_account, key="state:epoch_account")
+        raise ReconcileError(bad_account)
+
     open_meta = {m.symbol: m for m in ledger.all_open_meta()}
     broker_syms = {str(_g(p, "symbol")) for p in positions
                    if (_dec(_g(p, "qty")) or ZERO) != 0}
@@ -527,6 +600,9 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
     blocked: set[str] = set()
     seen_meta: set[str] = set()
 
+    watch_foreign = broker_epoch.watch_only_foreign(store)
+    known_pids = {m.position_id for m in open_meta.values()}
+    new_foreign: list[tuple[str, str, Decimal]] = []
     with store.transaction() as c:
         # metadata follows a name change before anything else
         aliases = ledger.store.kv_get("symbol_aliases", {}) or {}
@@ -617,6 +693,17 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                         meta = PositionMeta(**{**meta.__dict__, "opened_at": opened_at, "opened_source": src,
                                                "notes": notes})
                         open_meta[sym] = meta
+            if (watch_foreign and meta.position_id not in known_pids and meta.opened_source != "bot"
+                    and not meta.notes.get("watch_only")):
+                open_act = next((a for a in _symbol_activities(ledger, sym) if str(a.get("id")) == open_aid),
+                                None) if open_aid else None
+                if _is_foreign(c, sym, option, open_act):
+                    notes = {**dict(meta.notes), "watch_only": True, "watch_reason": "not opened by the bot"}
+                    c.execute("UPDATE positions_meta SET notes_json=? WHERE position_id=?",
+                              (json.dumps(notes, default=str), meta.position_id))
+                    meta = PositionMeta(**{**meta.__dict__, "notes": notes})
+                    open_meta[sym] = meta
+                    new_foreign.append((sym, meta.position_id, qty))
             seen_meta.add(sym)
             pq = prev_qty.get(sym)
             if pq is not None and Decimal(str(pq)) != qty:
@@ -638,7 +725,8 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                                       market_value=mv,
                                       market_value_reported=_dec(_g(p, "market_value")) is not None,
                                       market_value_malformed=(_g(p, "market_value") not in (None, "")
-                                                              and _dec(_g(p, "market_value")) is None)))
+                                                              and _dec(_g(p, "market_value")) is None),
+                                      watch_only=bool(meta.notes.get("watch_only"))))
                 continue
             if qty < 0:
                 blocked.add(sym)
@@ -654,7 +742,7 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
             holdings.append(Holding(symbol=sym, qty=qty, qty_available=_dec(_g(p, "qty_available")) or ZERO,
                                     avg_cost=avg, price=price, price_ok=ok, market_value=mv,
                                     lastday_price=_dec(_g(p, "lastday_price")), asset_id=_g(p, "asset_id"),
-                                    meta=meta))
+                                    meta=meta, watch_only=bool(meta.notes.get("watch_only"))))
 
         for sym, meta in list(open_meta.items()):
             if sym in seen_meta:
@@ -691,6 +779,30 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
         if sym not in blocked and any(h.symbol == sym and h.qty < 0 for h in holdings):
             blocked.add(sym)
 
+    # Lead ruling (live): positions and orders the bot did not create are watch-only. They
+    # count in account risk, margin and cash; the bot never stops, sells, resizes or adds.
+    watch_only = frozenset([h.symbol for h in holdings if h.watch_only] + [x.occ_symbol for x in legs if x.watch_only])
+    blocked |= watch_only
+    foreign_orders = frozenset(str(_g(o, "id", "")) for o in orders
+                               if not str(_g(o, "client_order_id") or "").startswith("sa-")) if watch_foreign \
+        else frozenset()
+    for sym, pid, qty in new_foreign:
+        diffs.append(Diff(DiffKind.IMPORTED, sym, Severity.WARNING, broker=str(qty),
+                          explanation="not opened by the bot", action="watch-only: left alone"))
+        ledger._raise_alert(Severity.WARNING, f"{sym}: a position I did not open",
+                            f"I see a position I did not open ({sym}, qty {qty}); I am leaving it alone. "
+                            "It counts toward account risk, margin and cash.", key=f"state:foreign_position:{pid}")
+    if foreign_orders:
+        seen_foreign = set(store.kv_get("foreign_orders_seen", []) or [])
+        fresh = sorted(foreign_orders - seen_foreign)
+        for oid in fresh:
+            o = next(x for x in orders if str(_g(x, "id", "")) == oid)
+            ledger._raise_alert(Severity.WARNING, f"{_g(o, 'symbol')}: an order I did not place",
+                                f"I see an open order I did not place ({_g(o, 'symbol')} {_g(o, 'side')} "
+                                f"{_g(o, 'qty')}); I am leaving it alone.", key=f"state:foreign_order:{oid}")
+        if fresh:
+            store.kv_set("foreign_orders_seen", sorted(seen_foreign | foreign_orders)[-500:])
+
     options_mv = sum((leg.market_value for leg in legs), ZERO)
     quality = "live"
     if any(not h.price_ok for h in holdings) or any(not leg.price_ok for leg in legs):
@@ -715,6 +827,9 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
         options_buying_power=_dec(_g(account, "options_buying_power")),
         non_marginable_buying_power=_dec(_g(account, "non_marginable_buying_power")),
         margin_call=(bool(_g(account, "margin_call")) if _g(account, "margin_call") is not None else None),
+        watch_only_symbols=watch_only,
+        foreign_order_ids=foreign_orders,
+        margin_capacity=_g(account, "margin_capacity"),
     )
     # B1: resume only after a CLEAN reconcile. Shorts are blocked per symbol, not globally.
     blocking = [d for d in diffs if d.severity == Severity.CRITICAL and d.kind != DiffKind.SHORT_STOCK]

@@ -127,6 +127,8 @@ class Holding:
     lastday_price: Decimal | None
     asset_id: str | None = None
     meta: PositionMeta | None = None
+    # live: not opened by the bot -> counted in account risk, never stopped/sold/resized
+    watch_only: bool = False
 
     @property
     def is_short(self) -> bool:
@@ -155,6 +157,8 @@ class OptionLeg:
     market_value_reported: bool = True
     # True when the broker sent a market_value that is not a finite number (not merely absent).
     market_value_malformed: bool = False
+    # live: not opened by the bot -> counted in account risk, never closed/rolled/resized
+    watch_only: bool = False
 
     @property
     def side(self) -> str:
@@ -210,6 +214,12 @@ class BookSnapshot:
     options_buying_power: Decimal | None = None
     non_marginable_buying_power: Decimal | None = None
     margin_call: bool | None = None
+    # I7: the broker-neutral MarginCapacity (stock_agent/margin_capacity.py) carried as-is
+    # from Account.margin_capacity, including its own ``at``; None when the broker has none.
+    # live: symbols (stock and OCC) the bot did not create, and open orders it did not place
+    watch_only_symbols: frozenset[str] = frozenset()
+    foreign_order_ids: frozenset[str] = frozenset()
+    margin_capacity: Any | None = None
 
     @property
     def borrowed(self) -> Decimal:
