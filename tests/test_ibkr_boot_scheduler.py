@@ -8,9 +8,11 @@ import pytest
 
 from stock_agent import broker_epoch
 from stock_agent.broker import AlpacaClient, BrokerError
+from stock_agent.config import Config, load_settings
 from stock_agent.health import HealthState
 from stock_agent.ibkr import IBKR_CAPABILITIES
 from stock_agent.scheduler import StockAgentScheduler
+from tests.fakes.ibkr import FakeGateway, FakeIbkr
 from tests.options_support import main_config
 
 
@@ -196,6 +198,45 @@ def test_no_alpaca_data_blocks_stock_entry_only_on_native_broker(world):
             assert sched._options_report_quote_grade() == "realtime"
             assert sum("Stock research data unavailable" in row.event.title for row in sched.alerts.outbox) == 1
             world.assert_no_orders()
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
+
+
+def test_runtime_settings_boot_real_ibkr_factory_without_alpaca_secrets(world, monkeypatch):
+    async def check():
+        world.clock.set_et(2026, 11, 24, 10, 15)
+        gateway = FakeGateway(world.clock)
+        gateway.add_stock("SPY")
+        transport = FakeIbkr(gateway)
+        monkeypatch.setattr("stock_agent.ibkr.ib_api.make_ib", lambda: transport)
+        monkeypatch.delenv("BROKER", raising=False)
+        settings = load_settings(environ={
+            "BROKER": "ibkr",
+            "IBKR_ACCOUNT": gateway.account,
+            "IBKR_ALLOW_LIVE": "false",
+            "STOCK_DATA_DIR": str(world.data_dir),
+            "OPTIONS_DESK_ENABLED": "true",
+            "OPTIONS_DESK_LEDGER": "true",
+            "OPTIONS_ENGINE_V2": "true",
+            "OPTIONS_MODE": "close_only",
+        }, require_runtime_secrets=True)
+        cfg = Config.from_settings(settings)
+        assert cfg.BROKER == "ibkr" and not cfg.ALPACA_API_KEY and not cfg.ALPACA_SECRET_KEY
+        sched = StockAgentScheduler(cfg)
+        try:
+            await sched.startup()
+            assert sched._state_ready and sched.broker.ready and not sched.broker.writable
+            assert sched.broker.capabilities.name == "ibkr"
+            assert (await sched.broker.get_account()).equity > 0
+            assert await sched.broker.get_positions() == []
+            assert not (await sched.market_gate("protection")).allowed
+            with pytest.raises(BrokerError, match="(?i)read.only"):
+                await sched.broker.cancel_order("synthetic-read-only-probe")
+            assert not gateway.orders and not gateway.exercise_requests
+            assert broker_epoch.read(sched.store).account_fp is None
+            assert not world.net.requests(service="alpaca")
         finally:
             await sched._cleanup()
 
