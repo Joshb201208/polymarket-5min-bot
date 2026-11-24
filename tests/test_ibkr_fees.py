@@ -7,7 +7,7 @@ from decimal import ROUND_CEILING, Decimal
 import pytest
 
 from stock_agent.broker import BrokerError
-from stock_agent.ibkr.fees import SCHEDULES, OptionFeeRoute, option_fee_bound
+from stock_agent.ibkr.fees import SCHEDULES, OptionFeeRoute, option_fee_bound, sell_proceeds_cap
 from stock_agent.options_families import Family, View
 from stock_agent.options_select import Selection, select
 from tests.test_options_select import _native_quotes, _pair, make_chain, req
@@ -45,7 +45,7 @@ def test_pinned_fee_epoch_uses_new_york_day():
         with pytest.raises(BrokerError, match="not in force"):
             option_fee_bound(1, now=now, **kw)
     for now in (datetime(2026, 11, 24, 5, tzinfo=UTC), datetime(2027, 1, 1, 4, 59, tzinfo=UTC)):
-        assert option_fee_bound(1, now=now, **kw) == Decimal("1.9365")
+        assert option_fee_bound(1, now=now, **kw) == Decimal("1.9487")
 
 
 def test_published_bound_prices_one_lot_xsp_credit():
@@ -67,10 +67,54 @@ def test_published_bound_prices_one_lot_xsp_credit():
 
 def test_published_bound_prices_one_lot_spy_debit():
     fee = option_fee_bound(1, now=DAY, symbol="SPY", route=CBOE)
-    assert fee == Decimal("3.0265")
+    assert fee == Decimal("3.0387")
     request = req(Family.CALL_DEBIT_SPREAD, View.BULLISH, _native_quotes(make_chain(und="SPY")),
                   conviction=9, greeks_authority="ibkr_model", realtime_only=True, fee_per_leg=fee)
     assert select(replace(request, fee_per_leg=None)).reason == "fees_unavailable"
     result = select(request)
     assert isinstance(result, Selection), result
     assert len(result.legs) == 2
+
+
+@pytest.mark.parametrize(("family", "leg_count"), [(Family.LONG_CALL, 1), (Family.CALL_DEBIT_SPREAD, 2)])
+def test_smart_fee_admits_single_stock_call_and_debit_spread(family, leg_count):
+    fee = option_fee_bound(now=DAY, symbol="XYZ", route=OptionFeeRoute.SMART, us_equity_underlying=True)
+    assert fee == Decimal("3.5963")
+    request = req(family, View.BULLISH, _native_quotes(make_chain(und="XYZ")), conviction=9,
+                  greeks_authority="ibkr_model", realtime_only=True, fee_per_leg=fee)
+    assert select(replace(request, fee_per_leg=None)).reason == "fees_unavailable"
+    selected = select(request)
+    assert isinstance(selected, Selection), selected
+    assert len(selected.legs) == leg_count
+
+
+@pytest.mark.parametrize(("symbol", "verified"), [("XYZ", False), ("SPX", False), ("XSP", True)])
+def test_smart_refuses_index_or_unverified_equity(symbol, verified):
+    with pytest.raises(BrokerError, match="unlisted"):
+        option_fee_bound(now=DAY, symbol=symbol, route="SMART", us_equity_underlying=verified)
+
+
+@pytest.mark.parametrize("now", [date(2027, 1, 1), datetime(2026, 11, 24, 4, 59, tzinfo=UTC)])
+def test_smart_refuses_outside_dated_new_york_window(now):
+    with pytest.raises(BrokerError, match="not in force"):
+        option_fee_bound(now=now, symbol="XYZ", route="SMART", us_equity_underlying=True)
+
+
+def test_smart_premium_brackets_per_order_minimum_and_sell_components():
+    s = replace(SCHEDULES[-1], smart_taf_per_sell_contract=Decimal(".01"))
+    kw = dict(now=DAY, symbol="XYZ", route="SMART", us_equity_underlying=True, schedule=s)
+    assert option_fee_bound(1, side="buy", premium=.01, **kw) == Decimal("3.3238")
+    assert option_fee_bound(10, side="buy", premium=.049, **kw) == Decimal("2.5063")
+    assert option_fee_bound(10, side="buy", premium=.05, **kw) == Decimal("2.7788")
+    assert option_fee_bound(10, side="buy", premium=.10, **kw) == Decimal("2.9423")
+    assert option_fee_bound(10, side="buy", **kw) == Decimal("2.9423")
+    assert option_fee_bound(1, side="sell", premium=1, **kw) == Decimal("3.6072")
+    assert option_fee_bound(1, side="sell", premium=150, **kw) == Decimal("3.6715")
+
+
+def test_dated_sell_proceeds_cap_matches_flat_section_31_reserve():
+    cap = sell_proceeds_cap(DAY)
+    assert Decimal("12135.92") < cap < Decimal("12135.93")
+    assert cap * SCHEDULES[-1].sec_rate_sell == Decimal(".25")
+    with pytest.raises(BrokerError, match="not in force"):
+        sell_proceeds_cap(date(2027, 1, 1))
