@@ -5,7 +5,6 @@ from datetime import date
 
 import httpx
 
-from stock_agent.config import Config
 from stock_agent.health import HealthState
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService
@@ -14,12 +13,13 @@ from stock_agent.options_ledger import OptionsLedger
 from stock_agent.options_policy import occ_symbol
 from stock_agent.options_snapshot_service import OptionsSnapshotService
 from stock_agent.scheduler import StockAgentScheduler
+from tests.options_support import main_config
 
 
 def test_real_boot_binds_providers_and_warns_once_for_missing_optional_keys(world):
     async def check():
         world.clock.set_et(2026, 11, 27, 10, 5)
-        conf = Config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPTIONS_DESK_LEDGER=True,
+        conf = main_config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPTIONS_DESK_LEDGER=True,
                       OPTIONS_EXEC_V2=True, ORATS_ENABLED=True, ORATS_API_TOKEN="", UNUSUAL_WHALES_ENABLED=True,
                       UNUSUAL_WHALES_API_KEY="", OPENAI_API_KEY="")
         sched = StockAgentScheduler(conf)
@@ -57,7 +57,7 @@ def test_real_boot_binds_providers_and_warns_once_for_missing_optional_keys(worl
 def test_real_legacy_boot_uses_plain_options_store(world):
     async def check():
         world.clock.set_et(2026, 11, 27, 10, 5)
-        sched = StockAgentScheduler(Config(OPTIONS_DESK_LEDGER=False))
+        sched = StockAgentScheduler(main_config(OPTIONS_DESK_LEDGER=False))
         try:
             await sched.startup()
             assert sched.options_ledger is None
@@ -87,7 +87,7 @@ def test_real_boot_opra_requires_explicit_feed_and_recovers_without_restart(worl
             return original(request)
 
         monkeypatch.setattr(world.alpaca, "handle", alpaca)
-        sched = StockAgentScheduler(Config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPENAI_API_KEY=""))
+        sched = StockAgentScheduler(main_config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPENAI_API_KEY=""))
         try:
             await sched.startup()
             await sched._job_tasks["options-provider-startup"]

@@ -9,23 +9,18 @@ from typing import Any
 import pytest
 
 from stock_agent import reporting
-from stock_agent.config import Config
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_ledger import OptionsLedger
 from stock_agent.options_ledger_book import LedgerBookStore
 from stock_agent.options_families import Family
 from stock_agent.scheduler import StockAgentScheduler
 from tests.fakes.world import FakeWorld
+from tests.options_support import main_config
 
 
 def _sched(tmp_path: Path, on: bool) -> StockAgentScheduler:
-    cfg = Config()
-    cfg.DATA_DIR = tmp_path
-    cfg.DISCORD_BOT_TOKEN = "test-discord"
-    cfg.TELEGRAM_BOT_TOKEN = ""
-    cfg.TELEGRAM_CHAT_ID = ""
-    if on:
-        cfg.OPTIONS_DESK_LEDGER = True
+    cfg = main_config(DATA_DIR=tmp_path, DISCORD_BOT_TOKEN="test-discord", TELEGRAM_BOT_TOKEN="",
+                      TELEGRAM_CHAT_ID="", OPTIONS_DESK_LEDGER=on)
     return StockAgentScheduler(cfg)
 
 

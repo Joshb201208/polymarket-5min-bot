@@ -180,3 +180,17 @@ def seed_chain(world, und="AAA", spot=100.0, exp=EXP, strikes=None, *, width_quo
 
 def requote(world, sym, mid, half=0.05):
     world.alpaca.set_option_quote(sym, round(max(mid - half, 0.0), 2), round(mid + half, 2))
+
+
+def main_config(**overrides):
+    """Config exactly as ``python -m stock_agent`` builds it: Settings from the environment
+    (the test world's env plus these overrides), then ``Config(**settings fields)``."""
+    import os
+
+    from stock_agent.config import Config, Settings, load_settings
+
+    env = dict(os.environ)
+    for name, value in overrides.items():
+        env[name] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    settings = load_settings(environ=env, load_dotenv_file=False, require_runtime_secrets=False)
+    return Config(**{name: getattr(settings, name) for name in Settings.model_fields})

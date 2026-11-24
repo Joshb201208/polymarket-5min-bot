@@ -3,9 +3,9 @@
 import asyncio
 from unittest.mock import Mock
 
-from stock_agent.config import Config
 from stock_agent.ledger import IntentStatus
 from stock_agent.scheduler import StockAgentScheduler
+from tests.options_support import main_config
 from tests.exec_helpers import enqueue
 
 
@@ -15,7 +15,7 @@ def test_real_stock_fill_schedules_stress_on_refreshed_broker_inventory(world, m
         world.price("ZZZ", 50, spread=.02)
         world.alpaca.shorting_enabled = False
         world.alpaca.configurations["no_shorting"] = True
-        sched = StockAgentScheduler(Config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPTIONS_DESK_LEDGER=True,
+        sched = StockAgentScheduler(main_config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPTIONS_DESK_LEDGER=True,
                                           OPENAI_API_KEY=""))
         try:
             await sched.startup()
