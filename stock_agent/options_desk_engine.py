@@ -594,6 +594,62 @@ class DeskEngineMixin:
             return True
         return self._today(now) >= self._today(cutoff)  # type: ignore[attr-defined]
 
+    async def _r10_inflight_due(self, now: datetime) -> list[Structure]:
+        """R10 deadlines for every live structure, whatever its state and whatever the
+        market gate says: a breach alerts at once (pre-open, restart, working order).
+        Returns the PENDING/CLOSING structures whose exit is due, for the caller to resolve
+        once the market is open. Only the persisted cutoff is used, never live feeds."""
+        due: list[Structure] = []
+        for st in list(self.structures):  # type: ignore[attr-defined]
+            if not (st.earnings_cutoff_at or st.earnings_date) or not st.st.live:
+                continue
+            known, nxt = False, None
+            if self._desk is not None and self._desk.earnings is not None:
+                try:
+                    known, nxt = await _maybe(self._desk.earnings(st.underlying))
+                except Exception:
+                    known, nxt = False, None
+            if await self._r10_deadline(st, now, known, nxt) and st.st in (StructState.PENDING, StructState.CLOSING):
+                due.append(st)
+        return due
+
+    async def _r10_resolve_working(self, st: Structure, now: datetime, out: Any) -> None:
+        """A working open or close past its R10 exit day: cancel it, and only once the
+        broker confirms it terminal apply what filled and close what is held. An
+        unconfirmed cancel sends nothing more (never two live orders)."""
+        working = st.open_order_id if st.st is StructState.PENDING else st.close_order_id
+        cid = st.open_client_id if st.st is StructState.PENDING else st.close_client_id
+        try:
+            order = (await self.broker.get_order(working) if working  # type: ignore[attr-defined]
+                     else await self.broker.get_order_by_client_id(cid or ""))  # type: ignore[attr-defined]
+            if order is None:
+                return  # reconcile owns a vanished order
+            if not order.is_terminal:
+                await self.broker.cancel_order(order.id)  # type: ignore[attr-defined]
+                s = self.settings  # type: ignore[attr-defined]
+                order = await self.broker.wait_terminal(order.id, timeout_s=30, poll_s=s.fill_poll_seconds)  # type: ignore[attr-defined]
+        except BrokerError as e:
+            await self._alert("critical", f"Options earnings cutoff: cancel failed: {st.underlying}", str(e),  # type: ignore[attr-defined]
+                              key=f"opt-r10-cancel-{st.id}")
+            return
+        if not order.is_terminal:
+            st.note("R10: working order cancel not yet confirmed; no new order")
+            return
+        if st.st is StructState.PENDING:
+            held_before = st.opened_at is not None and st.qty > 0
+            prev_qty = st.qty
+            self._apply_open_order(st, order)  # type: ignore[attr-defined]
+            if st.st is StructState.VOID and held_before:
+                st.qty, st.state = prev_qty, StructState.OPEN.value  # the earlier lot is still held
+        else:
+            self._apply_close_order(st, order, now, fallback_state=StructState.OPEN)  # type: ignore[attr-defined]
+        await self._prove_leg_fills(st, order)
+        self._save()  # type: ignore[attr-defined]
+        if st.st is StructState.OPEN:
+            st.close_attempts = max(st.close_attempts, 1)  # deadline exit: urgent, capped
+            res = await self._close_v2(st, ExitReason.EVENT_EXIT, now)
+            out.exits.append((st.id, ExitReason.EVENT_EXIT.value, res))
+
     async def _prepare_desk_risk(self, *, exclude: str | None = None) -> tuple[Any, str | None]:
         hooks = self._desk
         assert hooks is not None

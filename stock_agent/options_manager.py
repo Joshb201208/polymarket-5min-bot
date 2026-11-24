@@ -1166,10 +1166,14 @@ class OptionsManager(DeskEngineMixin):
                 out.skipped = f"reconcile failed: {e}"
                 await self._alert("critical", "Options reconcile failed", str(e), key="opt-reconcile")
                 return out
+            due = await self._r10_inflight_due(now)  # before the gate: breaches alert pre-open
             ok, why = await self._gate("exit")
             if not ok:
                 out.skipped = f"market gate: {why}"
+                self._save()
                 return out
+            for st in due:
+                await self._r10_resolve_working(st, now, out)
             await self._repair(now, out)
             if not self.mode.may_manage:
                 return out

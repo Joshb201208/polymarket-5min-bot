@@ -90,7 +90,6 @@ def _posts_since(world, n0):
 
 
 # ----------------------------------------------------------- pre-open (market closed)
-@_ENGINE_GAP
 def test_preopen_restart_with_a_working_close_alerts_critical_despite_the_market_gate(world, tmp_path):
     m2, sid, _ = _working_close(world, tmp_path, pay=0.05)
     run(m2.monitor(world.clock.now()))
@@ -109,7 +108,6 @@ def test_preopen_restart_with_a_working_close_sends_nothing_and_keeps_exposure(w
 
 
 # ----------------------------------------------------------- first open session
-@_ENGINE_GAP
 def test_at_the_open_the_working_close_is_cancelled_before_the_retry(world, tmp_path):
     m2, sid, oid = _working_close(world, tmp_path, pay=0.05)
     world.clock.set_et(2026, 12, 4, 9, 45)
@@ -149,7 +147,6 @@ def test_broker_flat_after_the_working_close_filled_is_not_a_false_breach(world,
 
 
 # ----------------------------------------------------------- PENDING with a fill
-@_ENGINE_GAP
 def test_preopen_restart_with_a_pending_open_and_a_fill_alerts_and_keeps_exposure(world, tmp_path):
     m2, sid, oid = _working_open_with_fill(world, tmp_path)
     n0 = len(world.orders_sent())
@@ -159,7 +156,6 @@ def test_preopen_restart_with_a_pending_open_and_a_fill_alerts_and_keeps_exposur
     assert sid in {c.structure_id for c in m2.commitments()}
 
 
-@_ENGINE_GAP
 def test_at_the_open_a_pending_open_past_cutoff_is_cancelled_then_its_legs_closed(world, tmp_path):
     m2, sid, oid = _working_open_with_fill(world, tmp_path)
     world.clock.set_et(2026, 12, 4, 9, 45)
