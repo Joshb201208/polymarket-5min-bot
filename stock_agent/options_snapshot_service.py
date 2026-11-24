@@ -21,7 +21,7 @@ from stock_agent.options_funnel import (
     CandidateSnapshot, EventFacts, EvidenceRef, FlowNomination, NominationLike, TemplateFacts, ThesisFacts,
     event_facts_from_orats, nominate_flow,
 )
-from stock_agent.options_ideas import BASE_PREDICATES, DeskIdea, EntryProof, IdeaSource, ProofKind
+from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
 from stock_agent.options_registry import REGISTRY
 from stock_agent.options_select import Selection
 from stock_agent.options_tables import FEE_PER_CONTRACT
@@ -53,7 +53,13 @@ class OptionsSnapshotService:
         self._reasons: dict[str, str] = {}
 
     def reason(self, nomination: NominationLike) -> str:
-        return self._reasons.get(nomination.symbol, "no_verified_setup")
+        return self._reasons.get(nomination.key, "no_verified_setup")
+
+    def _reason(self, nomination: NominationLike, reason: str) -> None:
+        self._reasons.pop(nomination.key, None)
+        self._reasons[nomination.key] = reason
+        if len(self._reasons) > 512:
+            del self._reasons[next(iter(self._reasons))]
 
     async def poll(self, *, symbols: Iterable[str], now: datetime, deadline: datetime) -> tuple[FlowNomination, ...]:
         """Budgeted positioning nominations, never permission to trade."""
@@ -141,7 +147,7 @@ class OptionsSnapshotService:
         if listed is None or self._calendar_at is None:
             return None, "event_unconfirmed"
         days = self.options.calendar.trading_days_between(now.astimezone(_ET).date(), listed.day)
-        if days not in (1, 2, 3):
+        if days not in (1, 2, 3) or self.options.calendar.session_on(listed.day) is None:
             return None, "event_outside_entry_window"
         try:
             cores, quotes = await asyncio.gather(self.orats.get_cores([symbol]), self.orats.get_summaries([symbol]))
@@ -164,7 +170,7 @@ class OptionsSnapshotService:
 
     def _thesis(self, symbol: str, now: datetime, expiry: datetime) -> ThesisFacts | None:
         verdict = self.options.gate.is_entry_eligible(symbol, now)
-        direction = getattr(verdict.direction, "value", verdict.direction)
+        direction = str(verdict.direction or "").lower()
         if (not verdict.ok or not verdict.thesis_id or verdict.generated_at is None
                 or direction not in ("buy", "bearish") or (verdict.raw_conviction or 0) < 7):
             return None
@@ -181,12 +187,12 @@ class OptionsSnapshotService:
         now = self.clock()
         session = now.astimezone(_ET).date()
         expiry = min(deadline, now + _OBSERVATION_LIMIT)
-        self._reasons[symbol] = "no_verified_setup"
+        self._reason(nomination, "no_verified_setup")
         families = settings.families
         event, reason = None, "no_verified_setup"
         if any(f.value in families for f in _EVENT_FAMILIES) and nomination.source not in {"news", "uw_flow"}:
             event, reason = await self._event(symbol, now)
-        self._reasons[symbol] = reason
+        self._reason(nomination, reason)
         probes: list[tuple[Family, View, DeskIdea]] = []
         if event and event.implied_evidence and event.history_evidence:
             expiry = min(expiry, event.evidence.expires_at,
@@ -198,7 +204,7 @@ class OptionsSnapshotService:
         # independent active thesis plus a current exact alert ID.
         thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
         if thesis and nomination.source != "uw_flow" and nomination.direction is not None:
-            if nomination.direction not in {thesis.view, "buy" if thesis.view == "bullish" else "bearish"}:
+            if nomination.direction.lower() not in {thesis.view, "buy" if thesis.view == "bullish" else "bearish"}:
                 thesis = None
         if thesis and (nomination.source != "uw_flow" or nomination.key in self._flows):
             view = View(thesis.view)
@@ -210,7 +216,7 @@ class OptionsSnapshotService:
                 if family.value not in families or (thesis.effective_conviction or 0) < minimum:
                     continue
                 proof = EntryProof(ProofKind.EQUITY_THESIS, 1, symbol, view, (family,),
-                                   dict.fromkeys(BASE_PREDICATES, True), (thesis.thesis_id,), thesis.evidence.observed_at,
+                                   {}, (thesis.thesis_id,), thesis.evidence.observed_at,
                                    expiry, thesis_id=thesis.thesis_id, effective_conviction=thesis.effective_conviction)
                 probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
                                                       Role.DIRECTIONAL, proof, 0, now, expiry, family_hint=family)))
@@ -224,10 +230,10 @@ class OptionsSnapshotService:
                 if template:
                     templates.append(template)
             else:
-                self._reasons[symbol] = "preview_" + result.reason
+                self._reason(nomination, "preview_" + result.reason)
         if not templates:
             return None
-        self._reasons[symbol] = "snapshot_ready"
+        self._reason(nomination, "snapshot_ready")
         return CandidateSnapshot(symbol, session, now, expiry, tuple(templates), thesis=thesis, event=event,
                                  flow=self._flows.get(nomination.key))
 
@@ -270,7 +276,7 @@ class OptionsSnapshotService:
         # In-policy edge starts at .75; additional margin to the cap improves
         # rank. Hard source/quote/conflict gates are independent of these scores.
         edge = 0.0
-        if is_event and event and debit_fraction:
+        if is_event and event and debit_fraction and event.median_abs_move > 0:
             headroom = 1 - max(event.implied_move * 1.10, debit_fraction * 1.05) / event.median_abs_move
             edge = max(0.0, min(1.0, .75 + headroom))
         elif thesis is not None:
@@ -281,10 +287,9 @@ class OptionsSnapshotService:
             family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
             standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
             orats_greeks=REGISTRY[sel.family].needs_greeks, economics_after_cost_passed=True,
-            delta_agrees_with_research=delta is not None and (
-                abs(delta) <= .15 if is_event else delta > 0
-                if sel.family in (Family.CALL_DEBIT_SPREAD, Family.LONG_CALL) else delta < 0
-            ),
+            # Legacy families use a validated directional template; R1 does
+            # not add a Greek requirement to their existing authority.
+            delta_agrees_with_research=not is_event or delta is not None and abs(delta) <= .15,
             group_conflict=existing, qualified_pending_stock_buy=open_stock_buy, stock_exit_working=open_stock_exit,
             edge_band=edge,
             execution_quality=max(0.0, min(1.0, 1 - sel.expected_friction_usd / max(1, sel.payoff.max_loss))),
