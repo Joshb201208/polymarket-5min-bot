@@ -131,6 +131,8 @@ class Structure:
     earnings_date: str | None = None  # earliest plausible release, NY ISO date
     earnings_cutoff_at: str | None = None  # UTC ISO: last regular close before that release
     earnings_session_distance: int | None = None  # sessions after entry through the release, at entry
+    # V2 deadline exits: set when an urgent (price-capped) close went unfilled; cleared on close
+    close_breach: str | None = None
 
     @property
     def st(self) -> StructState:

@@ -405,6 +405,40 @@ def read_fill(order: BrokerOrder, legs: Sequence[ExecLeg]) -> FillReading:
     return FillReading(units, net, filled, excess, liq)
 
 
+def close_value_floor(legs: Sequence[Any]) -> float | None:
+    """The worst per-share value of closing a held structure: the minimum of its
+    expiry payoff, Σ sign·ratio·intrinsic(S), over every underlying price S >= 0.
+
+    No-arbitrage bound: the package is never worth less than that, so paying at
+    most ``-floor`` (vertical: the strike width; condor: the wider wing) to close
+    it can never lose more than the certified max loss. Signed like the close
+    value: + receive, - pay. Legs need ``side`` ("buy" = held long), ``type``,
+    ``strike`` and ``ratio``.
+
+    None when no such bound exists or is needed: the payoff is unbounded below
+    (a net short call: uncovered upside), or never negative (a long structure:
+    closing only receives), or a leg is malformed."""
+    try:
+        parts = [(1 if lg.side == "buy" else -1, int(getattr(lg, "ratio", 1) or 1), str(lg.type), float(lg.strike))
+                 for lg in legs]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not parts or any(t not in ("call", "put") or not math.isfinite(k) or k < 0 or r <= 0
+                        for _, r, t, k in parts):
+        return None
+    if sum(sg * r for sg, r, t, _ in parts if t == "call") < 0:
+        return None  # short calls beyond the long calls: no upper bound on what closing costs
+
+    def payoff(s: float) -> float:
+        return sum(sg * r * (max(s - k, 0.0) if t == "call" else max(k - s, 0.0)) for sg, r, t, k in parts)
+
+    # piecewise linear in S: the minimum sits at 0 or a strike (the tail beyond the top strike is non-decreasing)
+    worst = min(payoff(s) for s in {0.0, *(k for _, _, _, k in parts)})
+    if worst >= 0:
+        return None
+    return round(worst, 4)
+
+
 @dataclass(frozen=True)
 class RepairOrder:
     leg: ExecLeg      # a closing leg

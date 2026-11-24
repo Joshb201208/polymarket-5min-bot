@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from stock_agent.broker import BrokerError
 from stock_agent.options_book import Leg, StructState, Structure, new_structure_id
+from stock_agent.options_exec import close_value_floor
 from stock_agent.options_exits import ExitState, exit_reason_v2
 from stock_agent.options_families import LEGACY_FAMILIES, Family, Role, Stage, View, family_of
 from stock_agent.options_ideas import DeskIdea, IdeaSource, ProofKind, validate_idea
@@ -1105,6 +1106,9 @@ class DeskEngineMixin:
         fracs: list[float | None] = [None] if urgent or st.close_attempts >= 3 else (
             [self.settings.limit_slippage_frac, 0.6, 1.0] if st.close_attempts == 0 else [1.0])  # type: ignore[attr-defined]
         status = "not sent"
+        # an urgent close of a structure that can cost money to close (credit vertical,
+        # condor) is a marketable limit capped at the package's maximum value, never market
+        cap = close_value_floor(st.legs) if fracs == [None] else None
         for i, frac in enumerate(fracs):
             if i:
                 ok, _ = await self._gate("exit")  # type: ignore[attr-defined]
@@ -1133,6 +1137,9 @@ class DeskEngineMixin:
                         st.note("close skipped: no usable quote")
                         self._save()  # type: ignore[attr-defined]
                         return "no usable quote"
+            elif cap is not None:
+                import math
+                limit = math.ceil(cap * 100 - 1e-6) / 100  # a whole cent, never a larger debit than the cap
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
             st.order_grades[st.close_client_id] = (  # the exit's own feed grade, never the entry's
@@ -1154,6 +1161,8 @@ class DeskEngineMixin:
                 self._save()  # type: ignore[attr-defined]
                 await self._rejected(st, "close", st.qty, e.message, f"Options close rejected: {st.underlying}",  # type: ignore[attr-defined]
                                      key=f"opt-close-{st.id}")
+                if fracs == [None] and reason in _DEADLINE_EXITS:
+                    await self._close_deadline_breach(st, reason, now, cap, "rejected")
                 return f"rejected: {e.message}"
             st.close_order_id = order.id
             self._save()  # type: ignore[attr-defined]
@@ -1165,10 +1174,36 @@ class DeskEngineMixin:
             await self._flush_closed(now)  # type: ignore[attr-defined]
             status = order.status
             if st.st is StructState.CLOSED:
+                st.close_breach = None
+                self._save()  # type: ignore[attr-defined]
                 return status
         st.close_attempts += 1
         self._save()  # type: ignore[attr-defined]
+        if fracs == [None] and reason in _DEADLINE_EXITS:
+            await self._close_deadline_breach(st, reason, now, cap, status)
         return status
+
+    async def _close_deadline_breach(self, st: Structure, reason: ExitReason, now: datetime,
+                                     cap: float | None, status: str) -> None:
+        """An urgent deadline close went unfilled: persist it, journal it and page the
+        owner now. The next monitor pass resubmits (at the same cap); nothing is
+        carried through the event silently."""
+        price = f"capped at a {-cap:.2f} debit" if cap is not None else "at market"
+        first = st.close_breach is None
+        st.close_breach = f"{now.isoformat()} {reason.value}: urgent close {price} not filled ({status})"
+        st.note(st.close_breach)
+        self._save()  # type: ignore[attr-defined]
+        self._j("options.exit_deadline_breach", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
+                reason=reason.value, cap_debit=None if cap is None else -cap, status=status,
+                attempt=st.close_attempts, first=first)
+        await self._alert("critical", f"Options deadline exit not filled: {st.underlying}",  # type: ignore[attr-defined]
+                          f"{st.id} {reason.value}: urgent close {price} not filled ({status}); "
+                          "resubmitting every monitor pass", key=f"opt-close-breach-{st.id}")
+
+    def exit_deadline_breaches(self) -> dict[str, str]:
+        """Live structures whose urgent deadline close has gone unfilled (health/report)."""
+        return {st.id: st.close_breach for st in self.structures  # type: ignore[attr-defined]
+                if st.close_breach and st.st is not StructState.CLOSED}
 
     def _close_body_v2(self, st: Structure, value: float | None) -> dict:
         """Single leg: a positive price (we are long; wave 1 has no single shorts).

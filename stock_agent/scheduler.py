@@ -2314,7 +2314,25 @@ class StockAgentScheduler:
         Returns the MonitorOutcome; exceptions propagate to the caller."""
         if self.options is None:
             return None
-        return await self.options.monitor(_now_utc())
+        out = await self.options.monitor(_now_utc())
+        self._record_exit_deadline_health()
+        return out
+
+    def _record_exit_deadline_health(self) -> None:
+        """Surface unfilled urgent deadline closes (capped event/expiry exits) in health."""
+        breaches_of = getattr(self.options, "exit_deadline_breaches", None)
+        record = getattr(getattr(self, "health", None), "record_options_health", None)
+        if not callable(breaches_of) or not callable(record):
+            return
+        try:
+            breaches = breaches_of()
+            if not isinstance(breaches, dict):
+                return
+            summary = "; ".join(f"{sid}: {why}" for sid, why in sorted(breaches.items()))
+            record("options_desk", "exit_deadline", "unhealthy" if breaches else "healthy",
+                   summary=summary or "no unfilled deadline exits")
+        except Exception:
+            logger.exception("Options exit-deadline health update failed")
 
     async def _check_for_market_event(self):
         """A healthy regime change can alert, but cannot open a trade job."""
