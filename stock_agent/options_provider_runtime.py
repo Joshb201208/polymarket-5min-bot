@@ -204,6 +204,8 @@ class OptionsProviderRuntime:
         if isinstance(reason, str):
             if reason in _SCAN_REASONS:
                 return reason
+            if reason in {"preview_option_permission_waiting", "preview_option_permission_denied"}:
+                return reason.removeprefix("preview_")
             if reason.startswith("preview_"):
                 return "preview_rejected"
         return "no_validated_idea"

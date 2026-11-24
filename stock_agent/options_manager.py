@@ -74,7 +74,7 @@ from stock_agent.options_policy import (
 from stock_agent.options_desk_engine import DeskEngineMixin, DeskHooks, DeskStressReadout
 from stock_agent.options_exec import classify_error
 from stock_agent.options_settings import OptionsSettings, load_options_settings
-from stock_agent.options_structs import QuoteGrade, weakest
+from stock_agent.options_structs import LegSpec, QuoteGrade, weakest
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
 logger = logging.getLogger(__name__)
@@ -785,6 +785,8 @@ class OptionsManager(DeskEngineMixin):
     async def _try_open(self, c: OptionCandidate, now: datetime) -> ScanOutcome:
         s = self.settings
         sym = c.symbol.upper()
+        if self._capability("option_permission_probe"):
+            return ScanOutcome(sym, None, "broker requires the typed desk for new options", final=False)
         today = self._today(now)
         if any(x.underlying == sym for x in self.live()):
             return ScanOutcome(sym, None, "already holds a structure on this underlying")
@@ -956,17 +958,20 @@ class OptionsManager(DeskEngineMixin):
         )
 
     def _open_body(self, st: Structure, limit: float) -> dict:
-        cid = st.open_client_id
-        if len(st.legs) == 1:
-            lg = st.legs[0]
-            return {"symbol": lg.symbol, "side": "buy", "qty": str(st.qty), "type": "limit",
+        return self._open_body_for(st.legs, st.qty, limit, st.open_client_id)
+
+    @staticmethod
+    def _open_body_for(legs: Sequence[Leg | LegSpec], qty: int, limit: float, cid: str | None) -> dict:
+        if len(legs) == 1:
+            lg = legs[0]
+            return {"symbol": lg.symbol, "side": "buy", "qty": str(qty), "type": "limit",
                     "time_in_force": "day", "limit_price": f"{limit:.2f}", "position_intent": "buy_to_open",
                     "client_order_id": cid}
         return {
-            "order_class": "mleg", "qty": str(st.qty), "type": "limit", "time_in_force": "day",
+            "order_class": "mleg", "qty": str(qty), "type": "limit", "time_in_force": "day",
             "limit_price": f"{limit:.2f}", "client_order_id": cid,
             "legs": [{"symbol": lg.symbol, "side": lg.side, "ratio_qty": str(lg.ratio),
-                      "position_intent": "buy_to_open" if lg.side == "buy" else "sell_to_open"} for lg in st.legs],
+                      "position_intent": "buy_to_open" if lg.side == "buy" else "sell_to_open"} for lg in legs],
         }
 
     def _open_ladder(self, prop: Proposal) -> list[float]:

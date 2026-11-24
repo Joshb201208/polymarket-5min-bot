@@ -995,6 +995,9 @@ class StockAgentScheduler:
 
     async def _sync_session_broker(self, reason: str):
         """Prove both books against one Gateway generation before admitting opens."""
+        permission_probe = getattr(getattr(self.broker, "capabilities", None), "option_permission_probe", False)
+        if permission_probe:
+            self.broker.book_epoch_id = None
         generation = self._broker_read_generation()
         if generation is None:
             self._reconciled = False
@@ -1011,6 +1014,9 @@ class StockAgentScheduler:
             self._broker_epoch_generation = self._stock_broker_generation = None
             await self._broker_session_notices()
             return None
+        if permission_probe:
+            self.broker.book_epoch_id = broker_epoch.read(self.store).epoch_id
+            self.broker.on_option_permission_dark = self._queue_option_permission_dark
         self._broker_epoch_generation = generation
         if writable and self.engine is not None and self._recovered_orders_generation != generation:
             if self._recovered_orders_generation is None:
@@ -1049,6 +1055,9 @@ class StockAgentScheduler:
             self._provider_health(self._broker_health_name(), "broker", True, None)
         await self._broker_session_notices()
         return option_report if self._reconciled else None
+
+    def _queue_option_permission_dark(self, family: str, title: str, body: str) -> None:
+        self._queue_ledger_alert("critical", title, body, key=f"ibkr_option_permission:{family}")
 
     def _publish_runtime(self):
         desk_fields = {}

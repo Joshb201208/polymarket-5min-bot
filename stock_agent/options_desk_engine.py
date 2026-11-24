@@ -16,6 +16,7 @@ submission and fill waits run outside the capital lock with the structure PENDIN
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import math
@@ -27,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from stock_agent import options_live_hooks as live_hooks
 from stock_agent.broker import BrokerError
+from stock_agent.config import IBKR_FAMILY_MIN_OPTIONS_LEVEL
 from stock_agent.options_book import Leg, StructState, Structure, new_structure_id
 from stock_agent.options_exec import close_value_floor
 from stock_agent.options_exits import ExitState, exit_reason_v2
@@ -51,6 +53,8 @@ logger = logging.getLogger(__name__)
 
 _OVERLAY_ROLES = frozenset({Role.HEDGE, Role.OVERLAY})
 _DIRECTION_OF_VIEW = {View.BULLISH: "bullish", View.BEARISH: "bearish"}
+_PERMISSION_WAIT = "waiting for IBKR permission check"
+_PERMISSION_DENIED = "IBKR option permission not available for this family"
 
 
 @dataclass
@@ -146,6 +150,23 @@ class DeskEngineMixin:
 
     def _capability(self, name: str) -> Any:
         return getattr(getattr(self.broker, "capabilities", None), name, None)  # type: ignore[attr-defined]
+
+    async def _option_permission_block(self, family: Family, *, body: dict[str, Any] | None = None) -> str | None:
+        if not self._capability("option_permission_probe"):
+            return None
+        level = IBKR_FAMILY_MIN_OPTIONS_LEVEL.get(family.value)
+        if level is None:
+            return _PERMISSION_DENIED
+        check = getattr(self.broker, "option_open_permission", None)  # type: ignore[attr-defined]
+        if check is None:
+            return _PERMISSION_WAIT
+        try:
+            status = await _maybe(check(family.value, minimum_level=level, body=body))
+        except (BrokerError, TimeoutError):
+            return _PERMISSION_WAIT
+        if status == "permitted":
+            return None
+        return _PERMISSION_DENIED if status == "denied" else _PERMISSION_WAIT
 
     async def _broker_fee(self, sym: str, now: datetime) -> Decimal | None:
         getter = getattr(self.broker, "option_fee_bound", None)  # type: ignore[attr-defined]
@@ -249,6 +270,9 @@ class DeskEngineMixin:
         sym = underlying.upper()
         if (why := self._native_entry_error(idea, f, sym, now)) is not None:
             return SelectReject(f, sym, "native_authority_required", why)
+        if why := await self._option_permission_block(f):
+            code = "option_permission_waiting" if why == _PERMISSION_WAIT else "option_permission_denied"
+            return SelectReject(f, sym, code, why)
         spot, why = await self._spot_now(sym, now)  # type: ignore[attr-defined]
         if spot is None:
             return SelectReject(f, sym, "no_spot", why)
@@ -411,7 +435,9 @@ class DeskEngineMixin:
         return raw or "risk_gate", ""
 
     async def _notify_blocked_idea(self, idea: DeskIdea, family: str, reason: str, now: datetime) -> None:
-        if not reason or reason in {"opened", "open order still working", "idea deadline passed"}:
+        if not reason or reason in {
+            "opened", "open order still working", "idea deadline passed", _PERMISSION_WAIT, _PERMISSION_DENIED,
+        }:
             return
         if reason.startswith("market gate:"):
             return
@@ -523,9 +549,14 @@ class DeskEngineMixin:
         if spot is None:
             return ScanOutcome(sym, None, f"underlying {why}", final=False)
         account = await self.broker.get_account()  # type: ignore[attr-defined]
-        level = account.options_trading_level
-        if level is None or level < spec.min_options_level:
-            return ScanOutcome(sym, None, f"options level {level} below {spec.min_options_level}", final=False)
+        native_permission = bool(self._capability("option_permission_probe"))
+        if native_permission:
+            if why := await self._option_permission_block(f):
+                return ScanOutcome(sym, None, why, final=False)
+        else:
+            level = account.options_trading_level
+            if level is None or level < spec.min_options_level:
+                return ScanOutcome(sym, None, f"options level {level} below {spec.min_options_level}", final=False)
         equity = float(account.equity)
         stage = self._stage(f)
         probation = stage is not Stage.ACTIVE
@@ -656,6 +687,22 @@ class DeskEngineMixin:
         veto = await self._reconcile_before_open_locked(sym, now=self._now())  # type: ignore[attr-defined]
         if veto:
             return ScanOutcome(sym, None, veto, final=False)
+        if native_permission:
+            permission_at = self._now()  # type: ignore[attr-defined]
+            if not self._priced_legs_fresh(sel, chain.quotes, permission_at):
+                return ScanOutcome(sym, None, "realtime option leg evidence expired", final=False)
+            if deadline <= permission_at:
+                return ScanOutcome(sym, None, "idea deadline passed", final=False)
+            # A clean WhatIf is not permission proof. This is a second, negative-only
+            # check of the attested family, using the current one-lot LMT package.
+            probe_body = self._open_body_for(sel.legs, 1, sel.ladder_ps[0], _cid("open", sid))  # type: ignore[attr-defined]
+            try:
+                async with asyncio.timeout(min(5, (deadline - permission_at).total_seconds())):
+                    why = await self._option_permission_block(f, body=probe_body)
+            except TimeoutError:
+                why = _PERMISSION_WAIT
+            if why:
+                return ScanOutcome(sym, None, why, final=False)
         prepared, err = await self._prepare_desk_risk()
         if err:
             return ScanOutcome(sym, None, err, final=False)
@@ -682,6 +729,8 @@ class DeskEngineMixin:
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
             now_at_reserve = self._now()  # type: ignore[attr-defined]
+            if native_permission and now_at_reserve >= deadline:
+                return ScanOutcome(sym, None, "idea deadline passed", final=False)
             if broker_fee is not None and not self._priced_legs_fresh(sel, chain.quotes, now_at_reserve):
                 return ScanOutcome(sym, None, "realtime option leg evidence expired", final=False)
             if r10 is not None and self._today(now_at_reserve) >= self._today(r10["cutoff"]):  # type: ignore[attr-defined]
@@ -994,6 +1043,15 @@ class DeskEngineMixin:
                     st.note(why)
                     self._save()  # type: ignore[attr-defined]
                     return ScanOutcome(st.underlying, None, why, final=False)
+            if why := await self._option_permission_block(sel.family):
+                st.state = StructState.VOID.value
+                st.note(why)
+                self._save()  # type: ignore[attr-defined]
+                return ScanOutcome(st.underlying, None, why, final=False)
+            if self._capability("option_permission_probe"):
+                register = getattr(self.broker, "register_option_family", None)  # type: ignore[attr-defined]
+                if register is not None and st.open_client_id is not None:
+                    register(st.open_client_id, sel.family.value)
             st.limit_debit = limit
             try:
                 order = await self.broker.submit_raw_order(self._open_body(st, limit))  # type: ignore[attr-defined]
@@ -1005,6 +1063,10 @@ class DeskEngineMixin:
                 st.state = StructState.VOID.value
                 st.note(f"open rejected: {e.message}")
                 self._save()  # type: ignore[attr-defined]
+                if await self._option_permission_block(sel.family) == _PERMISSION_DENIED:
+                    # The adapter latches real permission rejections and owns the
+                    # single actionable alert. Do not also alert on a generic reject.
+                    return ScanOutcome(st.underlying, None, _PERMISSION_DENIED, final=False)
                 await self._credit_probe_on_reject(st, e)
                 if self.settings.exec_v2:  # type: ignore[attr-defined]
                     from stock_agent.options_exec import classify_error
@@ -1025,6 +1087,8 @@ class DeskEngineMixin:
             self._save()  # type: ignore[attr-defined]
             await self._prove_leg_fills(st, order)
             await self._credit_probe_on_fill(st, order)
+            if st.st is StructState.VOID and await self._option_permission_block(sel.family) == _PERMISSION_DENIED:
+                return ScanOutcome(st.underlying, None, _PERMISSION_DENIED, final=False)
             if st.st is not StructState.VOID:
                 break
         if st.st is StructState.OPEN:
