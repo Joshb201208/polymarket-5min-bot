@@ -174,6 +174,8 @@ class StockAgentScheduler:
             self.broker, self.config.DATA_DIR / "market-calendar.json", namespace=self.config.MODE,
             now=_now_utc,
         ))
+        if self._session_broker():
+            self.ledger.next_session = self.calendar.next_session
         self.health = service("health", lambda: ProviderHealthRegistry(
             self.config, store=self.store, defer_load=True, now=_now_utc,
             on_transition=self._health_transition,

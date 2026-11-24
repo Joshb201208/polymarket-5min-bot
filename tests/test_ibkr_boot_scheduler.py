@@ -1,6 +1,7 @@
 """Actual scheduler boot and order gates against a synthetic Gateway lifecycle."""
 
 import asyncio
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ from stock_agent.config import Config, load_settings
 from stock_agent.health import HealthState
 from stock_agent.ibkr import IBKR_CAPABILITIES
 from stock_agent.scheduler import StockAgentScheduler
+from stock_agent.settlement import settle_date
 from tests.fakes.ibkr import FakeGateway, FakeIbkr
 from tests.options_support import main_config
 
@@ -229,6 +231,10 @@ def test_runtime_settings_boot_real_ibkr_factory_without_alpaca_secrets(world, m
             await sched.startup()
             assert sched._state_ready and sched.broker.ready and not sched.broker.writable
             assert sched.broker.capabilities.name == "ibkr"
+            assert sched.ledger.next_session == sched.calendar.next_session
+            assert settle_date(date(2026, 11, 24), sched.ledger.next_session) == date(2026, 11, 25)
+            # The Wednesday sale settles Friday: Thanksgiving is not a session.
+            assert settle_date(date(2026, 11, 25), sched.ledger.next_session) == date(2026, 11, 27)
             assert (await sched.broker.get_account()).equity > 0
             assert await sched.broker.get_positions() == []
             assert not (await sched.market_gate("protection")).allowed
