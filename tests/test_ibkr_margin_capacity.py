@@ -180,6 +180,7 @@ def test_missing_or_expired_margin_evidence_never_falls_back_to_fake_alpaca_cash
 
 def test_ibkr_mode_rejects_open_if_reconcile_did_not_provide_capacity(monkeypatch):
     monkeypatch.setenv("BROKER", "ibkr")
+    monkeypatch.setattr(Config, "BROKER", "ibkr", raising=False)  # Config is loaded at boot and wins
     manager = RiskManager(Config())
     book = replace(live_sized_book(), margin_capacity=None)
     assert manager.evaluate_trade(book, live_buy()).reasons == ("broker_margin_evidence_unavailable",)

@@ -12,7 +12,8 @@ import asyncio
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -26,6 +27,7 @@ from stock_agent.ibkr.orders_store import SqliteOrderStore
 
 QuoteSource = Callable[[list[str]], Awaitable[Mapping[str, Quote]]]
 
+_NY = ZoneInfo("America/New_York")
 PERMITTED, DENIED, PENDING = "permitted", "denied", "pending"
 ALL_FAMILIES = "*"
 # Error 201 "Order rejected - reason:..." with a trading-permission reason (IBKR message codes,
@@ -92,6 +94,8 @@ class IbkrOptions:
         self.what_if_timeout_s = 10.0
         self._cid_family: dict[str, str] = {}
         self._order_ctx: dict[int, tuple[str, str, str, str]] = {}  # orderId -> (cid, fp, epoch, family)
+        # ambiguous preview: no new preview for that family until the next New York session day
+        self._ambiguous: dict[tuple[str, str, str], date] = {}
         # the client's session gate, re-checked right at send (no await in between)
         self.require_write = require_write
         # the client's ack wait: learns the permId into the shared id map (B4)
@@ -174,13 +178,20 @@ class IbkrOptions:
             return DENIED
         if body is None:
             return PERMITTED
+        key, today = (fp, epoch, family), self.clock().astimezone(_NY).date()
+        if self._ambiguous.get(key) == today:
+            return PENDING
         if body.get("client_order_id"):
             self.register_option_family(str(body["client_order_id"]), family)
         verdict, code, msg = await self._what_if_permission(body)
         if verdict == DENIED:
             self.latch_dark(family, code=code, reason=msg, account_fp=fp, epoch_id=epoch)
             return DENIED
-        return PERMITTED if verdict == PERMITTED else PENDING
+        if verdict == PENDING:
+            self._ambiguous[key] = today
+            return PENDING
+        self._ambiguous.pop(key, None)
+        return PERMITTED
 
     async def _what_if_permission(self, body: dict[str, Any]) -> tuple[str, int, str]:
         try:
@@ -245,6 +256,11 @@ class IbkrOptions:
                                                    quotes=await self._quotes_for(body))
         if self.require_write is not None:  # final gate: nothing awaited between here and the send
             self.require_write("submit_raw_order", risk_reducing=risk_reducing)
+        if not risk_reducing:  # a late 201 may have landed during the awaits above
+            fp2, epoch2 = self.account_fp() or "", self.epoch_id() or ""
+            if (fp2, epoch2) != (fp, epoch) or (fp2 and epoch2 and self._is_dark(family, fp2, epoch2)):
+                raise BrokerError("guard", f"IBKR options permission changed for {family}; open refused",
+                                  method="submit_raw_order", path="ibkr")
         self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock(),  # write-ahead
                                  qty=float(order.totalQuantity))
         try:

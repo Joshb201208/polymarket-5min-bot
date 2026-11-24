@@ -110,3 +110,35 @@ def test_client_seam_is_pending_until_the_book_epoch_is_bound(tmp_path, world): 
     assert b.capabilities.option_permission_probe is True
     assert run(b.option_open_permission("credit_vertical", minimum_level=3)) == "pending"
     assert b.option_permission_state() == {}
+
+
+def test_ambiguous_preview_backs_off_until_the_next_session_day(seam):
+    gw, ib, opts, alerts, _ = seam
+    fam, _need = gw.option_strategy(*_built(opts, OPEN_CREDIT))
+    gw.behaviour.what_if_fault = {fam: "error"}
+    b = body(OPEN_CREDIT, -1.05, "sa-p4")
+    assert run(opts.option_open_permission("credit_vertical", minimum_level=3, body=b)) == "pending"
+    n = len(gw.what_if_requests)
+    gw.behaviour.what_if_fault = {}
+    assert run(opts.option_open_permission("credit_vertical", minimum_level=3, body=b)) == "pending"
+    assert len(gw.what_if_requests) == n  # no second preview the same day
+    opts.clock.__self__.advance(days=1)  # the SimClock behind opts.clock
+    assert run(opts.option_open_permission("credit_vertical", minimum_level=3, body=b)) == "permitted"
+
+
+def test_a_family_that_turns_dark_during_the_build_is_not_sent(seam, monkeypatch):
+    gw, ib, opts, alerts, _ = seam
+    opts.register_option_family("sa-late", "credit_vertical")
+    import stock_agent.ibkr.options_exec_ibkr as mod
+
+    real = mod.build_option_order
+
+    async def build_then_reject(*a, **k):
+        out = await real(*a, **k)
+        opts.latch_dark("credit_vertical", code=201, reason="trading permissions")
+        return out
+
+    monkeypatch.setattr(mod, "build_option_order", build_then_reject)
+    with pytest.raises(BrokerError) as e:
+        run(opts.submit_raw_order(body(OPEN_CREDIT, -1.05, "sa-late-1")))
+    assert e.value.kind == "guard" and not gw.orders and opts.store.lookup("sa-late-1") is None
