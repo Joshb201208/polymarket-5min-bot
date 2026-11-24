@@ -6,6 +6,7 @@ from datetime import date
 import httpx
 
 from stock_agent.config import Config
+from stock_agent.health import HealthState
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService
 from stock_agent.options_families import Family
@@ -42,7 +43,7 @@ def test_real_boot_binds_providers_and_warns_once_for_missing_optional_keys(worl
             states = sched.health.get_input_health()
             for vendor, capability in (("orats", "tier"), ("unusual_whales", "flow")):
                 status = next(s for s in states.values() if s.provider == vendor and s.capability == capability)
-                assert status.latched_reason == "missing_key"
+                assert status.latched_reason == "missing_key" and status.state is HealthState.ABSENT
                 assert not status.required_for_trading
             assert sched._state_ready and sched._reconciled
             assert (await sched._option_order_gate("exit")).allowed

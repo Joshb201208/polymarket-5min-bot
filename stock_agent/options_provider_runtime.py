@@ -201,7 +201,7 @@ class OptionsProviderRuntime:
             return
         status = "plan_blocked" if "flow" in row.blocked_endpoints else row.status
         state = {
-            "ready": HealthState.HEALTHY, "disabled": HealthState.DISABLED, "missing_key": HealthState.DISABLED,
+            "ready": HealthState.HEALTHY, "disabled": HealthState.DISABLED, "missing_key": HealthState.ABSENT,
             "unauthorized": HealthState.UNHEALTHY, "plan_blocked": HealthState.PLAN_BLOCKED,
         }.get(status, HealthState.DEGRADED)
         record("unusual_whales", "flow", state, tier=row.quota_class.value, quota_used=row.quota_used,
