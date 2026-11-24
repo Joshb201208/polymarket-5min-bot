@@ -155,6 +155,13 @@ class IbkrClient:
         return self.session.writable
 
     @property
+    def exits_writable(self) -> bool:
+        """Risk-reducing writes (own exits, protective stops, own cancels) allowed: true
+        also while the gateway health markers are stale/missing after being valid on this
+        connection (lead ruling)."""
+        return self.session.exits_writable
+
+    @property
     def write_reason(self) -> str | None:
         return self.session.write_reason
 
@@ -461,11 +468,11 @@ class IbkrClient:
 
     # ------------------------------------------------------------ orders: write
 
-    def _final_admission(self, gen: int, op: str) -> None:
+    def _final_admission(self, gen: int, op: str, *, risk_reducing: bool = False) -> None:
         """No await between this check and the send."""
         if self.session.connection_generation != gen:
             raise BrokerError("guard", f"IBKR connection changed before {op}; not sent", path=f"ibkr:{op}")
-        self.session.require_write(op)
+        self.session.require_write(op, risk_reducing=risk_reducing)
         if self._admission is not None:
             reason = self._admission()
             if reason:
@@ -495,7 +502,9 @@ class IbkrClient:
             self.session.require_write("submit")
             return await self.options.submit_order(req)
         await self._started()
-        gen = self.session.require_write("submit")
+        self.session.require_read("submit")
+        reducing = await self._is_risk_reducing(req)
+        gen = self.session.require_write("submit", risk_reducing=reducing)
         fields = stock_order_fields(req, account=self.account)
         if not skip_guard:
             await self._guard(req)
@@ -508,7 +517,7 @@ class IbkrClient:
         order = Order(**fields)
         cid = req.client_order_id
         self.orders.record_intent(cid, client_id=self.settings.client_id, submitted_at=datetime.now(timezone.utc))
-        self._final_admission(gen, "submit")
+        self._final_admission(gen, "submit", risk_reducing=reducing)
         trade = self.ib.placeOrder(contract, order)
         self.orders.record_ids(cid, order_id=trade.order.orderId)
         return await self._await_ack(trade, cid)
@@ -564,6 +573,44 @@ class IbkrClient:
                 raise BrokerError("guard", f"refused: cover {req.qty:g} exceeds short {abs(pos.qty):g}",
                                   path="ibkr:placeOrder")
 
+    def foreign_net_qty(self, symbol: str) -> float:
+        """Net shares from executions the id map does not own (TWS/mobile/other API)."""
+        net = 0.0
+        for a in self.fills.activities():
+            a = self._classify(a)
+            if a.get("foreign") and a.get("symbol") == symbol and a.get("asset_class", "us_equity") == "us_equity":
+                q = float(a["qty"])
+                net += q if a.get("side") == "buy" else -q
+        return net
+
+    async def own_held_qty(self, symbol: str) -> float:
+        """The bot's own long shares, from its journal (I22): the smaller of the bot's net
+        journal fills and (broker position - foreign net), never below 0 or above held."""
+        held = 0.0
+        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+            if p.account == self.account and getattr(p.contract, "secType", "") == "STK" \
+                    and bot_symbol(p.contract) == symbol:
+                held += float(p.position)
+        own = 0.0
+        for a in self.fills.activities():
+            a = self._classify(a)
+            if not a.get("foreign") and a.get("symbol") == symbol and a.get("asset_class", "us_equity") == "us_equity":
+                q = float(a["qty"])
+                own += q if a.get("side") == "buy" else -q
+        return max(0.0, min(own, held - self.foreign_net_qty(symbol), held))
+
+    async def _is_risk_reducing(self, req: OrderRequest) -> bool:
+        """A sell_to_close of whole shares no larger than the bot's own held quantity minus
+        its other working sells (lead ruling: classification from the bot's own journal)."""
+        if req.side != "sell" or req.position_intent != "sell_to_close" or _OCC_RE.match(req.symbol):
+            return False
+        working = 0.0
+        for t in self.ib.openTrades():
+            if t.contract.secType == "STK" and bot_symbol(t.contract) == req.symbol and t.order.action == "SELL" \
+                    and self._origin(t.order) == OWN and (t.order.orderRef or "") != req.client_order_id:
+                working += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
+        return 0 < float(req.qty) <= await self.own_held_qty(req.symbol) - working + 1e-9
+
     def _own_trade(self, order_id: str, op: str) -> Any:
         trade = self._find(order_id)
         if trade is None:
@@ -578,11 +625,11 @@ class IbkrClient:
         """Returns once sent; wait_terminal confirms. Only the placing clientId can
         cancel: https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order"""
         await self._started()
-        gen = self.session.require_write("cancel")
+        gen = self.session.require_write("cancel", risk_reducing=True)  # own orders only (lead ruling)
         trade = self._own_trade(order_id, "cancel")
         if self._view(trade).is_terminal and not locally_cancelled_after_error(trade):
             return
-        self._final_admission(gen, "cancel")
+        self._final_admission(gen, "cancel", risk_reducing=True)
         self.ib.cancelOrder(trade.order)
 
     async def replace_order(self, order_id: str, **fields: Any) -> BrokerOrder:
@@ -590,8 +637,14 @@ class IbkrClient:
         The order keeps its id (IBKR has no replacement child):
         https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order"""
         await self._started()
-        gen = self.session.require_write("replace")
+        self.session.require_read("replace")
         trade = self._own_trade(order_id, "replace")
+        new_qty = whole_shares(float(fields["qty"])) if fields.get("qty") is not None else None
+        reducing = trade.order.action == "SELL" and (
+            new_qty is None or new_qty <= float(trade.order.totalQuantity)) and \
+            float(new_qty if new_qty is not None else trade.order.totalQuantity) <= await self.own_held_qty(
+                bot_symbol(trade.contract))
+        gen = self.session.require_write("replace", risk_reducing=reducing)
         allowed = {"qty", "limit_price", "stop_price"}
         bad = set(k for k, v in fields.items() if v is not None) - allowed
         if bad:
@@ -600,13 +653,13 @@ class IbkrClient:
         if self._view(trade).is_terminal:
             raise BrokerError("conflict", f"order {order_id} is already terminal", path="ibkr:replace")
         order = trade.order
-        if fields.get("qty") is not None:
-            order.totalQuantity = whole_shares(float(fields["qty"]))
+        self._final_admission(gen, "replace", risk_reducing=reducing)  # before mutating anything
+        if new_qty is not None:
+            order.totalQuantity = new_qty
         if fields.get("limit_price") is not None:
             order.lmtPrice = round_price(float(fields["limit_price"]))
         if fields.get("stop_price") is not None:
             order.auxPrice = round_price(float(fields["stop_price"]))
-        self._final_admission(gen, "replace")
         n_log = len(trade.log)
         self.ib.placeOrder(trade.contract, order)
         waited = 0.0

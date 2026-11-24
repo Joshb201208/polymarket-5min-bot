@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from stock_agent.broker import BrokerError
-from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, marker_problem
+from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, MarkerState, marker_state
 from stock_agent.ibkr.mapping import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
 
 logger = logging.getLogger(__name__)
@@ -96,9 +96,12 @@ class IbkrSession:
 
     def __init__(self, ib: Any, settings: IbkrSettings, *, sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
                  rng: Callable[[], float] = random.random, monotonic: Callable[[], float] = time.monotonic,
-                 marker: Callable[[str], str | None] = marker_problem):
+                 marker: Callable[[str], MarkerState] = marker_state):
         self.ib = ib
         self._marker = marker
+        self.marker_latched_generation = -1  # generation on which all markers were last seen valid
+        self._marker_alerted: set[str] = set()
+        self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         self.settings = settings
         self._sleep = sleep
         self._rng = rng
@@ -165,30 +168,54 @@ class IbkrSession:
             return self._gate_reason
         if self._blocks:
             return "; ".join(self._blocks[k] for k in sorted(self._blocks))
-        marker = self._marker_problem()
-        if marker:
-            return marker
+        marker = self.marker()
+        if not marker.ok:
+            return marker.reason or marker.kind
         if not self.ready:
             return f"not ready: {self.status_reason or 'unreconciled'}"
         return None
 
     @property
     def writable(self) -> bool:
+        """Opening / risk-increasing writes allowed."""
         return self.write_reason is None
+
+    @property
+    def exit_write_reason(self) -> str | None:
+        """Why a risk-reducing write would be refused (None = exits/stops can go)."""
+        if self._gate_reason:
+            return self._gate_reason
+        if self._blocks:
+            return "; ".join(self._blocks[k] for k in sorted(self._blocks))
+        marker = self.marker()
+        if not marker.ok and not (marker.kind == "degraded"
+                                  and self.marker_latched_generation == self.connection_generation):
+            return marker.reason or marker.kind
+        if not self.ready:
+            return f"not ready: {self.status_reason or 'unreconciled'}"
+        return None
+
+    @property
+    def exits_writable(self) -> bool:
+        return self.exit_write_reason is None
 
     @property
     def account_fingerprint(self) -> str | None:
         return fingerprint(self.account) if self.account else None
 
     def health(self) -> dict[str, Any]:
+        marker = self.marker()
         state = ("closed" if self._closed else "ready" if self.ready else
                  "upstream_lost" if self.upstream_lost else "syncing" if self.connected() else "down")
         return {
             "state": state, "ready": self.ready, "reason": self.status_reason,
             "writable": self.writable, "write_reason": self.write_reason,
+            "exits_writable": self.exits_writable, "exit_write_reason": self.exit_write_reason,
             "generation": self.connection_generation, "reconciled_generation": self.reconciled_generation,
             "is_paper": self.is_paper_account, "account_fingerprint": self.account_fingerprint,
             "last_error_code": self.last_error_code, "pacing_violations": self.pacing_violations,
+            "marker": marker.kind, "marker_reason": marker.reason,
+            "marker_latched": self.marker_latched_generation == self.connection_generation,
         }
 
     def _bump(self, reason: str) -> None:
@@ -206,15 +233,50 @@ class IbkrSession:
                               path=f"ibkr:{op}")
         return self.connection_generation
 
-    def _marker_problem(self) -> str | None:
+    def marker(self) -> MarkerState:
+        """Current gateway health marker state; latches the generation it was valid on."""
         try:
-            return self._marker(self.settings.gateway_mode_file)
+            st = self._marker(self.settings.gateway_mode_file)
         except Exception as e:  # noqa: BLE001 - fail closed
-            return f"gateway health marker check failed ({type(e).__name__})"
+            st = MarkerState("invalid", f"gateway health marker check failed ({type(e).__name__})")
+        if st.ok and self.ready:
+            self.marker_latched_generation = self.connection_generation
+            self._marker_alerted.discard("degraded")
+        return st
 
-    def require_write(self, op: str) -> int:
-        if self._gate_reason or self._blocks or self._marker_problem():
+    def _say(self, level: str, title: str, body: str, key: str) -> None:
+        if key in self._marker_alerted:
+            return
+        self._marker_alerted.add(key)
+        logger.critical("%s: %s", title, body)
+        if self.alert is not None:
+            try:
+                self.alert(level, title, body, f"ibkr:{key}")
+            except Exception:  # noqa: BLE001 - reporting never blocks trading
+                logger.exception("IBKR alert hook failed")
+
+    def require_write(self, op: str, *, risk_reducing: bool = False) -> int:
+        """Lead ruling (marker split): opening writes need every marker fresh and good.
+        A risk-reducing write (close/reduce a bot-owned position, a protective stop no larger
+        than held, cancelling our own order) is still allowed when the markers have gone
+        stale or missing, provided they were valid on this same connection generation; a
+        fresh explicit read_only/unverified, or an invalid marker, blocks everything."""
+        if self._gate_reason or self._blocks:
             raise BrokerError("guard", f"IBKR read-only: {self.write_reason}", path=f"ibkr:{op}")
+        m = self.marker()
+        if not m.ok:
+            latched = self.marker_latched_generation == self.connection_generation
+            if not (risk_reducing and m.kind == "degraded" and latched and self.ready):
+                if risk_reducing:
+                    self._say("critical", "IBKR exits cannot submit",
+                              f"A protective/closing order was refused: {m.reason}. Positions are "
+                              "not being managed by the bot until this clears.", "exits_blocked")
+                raise BrokerError("guard", f"IBKR read-only: {m.reason}", path=f"ibkr:{op}")
+            self._say("critical", "IBKR gateway health check is not reporting",
+                      f"{m.reason}. New positions are blocked; exits and stops still go through.",
+                      "degraded")
+        else:
+            self._marker_alerted.discard("exits_blocked")
         if not self.ready:
             raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",
                               path=f"ibkr:{op}")
@@ -373,6 +435,7 @@ class IbkrSession:
         if gen == self.connection_generation and self.connected() and not self.upstream_lost:
             self.reconciled_generation = gen
             self.status_reason = None
+            self.marker()  # latch the markers for this generation if they are valid now
             for cb in list(self._reconciled_cbs):
                 try:
                     res = cb(gen)

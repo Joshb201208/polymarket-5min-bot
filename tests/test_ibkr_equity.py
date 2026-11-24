@@ -456,45 +456,138 @@ def test_manual_fill_with_our_prefix_is_foreign_and_seen_without_an_event():
     run(go())
 
 
-def test_gateway_health_marker_gates_writes(tmp_path):
-    """Lead ruling: writes need status=ready, mode=write_enabled and
-    settings=verified_by_operator, each fresh; anything else is read-only."""
+def test_gateway_health_marker_states(tmp_path):
+    """status=ready, mode=write_enabled, settings=verified_by_operator, each fresh, is ok;
+    a fresh negative token is an operator stop; stale/missing is degraded; anything else
+    (malformed, group-writable, future-dated, wrong owner on the /run path) is invalid."""
     import os
 
-    from stock_agent.ibkr.gateway_marker import marker_problem
+    from stock_agent.ibkr.gateway_marker import marker_problem, marker_state
 
     path = write_marker(tmp_path)
-    assert marker_problem(path, strict=False) is None
-    assert "read_only" in marker_problem(write_marker(tmp_path, mode="read_only\n"), strict=False)
-    assert "malformed" in marker_problem(write_marker(tmp_path, mode="write_enabled \n"), strict=False)
-    assert marker_problem(write_marker(tmp_path, mode="write_enabled"), strict=False) is not None  # no newline
-    write_marker(tmp_path)
-    # production path: owner must be the ibkr-health user (absent in the sandbox -> read-only)
-    assert marker_problem(path, strict=True) is not None
-    assert IbkrSettings.from_config(None, {"IBKR_GATEWAY_MODE_FILE": path}).gateway_mode_file == path
-    assert IbkrSettings.from_config(None, {}).gateway_mode_file == "/run/ibkr-gateway-health/mode"
-    assert "unverified" in marker_problem(write_marker(tmp_path, settings="unverified\n"), strict=False)
+    assert marker_problem(path, strict=False) is None and marker_state(path, strict=False).ok
+    assert marker_state(write_marker(tmp_path, mode="read_only\n"), strict=False).kind == "stop"
+    assert marker_state(write_marker(tmp_path, settings="unverified\n"), strict=False).kind == "stop"
+    assert marker_state(write_marker(tmp_path, mode="write_enabled \n"), strict=False).kind == "invalid"
+    assert marker_state(write_marker(tmp_path, mode="write_enabled"), strict=False).kind == "invalid"
     write_marker(tmp_path)
     old = os.stat(path).st_mtime - 600
     os.utime(tmp_path / "settings", (old, old))
-    assert "stale" in marker_problem(path, strict=False)
+    st = marker_state(path, strict=False)
+    assert st.kind == "degraded" and "stale" in st.reason
+    write_marker(tmp_path)
+    future = os.stat(path).st_mtime + 600
+    os.utime(tmp_path / "status", (future, future))
+    assert marker_state(path, strict=False).kind == "invalid"
     write_marker(tmp_path)
     (tmp_path / "status").unlink()
-    assert "unreadable" in marker_problem(path, strict=False)
+    assert marker_state(path, strict=False).kind == "degraded"
     write_marker(tmp_path)
     (tmp_path / "mode").chmod(0o666)
-    assert "writable" in marker_problem(path, strict=False)
-    assert marker_problem(None) is not None
+    assert marker_state(path, strict=False).kind == "invalid"
+    write_marker(tmp_path)
+    assert marker_state(path, strict=True).kind == "invalid"  # not owned by ibkr-health here
+    assert marker_state(None).kind == "invalid"
+    assert IbkrSettings.from_config(None, {"IBKR_GATEWAY_MODE_FILE": path}).gateway_mode_file == path
+    assert IbkrSettings.from_config(None, {}).gateway_mode_file == "/run/ibkr-gateway-health/mode"
 
+
+def _stale(d, name="status"):
+    import os
+
+    old = os.stat(d / name).st_mtime - 600
+    os.utime(d / name, (old, old))
+
+
+def _own_shares(ib, c, qty, *, foreign=0):
+    """The bot bought `qty` (journalled); a TWS trade added `foreign` more."""
+    async def go():
+        o = await c.submit_order(req(qty=qty, client_order_id="sa-own-buy"))
+        t = ib._trades[-1]
+        ib.fill(t, qty, 50.0, "0100.01")
+        if foreign:
+            ex = Execution(execId="0101.01", acctNumber=LIVE, shares=foreign, price=50.0, permId=4242,
+                           clientId=0, orderId=0, orderRef="")
+            ib.executions.append(Fill(stock(), ex))
+        ib.positions = [Position(LIVE, stock(), qty + foreign, 50.0)]
+        return o
+    return go()
+
+
+def sell(qty, cid="sa-exit-1", typ="limit", **kw):
+    return req(side="sell", qty=qty, position_intent="sell_to_close", client_order_id=cid, type=typ,
+               limit_price=49.0 if typ == "limit" else None, stop_price=40.0 if typ == "stop" else None, **kw)
+
+
+def test_marker_split_degraded_allows_only_risk_reducing(tmp_path):
+    """Lead ruling: markers valid on this generation, then stale -> exits/stops of the bot's
+    own shares and cancels of our own orders go through with ONE critical alert; opens and
+    oversized sells are refused."""
+    async def go():
+        ib, c = make()
+        alerts = []
+        c.session.alert = lambda *a: alerts.append(a)
+        await c.connect()
+        await _own_shares(ib, c, 3, foreign=5)
+        assert c.session.health()["marker_latched"]
+        _stale(tmp_path)
+        assert not c.writable and "stale" in c.write_reason and c.exits_writable
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(qty=1, client_order_id="sa-open-2"))      # opening: refused
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(4, cid="sa-too-big"))                    # > own 3 (5 are foreign)
+        n = len(ib._trades)
+        stop = await c.submit_order(sell(3, cid="sa-stop-1", typ="stop", time_in_force="gtc"))
+        assert len(ib._trades) == n + 1 and stop.client_order_id == "sa-stop-1"
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(1, cid="sa-exit-extra"))                 # own 3 already under a stop
+        await c.cancel_order(stop.id)                                          # cancel own: allowed
+        assert [a[0] for a in alerts] == ["critical"] and "not reporting" in alerts[0][1]
+        await c.aclose()
+    run(go())
+
+
+def test_marker_split_fresh_read_only_blocks_exits_too(tmp_path):
+    async def go():
+        ib, c = make()
+        alerts = []
+        c.session.alert = lambda *a: alerts.append(a)
+        await c.connect()
+        await _own_shares(ib, c, 2)
+        write_marker(tmp_path, mode="read_only\n")
+        n = len(ib._trades)
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(2, cid="sa-exit-ro"))
+        assert len(ib._trades) == n
+        assert alerts and "exits cannot submit" in alerts[0][1]
+        assert c.session.health()["marker"] == "stop" and not c.exits_writable
+        await c.aclose()
+    run(go())
+
+
+def test_marker_split_needs_a_latch_on_this_generation(tmp_path):
+    """Stale from the start of this connection: nothing was ever proven, so exits are refused."""
     async def go():
         ib, c = make()
         await c.connect()
-        write_marker(tmp_path, mode="read_only\n")
-        assert not c.writable and "read_only" in c.write_reason
-        with pytest.raises(BrokerError) as e:
-            await c.submit_order(req(qty=1))
-        assert e.value.kind == "guard" and ib._trades == []
-        write_marker(tmp_path)
-        assert c.writable
+        await _own_shares(ib, c, 2)
+        ib.disconnect()                       # new generation on reconnect
+        _stale(tmp_path)
+        await c.connect()
+        assert c.ready and not c.session.health()["marker_latched"]
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(2, cid="sa-exit-nolatch"))
+        await c.aclose()
+    run(go())
+
+
+def test_marker_split_invalid_blocks_exits(tmp_path):
+    async def go():
+        ib, c = make()
+        await c.connect()
+        await _own_shares(ib, c, 2)
+        (tmp_path / "mode").chmod(0o666)
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(2, cid="sa-exit-inv"))
         await c.aclose()
     run(go())
