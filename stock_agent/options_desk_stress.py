@@ -1,0 +1,270 @@
+"""Scenario repricing inputs are independent of strategy selection and broker I/O."""
+
+from dataclasses import dataclass, replace
+from datetime import date, timedelta
+from decimal import Decimal
+from functools import lru_cache
+from math import exp, isfinite, sqrt
+
+D = Decimal
+ZERO = D(0)
+IV_FLOOR = D(".01")
+INDEX_SHOCK = D("-.07")
+_IV_SHOCK = D(".10")
+_NAME_SHOCKS = (D("-.20"), D("-.10"), D(".10"), D(".20"))
+
+
+@dataclass(frozen=True)
+class Dividend:
+    ex_date: date
+    amount: Decimal
+
+    def __post_init__(self) -> None:
+        if not self.amount.is_finite() or self.amount <= ZERO:
+            raise ValueError("invalid announced cash dividend")
+
+
+@dataclass(frozen=True)
+class StressLeg:
+    contract: str
+    underlying: str
+    issuer: str
+    expiry: date
+    right: str
+    strike: Decimal
+    spot: Decimal
+    contracts: int
+    bid: Decimal
+    ask: Decimal
+    iv: Decimal | None
+    dividends: tuple[Dividend, ...] | None = None
+    beta: Decimal = D(1)
+    multiplier: int = 100
+    rate: Decimal = D(".04")
+
+    def __post_init__(self) -> None:
+        numbers = (self.strike, self.spot, self.bid, self.ask, self.beta, self.rate)
+        if (not self.contract or not self.underlying or not self.issuer or self.right not in {"call", "put"}
+                or any(not x.is_finite() for x in numbers) or min(self.strike, self.spot) <= ZERO
+                or not ZERO <= self.bid <= self.ask or self.ask <= ZERO
+                or type(self.contracts) is not int or self.contracts == 0 or self.multiplier != 100
+                or (self.iv is not None and (not self.iv.is_finite() or not ZERO < self.iv <= 5))):
+            raise ValueError("invalid or unsupported stress option leg")
+
+    @property
+    def shares(self) -> int:
+        return self.contracts * self.multiplier
+
+    @property
+    def midpoint(self) -> Decimal:
+        return (self.bid + self.ask) / 2
+
+    def intrinsic(self, spot: Decimal) -> Decimal:
+        return max(ZERO, spot - self.strike if self.right == "call" else self.strike - spot)
+
+
+@dataclass(frozen=True)
+class StressStock:
+    issuer: str
+    shares: Decimal
+    spot: Decimal
+    beta: Decimal = D(1)
+
+    def __post_init__(self) -> None:
+        if (not self.issuer or any(not x.is_finite() for x in (self.shares, self.spot, self.beta))
+                or self.spot <= ZERO):
+            raise ValueError("invalid stock stress inputs")
+
+
+@lru_cache(maxsize=8192)
+def american_mark(leg: StressLeg, at: date, spot: Decimal, iv: Decimal) -> Decimal:
+    """Escrowed-cash-dividend CRR lattice; early exercise at every node."""
+    days = (leg.expiry - at).days
+    if days <= 0:
+        return leg.intrinsic(spot)
+    if not spot.is_finite() or spot <= ZERO or not iv.is_finite() or iv <= ZERO:
+        raise ValueError("invalid option stress spot or IV")
+    rate = float(leg.rate)
+    years, steps = days / 365, 48
+    dt = years / steps
+    up = exp(float(iv) * sqrt(dt))
+    down = 1 / up
+    p = (exp(rate * dt) - down) / (up - down)
+    # A near-zero volatility at a longer expiry can break the CRR probability.
+    # Increase dispersion minimally so expected growth stays inside the lattice.
+    if not 0 < p < 1:
+        up = exp(max(float(iv) * sqrt(dt), abs(rate) * dt + 1e-8))
+        down = 1 / up
+        p = (exp(rate * dt) - down) / (up - down)
+    discount = exp(-rate * dt)
+    cash = tuple(((d.ex_date - at).days / 365, float(d.amount))
+                 for d in (leg.dividends or ()) if at < d.ex_date <= leg.expiry)
+    escrow = [sum(amount * exp(-rate * (ex - step * dt)) for ex, amount in cash if ex > step * dt)
+              for step in range(steps + 1)]
+    underlying = float(spot) - escrow[0]
+    if underlying <= 0:
+        raise ValueError("cash dividend exceeds stressed underlying")
+    strike, sign = float(leg.strike), 1 if leg.right == "call" else -1
+    up_squared = up * up
+    left = underlying * down ** steps
+    stock = left + escrow[-1]
+    values = []
+    for _ in range(steps + 1):
+        values.append(max(0.0, sign * (stock - strike)))
+        stock = (stock - escrow[-1]) * up_squared + escrow[-1]
+    for step in range(steps - 1, -1, -1):
+        left *= up
+        stock = left + escrow[step]
+        for col in range(step + 1):
+            exercise = max(0.0, sign * (stock - strike))
+            values[col] = max(exercise, discount * ((1 - p) * values[col] + p * values[col + 1]))
+            stock = (stock - escrow[step]) * up_squared + escrow[step]
+    if not isfinite(values[0]):
+        raise ValueError("nonfinite stress repricing")
+    return D(str(values[0]))
+
+
+@lru_cache(maxsize=2048)
+def infer_iv(leg: StressLeg, at: date) -> Decimal:
+    """Risk-only IV; never used for strike selection or to label a quote realtime."""
+    if leg.iv is not None:
+        return max(IV_FLOOR, leg.iv)
+    low, high = IV_FLOOR, D(5)
+    price = leg.midpoint
+    if (at >= leg.expiry or price <= leg.intrinsic(leg.spot) or
+            not american_mark(leg, at, leg.spot, low) <= price <= american_mark(leg, at, leg.spot, high)):
+        raise ValueError("cannot infer stress IV from available quote")
+    for _ in range(24):
+        mid = (low + high) / 2
+        if american_mark(leg, at, leg.spot, mid) < price:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2
+
+
+def with_risk_iv(leg: StressLeg, at: date) -> StressLeg:
+    return replace(leg, iv=infer_iv(leg, at))
+
+
+def leg_greeks(leg: StressLeg, at: date) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    iv = infer_iv(leg, at)
+    if at >= leg.expiry:
+        raise ValueError("expired option has no entry Greeks")
+    spot = leg.spot
+    # Smooth lattice kinks over a small, symmetric spot change rather than differentiating
+    # two nearly identical nodes. The gamma measure is still Taylor P&L at a 5% shock.
+    move = spot * D(".02")
+    mid = american_mark(leg, at, spot, iv)
+    hi = american_mark(leg, at, spot + move, iv)
+    lo = american_mark(leg, at, spot - move, iv)
+    low_iv = max(IV_FLOOR, iv - D(".01"))
+    high_iv = iv + D(".01")
+    vega = ((american_mark(leg, at, spot, high_iv) - american_mark(leg, at, spot, low_iv))
+            * D(".01") / (high_iv - low_iv))
+    return ((hi - lo) / (2 * move), max(ZERO, (hi - 2 * mid + lo) / move ** 2), vega,
+            american_mark(leg, at + timedelta(days=1), spot, iv) - mid)
+
+
+@dataclass(frozen=True)
+class StressScenario:
+    kind: str
+    issuer: str | None
+    price_move: Decimal
+    iv_move: Decimal
+    at: date
+
+    def spot_factor(self, issuer: str, beta: Decimal) -> Decimal:
+        if self.kind == "index":
+            return 1 + self.price_move * min(D(2), max(D(".75"), beta))
+        return 1 + self.price_move if self.issuer is not None and issuer == self.issuer else D(1)
+
+    @property
+    def desk_cap(self) -> Decimal:
+        if self.kind == "index":
+            return D(".03")
+        if self.kind == "iv":
+            return D(".025")
+        return D(".01") if abs(self.price_move) == D(".10") else D(".02")
+
+    @property
+    def account_cap(self) -> Decimal | None:
+        if self.kind == "index":
+            return D(".12")
+        return D(".03") if abs(self.price_move) == D(".20") else None
+
+
+def stress_grid(issuers: set[str], at: date, next_session: date) -> tuple[StressScenario, ...]:
+    if next_session <= at:
+        raise ValueError("risk needs the next exchange session date")
+    return tuple(
+        scenario
+        for when in (at, next_session)
+        for scenario in (
+            *(StressScenario("iv", None, ZERO, iv, when) for iv in (-_IV_SHOCK, _IV_SHOCK)),
+            *(StressScenario("index", None, INDEX_SHOCK, iv, when) for iv in (ZERO, -_IV_SHOCK, _IV_SHOCK)),
+            *(StressScenario("name", issuer, jump, iv, when) for issuer in sorted(issuers)
+              for jump in _NAME_SHOCKS for iv in (ZERO, -_IV_SHOCK, _IV_SHOCK)),
+        )
+    )
+
+
+def _leg_stress(
+    leg: StressLeg, scenario: StressScenario, as_of: date,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return conservative P&L, early-delivery margin, and same-spot intrinsic."""
+    sp = leg.spot * scenario.spot_factor(leg.issuer, leg.beta)
+    carried_dividend = sum((d.amount for d in (leg.dividends or ()) if as_of < d.ex_date <= scenario.at), ZERO)
+    sp = max(D(".01"), sp - carried_dividend)
+    intrinsic = leg.intrinsic(sp)
+    assigned_margin = ZERO
+    if scenario.at >= leg.expiry:
+        future = intrinsic
+    else:
+        iv = infer_iv(leg, as_of)
+        base = american_mark(leg, as_of, leg.spot, iv)
+        marked = american_mark(leg, scenario.at, sp, max(IV_FLOOR, iv + scenario.iv_move))
+        future = max(intrinsic, leg.midpoint + marked - base)
+        spread = (leg.ask - leg.bid) / 2
+        future = max(intrinsic, future - spread) if leg.shares > 0 else future + spread
+    pnl = (future - leg.midpoint) * leg.shares
+    if leg.shares < 0:
+        # Gross delivery is tested independently of any contingent long exercise. When
+        # ITM, short-option P&L is also bounded by immediate stock delivery + remediation.
+        if intrinsic > ZERO:
+            stock_delivery = (intrinsic - leg.midpoint) * leg.shares
+            pnl = min(pnl, stock_delivery - abs(leg.shares) * sp * D(".0025"))
+            assigned_margin = abs(leg.shares) * sp
+    return pnl, assigned_margin, intrinsic
+
+
+def stress_reasons(
+    *, existing: tuple[StressLeg, ...], candidate: tuple[StressLeg, ...], stocks: tuple[StressStock, ...],
+    equity: Decimal, maintenance: Decimal, as_of: date, next_session: date, friction: Decimal,
+) -> tuple[str, ...]:
+    if not all(x.is_finite() for x in (equity, maintenance, friction)) or min(equity, maintenance, friction) < ZERO:
+        raise ValueError("invalid account stress inputs")
+    all_legs = (*existing, *candidate)
+    if not candidate or equity <= ZERO:
+        raise ValueError("option order missing its stress legs")
+    issuers = {s.issuer for s in stocks} | {leg.issuer for leg in all_legs}
+    reasons: set[str] = set()
+    for scenario in stress_grid(issuers, as_of, next_session):
+        # Positions with the same security are deliberately not netted across packages.
+        existing_shocks = [_leg_stress(x, scenario, as_of) for x in existing]
+        new_shocks = [_leg_stress(x, scenario, as_of) for x in candidate]
+        existing_pnl = sum((i[0] for i in existing_shocks), ZERO)
+        new_pnl = sum((i[0] for i in new_shocks), ZERO) - friction
+        options_pnl = existing_pnl + new_pnl
+        stock_pnl = sum((s.shares * s.spot * (scenario.spot_factor(s.issuer, s.beta) - 1) for s in stocks), ZERO)
+        if -options_pnl * 14 > scenario.desk_cap * equity * 20:
+            reasons.add(f"desk_stress_{scenario.kind}")
+        account_loss = -(options_pnl + stock_pnl)
+        if (scenario.account_cap is not None and account_loss > equity * scenario.account_cap
+                and account_loss >= -(existing_pnl + stock_pnl)):
+            reasons.add(f"account_stress_{scenario.kind}")
+        equity_after = equity - account_loss
+        delivery_maintenance = sum((i[1] for i in (*existing_shocks, *new_shocks)), ZERO)
+        if equity_after <= ZERO or equity_after - maintenance - delivery_maintenance < equity_after * D(".15"):
+            reasons.add("account_stress_maintenance")
+    return tuple(sorted(reasons))

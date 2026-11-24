@@ -3,13 +3,32 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+from zoneinfo import ZoneInfo
 
 from stock_agent.config import Config
 from stock_agent.ledger import BookSnapshot
+from stock_agent.options_desk_risk import (
+    STANDARD_PROFILE,
+    DeskRiskContext,
+    Greeks,
+    OptionOrderRisk,
+    PackageRisk,
+    StressLeg,
+    greeks_from_stress_legs,
+    option_order_costs,
+    package_reasons,
+    risk_profile_from_config,
+)
+from stock_agent.options_desk_stress import StressStock, stress_reasons
+
+if TYPE_CHECKING:
+    from stock_agent.options_ideas import EntryProof
+    from stock_agent.options_structs import LegSpec
 
 DRAWDOWN_STATE_KEY = "drawdown"
 _ZERO = Decimal(0)
+_ET = ZoneInfo("America/New_York")
 # Known leveraged ETFs/ETPs; never infer leverage from ticker suffixes.
 _LEVERAGED_2X = frozenset("""
     AGQ BOIL CONL DDM DIG DUG DXD EUO GLL KOLD LTL MSTU MSTX NVDL NVDU
@@ -82,6 +101,22 @@ class TradeIntent:
     reason: str | None = None
     thesis_change: str | None = None
     initial_reaffirmation: bool = False
+    option_net_premium: Decimal = Decimal(0)
+    option_bp_required: Decimal = Decimal(0)
+    option_family: str | None = None
+    option_stage: str | None = None
+    option_quote_grade: str | None = None
+    option_assignment_notional: Decimal = Decimal(0)
+    option_greeks: Mapping[str, Decimal] = field(default_factory=dict)
+    option_first_expiry: date | None = None
+    option_earnings_spanning: bool = False
+    option_underlying: str | None = None
+    option_legs: tuple["LegSpec", ...] = ()
+    option_stress_legs: tuple[StressLeg, ...] = ()
+    option_earnings_known: bool = False
+    option_entry_proof: "EntryProof | None" = None
+    option_dividend_event_known: bool = False
+    option_idea_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +125,9 @@ class OptionCommitment:
     max_loss: Decimal
     cash_reserved: Decimal = Decimal(0)
     order_ids: tuple[str, ...] = ()
+    options_bp_reserved: Decimal | None = None
+    options_bp_reflected: Decimal = Decimal(0)
+    maintenance_reserved: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -303,6 +341,7 @@ class RiskControls:
     option_commitments: tuple[OptionCommitment, ...] = ()
     pending_sectors: Mapping[str, str] = field(default_factory=dict)
     holding_convictions: Mapping[str, int] = field(default_factory=dict)
+    options_desk: DeskRiskContext | None = None
 
 
 @dataclass(frozen=True)
@@ -336,6 +375,7 @@ class RiskVerdict:
     after: PortfolioTotals | None = None
     detect_only: bool = False
     allowed_existing_breaches: tuple["Breach", ...] = ()
+    option_order_risk: OptionOrderRisk | None = None
 
 
 @dataclass(frozen=True)
@@ -377,6 +417,10 @@ class _Projection:
     options_buying_power: Decimal | None = None
     maintenance: Decimal | None = None
     margin_call: bool = False
+    options_bp_known: bool = False
+    maintenance_known: bool = False
+    option_book_unmatched: bool = False
+    desk_risk: DeskRiskContext | None = None
 
     def reserve(self, amount: Decimal) -> None:
         self.cash -= amount
@@ -384,6 +428,15 @@ class _Projection:
             self.regt_buying_power -= amount
         if self.options_buying_power is not None:
             self.options_buying_power -= amount
+
+    def reserve_option(self, cash: Decimal, buying_power: Decimal, maintenance: Decimal) -> None:
+        self.cash -= cash
+        if self.regt_buying_power is not None:
+            self.regt_buying_power -= max(cash, buying_power)
+        if self.options_buying_power is not None:
+            self.options_buying_power -= buying_power
+        if self.maintenance is not None:
+            self.maintenance += maintenance
 
     def totals(self) -> PortfolioTotals:
         by_issuer: dict[str, Decimal] = {}
@@ -706,6 +759,9 @@ class RiskManager:
     def __init__(self, config: Config):
         self.config = config
 
+    def _desk_enabled(self) -> bool:
+        return getattr(self.config, "OPTIONS_ENGINE_V2", False) is True
+
     def evaluate_trade(
         self, snapshot: "BookSnapshot", intent: TradeIntent, *,
         now: datetime | None = None, controls: RiskControls | None = None,
@@ -735,7 +791,11 @@ class RiskManager:
             projection = self._project_book(snapshot, controls, stock_mark_floor=self._add_mark_floor(intent, kind))
             if any(stock.qty < 0 for stock in projection.stocks.values()):
                 return RiskVerdict(False, ("unexpected_short",), projection.totals())
+            if projection.option_book_unmatched:
+                return RiskVerdict(False, ("unmatched_option_reservation",), projection.totals())
             if kind in {TradeKind.OPTION_OPEN, TradeKind.CASH_SECURED_PUT}:
+                if self._desk_enabled() and intent.option_family is not None:
+                    return self._evaluate_desk_option(snapshot, projection, intent, kind, qty, fee, controls)
                 return self._evaluate_option(projection, intent, kind, qty, fee, controls)
             c = classify_symbol(symbol, intent.sector)
             current = projection.stocks.get(symbol)
@@ -996,6 +1056,9 @@ class RiskManager:
         if equity <= 0:
             raise ValueError("nonpositive broker equity")
         book = _Projection(equity, cash)
+        desk = self._desk_enabled()
+        if desk:
+            book.desk_risk = controls.options_desk
         guess_maintenance = False
         if self.config.MARGIN_ENABLED:
             regt = getattr(snapshot, "regt_buying_power", None)
@@ -1004,14 +1067,20 @@ class RiskManager:
             if option_bp is None:
                 option_bp = getattr(snapshot, "non_marginable_buying_power", None)
             book.options_buying_power = max(_ZERO, cash) if option_bp is None else _decimal(option_bp)
+            book.options_bp_known = option_bp is not None
             maintenance = getattr(snapshot, "maintenance_margin", None)
             guess_maintenance = maintenance is None
+            book.maintenance_known = maintenance is not None
             book.maintenance = _ZERO if guess_maintenance else _decimal(maintenance)
             if book.maintenance < 0:
                 raise ValueError("invalid broker maintenance margin")
             book.margin_call = getattr(snapshot, "margin_call", None) is True
         commitments: set[str] = set()
         reserved_orders: set[str] = set()
+        visible_orders = {
+            identifier for order in snapshot.open_orders
+            for identifier in (order.order_id, order.client_order_id) if identifier
+        } if desk else set()
         for option in controls.option_commitments:
             loss, reserved = _decimal(option.max_loss), _decimal(option.cash_reserved)
             if not option.structure_id or option.structure_id in commitments or min(loss, reserved) < 0:
@@ -1021,7 +1090,19 @@ class RiskManager:
             commitments.add(option.structure_id)
             reserved_orders.update(option.order_ids)
             book.option_loss += loss
-            book.reserve(reserved)
+            if desk and option.options_bp_reserved is not None:
+                bp, reflected, maintenance = map(_decimal, (
+                    option.options_bp_reserved, option.options_bp_reflected, option.maintenance_reserved,
+                ))
+                if min(bp, reflected, maintenance) < 0 or reflected > bp:
+                    raise ValueError("invalid separate option reserves")
+                if loss <= _ZERO:
+                    book.option_book_unmatched = True
+                # Proof of reflection is only usable together with this snapshot's matching order.
+                incremental_bp = bp - reflected if visible_orders.intersection(option.order_ids) else bp
+                book.reserve_option(reserved, incremental_bp, maintenance)
+            else:
+                book.reserve(reserved)
         book.option_count = len(commitments)
         for stock in snapshot.holdings:
             symbol = stock.symbol.strip().upper()
@@ -1061,15 +1142,17 @@ class RiskManager:
                     continue
                 if order_id:
                     seen.add(order_id)
-                if order.side != "buy" and getattr(order, "order_class", None) != "mleg":
+                if (order.side != "buy" and getattr(order, "order_class", None) != "mleg"
+                        and not (desk and order.asset_class == "us_option")):
                     continue
                 quantity = _decimal(order.remaining_qty)
                 if quantity <= 0:
                     continue
                 symbol = order.symbol.strip().upper()
-                limit = _decimal(order.limit_price)
                 is_option = (order.asset_class == "us_option" or order.order_class == "mleg"
                              or any(leg.asset_class == "us_option" for leg in order.legs))
+                limit = (_ZERO if desk and is_option and order.limit_price is None
+                         else _decimal(order.limit_price))
                 position_intent = getattr(order, "position_intent", None)
                 if is_option:
                     if order_id not in reserved_orders and order.client_order_id not in reserved_orders:
@@ -1077,6 +1160,14 @@ class RiskManager:
                             bool(order.legs) and all(getattr(leg, "position_intent", None)
                                                      in {"buy_to_close", "sell_to_close"} for leg in order.legs)
                         )
+                        if desk:
+                            if not closing:
+                                # No wing/order association proven. Never treat an untracked credit as cash.
+                                book.option_book_unmatched = True
+                            elif order.side == "sell" and order.order_class != "mleg":
+                                continue
+                            if limit <= 0:
+                                continue
                         if limit < 0 and closing:
                             continue  # Credit not usable before fill.
                         if limit <= 0:
@@ -1147,12 +1238,15 @@ class RiskManager:
                 if pct > cap or (include_at_limit and pct == cap):
                     breached.append(Breach(kind, key, pct, cap, at_limit=(pct == cap)))
         loss_pct = totals.option_max_loss / totals.equity
-        if loss_pct > self._ratio("RISK_OPTION_TOTAL_LOSS_PCT"):
+        profile = book.desk_risk.profile if book.desk_risk is not None else STANDARD_PROFILE
+        option_loss_cap = profile.total_loss if book.desk_risk is not None else self._ratio("RISK_OPTION_TOTAL_LOSS_PCT")
+        option_count_cap = profile.structures if book.desk_risk is not None else self.config.RISK_OPTION_MAX_STRUCTURES
+        if loss_pct > option_loss_cap:
             breached.append(Breach("option_budget", "", loss_pct,
-                                   self._ratio("RISK_OPTION_TOTAL_LOSS_PCT")))
-        if totals.option_structures > self.config.RISK_OPTION_MAX_STRUCTURES:
+                                   option_loss_cap))
+        if totals.option_structures > option_count_cap:
             breached.append(Breach("option_budget", "count", Decimal(totals.option_structures),
-                                   Decimal(self.config.RISK_OPTION_MAX_STRUCTURES)))
+                                   Decimal(option_count_cap)))
         return tuple(breached)
 
     @staticmethod
@@ -1182,9 +1276,11 @@ class RiskManager:
     ) -> list[str]:
         reasons = []
         option = kind in {TradeKind.OPTION_OPEN, TradeKind.CASH_SECURED_PUT}
+        desk = self._desk_enabled() and option and intent.option_family is not None
         if controls.pause_new_buys or self.config.RISK_PAUSE_NEW_BUYS:
             reasons.append("entries_paused")
-        if controls.drawdown.paused or (option and controls.drawdown.is_throttled(self.config)):
+        if (controls.drawdown.paused or (option and controls.drawdown.is_throttled(self.config))
+                or (desk and controls.drawdown.decision_drawdown >= Decimal(".15"))):
             reasons.append("drawdown_pause")
         if (intent.symbol.strip().upper() in snapshot.blocked_symbols
                 or any(snapshot.account_flags.get(x) is True for x in
@@ -1196,12 +1292,27 @@ class RiskManager:
         raw, effective = intent.raw_conviction, intent.effective_conviction
         floor = self.config.MIN_CONVICTION
         effective_floor = max(8 if option else floor, intent.minimum_conviction)
-        if (type(raw) is not int or type(effective) is not int
-                or not floor <= raw <= 10 or not effective_floor <= effective <= 10):
-            reasons.append("conviction_floor")
-        elif abs(raw - effective) > self.config.CONVICTION_MAX_ADJUSTMENT:
-            reasons.append("conviction_adjustment")
         now = now or snapshot.as_of
+        equity_authority = True
+        if desk:
+            from stock_agent.options_registry import spec
+
+            family = spec(intent.option_family)
+            equity_authority = family.authority == "equity_thesis"
+            effective_floor = max(effective_floor, family.min_conviction or 0)
+            if not equity_authority:
+                from stock_agent.options_ideas import validate_proof
+
+                proof = intent.option_entry_proof
+                if (proof is None or validate_proof(proof, now) is not None
+                        or proof.underlying != intent.symbol.strip().upper() or family.family not in proof.families):
+                    reasons.append("desk_proof")
+        if equity_authority:
+            if (type(raw) is not int or type(effective) is not int
+                    or not floor <= raw <= 10 or not effective_floor <= effective <= 10):
+                reasons.append("conviction_floor")
+            elif abs(raw - effective) > self.config.CONVICTION_MAX_ADJUSTMENT:
+                reasons.append("conviction_adjustment")
         if not 0 <= (now - snapshot.as_of).total_seconds() <= self.config.MAX_ENTRY_QUOTE_AGE_SECONDS:
             reasons.append("stale_broker_book")
         if intent.signal_at is None or not (
@@ -1325,6 +1436,194 @@ class RiskManager:
         reasons.extend(b.kind for b in after if b.kind != "option_budget" and b not in tolerated)
         return RiskVerdict(not reasons, tuple(dict.fromkeys(reasons)), book.totals(),
                            allowed_existing_breaches=tolerated if not reasons else ())
+
+    def _evaluate_desk_option(
+        self, snapshot: BookSnapshot, book: _Projection, intent: TradeIntent, kind: TradeKind,
+        qty: Decimal, fee: Decimal, controls: RiskControls,
+    ) -> RiskVerdict:
+        # These modules are owned by the registry slice. Keeping imports local also
+        # means the legacy path cannot accidentally run its authority or validation.
+        from stock_agent.options_payoff import payoff
+        from stock_agent.options_policy import parse_occ
+        from stock_agent.options_registry import classify, spec
+
+        def reject(*reasons: str) -> RiskVerdict:
+            return RiskVerdict(False, reasons, book.totals())
+
+        context = book.desk_risk
+        if context is None:
+            return reject("desk_risk_context_missing")
+        if context.profile != risk_profile_from_config(self.config):
+            return reject("desk_risk_profile_mismatch")
+        if context.as_of != snapshot.as_of.astimezone(_ET).date() or context.next_session <= context.as_of:
+            return reject("desk_risk_session_mismatch")
+        if context.brake.reasons:
+            return reject(*context.brake.reasons)
+        if (context.brake.state.last_observed is None
+                or context.session_index is None or context.brake.state.last_observed != context.session_index):
+            return reject("desk_pnl_history_unavailable")
+        if not book.options_bp_known or not book.maintenance_known:
+            return reject("desk_broker_capital_unavailable")
+        if qty != qty.to_integral_value() or qty < 1 or not intent.structure_id:
+            return reject("invalid_option_quantity_or_structure")
+        if intent.option_stage not in {"probation", "active"}:
+            return reject("desk_family_stage")
+        if intent.option_quote_grade not in {"realtime", "delayed", "indicative"}:
+            return reject("desk_quote_grade")
+        weak_quote = intent.option_quote_grade != "realtime"
+        paper = getattr(self.config, "MODE", None) == "PAPER"
+        if weak_quote and not paper:
+            return reject("desk_realtime_required")
+        probation = (weak_quote or intent.option_stage == "probation" or context.brake.probation_only
+                     or intent.option_idea_source == "uw_flow")
+        family = spec(intent.option_family)
+        if family.wave != 1 or kind != TradeKind.OPTION_OPEN:
+            return reject("desk_family_not_wave_one")
+        symbol = intent.symbol.strip().upper()
+        if intent.option_underlying != symbol:
+            return reject("desk_underlying_mismatch")
+        classified = classify_symbol(symbol, intent.sector)
+        sector = "Broad Index ETF" if symbol in {"SPY", "QQQ", "IWM"} else classified.sector.value
+        legs = intent.option_legs
+        if (len(legs) != family.legs or len({leg.symbol for leg in legs}) != len(legs)
+                or len({leg.expiry for leg in legs}) != 1
+                or any(leg.expiry <= context.as_of or leg.side not in {"buy", "sell"}
+                       or leg.type not in {"call", "put"} or type(leg.ratio) is not int
+                       or leg.ratio < 1 for leg in legs)):
+            return reject("desk_option_legs")
+        for leg in legs:
+            occ = parse_occ(leg.symbol)
+            if (occ is None or occ.underlying != symbol or occ.expiry != leg.expiry
+                    or occ.type != leg.type or _decimal(occ.strike) != _decimal(leg.strike)):
+                return reject("desk_option_contract_mismatch")
+        observed_family, _ = classify(legs)
+        expected_family = {"protective_put": "long_put", "index_put_hedge": "put_debit_spread"}.get(
+            family.family, family.family,
+        )
+        if observed_family != expected_family:
+            return reject("desk_option_family_shape")
+        if family.family == "index_put_hedge" and symbol not in {"SPY", "QQQ", "IWM"}:
+            return reject("desk_index_hedge_etf_required")
+        if intent.option_first_expiry is not None and intent.option_first_expiry != legs[0].expiry:
+            return reject("desk_option_expiry_mismatch")
+        net, debit = map(_decimal, (intent.option_net_premium, intent.option_cash_debit))
+        if net == _ZERO or (net < _ZERO) != family.credit or debit != max(_ZERO, net):
+            return reject("desk_option_premium_sign")
+        if family.credit and sector != "Broad Index ETF" and not intent.option_earnings_known:
+            return reject("desk_earnings_calendar_unknown")
+        if intent.option_earnings_spanning and family.credit:
+            return reject("desk_earnings_ineligible")
+        lots = int(qty)
+        economics = payoff(legs, float(net / (100 * qty)))
+        if not economics.bounded or economics.multi_expiry or economics.first_expiry != legs[0].expiry:
+            return reject("desk_option_payoff_unbounded")
+        stress_by_contract = {leg.contract: leg for leg in intent.option_stress_legs}
+        if (len(stress_by_contract) != len(legs) or len(intent.option_stress_legs) != len(legs)
+                or any(stress_by_contract.get(leg.symbol) is None for leg in legs)):
+            return reject("desk_option_stress_missing")
+        for leg in legs:
+            mark = stress_by_contract[leg.symbol]
+            if (mark.underlying != symbol or mark.expiry != leg.expiry or mark.right != leg.type
+                    or mark.contracts != lots * leg.ratio * (1 if leg.side == "buy" else -1)
+                    or mark.strike != _decimal(leg.strike)):
+                return reject("desk_option_stress_mismatch")
+        candidate_legs = tuple(
+            replace(mark, issuer=classified.issuer) for mark in intent.option_stress_legs
+        )
+        unknown_dividends = any(mark.dividends is None for mark in candidate_legs)
+        short_call = any(mark.right == "call" and mark.contracts < 0 for mark in candidate_legs)
+        if unknown_dividends and (intent.option_dividend_event_known or short_call and (not paper or not probation)):
+            return reject("desk_dividend_schedule_required")
+        existing_legs = tuple(leg for row in context.portfolio for leg in row.stress_legs)
+        if ({row.structure_id: row.max_loss for row in context.portfolio}
+                != {row.structure_id: row.max_loss for row in controls.option_commitments}
+                or any(row.max_loss <= _ZERO or not row.stress_legs or
+                       any(leg.issuer != row.issuer for leg in row.stress_legs)
+                       for row in context.portfolio)
+                or any(abs(broker.qty) > sum(abs(mark.contracts) for mark in existing_legs
+                                            if mark.contract == broker.occ_symbol and mark.contracts * broker.qty > 0)
+                       for broker in snapshot.legs)):
+            return reject("desk_option_book_mismatch")
+        if any(row.stress_legs[0].underlying == symbol for row in context.portfolio):
+            return reject("desk_underlying_already_open")
+        if intent.option_greeks:
+            keys = ("delta", "gamma", "vega", "theta")
+            if set(intent.option_greeks) != set(keys):
+                return reject("desk_option_greeks_incomplete")
+            greeks = Greeks(*(_decimal(intent.option_greeks[k]) for k in keys))
+            if not any(greeks.values()):
+                return reject("desk_option_greeks_unavailable")
+        else:
+            greeks = greeks_from_stress_legs(candidate_legs, context.as_of)
+        # R3 deliberately limits this gross stock-delivery budget to credit verticals
+        # and iron condors. All short legs still enter delivery stress below.
+        assignment = _ZERO
+        if family.credit:
+            assignment = sum((abs(mark.shares) * (mark.strike if mark.right == "put"
+                                                  else mark.spot * Decimal("1.20"))
+                              for mark in candidate_legs if mark.contracts < 0), _ZERO)
+        try:
+            costs = option_order_costs(
+                economics, net=net, lots=lots, ratios=[leg.ratio for leg in legs], fee=fee,
+                assignment=assignment, notes=("dividend date unknown",) if unknown_dividends else (),
+            )
+        except (ValueError, ArithmeticError):
+            return reject("desk_option_payoff_invalid")
+        candidate = PackageRisk(
+            intent.structure_id, classified.issuer, sector, tuple({leg.expiry for leg in legs}),
+            costs.max_loss, greeks, assignment, intent.option_earnings_spanning, net > _ZERO, candidate_legs,
+        )
+        before = self._breaches(book)
+        equity_before = book.equity
+        book.equity -= fee
+        if book.equity <= _ZERO:
+            return reject("nonpositive_projected_equity")
+        book.option_loss += costs.max_loss
+        book.option_count += 1
+        book.reserve_option(costs.cash_reserved, costs.options_bp_reserved, costs.maintenance_reserved)
+        reasons = list(package_reasons(
+            candidate=candidate, portfolio=context.portfolio, equity=book.equity, lots=lots,
+            family_limit=Decimal(min(200, max(100, family.per_trade_max_loss_bps))) / 10_000,
+            probation=probation, all_families_probation=context.all_families_probation,
+            session_risk=context.session_risk, session_count=context.session_count,
+            settled_assignment_cash=(None if context.settled_assignment_cash is None else
+                                     min(context.settled_assignment_cash, book.cash)),
+            profile=context.profile,
+        ))
+        if book.options_buying_power is None or book.options_buying_power < _ZERO:
+            reasons.append("options_buying_power")
+        if book.maintenance is None or book.equity - book.maintenance < book.equity * Decimal(".25"):
+            reasons.append("margin_buffer")
+        if book.margin_call:
+            reasons.append("margin_call")
+        after = self._breaches(book)
+        tolerated = self._unchanged_breaches(before, after, equity_before, book.equity)
+        reasons.extend(b.kind for b in after if b.kind != "option_budget" and b not in tolerated)
+        if not reasons:
+            betas = context.stock_betas or {}
+            stocks = (
+                *(StressStock(stock.classification.issuer, stock.qty, stock.mark, betas.get(symbol, Decimal(1)))
+                  for symbol, stock in book.stocks.items()),
+                *(StressStock(classification.issuer, notional, Decimal(1), betas.get(symbol, Decimal(1)))
+                  for symbol, (classification, notional) in book.pending_values.items()),
+            )
+            stock_delta = sum((s.shares * s.spot * s.beta for s in stocks), _ZERO)
+            before_delta = stock_delta + sum((row.greeks.delta * row.stress_legs[0].beta
+                                             for row in context.portfolio), _ZERO)
+            after_delta = before_delta + greeks.delta * candidate_legs[0].beta
+            low, high = -book.equity * Decimal(".25"), book.equity * Decimal("1.50")
+            if ((after_delta < low and after_delta <= before_delta)
+                    or (after_delta > high and after_delta >= before_delta)):
+                reasons.append("account_beta_delta")
+            else:
+                midpoint = sum((mark.midpoint * mark.shares for mark in candidate_legs), _ZERO)
+                reasons.extend(stress_reasons(
+                    existing=existing_legs, candidate=candidate_legs, stocks=stocks, equity=equity_before,
+                    maintenance=book.maintenance, as_of=context.as_of, next_session=context.next_session,
+                    friction=costs.cash_reserved - debit + max(_ZERO, net - midpoint),
+                ))
+        return RiskVerdict(not reasons, tuple(dict.fromkeys(reasons)), book.totals(),
+                           allowed_existing_breaches=tolerated if not reasons else (), option_order_risk=costs)
 
     @staticmethod
     def _covered_shares(snapshot: "BookSnapshot", symbol: str) -> Decimal:
