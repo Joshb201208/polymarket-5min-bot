@@ -228,6 +228,9 @@ class DeskEngineMixin:
             if proof.event_at is not None:
                 kw["event_date"] = self._today(proof.event_at)  # type: ignore[attr-defined]
             kw["event_move"] = self._fresh_event_move(idea, self._now())  # type: ignore[attr-defined]
+            if proof.kind is ProofKind.VOL_CHEAP:
+                kw["require_matched_forecast"] = True
+                kw["vol_forecast"] = self._fresh_vol_forecast(idea, self._now())  # type: ignore[attr-defined]
         if f is Family.PROTECTIVE_PUT and snap is not None:
             kw["protected_shares"] = self._lot_shares(snap, sym, proof.position_id)
         return kw
@@ -250,6 +253,30 @@ class DeskEngineMixin:
             return h
         except (KeyError, TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _fresh_vol_forecast(idea: DeskIdea, now: datetime) -> float | None:
+        if idea.proof.kind is not ProofKind.VOL_CHEAP:
+            return None
+        try:
+            forecast = float(idea.meta["vol_forecast"])
+            asof = datetime.fromisoformat(idea.meta["vol_forecast_asof"])
+            expiry = datetime.fromisoformat(idea.meta["vol_forecast_expires_at"])
+            if (not math.isfinite(forecast) or not 0 < forecast <= 5
+                    or asof.utcoffset() is None or expiry.utcoffset() is None
+                    or not asof <= idea.proof.asof <= now < expiry
+                    or not expiry <= min(idea.proof.expires_at, idea.expires_at, asof + timedelta(days=1))):
+                return None
+            return forecast
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _long_vol_input_error(self, idea: DeskIdea, now: datetime) -> str | None:
+        if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now) is None:
+            return "event_move_unavailable"
+        if idea.proof.kind is ProofKind.VOL_CHEAP and self._fresh_vol_forecast(idea, now) is None:
+            return "vol_forecast_unavailable"
+        return None
 
     def _request(self, f: Family, v: View, chain: ChainView, now: datetime, **kw: Any) -> SelectionRequest:
         return SelectionRequest(f, v, chain, now, self.settings,  # type: ignore[attr-defined]
@@ -451,8 +478,8 @@ class DeskEngineMixin:
             now_at_reserve = self._now()  # type: ignore[attr-defined]
             if r10 is not None and self._today(now_at_reserve) >= self._today(r10["cutoff"]):  # type: ignore[attr-defined]
                 return ScanOutcome(sym, None, "earnings cutoff reached before reserve", final=False)
-            if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now_at_reserve) is None:
-                return ScanOutcome(sym, None, "event_move_unavailable", final=False)
+            if long_vol_error := self._long_vol_input_error(idea, now_at_reserve):
+                return ScanOutcome(sym, None, long_vol_error, final=False)
             st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
             if r10 is not None:
                 st.earnings_date = r10["date"].isoformat()
@@ -670,11 +697,11 @@ class DeskEngineMixin:
                     st.order_grades[st.open_client_id] = st.quote_grade or QuoteGrade.INDICATIVE.value
                     st.state = StructState.PENDING.value
                     self._save()  # type: ignore[attr-defined]
-            if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, self._now()) is None:  # type: ignore[attr-defined]
+            if long_vol_error := self._long_vol_input_error(idea, self._now()):  # type: ignore[attr-defined]
                 st.state = StructState.VOID.value
-                st.note("event_move_unavailable")
+                st.note(long_vol_error)
                 self._save()  # type: ignore[attr-defined]
-                return ScanOutcome(st.underlying, None, "event_move_unavailable", final=False)
+                return ScanOutcome(st.underlying, None, long_vol_error, final=False)
             st.limit_debit = limit
             try:
                 order = await self.broker.submit_raw_order(self._open_body(st, limit))  # type: ignore[attr-defined]

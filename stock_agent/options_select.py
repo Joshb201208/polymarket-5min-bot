@@ -81,6 +81,8 @@ class SelectionRequest:
     protected_shares: int = 0  # protective put
     condor_universe: frozenset[str] | None = None  # F's dated top-10 ranking; None = ETFs only
     event_move: float | None = None  # event track: H, median historical abs move as a fraction of spot
+    vol_forecast: float | None = None  # cheap desk track: matched 20-session ex-earnings forecast
+    require_matched_forecast: bool = False  # desk proof must never fall back to the chain's generic forecast
 
 
 @dataclass(frozen=True)
@@ -432,7 +434,9 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
             pairs = ((_leg(c, "buy"), c), (_leg(p, "buy"), p))
             cap = None
             if req.track == "cheap":
-                f = req.chain.vol.fcst_atm_iv if req.chain.vol else None
+                f = req.vol_forecast
+                if f is None and not req.require_matched_forecast and req.chain.vol:
+                    f = req.chain.vol.fcst_atm_iv
                 if f is None or not math.isfinite(f) or f <= 0:
                     fails.append("vol_unavailable")
                     continue

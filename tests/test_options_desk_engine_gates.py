@@ -11,6 +11,7 @@ S10, S11) live in tests/test_options_desk_gates.py.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -78,8 +79,11 @@ def idea(case: DeskCase, now, idea_id: str = "i1") -> DeskIdea:
     extra = {"position_id": "lot-1"} if kind is ProofKind.PROTECT_LOT else {}
     proof = EntryProof(kind, 1, case.underlying, View(case.view), (fam,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
                        ("synthetic",), now - timedelta(minutes=1), now + timedelta(minutes=30), **extra)
+    meta = ({"vol_forecast": str(case.fcst), "vol_forecast_asof": proof.asof.isoformat(),
+             "vol_forecast_expires_at": (now + timedelta(minutes=2)).isoformat()}
+            if kind is ProofKind.VOL_CHEAP else {})
     return DeskIdea(idea_id, IdeaSource.ORATS_SCAN, case.underlying, Role(case.role), proof, 1.0, now,
-                    now + timedelta(minutes=20), family_hint=fam)
+                    now + timedelta(minutes=20), family_hint=fam, meta=meta)
 
 
 def evaluate(m, case, world, idea_id="i1"):
@@ -126,6 +130,27 @@ def test_family_opens_on_the_synthetic_chain(world, tmp_path, case):
     assert st.family == case.family and st.st is StructState.OPEN and st.max_loss and st.max_loss > 0
     assert len(opens(world)) == 1 and risk.intents[0].option_family == case.family
     assert risk.intents[0].option_max_loss == pytest.approx(st.max_loss, abs=1.0)
+
+
+@pytest.mark.parametrize("bad", ["missing", "expired", "future", "nan"])
+def test_cheap_desk_proof_never_falls_back_to_generic_forecast(world, tmp_path, bad):
+    case = next(c for c in DESK_CASES if c.family == "long_straddle")
+    seed(world, case)
+    m, risk = manager(world, tmp_path, case)
+    now = world.clock.now()
+    good = idea(case, now)
+    meta = dict(good.meta)
+    if bad == "missing":
+        del meta["vol_forecast"]
+    elif bad == "expired":
+        meta["vol_forecast_expires_at"] = now.isoformat()
+    elif bad == "future":
+        meta["vol_forecast_asof"] = (now + timedelta(seconds=1)).isoformat()
+    else:
+        meta["vol_forecast"] = "nan"
+    out = run(m.evaluate_idea(replace(good, meta=meta), deadline=now + timedelta(seconds=10)))
+    assert not out.opened and out.reason == "select: vol_unavailable"
+    assert not risk.intents and not option_orders(world)
 
 
 # ---------------------------------------------------------------- S2 budget
@@ -310,4 +335,3 @@ def test_call_floor_feasibility():
                     if dw <= 0.18 and ds - dw >= 0.04:
                         best = max(best, (ps - pw) / (kw - ks))
             assert 0.15 < best < 0.22, (vol, dte, best)
-
