@@ -11,11 +11,12 @@ import httpx
 from stock_agent.health import HealthState
 from stock_agent.options_funnel import OptionsFunnel, StrategistBudget
 from stock_agent.options_strategist import OpenAIStrategist
-from stock_agent.orats_client import OratsClient
+from stock_agent.orats_client import OratsClient, probe_alpaca_opra_entitlement
 from stock_agent.uw_client import UnusualWhalesClient
 
 logger = logging.getLogger(__name__)
 PROVIDER_TIMEOUT = 10
+OPRA_RECHECK = timedelta(minutes=15)
 _SCAN_REASONS = frozenset({
     "cheap_vol_earnings_overlap", "earnings_calendar_unavailable", "earnings_overlap",
     "event_outside_entry_window", "event_unconfirmed",
@@ -43,6 +44,12 @@ class OptionsProviderRuntime:
         self.health = scheduler.health
         self._ledger, self._clock = scheduler.ledger, clock
         self._config, self._alert = config, scheduler._alert
+        self._http = scheduler.http
+        self._clock = clock
+        self._data_url = getattr(scheduler.broker, "data_url", None)
+        self._opra_entitled = False
+        self._opra_next_check = None
+        self._opra_inflight = False
         self._warned_missing: set[str] = set()
         self.orats = OratsClient(config, http=scheduler.http, health=self.health, store=scheduler.store, now=clock)
         self.uw = UnusualWhalesClient.from_config(config, http=getattr(services, "options_uw_http", None), clock=clock)
@@ -61,6 +68,9 @@ class OptionsProviderRuntime:
         hooks.vol = self.snapshot.options_vol
         hooks.earnings = self.snapshot.earnings
         hooks.stage_of = scheduler._option_family_stage
+        if self._data_url is not None:
+            hooks.alpaca_option_feed = self.alpaca_feed
+            hooks.alpaca_opra_denied = self._alpaca_opra_denied
         self.poll = self.snapshot.poll
 
         budget = StrategistBudget.from_config(scheduler.store, config)
@@ -124,7 +134,41 @@ class OptionsProviderRuntime:
         await asyncio.gather(
             self._bounded(self._probe_orats, "ORATS probe"),
             self._bounded(self._probe_uw, "Unusual Whales probe"),
+            self.refresh_alpaca_feed(),
         )
+
+    def alpaca_feed(self) -> str:
+        if self._opra_entitled and self._opra_next_check is not None and self._clock() < self._opra_next_check:
+            return "opra"
+        return "indicative"
+
+    def _record_alpaca_feed(self, entitled: bool) -> None:
+        self._opra_entitled = entitled
+        self._opra_next_check = self._clock() + OPRA_RECHECK
+        record = getattr(self.health, "record_options_health", None)
+        if record is not None:
+            record("alpaca", "options_quotes", HealthState.HEALTHY,
+                   quote_grade="realtime" if entitled else "indicative",
+                   summary="opra_probe_verified" if entitled else "indicative_fallback")
+
+    def _alpaca_opra_denied(self) -> None:
+        self._record_alpaca_feed(False)
+
+    async def refresh_alpaca_feed(self) -> None:
+        if (self._data_url is None or self._opra_inflight or self._opra_next_check is not None
+                and self._clock() < self._opra_next_check):
+            return
+        self._opra_inflight = True
+        try:
+            async with asyncio.timeout(7):
+                entitled = await probe_alpaca_opra_entitlement(
+                    self._http, data_url=self._data_url, probe_symbol=None, now=self._clock, force=True,
+                )
+        except TimeoutError:
+            entitled = False
+        finally:
+            self._opra_inflight = False
+        self._record_alpaca_feed(entitled)
 
     async def _missing_key(self, provider: str, capability: str, label: str) -> None:
         latch = getattr(self.health, "latch_missing_key", None)

@@ -1,12 +1,16 @@
 """Real production scheduler boot with synthetic provider transports only."""
 
 import asyncio
+from datetime import date
+
+import httpx
 
 from stock_agent.config import Config
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService
 from stock_agent.options_families import Family
 from stock_agent.options_ledger import OptionsLedger
+from stock_agent.options_policy import occ_symbol
 from stock_agent.options_snapshot_service import OptionsSnapshotService
 from stock_agent.scheduler import StockAgentScheduler
 
@@ -59,6 +63,52 @@ def test_real_legacy_boot_uses_plain_options_store(world):
             assert isinstance(sched.options_store, KvOptionsStore)
             assert sched._desk_provider is None
             assert "options-provider-startup" not in sched._job_tasks
+            assert not world.net.requests(service="alpaca", path="/v1beta1/options/snapshots")
+            world.assert_no_orders()
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
+
+
+def test_real_boot_opra_requires_explicit_feed_and_recovers_without_restart(world, monkeypatch):
+    async def check():
+        world.clock.set_et(2026, 11, 27, 10, 5)
+        sym = occ_symbol("ZZZ", date(2027, 1, 15), "call", 100)
+        world.alpaca.set_option_quote(sym, 2.00, 2.10)
+        entitled = False
+        original = world.alpaca.handle
+
+        def alpaca(request):
+            if (request.url.path.startswith("/v1beta1/options/snapshots")
+                    and request.url.params.get("feed") == "opra" and not entitled):
+                return httpx.Response(403, json={"message": "synthetic feed unavailable"})
+            return original(request)
+
+        monkeypatch.setattr(world.alpaca, "handle", alpaca)
+        sched = StockAgentScheduler(Config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True, OPENAI_API_KEY=""))
+        try:
+            await sched.startup()
+            await sched._job_tasks["options-provider-startup"]
+            provider = sched._desk_provider
+            assert provider.alpaca_feed() == "indicative"
+            quote = (await sched.options._quotes([sym]))[sym]
+            assert (quote.grade, quote.source) == ("indicative", "alpaca_indicative")
+            entitled = True
+            await sched._notification_tick()
+            assert provider.alpaca_feed() == "indicative"
+            world.clock.advance(minutes=15)
+            await sched._notification_tick()
+            quote = (await sched.options._quotes([sym]))[sym]
+            assert (quote.grade, quote.source) == ("realtime", "alpaca_opra")
+            entitled = False
+            quote = (await sched.options._quotes([sym]))[sym]
+            assert (quote.grade, quote.source) == ("indicative", "alpaca_indicative")
+            assert provider.alpaca_feed() == "indicative"
+            assert [r.params.get("feed") for r in world.net.requests(
+                service="alpaca", path="/v1beta1/options/snapshots*",
+            )] == ["opra", "indicative", "opra", "opra", "opra", "indicative"]
+            assert (await sched._option_order_gate("exit")).allowed
             world.assert_no_orders()
         finally:
             await sched._cleanup()

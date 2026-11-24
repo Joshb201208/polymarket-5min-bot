@@ -953,7 +953,7 @@ class AlpacaClient:
                 break
         return out
 
-    async def get_option_snapshots(self, symbols: list[str]) -> dict[str, dict]:
+    async def get_option_snapshots(self, symbols: list[str], *, feed: str | None = None) -> dict[str, dict]:
         """Market data: latestQuote, latestTrade, greeks, impliedVolatility per contract."""
         if not symbols:
             return {}
@@ -961,7 +961,12 @@ class AlpacaClient:
         path = "/v1beta1/options/snapshots"
         for i in range(0, len(symbols), 100):
             chunk = symbols[i:i + 100]
-            data = await self._get_data(path, {"symbols": ",".join(chunk)})
+            params = {"symbols": ",".join(chunk)}
+            if feed is not None:
+                if feed not in {"opra", "indicative"}:
+                    raise BrokerError("guard", "invalid option feed", method="GET", path=path)
+                params["feed"] = feed
+            data = await self._get_data(path, params)
             snaps = data.get("snapshots") if isinstance(data, dict) else None
             if not isinstance(snaps, dict):
                 raise BrokerError("bad_response", "option snapshots reply malformed", method="GET", path=path)

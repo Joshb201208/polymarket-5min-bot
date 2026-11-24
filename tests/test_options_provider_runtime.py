@@ -13,6 +13,7 @@ from stock_agent import config as config_helpers
 from stock_agent import scheduler
 from stock_agent.config import Config
 from stock_agent.health import HealthState
+from stock_agent.http_safety import DataHttpClient
 from stock_agent.market_calendar import GateDecision
 from stock_agent.options_desk_schedule import DeskSchedule, Nomination
 from stock_agent.options_provider_runtime import OptionsProviderRuntime
@@ -55,6 +56,8 @@ async def check_bootstrap_and_probe(tmp_path, monkeypatch):
 
     def handle(req):
         requests.append(req)
+        if req.url.host == "data.alpaca.markets":
+            return httpx.Response(403, json={"message": "synthetic feed unavailable"})
         return httpx.Response(200, json={"data": []})
 
     snapshot = SimpleNamespace(load=AsyncMock(return_value=None), options_vol=AsyncMock(), earnings=AsyncMock(),
@@ -63,7 +66,7 @@ async def check_bootstrap_and_probe(tmp_path, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as raw:
         services = SimpleNamespace(options_snapshot_factory=Mock(return_value=snapshot),
                                    options_context_factory=Mock(return_value=context), options_uw_http=raw,
-                                   health=health)
+                                   http=DataHttpClient(conf, client=raw), health=health)
         sched = scheduler.StockAgentScheduler(conf, services=services)
         provider = sched._desk_provider
         assert requests == []
@@ -80,12 +83,13 @@ async def check_bootstrap_and_probe(tmp_path, monkeypatch):
         snapshot.load.assert_awaited_once_with(nomination, deadline=deadline)
         assert requests == []
         await provider.probe()
-        assert len(requests) == 1
-        assert requests[0].url.host == "api.unusualwhales.com"
-        assert requests[0].headers.get("authorization", "").split()[0] == "Bearer"
-        assert health.record_options_health.call_args_list[-1].args == (
-            "unusual_whales", "flow", HealthState.HEALTHY,
-        )
+        got = {req.url.host: req for req in requests}
+        assert len(requests) == 2 and set(got) == {"api.unusualwhales.com", "data.alpaca.markets"}
+        assert got["api.unusualwhales.com"].headers.get("authorization", "").split()[0] == "Bearer"
+        assert got["data.alpaca.markets"].url.params.get("feed") == "opra"
+        assert ("unusual_whales", "flow", HealthState.HEALTHY) in [
+            call.args for call in health.record_options_health.call_args_list
+        ]
         await provider.aclose()
         assert not raw.is_closed
 

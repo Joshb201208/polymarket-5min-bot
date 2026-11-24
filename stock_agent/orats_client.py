@@ -1351,11 +1351,11 @@ async def probe_alpaca_opra_entitlement(
     *,
     store: StateStore | None = None,
     data_url: str = "https://data.alpaca.markets",
-    probe_symbol: str = "SPY270115C00500000",
+    probe_symbol: str | None = "SPY270115C00500000",
     now: Callable[[], datetime] | None = None,
     force: bool = False,
 ) -> bool:
-    """Probe Alpaca `/v1beta1/options/snapshots?feed=opra` once and latch OPRA entitlement."""
+    """Check explicit feed access; use the SPY chain if no contract was supplied."""
     clock = now or (lambda: datetime.now(UTC))
     now_utc = utc_datetime(clock())
 
@@ -1372,8 +1372,12 @@ async def probe_alpaca_opra_entitlement(
     url = f"{data_url.rstrip('/')}/v1beta1/options/snapshots"
     entitled = False
     try:
-        resp = await http.get(url, params={"symbols": probe_symbol, "feed": "opra"}, timeout=6.0)
-        entitled = resp.status_code == 200
+        if probe_symbol is None:
+            resp = await http.get(f"{url}/SPY", params={"feed": "opra", "limit": 1}, timeout=6.0)
+        else:
+            resp = await http.get(url, params={"symbols": probe_symbol, "feed": "opra"}, timeout=6.0)
+        payload = resp.json() if resp.status_code == 200 else None
+        entitled = isinstance(payload, dict) and isinstance(payload.get("snapshots"), dict)
     except Exception:
         entitled = False
 

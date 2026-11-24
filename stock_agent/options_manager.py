@@ -542,7 +542,24 @@ class OptionsManager(DeskEngineMixin):
         return px, ""
 
     async def _quotes(self, symbols: Sequence[str], contracts: dict[str, dict] | None = None) -> dict[str, ContractQuote]:
-        snaps = await self.broker.get_option_snapshots(list(symbols))
+        hooks = self._desk if self._desk_on() else None
+        choose_feed = hooks.alpaca_option_feed if hooks is not None else None
+        feed = choose_feed() if choose_feed is not None else None
+        if feed is None:
+            snaps = await self.broker.get_option_snapshots(list(symbols))
+        else:
+            try:
+                snaps = await self.broker.get_option_snapshots(list(symbols), feed=feed)
+            except BrokerError as exc:
+                if feed != "opra" or exc.status not in {401, 403}:
+                    raise
+                # Discard the entire failed request, including any earlier successful chunks.
+                if hooks is not None and hooks.alpaca_opra_denied is not None:
+                    hooks.alpaca_opra_denied()
+                feed = "indicative"
+                snaps = await self.broker.get_option_snapshots(list(symbols), feed=feed)
+        grade = ("realtime" if feed == "opra" else "indicative" if feed is not None or hooks is None
+                 else hooks.option_feed_grade)
         out: dict[str, ContractQuote] = {}
         for sym in symbols:
             occ = parse_occ(sym)
@@ -558,6 +575,8 @@ class OptionsManager(DeskEngineMixin):
                 _f(q.get("bp")), _f(q.get("ap")), _parse_ts(q.get("t")),
                 int(float(oi)) if oi not in (None, "") else None,
                 _f(g.get("delta")), _f(snap.get("impliedVolatility")),
+                grade=grade, source=f"alpaca_{feed}" if feed is not None else "alpaca",
+                greeks_source="alpaca" if hooks is not None and _f(g.get("delta")) is not None else None,
             )
         return out
 

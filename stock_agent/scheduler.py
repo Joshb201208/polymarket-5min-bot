@@ -1001,6 +1001,11 @@ class StockAgentScheduler:
                 await self.alerts.flush(max_budget_sec=7)
         except Exception as exc:
             logger.warning("Alert delivery deferred: %s", type(exc).__name__)
+        if (provider := getattr(self, "_desk_provider", None)) is not None and resolve_mode(self.config).may_manage:
+            try:
+                await provider.refresh_alpaca_feed()
+            except Exception as exc:
+                logger.warning("Options quote feed refresh incomplete: %s", type(exc).__name__)
 
     async def _tick_until_stopped(self) -> None:
         tick = asyncio.create_task(self._tick(_now_et()))
@@ -2349,8 +2354,10 @@ class StockAgentScheduler:
             logger.warning("Daily options brief unavailable: %s", type(exc).__name__)
         if week_end:
             try:
+                provider = getattr(self, "_desk_provider", None)
+                grade = "realtime" if provider is not None and provider.alpaca_feed() == "opra" else "indicative"
                 async with asyncio.timeout(8):
-                    embeds, _ = await builder.build_weekly_options_scorecard(as_of_date=day)
+                    embeds, _ = await builder.build_weekly_options_scorecard(as_of_date=day, quote_grade=grade)
                 if embeds:
                     self.alerts.alert("info", f"Weekly Options Scorecard: {day}", "",
                                       key=f"weekly_options_scorecard:{now.strftime('%Y-%W')}",

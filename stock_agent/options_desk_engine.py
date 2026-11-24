@@ -37,7 +37,7 @@ from stock_agent.options_registry import REGISTRY, FamilySpec, openable
 from stock_agent.options_select import (
     ChainView, Selection, SelectionRequest, SelectReject, VolInputs, select, selection_max_loss_cap,
 )
-from stock_agent.options_structs import QuoteGrade
+from stock_agent.options_structs import QuoteGrade, weakest
 from stock_agent.options_tables import FEE_PER_CONTRACT, HARD_CAP_BPS, PROBATION_BPS, PROMOTED_BPS
 from stock_agent.risk_manager import RiskControls, TradeIntent, TradeKind
 
@@ -79,6 +79,8 @@ class DeskHooks:
     # With prepare configured, context is synchronous and receives the exact reconciled
     # snapshot used in the risk verdict, plus the immutable pre-fetched option marks.
     prepare: Callable[..., Any] | None = None
+    alpaca_option_feed: Callable[[], str] | None = None
+    alpaca_opra_denied: Callable[[], None] | None = None
 
 
 # R10: stock credit verticals only; a release on or before this many sessions out is refused
@@ -149,9 +151,6 @@ class DeskEngineMixin:
             return None
         chosen = {x["symbol"]: x for x in contracts}
         quotes = await self._quotes(sorted(chosen), chosen)  # type: ignore[attr-defined]
-        grade = self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value
-        quotes = {k: replace(q, grade=grade, source="alpaca", greeks_source="alpaca" if q.delta is not None else None)
-                  for k, q in quotes.items()}
         vol: VolInputs | None = None
         if self._desk and self._desk.vol is not None:
             try:
@@ -1200,8 +1199,12 @@ class DeskEngineMixin:
                 limit = math.ceil(cap * 100 - 1e-6) / 100  # a whole cent, never a larger debit than the cap
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
-            st.order_grades[st.close_client_id] = (  # the exit's own feed grade, never the entry's
-                self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value)
+            exit_grade = weakest(  # the exit's own grades, never the entry's
+                quotes[lg.symbol].grade if lg.symbol in quotes else QuoteGrade.UNAVAILABLE for lg in st.legs
+            )
+            # The ledger stores a conservative grade when quotes are missing; incomplete evidence remains unscorable.
+            st.order_grades[st.close_client_id] = (QuoteGrade.INDICATIVE if exit_grade is QuoteGrade.UNAVAILABLE
+                                                   else exit_grade).value
             st.exit_reason = reason.value
             st.state = StructState.CLOSING.value
             self._save()  # type: ignore[attr-defined]
