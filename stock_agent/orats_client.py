@@ -3022,14 +3022,11 @@ class OratsClient:
             return dict(quotes), None
 
         expiries = sorted({q.expiry for q in quotes.values()})
+        today = utc_datetime(now or self._now()).date()
         strikes_env = await self.get_chain_strikes(
             sym,
-            dte_range=(
-                max(0, (min(expiries) - utc_datetime(now or self._now()).date()).days - 1),
-                max(1, (max(expiries) - utc_datetime(now or self._now()).date()).days + 1),
-            )
-            if expiries
-            else None,
+            min_dte=max(0, (min(expiries) - today).days - 1) if expiries else 7,
+            max_dte=max(1, (max(expiries) - today).days + 1) if expiries else 65,
             priority=BudgetPriority.P1_ORDER,
         )
         orats_map = strikes_env.data
