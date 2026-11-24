@@ -220,7 +220,7 @@ class OptionsSnapshotService:
                 break
             result = await self.options.preview(symbol, family, view, idea=probe)
             if isinstance(result, Selection):
-                template = self._template(nomination, result, event, expiry)
+                template = self._template(nomination, result, event, thesis, expiry)
                 if template:
                     templates.append(template)
             else:
@@ -247,7 +247,7 @@ class OptionsSnapshotService:
                             "event_move_expires_at": expiry.isoformat(),
                         })
 
-    def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None,
+    def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None, thesis: ThesisFacts | None,
                   expiry: datetime) -> TemplateFacts | None:
         now, snapshot = self.clock(), self.ledger.last_snapshot()
         if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
@@ -267,6 +267,16 @@ class OptionsSnapshotService:
                   if event and is_event else 0)
         debit_fraction = ((sel.ladder_ps[-1] + FEE_PER_CONTRACT * sum(l.ratio for l in sel.legs) / 100) / sel.spot
                           if is_event else None)
+        # In-policy edge starts at .75; additional margin to the cap improves
+        # rank. Hard source/quote/conflict gates are independent of these scores.
+        edge = 0.0
+        if is_event and event and debit_fraction:
+            headroom = 1 - max(event.implied_move * 1.10, debit_fraction * 1.05) / event.median_abs_move
+            edge = max(0.0, min(1.0, .75 + headroom))
+        elif thesis is not None:
+            edge = thesis.effective_conviction / 10
+        evidence_quality = (.9 if is_event and event and not event.verified_delay_seconds else
+                            .8 if is_event or thesis is not None else 0.0)
         return TemplateFacts(
             family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
             standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
@@ -276,10 +286,10 @@ class OptionsSnapshotService:
                 if sel.family in (Family.CALL_DEBIT_SPREAD, Family.LONG_CALL) else delta < 0
             ),
             group_conflict=existing, qualified_pending_stock_buy=open_stock_buy, stock_exit_working=open_stock_exit,
-            edge_band=max(0.0, min(1.0, 1 - event.implied_move / event.median_abs_move))
-            if is_event and event and event.median_abs_move > 0 else .5,
+            edge_band=edge,
             execution_quality=max(0.0, min(1.0, 1 - sel.expected_friction_usd / max(1, sel.payoff.max_loss))),
-            portfolio_fit=.5, evidence_quality=.5,
+            portfolio_fit=.8 if not (existing or open_stock_buy or open_stock_exit) else 0.0,
+            evidence_quality=evidence_quality,
             event_expiry_buffer=buffer or 0, abs_net_delta=abs(delta) if delta is not None else None,
             worst_debit_fraction_of_spot=debit_fraction,
         )
