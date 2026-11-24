@@ -147,87 +147,139 @@ def _sources(st, sid):
     return sorted({r[0] for r in st.conn.execute("SELECT source FROM opt_fills WHERE structure_id=?", (sid,))})
 
 
-def test_ordinary_full_fill_is_one_broker_timed_slice_per_leg_and_scores(world, tmp_path):
+SINGLE = next(c for c in DESK_CASES if c.family == "index_put_hedge")  # one-leg desk family
+
+
+def test_ordinary_full_fill_is_proved_by_venue_fills_and_scores(world, tmp_path):
     m, st, s = _open(world, tmp_path, next(c for c in DESK_CASES if c.family == "iron_condor"))
     opens = [f for f in s.leg_fills if f["purpose"] == "open"]
-    assert {f["proof"] for f in opens} == {"order_complete"} and all(f["at"] for f in opens)
+    assert {f["proof"] for f in opens} == {"activity"} and all(f["at"] for f in opens)
     _close(m, world, s)
-    assert _sources(st, s.id) == ["book_order_complete"]
+    assert _sources(st, s.id) == ["book_activity"]
     state, pnl, reason = _score(st, s.id)
     assert pnl is not None, reason
 
 
-def _two_lot(world, tmp_path, monkeypatch, case=STRADDLE):
-    seed(world, case)
+def _two_lot(world, tmp_path, monkeypatch, case=STRADDLE, *, requote=None):
+    """A two-lot open the fake fills one unit per minute. The poller only ever hands the
+    terminal order to the engine, so the partial is never surfaced to the fill recorder;
+    the venue FILL activities are the only record of the two executions."""
+    syms = seed(world, case)
     m, st = _desk(world, tmp_path, case)
     monkeypatch.setattr(m, "_lots", lambda *a, **k: 2)
     for _ in range(6):  # every rung of the entry ladder fills one unit per minute
         world.alpaca.script_mleg_partial_units([1, 1])
+        for sym in syms:
+            world.alpaca.script_partial_fills(sym, [1, 1])
+    if requote:
+        real = m.broker.get_order
+        state = {"n": 0}
+
+        async def get_order(oid):
+            o = await real(oid)
+            state["n"] += 1
+            if state["n"] == 1:
+                requote()  # the market moves between the two executions
+            return o
+
+        monkeypatch.setattr(m.broker, "get_order", get_order)
     out = evaluate(m, case, world)
     world.alpaca.mleg_unit_scripts.clear()
+    world.alpaca.fill_scripts.clear()
+    if requote:
+        monkeypatch.setattr(m.broker, "get_order", real)
     assert out.opened, out.reason
     return m, st, m.get(out.opened)
 
 
-async def _observe_partial_then_complete(m, s):
-    """Replay what the desk sees when it polls mid-fill: a partial snapshot, then the final one."""
-    final = await m.broker.get_order(s.open_order_id)
-    part_legs = [lg.model_copy(update={"filled_qty": 1.0, "filled_at": None}) for lg in final.legs]
-    partial = final.model_copy(update={"status": "partially_filled", "filled_qty": 1.0, "filled_at": None,
-                                       "legs": part_legs})
-    s.leg_fills = [f for f in s.leg_fills if f["purpose"] != "open"]
-    m._note_leg_fills(s, partial, "open")
-    m._note_leg_fills(s, final, "open")
-    assert {f["proof"] for f in s.leg_fills if f["purpose"] == "open"} == {"unproved"}
-    await m._prove_leg_fills(s, final)
-
-
-def test_partial_then_complete_is_proved_by_fill_activities_and_scores_per_slice(world, tmp_path, monkeypatch):
+def test_unsurfaced_partial_is_scored_per_venue_execution(world, tmp_path, monkeypatch):
     m, st, s = _two_lot(world, tmp_path, monkeypatch)
-    assert s.qty == 2
-    asyncio.run(_observe_partial_then_complete(m, s))
     opens = [f for f in s.leg_fills if f["purpose"] == "open"]
-    assert {f["proof"] for f in opens} == {"activity"}, opens
+    assert s.qty == 2 and {f["proof"] for f in opens} == {"activity"}, opens
     for lg in s.legs:
         mine = sorted((f for f in opens if f["contract"] == lg.symbol), key=lambda f: f["at"])
         assert len(mine) == 2 and sum(abs(f["qty"]) for f in mine) == 2  # one slice per execution
         assert mine[0]["at"] < mine[1]["at"] and mine[0]["slice_id"] != mine[1]["slice_id"]
-    m._save()
     _close(m, world, s)
-    assert "book_activity" in _sources(st, s.id) and "book_unproved" not in _sources(st, s.id)
+    assert _sources(st, s.id) == ["book_activity"]
     state, pnl, reason = _score(st, s.id)
     assert state == "closed" and pnl is not None, reason
 
 
-def test_partial_without_obtainable_activities_is_unscorable(world, tmp_path, monkeypatch):
-    m, st, s = _two_lot(world, tmp_path, monkeypatch)
+def test_hedge_order_with_two_unsurfaced_executions_scores_each_execution(world, tmp_path, monkeypatch):
+    """K's reproduction on the real path: one two-lot order executes a unit, the market
+    moves, the second unit executes a minute later. The engine only ever handled the
+    terminal order; the venue FILLs are the slices and each is stored and scored as its
+    own execution (the -102.60 arithmetic is pinned in test_options_ledger_slices)."""
+    def requote():
+        for sym, q in list(world.alpaca.quotes.items()):
+            if len(sym) > 10 and q.ask and q.ask > 0.5:
+                world.alpaca.set_option_quote(sym, round(q.bid - 0.40, 2), round(q.ask - 0.40, 2))
+
+    m, st, s = _two_lot(world, tmp_path, monkeypatch, SINGLE, requote=requote)
+    for lg in s.legs:
+        mine = sorted((f for f in s.leg_fills if f["purpose"] == "open" and f["contract"] == lg.symbol),
+                      key=lambda f: f["at"])
+        assert [f["proof"] for f in mine] == ["activity", "activity"], mine
+        assert [abs(f["qty"]) for f in mine] == [1, 1]
+        assert mine[0]["at"] < mine[1]["at"] and mine[0]["slice_id"] != mine[1]["slice_id"]
+    _close(m, world, s)
+    state, pnl, reason = _score(st, s.id)
+    assert state == "closed" and pnl is not None, reason
+    rows = st.conn.execute("SELECT contract, qty, price, source FROM opt_fills WHERE structure_id=? AND"
+                           " client_order_id=? ORDER BY contract, at", (s.id, s.open_client_id)).fetchall()
+    want = sorted((f["contract"], f["qty"], f["price"], "book_activity") for f in s.leg_fills
+                  if f["purpose"] == "open")
+    assert sorted(tuple(r) for r in rows) == want and len(rows) == 4
+
+
+def test_activities_unavailable_fall_back_to_the_order_record(world, tmp_path, monkeypatch):
+    async def down(*a, **k):
+        raise BrokerError("network", "activities unavailable")
+
+    seed(world, STRADDLE)
+    m, st = _desk(world, tmp_path, STRADDLE)
+    monkeypatch.setattr(m.broker, "get_activities", down)
+    out = evaluate(m, STRADDLE, world)
+    s = m.get(out.opened)
+    opens = [f for f in s.leg_fills if f["purpose"] == "open"]
+    assert {f["proof"] for f in opens} == {"order_record"} and all(f["at"] for f in opens)
+    _close(m, world, s)
+    assert _sources(st, s.id) == ["book_order_complete"]  # D's order_record bucket
+    state, pnl, reason = _score(st, s.id)
+    assert pnl is not None, reason  # scorable for CUT/PAUSE; never counts toward PROMOTE
+
+
+def test_activities_that_do_not_reconcile_keep_the_order_record(world, tmp_path, monkeypatch):
+    seed(world, STRADDLE)
+    m, st = _desk(world, tmp_path, STRADDLE)
+    real = m.broker.get_activities
+
+    async def short(*a, **k):
+        return [dict(a, qty="0.5") for a in await real(*a, **k)]  # quantities that do not sum
+
+    monkeypatch.setattr(m.broker, "get_activities", short)
+    s = m.get(evaluate(m, STRADDLE, world).opened)
+    assert {f["proof"] for f in s.leg_fills if f["purpose"] == "open"} == {"order_record"}
+
+
+def test_report_time_retry_upgrades_the_fallback_idempotently(world, tmp_path, monkeypatch):
+    seed(world, STRADDLE)
+    m, st = _desk(world, tmp_path, STRADDLE)
+    real = m.broker.get_activities
 
     async def down(*a, **k):
         raise BrokerError("network", "activities unavailable")
 
     monkeypatch.setattr(m.broker, "get_activities", down)
-    asyncio.run(_observe_partial_then_complete(m, s))
-    assert {f["proof"] for f in s.leg_fills if f["purpose"] == "open"} == {"unproved"}
-    m._save()
-    _close(m, world, s)
-    state, pnl, reason = _score(st, s.id)
-    assert pnl is None and reason
-
-
-def test_activities_that_do_not_reconcile_leave_the_leg_unscorable(world, tmp_path, monkeypatch):
-    m, st, s = _two_lot(world, tmp_path, monkeypatch)
-    real = m.broker.get_activities
-
-    async def short(*a, **k):
-        return list(await real(*a, **k))[:1]  # one execution missing
-
-    monkeypatch.setattr(m.broker, "get_activities", short)
-    asyncio.run(_observe_partial_then_complete(m, s))
-    assert "unproved" in {f["proof"] for f in s.leg_fills if f["purpose"] == "open"}
-    m._save()
-    _close(m, world, s)
-    state, pnl, reason = _score(st, s.id)
-    assert pnl is None and reason
+    s = m.get(evaluate(m, STRADDLE, world).opened)
+    raw = {f["contract"]: f["at"] for f in s.leg_fills}
+    monkeypatch.setattr(m.broker, "get_activities", real)
+    assert run(m.retry_fill_proofs()) == 1
+    assert {f["proof"] for f in s.leg_fills} == {"activity"}
+    assert {f["contract"]: f["at"] for f in s.leg_fills} == raw  # the broker's own execution times
+    before = list(s.leg_fills)
+    assert run(m.retry_fill_proofs()) == 0 and s.leg_fills == before
 
 
 def _synthetic_complete(s, cid, times):

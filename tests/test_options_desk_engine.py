@@ -321,3 +321,32 @@ def test_uw_flow_idea_in_f_format_opens_one_probation_lot(world, tmp_path):
     flow_only = replace(uw, proof=replace(base.proof, predicates=dict(base.proof.predicates, flow_plus_news=True)))
     assert run(m2.evaluate_idea(flow_only, deadline=now + timedelta(seconds=10))).reason == "idea: flow_without_news"
     assert not risk2.intents
+
+
+def test_desk_opened_legacy_family_close_records_its_own_quote_defect_a03(world, tmp_path):
+    """DEFECT-A-03: a desk long call closes through the legacy _close path; the exit must
+    record its own leg quote, grade and broker-proved fills, or R6 can never score it."""
+    m, risk = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    a = world.alpaca
+    for k in (100, 105):
+        a.add_option_contract("AAA", EXP, "call", k, open_interest=1000)
+        sym = occ_symbol("AAA", EXP, "call", k)
+        a.set_option_quote(sym, 3.00 if k == 100 else 1.00, 3.05 if k == 100 else 1.04)
+        a.set_option_greeks(sym, 0.5 if k == 100 else 0.3, 0.3)
+    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,),
+                   {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
+                   ("thesis:t1",), now - timedelta(minutes=1), now + timedelta(minutes=30), thesis_id="t1",
+                   effective_conviction=9)
+    out = run(m.evaluate_idea(idea(now, proof=p, family_hint=Family.LONG_CALL, role=Role.DIRECTIONAL,
+                                   source=IdeaSource.EQUITY_RESEARCH), deadline=now + timedelta(seconds=10)))
+    assert out.opened, out.reason
+    st = m.get(out.opened)
+    assert not m.is_v2(st)  # the legacy exit path
+    st.close_attempts = 1
+    run(m._close(st, ExitReason.TIME_EXIT, world.clock.now()))
+    assert st.st is StructState.CLOSED, st.notes
+    assert st.close_client_id in st.order_quotes and st.order_quotes[st.close_client_id]
+    assert st.order_grades[st.close_client_id] == "indicative"
+    closes = [f for f in st.leg_fills if f["purpose"] == "close"]
+    assert closes and {f["proof"] for f in closes} == {"activity"}

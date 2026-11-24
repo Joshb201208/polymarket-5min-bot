@@ -70,6 +70,7 @@ from stock_agent.options_policy import (
 from stock_agent.options_desk_engine import DeskEngineMixin, DeskHooks, DeskStressReadout
 from stock_agent.options_exec import classify_error
 from stock_agent.options_settings import OptionsSettings, load_options_settings
+from stock_agent.options_structs import QuoteGrade
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
 logger = logging.getLogger(__name__)
@@ -880,6 +881,7 @@ class OptionsManager(DeskEngineMixin):
             order = await self._wait_or_cancel(order)
             self._apply_open_order(st, order)
             self._save()
+            await self._prove_leg_fills(st, order)
             if st.st is not StructState.VOID:
                 break
         if st.st is StructState.OPEN:
@@ -983,6 +985,7 @@ class OptionsManager(DeskEngineMixin):
         activities = await self.broker.get_activities(OPTION_ACTIVITY_TYPES, after=after)
 
         rep = ReconcileReport()
+        terminal_seen: list[tuple[Structure, BrokerOrder]] = []
         # 1. orders in flight
         for st in self.structures:
             if st.id not in pending_orders:
@@ -994,12 +997,15 @@ class OptionsManager(DeskEngineMixin):
                     st.note("no broker order under the client id; voided")
                 else:
                     self._apply_open_order(st, o)
+                    if o.is_terminal:
+                        terminal_seen.append((st, o))
             elif st.st is StructState.CLOSING:
                 if o is None:
                     st.state = StructState.OPEN.value
                     st.note("closing order not found at broker; back to open")
                 elif o.is_terminal:
                     self._apply_close_order(st, o, now)
+                    terminal_seen.append((st, o))
                     if st.st is StructState.CLOSED:
                         rep.closed.append(st.id)
 
@@ -1075,6 +1081,8 @@ class OptionsManager(DeskEngineMixin):
             if sid not in self.meta.get("journaled_unknown", []):
                 self._j("options.reconcile_unknown", structure_id=sid)
         self.meta["journaled_unknown"] = rep.unknown
+        for st, o in terminal_seen:  # venue executions for every terminal attempt (R6 ruling)
+            await self._prove_leg_fills(st, o)
         await self._flush_closed(now)
         return rep
 
@@ -1362,6 +1370,19 @@ class OptionsManager(DeskEngineMixin):
                         self._save()
                         return "no usable quote"
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
+            if st.open_client_id and st.open_client_id in st.order_quotes:
+                # a desk-opened debit family (DEFECT-A-03): the exit records its own quote and
+                # grade like V2 so R6 can score it; legacy book structures stay NULL (ruling 3)
+                if frac is None:
+                    try:
+                        quotes = await self._quotes([lg.symbol for lg in st.legs])
+                    except BrokerError as e:
+                        if e.uncertain or e.kind == "auth":
+                            raise
+                        quotes = {}
+                st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
+                st.order_grades[st.close_client_id] = (
+                    self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value)
             st.exit_reason = reason.value
             st.state = StructState.CLOSING.value
             self._save()  # write-ahead
@@ -1384,6 +1405,7 @@ class OptionsManager(DeskEngineMixin):
             self._save()
             order = await self._wait_or_cancel(order)
             self._apply_close_order(st, order, now, fallback_state=fallback, count_attempt=False)
+            await self._prove_leg_fills(st, order)
             self._save()
             await self._flush_closed(now)
             status = order.status

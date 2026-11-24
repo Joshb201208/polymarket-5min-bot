@@ -1191,7 +1191,8 @@ class OptionsLedger:
                     c.execute("DELETE FROM opt_fills WHERE evidence_id=?", (r["evidence_id"],))
             for f in recs:
                 proof = str(f.get("proof") or "unproved")
-                source = {"order_complete": "book_order_complete", "activity": "book_activity"}.get(
+                source = {"order_record": "book_order_complete", "order_complete": "book_order_complete",
+                          "activity": "book_activity"}.get(
                     proof, "book_unproved")
                 c.execute("INSERT OR REPLACE INTO opt_fills(evidence_id, structure_id, client_order_id, contract, qty,"
                           " price, at, source) VALUES (?,?,?,?,?,?,?,?)",  # book rows mirror the book exactly

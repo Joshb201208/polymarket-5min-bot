@@ -819,34 +819,32 @@ class DeskEngineMixin:
         return out
 
     def _note_leg_fills(self, st: Structure, order: Any, purpose: str) -> None:
-        """Per-leg fill evidence from a broker order snapshot (lead R6 provenance ruling).
+        """Per-leg fill evidence from a broker order record (lead R6 provenance ruling).
 
         Only broker timestamps count: the leg's ``filled_at``, or the parent's for an atomic
-        package that is complete. An order first seen complete with a broker time is one
-        slice per leg at that time and average price (the broker's statement). Anything
-        else - a partial, a cancel after partial, a leg seen growing across snapshots, or
-        no broker time - is ``unproved`` (at=None, unscorable) until FILL activities prove
-        the individual executions (``_prove_leg_fills``)."""
+        package that is complete. A terminal order (filled, or ended with a partial fill)
+        gives one ``order_record`` slice per leg at that time and the broker's average
+        price; ``_prove_leg_fills`` then replaces it with the venue FILL executions when
+        they reconcile. A working order, or no broker time, is ``unproved`` (unscorable)."""
         cid = order.client_order_id or (st.open_client_id if purpose == "open" else st.close_client_id) or ""
         children = list(order.legs or ())
         if not children and len(st.legs) == 1:
             children = [order]
         complete = str(order.status or "") == "filled"
+        terminal = bool(getattr(order, "is_terminal", complete))
         for bo in children:
             sym = bo.symbol or (st.legs[0].symbol if len(st.legs) == 1 else "")
             qty = int(round(bo.filled_qty or 0))
             if not sym or qty <= 0 or bo.filled_avg_price is None:
                 continue
-            mine = [f for f in st.leg_fills if f.get("cid") == cid and f.get("contract") == sym]
-            if any(f.get("proof") == "activity" for f in mine):
-                continue  # already proved execution by execution
             signed = qty if bo.side == "buy" else -qty
-            if any(f.get("proof") == "order_complete" and int(f["qty"]) == signed for f in mine):
-                continue
+            mine = [f for f in st.leg_fills if f.get("cid") == cid and f.get("contract") == sym]
+            if mine and all(f.get("proof") == "activity" for f in mine) and sum(int(f["qty"]) for f in mine) == signed:
+                continue  # already proved execution by execution
             at = bo.filled_at or (order.filled_at if complete else None)
-            if not mine and complete and at is not None:
+            if terminal and at is not None:
                 rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": signed,
-                       "price": float(bo.filled_avg_price), "at": at.isoformat(), "proof": "order_complete",
+                       "price": float(bo.filled_avg_price), "at": at.isoformat(), "proof": "order_record",
                        "slice_id": "order"}
             else:
                 rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": signed,
@@ -854,17 +852,21 @@ class DeskEngineMixin:
             st.leg_fills = [f for f in st.leg_fills if not (f.get("cid") == cid and f.get("contract") == sym)]
             st.leg_fills.append(rec)
 
-    async def _prove_leg_fills(self, st: Structure, order: Any) -> None:
-        """Replace ``unproved`` leg records of this order with the broker's per-execution FILL
-        activities (https://docs.alpaca.markets/us/docs/account-activities). Each leg must
-        reconcile exactly - symbol, side, order association and total quantity - or it
-        stays unproved (unscorable). Never fabricates a slice."""
-        if order is None:
-            return
+    async def _prove_leg_fills(self, st: Structure, order: Any) -> bool:
+        """For a terminal order, replace its legs' ``order_record`` / ``unproved`` records
+        with the venue FILL executions (https://docs.alpaca.markets/us/docs/account-activities,
+        order_id filter: https://docs.alpaca.markets/us/changelog/2026-07-29-order-id-filter-9c4bad7)
+        when each leg reconciles exactly - symbol, side, order association, quantities
+        summing to the broker's filled quantity. Otherwise the record stays as it was (the
+        ``order_record`` fallback, or unscorable). Never fabricates a slice. Returns True
+        when every leg of the order is activity-proved."""
+        if order is None or not getattr(order, "is_terminal", False):
+            return False
         cid = order.client_order_id or ""
-        todo = {f["contract"]: f for f in st.leg_fills if f.get("cid") == cid and f.get("proof") == "unproved"}
+        todo = {f["contract"]: f for f in st.leg_fills
+                if f.get("cid") == cid and f.get("proof") in ("order_record", "unproved")}
         if not todo:
-            return
+            return any(f.get("cid") == cid for f in st.leg_fills)
         ids = [i for i in dict.fromkeys([order.id, *(bo.id for bo in (order.legs or ()))]) if i]
         acts: dict[str, dict] = {}
         try:
@@ -875,7 +877,8 @@ class DeskEngineMixin:
         except Exception as e:
             self._j("options.fill_proof_unavailable", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
                     error_class=type(e).__name__)
-            return
+            return False
+        proved = True
         for sym, rec in todo.items():
             side = "buy" if int(rec["qty"]) > 0 else "sell"
             mine = [a for a in acts.values() if a.get("symbol") == sym and a.get("side") == side]
@@ -887,10 +890,10 @@ class DeskEngineMixin:
                 slices = []
             total = sum(q for _, q, _, _ in slices)
             if not slices or abs(total - abs(int(rec["qty"]))) > 1e-9 or any(
-                    q <= 0 or q != int(q) or t.tzinfo is None for _, q, _, t in slices):
-                st.note(f"fill proof failed for {sym}: activities do not reconcile")
+                    q <= 0 or q != int(q) or t.utcoffset() is None for _, q, _, t in slices):
+                proved = False
                 self._j("options.fill_proof_mismatch", structure_id=st.id, client_order_id=cid,  # type: ignore[attr-defined]
-                        contract=sym, activities=len(slices))
+                        contract=sym, activities=len(slices), fallback=rec.get("proof"))
                 continue
             sign = 1 if side == "buy" else -1
             st.leg_fills = [f for f in st.leg_fills if not (f.get("cid") == cid and f.get("contract") == sym)]
@@ -898,6 +901,31 @@ class DeskEngineMixin:
                 st.leg_fills.append({"cid": cid, "purpose": rec["purpose"], "contract": sym, "qty": sign * int(q),
                                      "price": px, "at": t.isoformat(), "proof": "activity", "slice_id": aid})
         self._save()  # type: ignore[attr-defined]
+        return proved
+
+    async def retry_fill_proofs(self, *, max_attempts: int = 3) -> int:
+        """Report-time retry (lead ruling): re-fetch FILL activities for recorded orders
+        still on the ``order_record`` fallback. Idempotent; raw broker times are kept as
+        the activities state them. Returns how many orders were upgraded."""
+        tries: dict[str, int] = self.__dict__.setdefault("_fill_proof_tries", {})
+        upgraded = 0
+        for st in list(self.structures):  # type: ignore[attr-defined]
+            cids = sorted({f["cid"] for f in st.leg_fills if f.get("proof") in ("order_record", "unproved")})
+            for cid in cids:
+                if tries.get(cid, 0) >= max_attempts:
+                    continue
+                tries[cid] = tries.get(cid, 0) + 1
+                try:
+                    order = await self.broker.get_order_by_client_id(cid)  # type: ignore[attr-defined]
+                except Exception:
+                    continue
+                if order is None or not order.is_terminal:
+                    continue
+                purpose = next(f["purpose"] for f in st.leg_fills if f.get("cid") == cid)
+                self._note_leg_fills(st, order, purpose)
+                if await self._prove_leg_fills(st, order):
+                    upgraded += 1
+        return upgraded
 
     # ------------------------------------------------------------ exits
     @staticmethod
