@@ -1371,7 +1371,7 @@ class AlertService:
         underlying: str,
         strategy: str,
         legs_summary: str,
-        realized_pnl: float,
+        realized_pnl: float | None,
         exit_reason: str,
         realized_pnl_pct: float | None = None,
         held_days: int | None = None,
@@ -1433,15 +1433,15 @@ class AlertService:
             # (skipped when emit_breach_alert=False so certified_loss_breaches telemetry owns it)
             if emit_breach_alert and max_loss is not None and float(max_loss) > 0:
                 ml = float(max_loss)
-                raw_f = float(realized_pnl)
+                raw_f = float(realized_pnl) if realized_pnl is not None else None
                 scored_breach = pnl_live_equiv is not None and float(pnl_live_equiv) < -R6_MAX_LOSS_BREACH_MULT * ml
-                if raw_f < -R6_MAX_LOSS_BREACH_MULT * ml or scored_breach:
+                if (raw_f is not None and raw_f < -R6_MAX_LOSS_BREACH_MULT * ml) or scored_breach:
                     self.alert_option_max_loss_breach(
                         underlying=underlying,
                         family=family or strategy,
                         structure_id=structure_id or "unknown",
                         stated_max_loss=ml,
-                        realized_pnl=raw_f,
+                        realized_pnl=raw_f if raw_f is not None else float(pnl_live_equiv or 0.0),
                         pnl_live_equiv=float(pnl_live_equiv) if pnl_live_equiv is not None else None,
                     )
             card_key = f"opt_close:{structure_id}" if structure_id else None
@@ -1457,17 +1457,25 @@ class AlertService:
 
         sym = str(underlying).upper()
         strat_label = strategy.replace("_", " ").title()
-        won = realized_pnl >= 0
-        word = "profit" if won else "loss"
-        pct_note = f" ({realized_pnl_pct:+.1%})" if realized_pnl_pct is not None else ""
-
-        desc = (
-            f"Closed our **{strat_label}** on **{sym}** for a **${abs(realized_pnl):,.2f} {word}**{pct_note}.\n\n"
-            f"**Why we closed it:** {exit_reason}"
-        )
+        if realized_pnl is None:
+            desc = (
+                f"Closed our **{strat_label}** on **{sym}** (P&L pending stock-book settlement).\n\n"
+                f"**Why we closed it:** {exit_reason}"
+            )
+            result_txt = "⚪ pending settlement"
+            won = True
+        else:
+            won = realized_pnl >= 0
+            word = "profit" if won else "loss"
+            pct_note = f" ({realized_pnl_pct:+.1%})" if realized_pnl_pct is not None else ""
+            desc = (
+                f"Closed our **{strat_label}** on **{sym}** for a **${abs(realized_pnl):,.2f} {word}**{pct_note}.\n\n"
+                f"**Why we closed it:** {exit_reason}"
+            )
+            result_txt = f"{'✅' if won else '❌'} ${realized_pnl:+,.2f}{pct_note}"
         fields = [
             {"name": "Contracts", "value": legs_summary, "inline": False},
-            {"name": "Result", "value": f"{'✅' if won else '❌'} ${realized_pnl:+,.2f}{pct_note}", "inline": True},
+            {"name": "Result", "value": result_txt, "inline": True},
             {"name": "Exit Rule", "value": exit_reason, "inline": True},
         ]
         if held_days is not None:

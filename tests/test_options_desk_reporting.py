@@ -1140,4 +1140,258 @@ def test_r10_earnings_cutoff_and_day_one_no_key_lane_coverage(world, tmp_path):
     assert "waiting for ORATS key" in brief_json
 
 
+def test_engine_v2_open_and_close_call_sites_emit_rich_cards_and_skip_sub_alert(world, tmp_path):
+    from dataclasses import replace as dc_replace
+    from decimal import Decimal as D
+
+    from stock_agent.options_desk_engine import DeskHooks
+    from stock_agent.options_desk_risk import OptionOrderRisk
+    from stock_agent.options_families import Family, Role, View
+    from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
+    from stock_agent.risk_manager import RiskVerdict
+    from tests.fakes import occ_symbol
+    from tests.options_support import EXP, make_manager
+
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 100.0, spread=0.02)
+    for strike, (bid, ask), delta in ((95, (2.20, 2.21), -0.22), (90, (1.10, 1.11), -0.12)):
+        world.alpaca.add_option_contract("AAA", EXP, "put", strike, open_interest=1000)
+        sym = occ_symbol("AAA", EXP, "put", strike)
+        world.alpaca.set_option_quote(sym, bid, ask)
+        world.alpaca.set_option_greeks(sym, delta, 0.30)
+
+    class _DeskRiskWithNotes:
+        def evaluate_trade(self, snapshot, intent, *, now=None, controls=None):
+            worst = abs(intent.option_worst_net_premium or 0)
+            risk = OptionOrderRisk(
+                D(500) - worst + D(5),
+                D(5),
+                D(500),
+                D(500) - worst,
+                D(0),
+                D(9500),
+                notes=("dividend_date_unknown",),
+            )
+            return RiskVerdict(True, (), option_order_risk=risk)
+
+        def desk_stress_status(self, snapshot, *, controls, now=None):
+            return ()
+
+    hooks = DeskHooks(
+        context=lambda now: "ctx",
+        vol=lambda sym, quotes, now: ({k: dc_replace(q, greeks_source="orats") for k, q in quotes.items()}, None),
+        earnings=lambda s: (True, date(2026, 12, 10)),
+        dividends=lambda s: (),
+    )
+    svc = AlertService(_v2_config(), outbox_path=tmp_path / "eng_alerts.json", clock=lambda: NOW_UTC)
+    m = make_manager(
+        world,
+        tmp_path / "eng_book",
+        risk=_DeskRiskWithNotes(),
+        engine_v2=True,
+        desk_enabled=True,
+        families=("put_credit_spread", "long_call"),
+    )
+    m._desk = hooks
+    m.alerts = svc
+
+    now = world.clock.now()
+    proof = EntryProof(
+        ProofKind.VOL_RICH,
+        1,
+        "AAA",
+        View.BULLISH,
+        (Family.PUT_CREDIT_SPREAD,),
+        {
+            "policy_preview": True,
+            "conflict_clear": True,
+            "typed_authority": True,
+            "material_news": True,
+            "ex_earnings_iv_pair": True,
+        },
+        ("synthetic",),
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=30),
+    )
+    desk_idea = DeskIdea(
+        idea_id="idea_open_1",
+        source=IdeaSource.NEWS,
+        underlying="AAA",
+        role=Role.INCOME,
+        proof=proof,
+        score=1.0,
+        nominated_at=now,
+        expires_at=now + timedelta(minutes=20),
+        story_id="story_open_1",
+        family_hint=Family.PUT_CREDIT_SPREAD,
+        meta={"reason": "Elevated put skew ahead of Dec release"},
+    )
+    out = run(m.evaluate_idea(desk_idea, deadline=now + timedelta(seconds=10)))
+    assert out.opened, out.reason
+    assert len(svc.outbox) == 1
+    open_ev = svc.outbox[0].event
+    open_json = json.dumps(open_ev.embeds, ensure_ascii=False)
+    assert "Options Opened — AAA (Put Credit Spread)" in open_json
+    assert "Dividend date unknown" in open_json
+    assert "spans `2026-12-10` earnings" in open_json
+
+    # Simulate an unscorable V2 close with realized loss > 1.05x certified max loss:
+    # _closed_alert must render unscorable (H-01) and skip emit_breach_alert on #risk.
+    st = m.get(out.opened)
+    assert st is not None
+    st.state = "closed"
+    st.exit_reason = "stop_loss"
+    st.realized_pnl = -600.0  # > 1.05 * certified_max_loss
+    st.closed_at = (now + timedelta(days=2)).isoformat()
+    run(m._closed_alert(st, now + timedelta(days=2)))
+
+    trade_cards = [it.event for it in svc.outbox if it.event.channel_key == "options:trades"]
+    risk_breaches = [it.event for it in svc.outbox if it.event.channel_key == "risk"]
+    assert len(trade_cards) == 2
+    close_json = json.dumps(trade_cards[-1].embeds, ensure_ascii=False)
+    assert "unscorable:" in close_json
+    assert risk_breaches == []
+
+
+def test_engine_delivery_assignment_and_non_scan_blocked_idea_call_sites(world, tmp_path):
+    from dataclasses import replace as dc_replace
+
+    from stock_agent.options_book import Leg, StructState, Structure
+    from stock_agent.options_desk_engine import DeskHooks
+    from stock_agent.options_families import Family, Role, View
+    from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
+    from stock_agent.risk_manager import RiskVerdict
+    from tests.fakes import occ_symbol
+    from tests.options_support import EXP, make_manager
+
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 100.0, spread=0.02)
+    p95 = occ_symbol("AAA", EXP, "put", 95)
+    p90 = occ_symbol("AAA", EXP, "put", 90)
+    for strike, sym, (bid, ask), delta in (
+        (95, p95, (2.20, 2.21), -0.22),
+        (90, p90, (1.10, 1.11), -0.12),
+    ):
+        world.alpaca.add_option_contract("AAA", EXP, "put", strike, open_interest=1000)
+        world.alpaca.set_option_quote(sym, bid, ask)
+        world.alpaca.set_option_greeks(sym, delta, 0.30)
+
+    class _RejectingRisk:
+        def evaluate_trade(self, snapshot, intent, *, now=None, controls=None):
+            return RiskVerdict(False, ("desk_stress_name",), option_order_risk=None)
+
+        def desk_stress_status(self, snapshot, *, controls, now=None):
+            return ()
+
+    hooks = DeskHooks(
+        context=lambda now: "ctx",
+        vol=lambda sym, quotes, now: ({k: dc_replace(q, greeks_source="orats") for k, q in quotes.items()}, None),
+        earnings=lambda s: (True, None),
+        dividends=lambda s: (),
+    )
+    svc = AlertService(_v2_config(), outbox_path=tmp_path / "blk_alerts.json", clock=lambda: NOW_UTC)
+    m = make_manager(
+        world,
+        tmp_path / "blk_book",
+        risk=_RejectingRisk(),
+        engine_v2=True,
+        desk_enabled=True,
+        families=("put_credit_spread",),
+    )
+    m._desk = hooks
+    m.alerts = svc
+
+    now = world.clock.now()
+    proof = EntryProof(
+        ProofKind.VOL_RICH,
+        1,
+        "AAA",
+        View.BULLISH,
+        (Family.PUT_CREDIT_SPREAD,),
+        {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
+        ("synthetic",),
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=30),
+    )
+
+    # 1. Scanner idea rejection stays silent on #options:risk
+    scan_idea = DeskIdea(
+        idea_id="scan_blk_1",
+        source=IdeaSource.ORATS_SCAN,
+        underlying="AAA",
+        role=Role.INCOME,
+        proof=proof,
+        score=1.0,
+        nominated_at=now,
+        expires_at=now + timedelta(minutes=20),
+        family_hint=Family.PUT_CREDIT_SPREAD,
+    )
+    out_scan = run(m.evaluate_idea(scan_idea, deadline=now + timedelta(seconds=10)))
+    assert not out_scan.opened
+    assert [it.event for it in svc.outbox if it.event.channel_key == "options:risk"] == []
+
+    # 2. Non-scan (NEWS) idea rejection emits plain-English blocked-option alert
+    news_proof = EntryProof(
+        ProofKind.VOL_RICH,
+        1,
+        "AAA",
+        View.BULLISH,
+        (Family.PUT_CREDIT_SPREAD,),
+        {"policy_preview": True, "conflict_clear": True, "typed_authority": True, "material_news": True},
+        ("synthetic",),
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=30),
+    )
+    news_idea = DeskIdea(
+        idea_id="news_blk_1",
+        source=IdeaSource.NEWS,
+        underlying="AAA",
+        role=Role.INCOME,
+        proof=news_proof,
+        score=1.0,
+        nominated_at=now,
+        expires_at=now + timedelta(minutes=20),
+        story_id="story_blk_1",
+        family_hint=Family.PUT_CREDIT_SPREAD,
+    )
+    out_news = run(m.evaluate_idea(news_idea, deadline=now + timedelta(seconds=10)))
+    assert not out_news.opened
+    blocked_events = [it.event for it in svc.outbox if it.event.channel_key == "options:risk"]
+    assert len(blocked_events) == 1
+    assert "Option idea blocked — AAA" in blocked_events[0].title
+    assert "single-name -10% shock stress cap reached" in blocked_events[0].body
+
+    # 3. OPASN delivery on short put leg emits rich alert_option_assignment card
+    st_assign = Structure(
+        id="st_assign_1",
+        underlying="AAA",
+        strategy="put_credit_spread",
+        direction="bullish",
+        qty=1,
+        expiry=EXP.isoformat(),
+        legs=[Leg(p95, "sell", "put", 95.0, EXP.isoformat(), 1)],
+        state=StructState.OPEN.value,
+        opened_at=(now - timedelta(days=1)).isoformat(),
+        family="put_credit_spread",
+        quote_grade="delayed",
+    )
+    m._ensure_loaded()
+    m.structures.append(st_assign)
+    m._save()
+    world.alpaca._nta("OPASN", symbol=p95, qty=1)
+    mon = run(m.monitor(now))
+    assert mon.reconcile is not None and mon.reconcile.deliveries
+    assign_events = [
+        it.event
+        for it in svc.outbox
+        if it.event.channel_key == "options:risk" and "Assignment on AAA" in it.event.title
+    ]
+    assert len(assign_events) == 1
+    assign_json = json.dumps(assign_events[0].embeds, ensure_ascii=False)
+    assert "+100 shares" in assign_events[0].title
+    assert "$95.00" in assign_json
+    assert "-$9,500" in assign_json
+
+
+
 

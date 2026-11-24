@@ -384,6 +384,48 @@ class DeskEngineMixin:
                                 self._calendar_days, **kw)  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------ evaluate
+    _SCANNER_IDEA_SOURCES = frozenset({IdeaSource.ORATS_SCAN, IdeaSource.RESCAN})
+
+    @staticmethod
+    def _blocked_reason_code_and_detail(reason: str) -> tuple[str, str]:
+        raw = str(reason or "").strip()
+        if raw.startswith("risk: "):
+            parts = [p.strip() for p in raw[6:].split(";") if p.strip()]
+            head = parts[0] if parts else "risk_gate"
+            tail = "; ".join(parts[1:]) if len(parts) > 1 else ""
+            return head, tail
+        if raw.startswith("select: "):
+            return raw[8:].strip() or "select_reject", ""
+        if raw == "structure count limit":
+            return "desk_structure_count", ""
+        if raw == "max loss per lot above the hard cap":
+            return "max_loss_cap", ""
+        if raw.startswith("already holds a "):
+            return "underlying_role_conflict", raw
+        if raw.startswith("desk stress over limit"):
+            return "desk_stress_index", raw
+        if raw == "no openable family for this idea":
+            return "family_paused_or_cut", ""
+        if raw.startswith("earnings: "):
+            return "desk_earnings_window", raw
+        return raw or "risk_gate", ""
+
+    async def _notify_blocked_idea(self, idea: DeskIdea, family: str, reason: str, now: datetime) -> None:
+        if not reason or reason in {"opened", "open order still working", "idea deadline passed"}:
+            return
+        if reason.startswith("market gate:"):
+            return
+        code, detail = self._blocked_reason_code_and_detail(reason)
+        await self._notify(  # type: ignore[attr-defined]
+            "alert_blocked_option_idea",
+            underlying=idea.underlying.upper(),
+            family=family,
+            reason_code=code,
+            detail=detail,
+            scanner_only=idea.source in self._SCANNER_IDEA_SOURCES,
+            session_date=self._today(now),  # type: ignore[attr-defined]
+        )
+
     async def evaluate_idea(self, idea: DeskIdea, *, deadline: datetime) -> ScanOutcome:
         from stock_agent.options_manager import ScanOutcome
 
@@ -398,28 +440,40 @@ class DeskEngineMixin:
         why = validate_idea(idea, now)
         if why:
             return ScanOutcome(sym, None, f"idea: {why}")
+        fam_default = (
+            idea.family_hint.value
+            if idea.family_hint is not None
+            else (idea.proof.families[0].value if idea.proof.families else "long_call")
+        )
         allowed = openable(self.settings, stage_of=self._stage)  # type: ignore[attr-defined]
         wanted = [f for f in dict.fromkeys(((idea.family_hint,) if idea.family_hint else ()) + idea.proof.families)
                   if f in allowed]
         if not wanted:
-            return ScanOutcome(sym, None, "no openable family for this idea")
+            out = ScanOutcome(sym, None, "no openable family for this idea")
+            await self._notify_blocked_idea(idea, fam_default, out.reason, now)
+            return out
         async with self._lock:  # type: ignore[attr-defined]
             self._ensure_loaded()  # type: ignore[attr-defined]
             blocker = self.open_blocker()  # type: ignore[attr-defined]
             if blocker:
-                return ScanOutcome(sym, None, blocker, final=False)
+                out = ScanOutcome(sym, None, blocker, final=False)
+                await self._notify_blocked_idea(idea, wanted[0].value, out.reason, now)
+                return out
             ok, gate_why = await self._gate("entry")  # type: ignore[attr-defined]
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
             last: ScanOutcome | None = None
+            last_family = wanted[0].value
             for f in wanted:
                 if self._now() >= deadline:  # type: ignore[attr-defined]
                     return ScanOutcome(sym, None, "idea deadline passed", final=False)
                 # legacy families too: one admission path (quote grade, R3/stress, source cap)
+                last_family = f.value
                 last = await self._desk_open(idea, f, deadline)
                 if last.opened:
                     return last
             assert last is not None
+            await self._notify_blocked_idea(idea, last_family, last.reason, self._now())  # type: ignore[attr-defined]
             return last
 
     def _role_conflict(self, sym: str, role: Role) -> str | None:
@@ -976,6 +1030,35 @@ class DeskEngineMixin:
         if st.st is StructState.OPEN:
             self._j("options.opened", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
                     family=st.family, qty=st.qty, net_open_ps=st.net_open_ps, max_loss=st.max_loss)
+            net_ps = st.net_open_ps if st.net_open_ps is not None else st.entry_debit
+            net_usd = round(net_ps * MULTIPLIER * st.qty, 2) if net_ps is not None else None
+            debit_total = round(max(net_ps or 0.0, 0.0) * MULTIPLIER * st.qty, 2)
+            reason_txt = str((idea.meta or {}).get("reason") or idea.proof.thesis_id or st.thesis_id or "")
+            await self._notify(  # type: ignore[attr-defined]
+                "send_option_structure_opened",
+                underlying=st.underlying,
+                strategy=st.strategy,
+                family=st.family,
+                structure_id=st.id,
+                legs=list(st.legs),
+                legs_summary=self._legs_summary(st),  # type: ignore[attr-defined]
+                qty=st.qty,
+                net_premium_usd=net_usd,
+                debit_total=debit_total,
+                max_loss=st.certified_max_loss if st.certified_max_loss is not None else (st.max_loss or 0.0),
+                max_profit=st.max_profit,
+                breakevens=list(st.breakevens),
+                expiry=st.expiry,
+                quote_grade=st.quote_grade,
+                stage=st.stage_at_entry,
+                conviction=idea.proof.effective_conviction,
+                reason=reason_txt,
+                origin=st.idea_source or idea.source.value,
+                notes=list(st.notes),
+                earnings_date=st.earnings_date,
+                earnings_cutoff_at=st.earnings_cutoff_at,
+                session_date=self._today(self._now()),  # type: ignore[attr-defined]
+            )
             return ScanOutcome(st.underlying, st.id, "opened")
         if st.st is StructState.PENDING:
             return ScanOutcome(st.underlying, None, "open order still working", final=False)

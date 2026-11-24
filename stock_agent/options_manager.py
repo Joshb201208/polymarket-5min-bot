@@ -455,9 +455,72 @@ class OptionsManager(DeskEngineMixin):
 
     async def _closed_alert(self, st: Structure, now: datetime) -> None:
         held = (now - (_parse_ts(st.opened_at) or now)).days if st.opened_at else None
-        await self._notify("send_option_structure_closed", underlying=st.underlying, strategy=st.strategy,
-                           legs_summary=self._legs_summary(st), realized_pnl=st.realized_pnl,
-                           exit_reason=st.exit_reason or "", held_days=held)
+        ledger = getattr(self.store, "ledger", None)
+        is_desk = (
+            self.is_v2(st)
+            or self._desk_on()
+            or st.family is not None
+            or st.certified_max_loss is not None
+            or ledger is not None
+        )
+        if not is_desk:
+            await self._notify(
+                "send_option_structure_closed",
+                underlying=st.underlying,
+                strategy=st.strategy,
+                legs_summary=self._legs_summary(st),
+                realized_pnl=st.realized_pnl,
+                exit_reason=st.exit_reason or "",
+                held_days=held,
+            )
+            return
+
+        pnl_live_equiv: float | None = None
+        unscorable_reason: str | None = None
+        if ledger is not None:
+            try:
+                rows = [r for r in ledger.closed_rows() if r.get("structure_id") == st.id]
+                if rows:
+                    raw_le = rows[-1].get("pnl_live_equiv_usd")
+                    pnl_live_equiv = float(raw_le) if raw_le is not None else None
+                    unscorable_reason = rows[-1].get("live_equiv_reason")
+            except Exception:
+                logger.exception("failed reading ledger close score for %s", st.id)
+        if pnl_live_equiv is None and not unscorable_reason:
+            unscorable_reason = (
+                "exercise_or_assignment"
+                if st.exit_reason in {"delivered", "assigned", "exercised"}
+                else ("missing_fill_prices" if st.realized_pnl is None else "ledger_disabled")
+            )
+        close_grade = (st.order_grades.get(st.close_client_id or "") if st.close_client_id else None) or st.quote_grade
+        if st.quote_grade and close_grade and st.quote_grade != close_grade:
+            try:
+                close_grade = weakest([QuoteGrade(st.quote_grade), QuoteGrade(close_grade)]).value
+            except ValueError:
+                pass
+        max_loss = st.certified_max_loss if st.certified_max_loss is not None else st.max_loss
+        entry_ps = st.net_open_ps if st.net_open_ps is not None else st.entry_debit
+        await self._notify(
+            "send_option_structure_closed",
+            underlying=st.underlying,
+            strategy=st.strategy,
+            family=st.family or st.strategy,
+            structure_id=st.id,
+            legs_summary=self._legs_summary(st),
+            realized_pnl=st.realized_pnl,
+            pnl_live_equiv=pnl_live_equiv,
+            unscorable_reason=unscorable_reason,
+            max_loss=max_loss,
+            exit_reason=st.exit_reason or "",
+            held_days=held,
+            entry_net_ps=entry_ps,
+            exit_net_ps=st.exit_credit,
+            quote_grade=close_grade,
+            earnings_date=st.earnings_date,
+            earnings_cutoff_at=st.earnings_cutoff_at,
+            emit_breach_alert=False,
+            session_date=self._today(now),
+        )
 
     async def _alert(self, severity: str, title: str, body: str, key: str | None = None) -> None:
         logger.log({"critical": logging.ERROR, "error": logging.ERROR, "warning": logging.WARNING}.get(severity, logging.INFO), "%s: %s", title, body)
@@ -1205,8 +1268,37 @@ class OptionsManager(DeskEngineMixin):
                 remaining.append(lg)
         kinds = {v[1] for v in values.values()}
         if kinds & {"exercised", "assigned"}:
-            rep.deliveries.append({"structure_id": st.id, "underlying": st.underlying,
-                                   "legs": {k: v[1] for k, v in values.items()}})
+            events: list[dict[str, Any]] = []
+            follow_up = (
+                "Remaining option leg(s) queued for repair; stock trim/cover policy applies."
+                if remaining
+                else "Option structure closed on delivery; stock trim/cover policy applies."
+            )
+            for lg in gone:
+                kind_str = values[lg.symbol][1]
+                if kind_str not in ("exercised", "assigned"):
+                    continue
+                receives_shares = (lg.side == "buy" and lg.type == "call") or (lg.side == "sell" and lg.type == "put")
+                shares_delta = (1 if receives_shares else -1) * MULTIPLIER * lg.ratio * st.qty
+                events.append(
+                    {
+                        "event_kind": "exercise" if kind_str == "exercised" else "assignment",
+                        "option_symbol": lg.symbol,
+                        "shares_delta": shares_delta,
+                        "strike": lg.strike,
+                        "cash_impact_usd": round(-shares_delta * lg.strike, 2),
+                        "follow_up_action": follow_up,
+                        "quote_grade": st.quote_grade,
+                    }
+                )
+            rep.deliveries.append(
+                {
+                    "structure_id": st.id,
+                    "underlying": st.underlying,
+                    "legs": {k: v[1] for k, v in values.items()},
+                    "events": events,
+                }
+            )
         if remaining:
             # Legs went separately (early assignment, broker liquidation of one leg ...).
             st.legs = remaining
@@ -1354,9 +1446,25 @@ class OptionsManager(DeskEngineMixin):
                 await self._alert("critical", f"Options repair failed: {st.underlying}", str(e),
                                   key=f"opt-repair-{st.id}")
         for d in rep.deliveries:
-            await self._alert("critical", f"Option delivery on {d['underlying']}",
-                              f"exercise/assignment moved shares ({d['legs']}); trim policy applies",
-                              key=f"opt-delivery-{d['structure_id']}")
+            delivered_typed = False
+            for ev in d.get("events") or ():
+                if await self._notify(
+                    "alert_option_assignment",
+                    underlying=d["underlying"],
+                    event_kind=ev["event_kind"],
+                    option_symbol=ev["option_symbol"],
+                    shares_delta=ev["shares_delta"],
+                    strike=ev["strike"],
+                    cash_impact_usd=ev["cash_impact_usd"],
+                    follow_up_action=ev["follow_up_action"],
+                    quote_grade=ev.get("quote_grade"),
+                    event_id=f"{d['structure_id']}:{ev['option_symbol']}",
+                ):
+                    delivered_typed = True
+            if not delivered_typed:
+                await self._alert("critical", f"Option delivery on {d['underlying']}",
+                                  f"exercise/assignment moved shares ({d['legs']}); trim policy applies",
+                                  key=f"opt-delivery-{d['structure_id']}")
 
     async def _exit_due(self, st: Structure, now: datetime) -> ExitReason | None:
         s = self.settings

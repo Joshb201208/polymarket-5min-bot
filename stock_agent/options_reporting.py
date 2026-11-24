@@ -804,7 +804,7 @@ def build_option_close_embed(
     family: str | None = None,
     strategy: str | None = None,
     legs_summary: str = "",
-    realized_pnl: float,
+    realized_pnl: float | None,
     pnl_live_equiv: float | None = None,
     unscorable_reason: str | None = None,
     max_loss: float | None = None,
@@ -826,8 +826,8 @@ def build_option_close_embed(
     meta = get_family_meta(family or strategy)
     is_scored = pnl_live_equiv is not None
     scored_val = float(pnl_live_equiv) if is_scored else None
-    raw_val = float(realized_pnl)
-    won = (scored_val >= 0.0) if scored_val is not None else (raw_val >= 0.0)
+    raw_val = float(realized_pnl) if realized_pnl is not None else None
+    won = (scored_val >= 0.0) if scored_val is not None else ((raw_val or 0.0) >= 0.0)
 
     r_mult: float | None = None
     breach = False
@@ -835,7 +835,7 @@ def build_option_close_embed(
         ml = float(max_loss)
         if scored_val is not None:
             r_mult = scored_val / ml
-        if raw_val < -R6_MAX_LOSS_BREACH_MULT * ml or (
+        if (raw_val is not None and raw_val < -R6_MAX_LOSS_BREACH_MULT * ml) or (
             scored_val is not None and scored_val < -R6_MAX_LOSS_BREACH_MULT * ml
         ):
             breach = True
@@ -868,9 +868,14 @@ def build_option_close_embed(
         scored_field_val = f"{'✅' if won else '❌'} {_fmt_usd(scored_val, signed=True, decimals=2)}{r_note}"
     else:
         reason_lbl = humanize_unscorable_reason(unscorable_reason)
+        paper_clause = (
+            f"{_fmt_usd(raw_val, signed=True, decimals=2)} paper fill"
+            if raw_val is not None
+            else "paper fill pending stock-book settlement"
+        )
         desc = (
             f"Closed our **{meta.label}** on **{sym}** (**unscorable: {reason_lbl}**; "
-            f"{_fmt_usd(raw_val, signed=True, decimals=2)} paper fill — excluded from R6 promotion).{delayed_tag}\n\n"
+            f"{paper_clause} — excluded from R6 promotion).{delayed_tag}\n\n"
             f"**Why we closed it:** {plain_exit}{breach_line}"
         )
         scored_field_val = f"⚪ unscorable: {reason_lbl}"
@@ -884,7 +889,7 @@ def build_option_close_embed(
         },
         {
             "name": "Paper Fill Result",
-            "value": _fmt_usd(raw_val, signed=True, decimals=2),
+            "value": _fmt_usd(raw_val, signed=True, decimals=2) if raw_val is not None else "n/a (pending)",
             "inline": True,
         },
         {"name": "Exit Trigger", "value": plain_exit, "inline": False},
