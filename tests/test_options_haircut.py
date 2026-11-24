@@ -90,6 +90,16 @@ def test_realtime_grade_uses_quarter_lambda():
     assert cash == pytest.approx((1.10 - 0.25 * 0.20) * 100)
 
 
+def test_grade_is_per_execution_not_inherited_from_entry():
+    """A realtime entry closed on an indicative quote gets lambda 0.50 on the close.
+    Callers must pass each order's own grade; the entry grade must not be reused."""
+    r = pnl_live_equiv([credit_open(grade="realtime"), credit_close(grade="indicative")], max_loss=400.0)
+    # open 1.10 - 0.25*0.20 = 1.05; close -0.35 - 0.50*0.15 = -0.425
+    assert r.pnl == pytest.approx(105.0 - 42.5 - 2.60)
+    optimistic = pnl_live_equiv([credit_open(grade="realtime"), credit_close(grade="realtime")], max_loss=400.0)
+    assert optimistic.pnl == pytest.approx(105.0 - 38.75 - 2.60) and optimistic.pnl > r.pnl
+
+
 def test_paper_fill_worse_than_model_is_kept():
     # paper sold the short at 1.95, below the bid: A = 0.95 < model 1.00
     cash, paper, _ = execution_cash(credit_open(sell_px=1.95))
