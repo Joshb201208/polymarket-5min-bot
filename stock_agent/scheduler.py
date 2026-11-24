@@ -28,7 +28,7 @@ from stock_agent.market_calendar import GateDecision, MarketCalendar, MarketSour
 from stock_agent.news_service import NewsService
 from stock_agent.options_book import KvOptionsStore, StructState, import_legacy_options
 from stock_agent.options_desk_schedule import (
-    FREEZE_NAME, IDEA_TIMEOUT, MONITOR_TIMEOUT, SCAN_TIMEOUT, CapitalLock, DeskSchedule, Nomination, Scan,
+    FREEZE_NAME, IDEA_TIMEOUT, MONITOR_TIMEOUT, SCAN_TIMEOUT, SOURCE_ALIASES, CapitalLock, DeskSchedule, Nomination, Scan,
 )
 from stock_agent.options_manager import OptionCandidate, OptionsError, OptionsManager
 from stock_agent.options_settings import resolve_mode
@@ -1504,7 +1504,7 @@ class StockAgentScheduler:
         if not self._options_window_open(now_et):
             return OPTIONS_RESCAN_OUTSIDE_WINDOW  # refused at both ends, never carried over (lead ruling)
         if self._desk_enabled():
-            return self.nominate_options(Nomination(f"market_move:{key}", "market_move"), now_et)
+            return self.nominate_options(Nomination(f"market_move:{key}", "rescan"), now_et)
         day = now_et.date().isoformat()
         state = self.ledger.risk_state_get(OPTIONS_RESCAN_STATE_KEY, {}) or {}
         keys = list(state.get("keys", ())) if state.get("session") == day else []
@@ -1567,7 +1567,7 @@ class StockAgentScheduler:
         if not candidates:
             symbols = self._desk_schedule.universe_batch(now, self._option_universe())
             event = scan.nominations[0] if scan.nominations else None
-            source = event.source if event else "scan"
+            source = event.source if event else "orats_scan"
             key = event.key if event else scan.key
             candidates = tuple(Nomination(f"{key}:{s}", source, s) for s in symbols)
         evaluated = 0
@@ -1595,15 +1595,19 @@ class StockAgentScheduler:
             deadline = min(deadline, bounds[1])
         if self._desk_ideas is not None:
             ideas = tuple(islice(await self._desk_ideas(nomination, deadline=deadline), 3))
-            if ideas:
-                return [await evaluate(idea, deadline=deadline) for idea in ideas]
-        if nomination.source in {"scan", "news", "research", "market_move"}:
-            # The manager's §9 adapter constructs and revalidates equity thesis proof.
-            return await self.options.scan(
-                _now_utc(), candidates=[OptionCandidate(nomination.symbol, nomination.source, nomination.story_id,
-                                                         nomination.direction)],
-            )
-        return None
+            # An empty result is an authoritative rejection, not permission
+            # to route around F's proof and eligibility checks.
+            return [await evaluate(idea, deadline=deadline) for idea in ideas] if ideas else None
+        source = next((old for old, canonical in SOURCE_ALIASES.items()
+                       if canonical == nomination.source), nomination.source)
+        if source not in {"scan", "news", "research", "market_move"}:
+            return None
+        # Only a deployment without a typed funnel uses the manager's
+        # directional adapter, which constructs and revalidates equity thesis proof.
+        return await self.options.scan(
+            _now_utc(), candidates=[OptionCandidate(nomination.symbol, source, nomination.story_id,
+                                                      nomination.direction)],
+        )
 
     @staticmethod
     def options_rescan_window(day: str, rescan_key: str) -> str:

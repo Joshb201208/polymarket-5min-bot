@@ -73,6 +73,16 @@ def test_stale_nomination_does_not_replay_and_pending_batch_is_bounded():
     assert run.claim(START + timedelta(minutes=14), START, END) is None
 
 
+@pytest.mark.parametrize(("source", "canonical"), [
+    ("scan", "orats_scan"), ("market_move", "rescan"), ("research", "equity_research"), ("news", "news"),
+])
+def test_queue_persists_canonical_source(source, canonical):
+    run = desk.DeskSchedule(State())
+    now = START + timedelta(minutes=2)
+    assert run.enqueue(now, desk.Nomination("e:1", source, "AAA")) == "queued"
+    assert run.claim(now, START, END).nominations[0].source == canonical
+
+
 def test_per_idea_timeout_releases_only_its_symbol(monkeypatch):
     monkeypatch.setattr(desk, "IDEA_TIMEOUT", 0.01)
     run = desk.DeskSchedule(State())
@@ -98,7 +108,8 @@ def test_per_idea_timeout_releases_only_its_symbol(monkeypatch):
     asyncio.run(check())
 
 
-def test_research_news_is_handed_off_without_an_inline_scan(tmp_path):
+@pytest.mark.parametrize(("source", "canonical"), [("research", "equity_research"), ("news", "news")])
+def test_research_and_news_are_handed_off_without_an_inline_scan(tmp_path, source, canonical):
     sched = scheduler.StockAgentScheduler.__new__(scheduler.StockAgentScheduler)
     sched.config = SimpleNamespace(OPTIONS_DESK_ENABLED=True, DATA_DIR=tmp_path, OPTIONS_MODE="defined_risk")
     sched._job_tasks = {}
@@ -111,7 +122,7 @@ def test_research_news_is_handed_off_without_an_inline_scan(tmp_path):
     row = {
         "symbol": "AAA", "direction": "BUY", "story_id": "synthetic-news", "thesis_id": "th-1",
         "raw_conviction": 8, "effective_conviction": 8, "generated_at": START.isoformat(),
-        "evidence_ids": [], "source": "news",
+        "evidence_ids": [], "source": source,
     }
     acked = []
     jobs = []
@@ -119,13 +130,24 @@ def test_research_news_is_handed_off_without_an_inline_scan(tmp_path):
         pending_option_ideas=lambda now: [row] if not acked else [],
         acknowledge_options=lambda ids: acked.extend(ids),
     )
-    sched._schedule_job = lambda name, key, callback, **kw: jobs.append((name, key, kw))
+    sched._run_desk_scan = AsyncMock()
+    callbacks = []
+
+    def schedule(name, key, callback, **kw):
+        jobs.append((name, key, kw))
+        callbacks.append(callback)
+
+    sched._schedule_job = schedule
     sched._drive_desk_scans(START + timedelta(minutes=2))
     assert acked == ["synthetic-news"]
     assert jobs == [("options", "2026-11-27:event:1", {"timeout": desk.SCAN_TIMEOUT, "replay": False})]
     sched._drive_desk_scans(START + timedelta(minutes=3))
     assert len(jobs) == 1
     sched.options.scan.assert_not_awaited()
+    asyncio.run(callbacks[0]())
+    assert sched._run_desk_scan.await_args.args[0].nominations == (
+        desk.Nomination("research:synthetic-news", canonical, "AAA", "BUY", "synthetic-news"),
+    )
 
 
 def test_option_lane_remains_independent_and_never_pulls_ideas(tmp_path):
@@ -210,7 +232,7 @@ def test_gate_keeps_regular_exit_window_and_resamples_entry_boundary(tmp_path, m
     assert asyncio.run(sched._option_order_gate("exit")).allowed
 
 
-def test_typed_evaluator_receives_deadline_and_news_uses_manager_adapter(monkeypatch):
+def test_typed_evaluator_receives_deadline_and_empty_result_blocks_legacy_adapter(monkeypatch):
     sched = scheduler.StockAgentScheduler.__new__(scheduler.StockAgentScheduler)
     proof = object()  # opaque to the scheduler
     sched.options = SimpleNamespace(evaluate_idea=AsyncMock(return_value="evaluated"), scan=AsyncMock())
@@ -222,9 +244,38 @@ def test_typed_evaluator_receives_deadline_and_news_uses_manager_adapter(monkeyp
     sched.options.evaluate_idea.assert_awaited_once_with(proof, deadline=stamp + timedelta(seconds=desk.IDEA_TIMEOUT))
     sched.options.scan.assert_not_awaited()
     sched._desk_ideas = AsyncMock(return_value=())
-    asyncio.run(sched._evaluate_desk_idea(desk.Nomination("news:1", "news", "AAA", "BUY", "story")))
+    for source in ("orats_scan", "rescan", "equity_research", "news", "scan", "market_move", "research"):
+        assert asyncio.run(sched._evaluate_desk_idea(desk.Nomination("veto", source, "AAA", "BUY"))) is None
+    sched.options.scan.assert_not_awaited()
+    assert sched.options.evaluate_idea.await_count == 1
+
+    sched._desk_ideas = None
+    asyncio.run(sched._evaluate_desk_idea(desk.Nomination("research:1", "equity_research", "AAA", "BUY", "story")))
     _, kwargs = sched.options.scan.await_args
     assert kwargs["candidates"][0].story_id == "story"
+    assert kwargs["candidates"][0].source == "research"
+
+
+def test_scheduled_and_market_move_scans_use_typed_sources(tmp_path, monkeypatch):
+    sched = scheduler.StockAgentScheduler.__new__(scheduler.StockAgentScheduler)
+    sched.config = SimpleNamespace(OPTIONS_DESK_ENABLED=True, OPTIONS_MODE="defined_risk", DATA_DIR=tmp_path)
+    sched.options = SimpleNamespace(evaluate_idea=AsyncMock(), scan=AsyncMock())
+    sched._desk_schedule = desk.DeskSchedule(State())
+    sched._desk_ideas = AsyncMock(return_value=())
+    sched._shutdown = False
+    sched._options_window_open = lambda now: START <= now < END
+    sched._option_order_gate = AsyncMock(return_value=GateDecision(True, "open"))
+    sched._option_universe = lambda: ["AAA"]
+    now = START + timedelta(minutes=2)
+    monkeypatch.setattr(scheduler, "_now_et", lambda: now)
+    asyncio.run(sched._run_desk_scan(desk.Scan("scheduled")))
+    assert sched._desk_ideas.await_args.args[0].source == "orats_scan"
+    assert sched.request_options_rescan("move:1", now) == "queued"
+    event_scan = sched._desk_schedule.claim(now, START, END)
+    assert event_scan.nominations[0].source == "rescan"
+    asyncio.run(sched._run_desk_scan(event_scan))
+    assert sched._desk_ideas.await_args.args[0].source == "rescan"
+    sched.options.scan.assert_not_awaited()
 
 
 def test_stock_buy_capital_defers_instead_of_waiting_for_hung_options():

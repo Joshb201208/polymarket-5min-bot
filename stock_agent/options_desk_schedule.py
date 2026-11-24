@@ -18,6 +18,7 @@ MAX_BATCH = 6
 CADENCE = timedelta(minutes=15)
 SLOT_GRACE = timedelta(seconds=90)
 EVENT_TTL = timedelta(minutes=10)
+SOURCE_ALIASES = {"scan": "orats_scan", "market_move": "rescan", "research": "equity_research"}
 
 WAVE_ONE = (
     "long_call", "long_put", "call_debit_spread", "put_debit_spread",
@@ -56,7 +57,8 @@ class DeskSchedule:
     def enqueue(self, now: datetime, nomination: Nomination) -> str:
         # Persist only common scheduling metadata, not provider records or
         # extra fields on a structurally compatible FlowNomination.
-        nomination = Nomination(nomination.key, nomination.source, nomination.symbol,
+        source = SOURCE_ALIASES.get(nomination.source, nomination.source)
+        nomination = Nomination(nomination.key, source, nomination.symbol,
                                 getattr(nomination, "direction", None), getattr(nomination, "story_id", None))
         state = self._state(now)
         requests = state["requests"]
