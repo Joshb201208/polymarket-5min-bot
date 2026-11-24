@@ -318,6 +318,94 @@ class OptionsManager(DeskEngineMixin):
                     "clears when the repair order fills or broker activity explains the legs")
         return None
 
+    # -------------------------------------------------------------- pre-open reconcile
+    async def reconcile_before_open(self, underlying: str, *, now: datetime | None = None) -> str | None:
+        """Fresh broker check right before an open, under the manager lock.
+
+        Returns a veto string, or None when the broker agrees with the book.
+        Callers that already hold the manager lock use
+        `_reconcile_before_open_locked` (asyncio locks are not re-entrant)."""
+        async with self._lock:
+            return await self._reconcile_before_open_locked(underlying, now=now)
+
+    async def _reconcile_before_open_locked(self, underlying: str, *, now: datetime | None = None) -> str | None:
+        """Read positions, open orders and the stock book now (no cached snapshot) and veto when:
+
+        * any option position differs from what the book expects, on any underlying
+          (an unknown short anywhere is uncapped risk, the same rule `open_blocker`
+          applies after a reconcile), allowing a pending open its partial fill;
+        * any working option order is not one of the book's own working orders;
+        * the stock position on `underlying` differs from the stock book.
+
+        Read-only: the book is not changed (the next reconcile adopts or repairs).
+        Any read failure vetoes (fail closed)."""
+        sym = underlying.upper()
+        now = now or self._now()
+        try:
+            positions = await self.broker.get_positions()
+            orders = await self.broker.list_orders("open", nested=True)
+            snap = await _maybe(self._snapshot())
+        except Exception as e:  # noqa: BLE001 - any failure must veto the open
+            why = f"pre-open check failed closed: could not read the broker ({type(e).__name__})"
+            self._j("options.preopen_veto", underlying=sym, reason=why, at=now.isoformat())
+            return why
+        problems: list[str] = []
+        held = (StructState.OPEN, StructState.CLOSING, StructState.UNKNOWN, StructState.REPAIR)
+        expected: dict[str, int] = {}
+        pending: dict[str, int] = {}
+        for st in self.structures:
+            target = expected if st.st in held else pending if st.st is StructState.PENDING else None
+            if target is None:
+                continue
+            for leg_sym, q in st.expected_positions().items():
+                target[leg_sym] = target.get(leg_sym, 0) + q
+        broker_opt = {p.symbol: int(round(p.qty)) for p in positions if p.is_option}
+        for leg_sym in sorted(set(expected) | set(broker_opt)):
+            e, b = expected.get(leg_sym, 0), broker_opt.get(leg_sym, 0)
+            if b == e:
+                continue
+            extra, room = b - e, pending.get(leg_sym, 0)
+            if room and (extra > 0) == (room > 0) and abs(extra) <= abs(room):
+                continue  # an open still in flight may have (partly) filled
+            problems.append(f"{leg_sym}: book {e}, broker {b}")
+        known_cids: set[str] = set()
+        known_prefixes = ["sa-opt-bsc-"]  # orphan-short buy-backs from the repair lane
+        for st in self.structures:
+            if st.st is StructState.PENDING and st.open_client_id:
+                known_cids.add(st.open_client_id)
+                known_prefixes.append(f"sa-opt-open-{st.id[-12:]}-")
+            if st.st in (StructState.CLOSING, StructState.REPAIR, StructState.OPEN) and st.close_client_id:
+                known_cids.add(st.close_client_id)
+            if st.st in (StructState.CLOSING, StructState.REPAIR):
+                known_prefixes.append(f"sa-opt-close-{st.id[-12:]}-")
+        for o in orders:
+            syms = [o.symbol] if o.symbol else []
+            syms += [lg.symbol for lg in o.legs if lg.symbol]
+            if not (o.order_class == "mleg" or o.asset_class == "us_option" or any(parse_occ(x) for x in syms)):
+                continue
+            cid = o.client_order_id or ""
+            if cid in known_cids or any(cid.startswith(px) for px in known_prefixes):
+                continue
+            problems.append(f"working option order {o.id} ({', '.join(syms) or 'no symbol'}) not in the book")
+        holding = getattr(snap, "holding", None)
+        if callable(holding):
+            try:
+                h = holding(sym)
+                book_qty = Decimal(str(getattr(h, "qty", 0) or 0)) if h is not None else Decimal(0)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"stock book for {sym} unreadable ({type(e).__name__})")
+            else:
+                broker_qty = sum((Decimal(str(p.qty)) for p in positions if p.is_equity and p.symbol == sym),
+                                 Decimal(0))
+                if broker_qty != book_qty:
+                    problems.append(f"{sym} shares: book {book_qty:f}, broker {broker_qty:f}")
+        if not problems:
+            return None
+        why = "pre-open reconcile: " + "; ".join(problems[:3]) + (
+            f" (+{len(problems) - 3} more)" if len(problems) > 3 else "")
+        self._j("options.preopen_veto", underlying=sym, reason=why, at=now.isoformat())
+        return why
+
     # -------------------------------------------------------------- helpers
     def _j(self, kind: str, **fields: Any) -> None:
         if self.journal is None:
