@@ -744,3 +744,157 @@ def test_r6_r7_scheduler_nomination_sources_accepted_by_options_funnel(tmp_path,
     )
     sched.options.scan.assert_not_awaited()
 
+
+def test_r3_r9_reconciled_v2_credit_open_order_recomputes_positive_max_loss(tmp_path) -> None:
+    """DEFECT-A-02 regression: reconciling a filled PENDING V2 credit structure must set positive payoff max_loss."""
+    import asyncio
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    _require_module("stock_agent.options_desk_engine")
+    from stock_agent.broker import BrokerOrder, BrokerPosition
+    from stock_agent.options_book import KvOptionsStore, Leg, StructState, Structure
+    from stock_agent.options_manager import OptionsManager
+    from stock_agent.state_store import StateStore
+
+    p95 = occ_symbol("AAA", EXPIRY_35D, "put", 95.0)
+    p90 = occ_symbol("AAA", EXPIRY_35D, "put", 90.0)
+    store = StateStore(tmp_path / "reconcile_v2.db")
+    store.open()
+    try:
+        kv = KvOptionsStore(store)
+        filled_order = BrokerOrder(
+            id="ord-credit-1",
+            client_order_id="sa-opt-open-cred1-0",
+            status="filled",
+            order_class="mleg",
+            qty=1,
+            filled_qty=1,
+            legs=[
+                BrokerOrder(id="lg-1", symbol=p95, side="sell", status="filled", filled_qty=1, filled_avg_price=2.20),
+                BrokerOrder(id="lg-2", symbol=p90, side="buy", status="filled", filled_qty=1, filled_avg_price=1.10),
+            ],
+        )
+        positions = [
+            BrokerPosition(symbol=p95, qty=-1, avg_entry_price=2.20, market_value=-220.0, asset_class="us_option"),
+            BrokerPosition(symbol=p90, qty=1, avg_entry_price=1.10, market_value=110.0, asset_class="us_option"),
+        ]
+        broker = AsyncMock()
+        broker.get_positions = AsyncMock(return_value=positions)
+        broker.get_order_by_client_id = AsyncMock(return_value=filled_order)
+        broker.get_activities = AsyncMock(return_value=[])
+
+        mgr = OptionsManager(
+            broker=broker,
+            store=kv,
+            risk=AsyncMock(),
+            snapshot=lambda: None,
+            gate=AsyncMock(),
+            calendar=AsyncMock(),
+            market_gate=AsyncMock(),
+            spot=AsyncMock(return_value=100.0),
+            settings=OptionsSettings(mode="paper", engine_v2=True, desk_enabled=True),
+            now=lambda: NOW_UTC,
+        )
+        st = Structure(
+            id="cred-struct-1",
+            underlying="AAA",
+            strategy="put_credit_spread",
+            family="put_credit_spread",
+            direction="bullish",
+            qty=1,
+            expiry=EXPIRY_35D.isoformat(),
+            legs=[
+                Leg(p95, "sell", "put", 95.0, EXPIRY_35D.isoformat(), 1),
+                Leg(p90, "buy", "put", 90.0, EXPIRY_35D.isoformat(), 1),
+            ],
+            state=StructState.PENDING.value,
+            source="scan",
+            opened_at=NOW_UTC.isoformat(),
+            max_loss=390.0,
+            limit_debit=-1.10,
+            open_client_id="sa-opt-open-cred1-0",
+        )
+        mgr.structures.append(st)
+        mgr._save()
+
+        asyncio.run(mgr.reconcile(NOW_UTC))
+
+        assert st.st is StructState.OPEN
+        assert st.max_loss == pytest.approx(390.0), (
+            f"Reconciled V2 credit spread corrupted max_loss={st.max_loss} (expected +390.0, never negative)"
+        )
+        assert st.net_open_ps == pytest.approx(-1.10)
+        comm = mgr.commitments()
+        assert len(comm) == 1 and comm[0].max_loss == Decimal("390.00")
+    finally:
+        store.close()
+
+
+def test_r2_r6_ledger_live_equiv_unscorable_on_missing_quotes_and_clamps_sub_mid_fills(tmp_path) -> None:
+    """DEFECT-D-01 regression: OptionsLedger must leave missing-quote closes NULL and clamp sub-mid paper fills."""
+    ledger_mod = _require_module("stock_agent.options_ledger")
+    from stock_agent.state_store import StateStore
+
+    c100 = occ_symbol("AAA", EXPIRY_35D, "call", 100.0)
+    store = StateStore(tmp_path / "ledger_r2.db")
+    led = ledger_mod.OptionsLedger(store, clock=lambda: NOW_UTC)
+    store.open()
+    try:
+        # 1. Missing mid_net/natural_net on close must mark pnl_live_equiv_usd NULL (unscorable), never paper-fees.
+        sid_unscorable = led.open_structure(
+            ledger_mod.StructureSpec(
+                underlying="AAA",
+                family="long_call",
+                direction="bullish",
+                idea_source="news",
+                qty=1,
+                legs=[ledger_mod.LegRow(c100, "call", 100.0, EXPIRY_35D, "buy", 1)],
+                entry_limit_net=2.10,
+                max_loss_usd=210.0,
+                stage_at_entry="probation",
+            ),
+            ledger_mod.OrderSpec(limit_net=2.10, quote_grade="indicative", mid_net=2.00, natural_net=2.20),
+            ledger_mod.SignalSnapshot(quote_grade="indicative", spot=100.0, entry_mid=2.00, entry_natural=2.20),
+        )
+        open_cid = led.orders(sid_unscorable)[0]["client_order_id"]
+        led.order_terminal(open_cid, "filled", 1, 2.00)
+        close_cid = led.prepare_order(
+            sid_unscorable, "close", -2.50, {}, quote_grade="indicative", mid_net=None, natural_net=None, reason="tp"
+        )
+        led.order_terminal(close_cid, "filled", 1, -2.50)
+        row_unscorable = next(r for r in led.closed() if r["structure_id"] == sid_unscorable)
+        assert row_unscorable["pnl_live_equiv_usd"] is None, (
+            f"Missing close mid/natural quote must leave pnl_live_equiv_usd=None, got {row_unscorable['pnl_live_equiv_usd']}"
+        )
+
+        # 2. Sub-mid paper fill on indicative quotes (avg_net=1.90 < mid_net=2.00, natural=2.20) must clamp to 2.10.
+        sid_clamped = led.open_structure(
+            ledger_mod.StructureSpec(
+                underlying="AAA",
+                family="long_call",
+                direction="bullish",
+                idea_source="news",
+                qty=1,
+                legs=[ledger_mod.LegRow(c100, "call", 100.0, EXPIRY_35D, "buy", 1)],
+                entry_limit_net=2.10,
+                max_loss_usd=210.0,
+                stage_at_entry="probation",
+            ),
+            ledger_mod.OrderSpec(limit_net=2.10, quote_grade="indicative", mid_net=2.00, natural_net=2.20),
+            ledger_mod.SignalSnapshot(quote_grade="indicative", spot=100.0, entry_mid=2.00, entry_natural=2.20),
+        )
+        open_cid2 = led.orders(sid_clamped)[0]["client_order_id"]
+        led.order_terminal(open_cid2, "filled", 1, 1.90)  # impossible sub-mid paper fill
+        close_cid2 = led.prepare_order(
+            sid_clamped, "close", -3.00, {}, quote_grade="indicative", mid_net=-3.00, natural_net=-2.80, reason="tp"
+        )
+        led.order_terminal(close_cid2, "filled", 1, -3.00)
+        row_clamped = next(r for r in led.closed() if r["structure_id"] == sid_clamped)
+        assert row_clamped["pnl_live_equiv_usd"] is not None
+        assert row_clamped["pnl_live_equiv_usd"] <= 78.70, (
+            f"Sub-mid paper fill leaked into pnl_live_equiv_usd={row_clamped['pnl_live_equiv_usd']} (expected <= 78.70)"
+        )
+    finally:
+        store.close()
+
