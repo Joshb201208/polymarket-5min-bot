@@ -187,6 +187,31 @@ class MarketCalendar:
             return None
         return sum(start < day <= end for day in self._sessions)
 
+    def sessions_between(self, start: date, end: date) -> tuple[Session, ...] | None:
+        """Inclusive session rows, or None when the cache cannot attest coverage."""
+        if end < start or not self._covered(start) or not self._covered(end):
+            return None
+        return tuple(row for day, row in sorted(self._sessions.items()) if start <= day <= end)
+
+    async def session_history(self, start: date, end: date) -> tuple[Session, ...]:
+        """Use the normal cache or ask the broker for older dates, without replacing it."""
+        if (cached := self.sessions_between(start, end)) is not None:
+            return cached
+        async with asyncio.timeout(self.timeout):
+            rows = await self.broker.get_calendar(start, end)
+        return tuple(sorted(self._parse_sessions(rows, start, end).values(), key=lambda row: row.date))
+
+    def _parse_sessions(self, days: Sequence[CalendarDay], start: date, end: date) -> dict[date, Session]:
+        sessions: dict[date, Session] = {}
+        for day in days:
+            opening = time.fromisoformat(day.open) if isinstance(day.open, str) else day.open
+            closing = time.fromisoformat(day.close) if isinstance(day.close, str) else day.close
+            session = self._session(day.date, opening, closing)
+            if not start <= session.date <= end or session.date in sessions:
+                raise ValueError("bad calendar date")
+            sessions[session.date] = session
+        return sessions
+
     def is_open(self, now: datetime) -> bool:
         """An inexpensive scheduling check; broker submissions must call market_gate."""
         live = self.state
@@ -208,14 +233,7 @@ class MarketCalendar:
         try:
             async with asyncio.timeout(self.timeout):
                 days = await self.broker.get_calendar(start, end)
-            sessions: dict[date, Session] = {}
-            for day in days:
-                opening = time.fromisoformat(day.open) if isinstance(day.open, str) else day.open
-                closing = time.fromisoformat(day.close) if isinstance(day.close, str) else day.close
-                session = self._session(day.date, opening, closing)
-                if not start <= session.date <= end or session.date in sessions:
-                    raise ValueError("bad calendar date")
-                sessions[session.date] = session
+            sessions = self._parse_sessions(days, start, end)
             if not sessions:
                 raise ValueError("empty calendar range")
         except Exception:

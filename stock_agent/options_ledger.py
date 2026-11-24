@@ -57,7 +57,7 @@ STAGES = ("probation", "active", "demoted", "paused", "killed")
 EVENT_KINDS = ("open", "partial_open", "partial_close", "close", "roll_out", "roll_in", "assignment",
                "exercise", "expiry", "adopt", "unknown", "resolve", "void", "leg_abandoned", "state",
                "desk_rolling_pause_latched", "desk_rolling_pause_released", "desk_session_loss_latched",
-               "desk_pnl_inception")
+               "desk_pnl_inception", "desk_session_close_recovered")
 
 # 691e98a Strategy strings for the four legacy families (INTERFACES.md §2 LEGACY_STRATEGY, inverted)
 LEGACY_STRATEGY_OF = {"long_call": "long_call", "long_put": "long_put",
@@ -1022,6 +1022,12 @@ class OptionsLedger:
             if structure_id is None:
                 return self._q(c, "SELECT * FROM opt_events WHERE structure_id IS NULL ORDER BY at, event_id")
             return self._q(c, "SELECT * FROM opt_events WHERE structure_id=? ORDER BY at, rowid", (structure_id,))
+
+    def last_recovered_session(self) -> date | None:
+        with self._txn() as c:
+            row = self._one(c, "SELECT detail_json FROM opt_events WHERE kind='desk_session_close_recovered'"
+                               " ORDER BY at DESC, rowid DESC LIMIT 1")
+        return date.fromisoformat(json.loads(row["detail_json"])["session_date"]) if row else None
 
     def marks(self, structure_id: str) -> list[dict[str, Any]]:
         with self._txn() as c:

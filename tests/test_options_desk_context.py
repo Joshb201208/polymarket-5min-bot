@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
@@ -12,12 +13,13 @@ from types import SimpleNamespace
 import pytest
 
 from stock_agent.ledger import BookSnapshot, OptionLeg
-from stock_agent.market_calendar import ET, Session
+from stock_agent.market_calendar import ET, MarketCalendar, Session
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService, DeskContextUnavailable
 from stock_agent.options_desk_schedule import CapitalLock
 from stock_agent.options_policy import ContractQuote, parse_occ
 from tests.options_ledger_support import EXP, T0, make_store, open_filled
+from tests.test_market_calendar import BrokerFixture
 
 
 class Calendar:
@@ -37,6 +39,12 @@ class Calendar:
 
     def next_session(self, day):
         return self.session_on(min((x for x in self.sessions if x > day), default=None))
+
+    def sessions_between(self, start, end):
+        return tuple(self.session_on(day) for day in self.sessions if start <= day <= end)
+
+    async def session_history(self, start, end):
+        return self.sessions_between(start, end)
 
 
 def snapshot(at, *legs):
@@ -229,9 +237,94 @@ def test_loss_latches_and_releases_on_actual_sessions_across_restart(desk):
     assert event_kinds.count("desk_rolling_pause_released") == 1
 
 
-def test_missed_close_does_not_fabricate_pnl(desk):
+def test_open_context_recovers_first_missed_close_without_startup_job(desk):
     read(desk)
     desk.now += timedelta(days=1)
-    with pytest.raises(DeskContextUnavailable, match="checkpoint invalid"):
-        read(desk)
-    assert not desk.service.close_session(desk.now, snapshot=snapshot(desk.now))
+    provisional = read(desk, observe=False)
+    assert provisional.session_index == 1 and not provisional.brake.reasons
+    assert desk.service.last_recovery_line() is None
+    persisted = read(desk)
+    assert persisted == provisional
+    assert desk.service.last_recovery_line() == "session close missed, gap booked on 2026-11-23"
+
+
+@pytest.mark.parametrize(("mark", "loss", "probation", "paused"), [
+    ("2.75", "-2500", False, False),
+    ("2.00", "-4000", True, False),
+    ("0.50", "-7000", True, True),
+])
+def test_startup_recovers_broker_half_day_after_holiday_and_uses_normal_brakes(
+    desk, tmp_path, mark, loss, probation, paused,
+):
+    broker = BrokerFixture(desk.now, {day: "13:00" if day.day == 27 else "16:00" for day in Calendar.sessions})
+    desk.calendar = MarketCalendar(broker, tmp_path / "broker-calendar.json", now=lambda: desk.now)
+    desk.restart()
+    asyncio.run(desk.calendar.refresh())
+    read(desk)
+    sid = open_filled(desk.ledger, "long_call", qty=20)
+    occ = desk.ledger.get(sid)["legs"][0]["contract"]
+    monday = desk.now.astimezone(ET).date()
+    desk.now = desk.calendar.session_on(monday).closes_at + timedelta(seconds=5)
+    assert desk.service.close_session(desk.now, snapshot=snapshot(desk.now, replace(leg(occ), qty=D(20))))
+    half_day = date(2026, 11, 27)
+    desk.now = broker.now = datetime.combine(half_day, time(12, 59), ET)
+    asyncio.run(desk.calendar.refresh())
+    assert desk.service._completed_session(desk.now).date == date(2026, 11, 25)
+    desk.now = broker.now = datetime.combine(half_day, time(13, 1), ET)
+    assert desk.service._completed_session(desk.now).date == half_day
+    # Restart during the weekend; the half-day was the last completed exchange session.
+    desk.now = broker.now = datetime(2026, 11, 28, 10, tzinfo=ET)
+    asyncio.run(desk.calendar.refresh())
+    desk.restart()
+    bound = replace(leg(occ, mark), qty=D(20))
+    assert not asyncio.run(desk.service.recover_missed_close(desk.now, snapshot=snapshot(desk.now)))  # mismatch
+    assert desk.service.last_recovery_line() is None
+    assert asyncio.run(desk.service.recover_missed_close(desk.now, snapshot=snapshot(desk.now, bound)))
+    assert asyncio.run(desk.service.recover_missed_close(desk.now, snapshot=snapshot(desk.now, bound)))
+    assert desk.service.last_recovery_line() == "session close missed, gap booked on 2026-11-27"
+    raw = desk.ledger.load_brake()
+    assert [(i, D(x)) for i, x in raw["closes"]] == [(0, D(0)), (1, D(0)), (2, D(0)), (3, D(loss))]
+    assert raw["session_latched"] == 3
+    event, = [row for row in desk.ledger.events() if row["kind"] == "desk_session_close_recovered"]
+    assert json.loads(event["detail_json"])["missed_sessions"] == 3  # Tue, Wed, Fri, not Thu
+
+    desk.now = broker.now = datetime(2026, 11, 30, 10, tzinfo=ET)
+    asyncio.run(desk.calendar.refresh())
+    current = read(desk, bound)
+    assert current.session_index == 4 and current.brake.state.last_rolling == D(loss)
+    assert current.brake.probation_only == probation
+    assert current.brake.reasons == (("desk_rolling_pause",) if paused else ())
+    if paused:
+        assert current.brake.state.pause_through == 8
+
+
+def test_gap_gain_cannot_hide_observed_loss_even_after_recovery_and_restart(desk):
+    read(desk)
+    sid = open_filled(desk.ledger, "long_call", qty=20)
+    occ = desk.ledger.get(sid)["legs"][0]["contract"]
+    assert read(desk, replace(leg(occ, "2.75"), qty=D(20))).brake.state.last_rolling == D(-2500)
+    assert read(desk, replace(leg(occ, "4.50"), qty=D(20))).brake.state.last_rolling == D(1000)
+    desk.restart()
+    desk.now += timedelta(days=1)
+    current = read(desk, replace(leg(occ, "4.60"), qty=D(20)))
+    assert current.brake.state.last_rolling == D(-2500) and not current.brake.reasons
+    event, = [row for row in desk.ledger.events() if row["kind"] == "desk_session_close_recovered"]
+    detail = json.loads(event["detail_json"])
+    assert D(detail["observed_gap_pnl"]) == D(1200) and D(detail["desk_pnl"]) == D(-2500)
+    reduced = read(desk, replace(leg(occ, "4.55"), qty=D(20)))
+    assert reduced.brake.state.last_rolling == D(-2600)  # starts at recovered mark, not the old mark
+
+
+def test_gap_combines_realized_and_still_open_broker_pnl(desk):
+    read(desk)
+    first = open_filled(desk.ledger, "long_call", qty=10)
+    second = open_filled(desk.ledger, "long_call", qty=20)
+    occ = desk.ledger.get(second)["legs"][0]["contract"]
+    desk.now += timedelta(days=1)
+    cid = desk.ledger.prepare_order(first, "close", -2.0, {})
+    desk.ledger.order_submitted(cid, "gap-realized")
+    desk.ledger.order_terminal(cid, "filled", 10, -2.0, ["gap-evidence"])
+    desk.now += timedelta(days=1)
+    ctx = read(desk, replace(leg(occ, "1.50"), qty=D(20)))
+    assert [(row.session, row.pnl) for row in ctx.brake.state.closes] == [(0, D(0)), (1, D(-7000))]
+    assert ctx.brake.reasons == ("desk_rolling_pause",)

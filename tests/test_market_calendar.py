@@ -148,3 +148,19 @@ def test_calendar_refresh_replaces_short_cache_and_covers_options_expiry(world, 
             await broker.close()
 
     asyncio.run(check())
+
+
+def test_historical_recovery_range_uses_broker_without_displacing_current_cache(tmp_path):
+    start, end = date(2026, 11, 23), date(2026, 11, 27)
+    broker = BrokerFixture(datetime(2026, 12, 7, 10, tzinfo=ET), {
+        start: "16:00", date(2026, 11, 25): "16:00", end: "13:00",
+        date(2026, 12, 7): "16:00", date(2026, 12, 8): "16:00",
+    })
+    calendar = MarketCalendar(broker, tmp_path / "calendar.json", now=lambda: broker.now)
+    asyncio.run(calendar.refresh())
+    assert calendar.sessions_between(start, end) is None
+    rows = asyncio.run(calendar.session_history(start, end))
+    assert [row.date for row in rows] == [start, date(2026, 11, 25), end]
+    assert rows[-1].closes_at.hour == 13
+    assert calendar.session_on(broker.now.date()) is not None
+    assert calendar.sessions_between(start, end) is None

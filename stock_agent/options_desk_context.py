@@ -62,6 +62,7 @@ class _Position:
 class PreparedDeskRisk:
     positions: tuple[_Position, ...]
     packages: tuple[PackageRisk, ...]
+    recovery: tuple[date, ...] = ()
 
 
 class _LegSelection(NamedTuple):
@@ -109,13 +110,15 @@ class DeskContextService:
         """Fetch real marks outside capital lock; never substitute stale entry Greeks."""
         positions = self._positions()
         priced = tuple(row for row in positions if row.sid != exclude)
-        if not priced:
-            return PreparedDeskRisk(positions, ())
         day = now.astimezone(ET).date()
+        completed = self.calendar.previous_session(day)
+        if not priced:
+            return PreparedDeskRisk(positions, (), await self._prepare_recovery(completed))
         names = tuple(dict.fromkeys(row.underlying for row in priced))
         contracts = sorted({leg.symbol for row in priced for leg in row.legs})
-        quotes, *spots = await asyncio.gather(
-            self.options()._quotes(contracts), *(self.spot(symbol) for symbol in names),
+        recovery, quotes, *spots = await asyncio.gather(
+            self._prepare_recovery(completed), self.options()._quotes(contracts),
+            *(self.spot(symbol) for symbol in names),
         )
         spot_by_symbol = dict(zip(names, spots, strict=True))
         quotes = {symbol: replace(quote, grade=self.quote_grade) for symbol, quote in quotes.items()}
@@ -176,7 +179,7 @@ class DeskContextService:
                 row.sid, classified.issuer, sector, exps, row.max_loss, greeks_from_stress_legs(risk_legs, day),
                 assignment, spanning, earnings_eligible, risk_legs, earnings_loss,
             ))
-        return PreparedDeskRisk(positions, tuple(packages))
+        return PreparedDeskRisk(positions, tuple(packages), recovery)
 
     @staticmethod
     def _unrealized(snapshot: Any, positions: tuple[_Position, ...]) -> Decimal:
@@ -213,56 +216,134 @@ class DeskContextService:
             raise DeskContextUnavailable("desk session or snapshot unverified")
         return day, next_session.date
 
-    def _brake(self, now: datetime, day: date, snapshot: Any, cumulative: Decimal, *, closing: bool, observe: bool):
+    def _read_brake(self):
         raw, checkpoint = self.ledger.load_desk_brake()
         state = BrakeState.from_record(raw) if raw is not None else BrakeState()
-        inception = checkpoint is None
-        if inception:
+        if checkpoint is None:
             if raw is not None:
                 raise DeskContextUnavailable("desk P&L baseline unavailable")
+            return state, None
+        required = {"date", "index", "pnl", "closed"}
+        if (raw is None or not isinstance(checkpoint, Mapping)
+                or set(checkpoint) not in (required, required | {"loss_floor"})
+                or type(checkpoint["closed"]) is not bool or not isinstance(checkpoint["pnl"], str)
+                or type(checkpoint["index"]) is not int or checkpoint["index"] < 0):
+            raise DeskContextUnavailable("desk P&L checkpoint invalid")
+        last_index = checkpoint["index"]
+        if checkpoint["closed"]:
+            valid = bool(state.closes and state.closes[-1].session == last_index)
+        else:
+            valid = not state.closes and last_index == 0 and state.last_observed == 0
+        if not valid:
+            raise DeskContextUnavailable("desk P&L checkpoint invalid")
+        floor = _money(checkpoint.get("loss_floor", 0))
+        if not checkpoint["closed"] or state.last_observed > last_index:
+            # Old checkpoints did not record the worst observation. Keep at least
+            # the latest known loss when upgrading or recovering them.
+            observed = state.last_rolling - sum((row.pnl for row in state.closes), ZERO)
+            floor = min(floor, observed)
+        return state, {**checkpoint, "loss_floor": str(floor)}
+
+    async def _prepare_recovery(self, completed: Any) -> tuple[date, ...]:
+        _, checkpoint = self._read_brake()
+        if checkpoint is None or completed is None:
+            return ()
+        last = date.fromisoformat(checkpoint["date"])
+        if completed.date < last or completed.date == last and checkpoint["closed"]:
+            return ()
+        rows = await self.calendar.session_history(last, completed.date)
+        if not rows or rows[0].date != last or rows[-1].date != completed.date:
+            raise DeskContextUnavailable("broker session history unavailable for desk close recovery")
+        return tuple(row.date for row in rows)
+
+    def _recover(self, now, *, completed, state, checkpoint, cumulative, equity, profile, history):
+        if checkpoint is None or completed is None:
+            return state, checkpoint, []
+        last = date.fromisoformat(checkpoint["date"])
+        start = checkpoint["index"]
+        if completed.date < last or completed.date == last and checkpoint["closed"]:
+            return state, checkpoint, []
+        if not history:
+            cached = self.calendar.sessions_between(last, completed.date)
+            history = tuple(row.date for row in cached) if cached is not None else ()
+        days = tuple(day for day in history if last <= day <= completed.date)
+        if not days or days[0] != last or days[-1] != completed.date or days != tuple(sorted(set(days))):
+            raise DeskContextUnavailable("broker session history unavailable for desk close recovery")
+        index = start + int(checkpoint["closed"])
+        missed = days[int(checkpoint["closed"]):]
+        # A gain during an unverified gap must not erase known or newly recovered
+        # losses. Re-anchor at the actual mark even if we used a conservative loss.
+        gap = cumulative - _money(checkpoint["pnl"])
+        loss = min(ZERO, gap, _money(checkpoint["loss_floor"]))
+        events = []
+        stamp = now.isoformat()
+        for offset, day in enumerate(missed):
+            session = index + offset
+            pnl = loss if day == completed.date else ZERO
+            decision = observe_brake(state, session=session, pnl=pnl, equity=equity, profile=profile, closing=True)
+            if not decision.state.closes or decision.state.closes[-1].session != session:
+                raise DeskContextUnavailable("desk missed close could not be booked")
+            state = decision.state
+            detail = {"session_index": session, "session_date": day.isoformat(), "desk_pnl": str(pnl)}
+            events.extend((name, stamp, detail) for name in decision.events)
+        detail = {
+            "session_index": state.closes[-1].session, "session_date": completed.date.isoformat(),
+            "desk_pnl": str(loss), "observed_gap_pnl": str(gap), "missed_sessions": len(missed),
+            "statement": f"session close missed, gap booked on {completed.date.isoformat()}",
+        }
+        events.append(("desk_session_close_recovered", stamp, detail))
+        checkpoint = {"date": detail["session_date"], "index": detail["session_index"], "pnl": str(cumulative),
+                      "closed": True, "loss_floor": "0"}
+        return state, checkpoint, events
+
+    def _brake(self, now: datetime, day: date, snapshot: Any, cumulative: Decimal, *, closing: bool, observe: bool,
+               history: tuple[date, ...] = ()):
+        state, checkpoint = self._read_brake()
+        profile = risk_profile_from_config(self.config)
+        equity = _money(snapshot.equity)
+        inception = checkpoint is None
+        events = []
+        if inception:
             # The account may already own options. Anchor at the first reconciled
             # broker mark; prior P&L isn't counted or reconstructed.
             baseline, index = _money(cumulative), 0
-            checkpoint = {"date": day.isoformat(), "index": 0, "pnl": str(baseline), "closed": False}
+            checkpoint = {"date": day.isoformat(), "index": 0, "pnl": str(baseline), "closed": False, "loss_floor": "0"}
         else:
-            if (raw is None or not isinstance(checkpoint, Mapping)
-                    or set(checkpoint) != {"date", "index", "pnl", "closed"}
-                    or type(checkpoint["closed"]) is not bool or not isinstance(checkpoint["pnl"], str)):
-                raise DeskContextUnavailable("desk P&L checkpoint invalid")
+            previous = self.calendar.previous_session(day)
+            state, checkpoint, events = self._recover(
+                now, completed=previous, state=state, checkpoint=checkpoint, cumulative=cumulative,
+                equity=equity, profile=profile, history=history,
+            )
             last = date.fromisoformat(checkpoint["date"])
             past_index = checkpoint["index"]
-            if type(past_index) is not int or past_index < 0:
-                raise DeskContextUnavailable("desk P&L checkpoint invalid")
             baseline = _money(checkpoint["pnl"])
             if not checkpoint["closed"]:
-                if state.closes or past_index != 0 or state.last_observed != 0 or last != day:
+                if last != day:
                     raise DeskContextUnavailable("initial desk P&L checkpoint invalid")
                 index = 0
             else:
-                if not state.closes or state.closes[-1].session != past_index:
-                    raise DeskContextUnavailable("desk P&L checkpoint invalid")
                 if last == day and closing:
                     return None, past_index  # immutable close, safe under retries/restarts
-                previous = self.calendar.previous_session(day)
                 if previous is None or previous.date != last:
                     raise DeskContextUnavailable("prior desk session close unavailable")
                 index = past_index + 1
         pnl = cumulative - baseline
-        profile = risk_profile_from_config(self.config)
-        decision = observe_brake(state, session=index, pnl=pnl, equity=_money(snapshot.equity),
-                                 profile=profile, closing=closing)
+        decision = observe_brake(state, session=index, pnl=pnl, equity=equity, profile=profile, closing=closing)
         if decision.reasons and decision.state == state and not decision.events and closing:
             raise DeskContextUnavailable("desk session close not accepted")
         if observe:
             stamp = now.isoformat()
             detail = {"session_index": index, "session_date": day.isoformat(), "desk_pnl": str(pnl)}
-            events = [(name, stamp, detail) for name in decision.events]
+            events.extend((name, stamp, detail) for name in decision.events)
             if inception:
                 events.insert(0, ("desk_pnl_inception", stamp, {
                     **detail, "statement": "Desk P&L history starts at inception.",
                 }))
             if closing:
-                checkpoint = {"date": day.isoformat(), "index": index, "pnl": str(cumulative), "closed": True}
+                checkpoint = {"date": day.isoformat(), "index": index, "pnl": str(cumulative),
+                              "closed": True, "loss_floor": "0"}
+            else:
+                checkpoint = {**checkpoint, "loss_floor": str(min(pnl, _money(checkpoint["loss_floor"])))}
             self.ledger.save_brake(decision.state.to_record(), events, checkpoint=checkpoint)
         return decision, index
 
@@ -281,7 +362,8 @@ class DeskContextService:
             raise DeskContextUnavailable("held option stress marks stale")
         unrealized = self._unrealized(snapshot, positions)
         realized, rows = self.ledger.desk_risk_totals(day, through=now)
-        brake, index = self._brake(now, day, snapshot, realized + unrealized, closing=False, observe=observe)
+        brake, index = self._brake(now, day, snapshot, realized + unrealized, closing=False, observe=observe,
+                                  history=prepared.recovery)
         eligible = [(sid, loss) for sid, loss in rows if sid != exclude]
         manager = self.options()
         active = self.quote_grade == "realtime" and any(
@@ -293,22 +375,59 @@ class DeskContextService:
             profile=risk_profile_from_config(self.config), session_index=index,
         )
 
-    def close_session(self, now: datetime, *, snapshot: Any) -> bool:
+    def close_session(self, now: datetime, *, snapshot: Any, history: tuple[date, ...] = ()) -> bool:
         """Persist the verified exchange close; a missing close does not become zero P&L."""
         try:
             day, _ = self._session(now, snapshot, closing=True)
             unrealized = self._unrealized(snapshot, self._positions())
             realized, _ = self.ledger.desk_risk_totals(day, through=now)
-            self._brake(now, day, snapshot, realized + unrealized, closing=True, observe=True)
+            self._brake(now, day, snapshot, realized + unrealized, closing=True, observe=True, history=history)
         except (ArithmeticError, KeyError, LedgerError, TypeError, ValueError):
             return False
         return True
 
     async def close_session_guarded(self, now: datetime, *, snapshot: Any) -> bool:
-        """Use the same lock order as openings; no network reads while either lock is held."""
+        """Use the same lock order as openings; fetch old calendar rows first if needed."""
+        history = await self._prepare_recovery(self.calendar.previous_session(now.astimezone(ET).date()))
         manager = self.options()
         async with manager._lock, manager._capital_lock_cm():
             current = self.clock()
             if now.astimezone(ET).date() != current.astimezone(ET).date():
                 return False
-            return self.close_session(current, snapshot=snapshot)
+            return self.close_session(current, snapshot=snapshot, history=history)
+
+    def _completed_session(self, now: datetime):
+        day = now.astimezone(ET).date()
+        today = self.calendar.session_on(day)
+        return today if today is not None and now >= today.closes_at else self.calendar.previous_session(day)
+
+    async def recover_missed_close(self, now: datetime, *, snapshot: Any) -> bool:
+        """Startup recovery also runs while the exchange is closed, without option-chain quotes."""
+        completed = self._completed_session(now)
+        history = await self._prepare_recovery(completed)
+        if not history:
+            return True
+        manager = self.options()
+        async with manager._lock, manager._capital_lock_cm():
+            current = self.clock()
+            if (snapshot is None or self._completed_session(current) != completed
+                    or abs(current - snapshot.as_of) > timedelta(seconds=60)):
+                return False
+            try:
+                state, checkpoint = self._read_brake()
+                unrealized = self._unrealized(snapshot, self._positions())
+                day = current.astimezone(ET).date()
+                realized, _ = self.ledger.desk_risk_totals(day, through=current)
+                state, checkpoint, events = self._recover(
+                    current, completed=completed, state=state, checkpoint=checkpoint, cumulative=realized + unrealized,
+                    equity=_money(snapshot.equity), profile=risk_profile_from_config(self.config), history=history,
+                )
+                if events:
+                    self.ledger.save_brake(state.to_record(), events, checkpoint=checkpoint)
+            except (ArithmeticError, KeyError, LedgerError, TypeError, ValueError):
+                return False
+        return True
+
+    def last_recovery_line(self) -> str | None:
+        day = self.ledger.last_recovered_session()
+        return f"session close missed, gap booked on {day.isoformat()}" if day is not None else None
