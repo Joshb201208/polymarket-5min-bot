@@ -60,3 +60,37 @@ def test_startup_requests_recovery_only_after_both_broker_reads(world, option_re
 def test_only_the_canonical_ledger_note_reaches_reporting(line, expected):
     sched = SimpleNamespace(_desk_provider=SimpleNamespace(context=SimpleNamespace(last_recovery_line=lambda: line)))
     assert scheduler._options_recovery_line(sched) == expected
+
+
+def test_real_boot_requests_missed_close_recovery_through_the_real_provider(world):
+    """Strict boot gate: Config as __main__ builds it + StockAgentScheduler.__init__, the
+    real DeskContextService; only its recovery method is spied (and still runs)."""
+    from stock_agent.options_desk_context import DeskContextService
+    from stock_agent.scheduler import StockAgentScheduler
+    from tests.options_support import main_config
+
+    async def check():
+        world.clock.set_et(2026, 11, 27, 10, 5)
+        sched = StockAgentScheduler(main_config(OPTIONS_DESK_ENABLED=True, OPTIONS_ENGINE_V2=True,
+                                                OPTIONS_DESK_LEDGER=True, OPENAI_API_KEY=""))
+        context = sched._desk_provider.context
+        assert isinstance(context, DeskContextService)
+        real, calls = context.recover_missed_close, []
+
+        async def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return await real(*args, **kwargs)
+
+        context.recover_missed_close = spy
+        try:
+            await sched.startup()
+            assert sched._state_ready and sched._reconciled
+            scheduled = sched._job_tasks.get("options-missed-close-startup")
+            assert scheduled is not None
+            await scheduled
+            assert len(calls) == 1 and calls[0][1]["snapshot"] is sched.ledger.last_snapshot()
+            world.assert_no_orders()
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
