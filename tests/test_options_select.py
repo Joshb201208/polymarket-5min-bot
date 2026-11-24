@@ -378,3 +378,12 @@ def test_selection_cap_buffer_and_narrower_fallback():
     cap = wide.payoff.max_loss - 1
     narrower = select(req(Family.PUT_CREDIT_SPREAD, View.BULLISH, make_chain(iv=0.5), max_loss_cap=cap))
     assert isinstance(narrower, Selection) and narrower.payoff.max_loss <= cap
+
+
+def test_missing_or_non_orats_greeks_report_needs_greeks_for_condor_and_long_vol():
+    # DEFECT-A-01: these used to fall through to no_strikes
+    for g in (None, "alpaca"):
+        assert select(req(Family.IRON_CONDOR, View.RANGE, make_chain(und="SPY", greeks=g))).reason == "needs_greeks"
+        vol = VolInputs(asof=NOW, fcst_atm_iv=0.6)
+        for fam in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
+            assert select(req(fam, View.LONG_VOL, make_chain(greeks=g), track="cheap", vol=vol)).reason == "needs_greeks"

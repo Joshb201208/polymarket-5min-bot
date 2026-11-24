@@ -371,8 +371,14 @@ def _condor(req, spec, rule, exp, fails) -> list[_Cand]:
             return False
         return True
 
-    sp = [q for q in puts if q.delta is not None and rule.short.contains(q.delta) and q.strike < spot and ok(q)]
-    sc = [q for q in calls if q.delta is not None and rule.short.contains(q.delta) and q.strike > spot and ok(q)]
+    def greeks_ok(q):
+        if _has_greeks(q, spec):
+            return True
+        fails.append("needs_greeks")  # missing or non-ORATS greeks are a greeks reject, not "no strikes"
+        return False
+
+    sp = [q for q in puts if greeks_ok(q) and rule.short.contains(q.delta) and q.strike < spot and ok(q)]
+    sc = [q for q in calls if greeks_ok(q) and rule.short.contains(q.delta) and q.strike > spot and ok(q)]
     out: list[_Cand] = []
     for ps, cs in itertools.product(sp, sc):
         for pl in puts:
@@ -401,18 +407,20 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
     spot = req.chain.spot
     out: list[_Cand] = []
     for c in calls:
-        if not _has_greeks(c, spec) or not rule.long.contains(c.delta):
-            if c.delta is None:
-                fails.append("needs_greeks")
+        if not _has_greeks(c, spec):
+            fails.append("needs_greeks")
+            continue
+        if not rule.long.contains(c.delta):
             continue
         for p in puts:
             if straddle and abs(p.strike - c.strike) > 1e-6:
                 continue
             if not straddle and not (p.strike < spot < c.strike):
                 continue
-            if not _has_greeks(p, spec) or not rule.long.contains(p.delta):
-                if p.delta is None:
-                    fails.append("needs_greeks")
+            if not _has_greeks(p, spec):
+                fails.append("needs_greeks")
+                continue
+            if not rule.long.contains(p.delta):
                 continue
             bad = _leg_ok(c, req, short_or_wing=False) or _leg_ok(p, req, short_or_wing=False)
             if bad:
