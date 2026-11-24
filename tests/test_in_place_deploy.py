@@ -89,6 +89,31 @@ def test_update_checks_new_pid_and_exact_sha(tmp_path):
     assert RuntimeStatus(updater.heartbeat, sha=OLD).deployment_event() is None
 
 
+def test_options_interlock_defers_before_checkout_move_and_is_rechecked_before_restart(tmp_path, monkeypatch):
+    updater = FakeUpdater(tmp_path)
+
+    def not_quiet():
+        raise mod.Deferred("working options broker orders")
+
+    monkeypatch.setattr(updater, "desk_quiet", not_quiet)
+    assert updater.locked_update() == 0
+    assert updater.current == OLD
+    assert not any(event[0] == "reset" for event in updater.events)
+
+    checks = []
+
+    def late_order():
+        checks.append(updater.current)
+        if len(checks) == 2:
+            not_quiet()
+
+    monkeypatch.setattr(updater, "desk_quiet", late_order)
+    assert updater.locked_update() == 0
+    assert checks == [OLD, NEW]
+    assert updater.current == OLD
+    assert not any(event[0] == "try-restart" for event in updater.events)
+
+
 def test_already_current_repairs_legacy_unit_through_activation_guards(tmp_path):
     updater = FakeUpdater(tmp_path)
     updater.current = NEW

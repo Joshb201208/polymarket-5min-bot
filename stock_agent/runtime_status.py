@@ -65,6 +65,7 @@ class RuntimeStatus:
 
     def publish(
         self, market: MarketState, *, ready: bool, reconciled: bool, entries_enabled: bool,
+        options_desk_enabled: bool = False, options_deploy_quiet: bool = False,
     ) -> None:
         record = {
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -73,11 +74,14 @@ class RuntimeStatus:
             "ready": ready,
             "reconciled": reconciled,
             "entries_enabled": entries_enabled,
+            "options_desk_enabled": options_desk_enabled,
             "market_source": market.source.value,
             "market_open": None if market.status is MarketStatus.UNKNOWN else market.status is MarketStatus.OPEN,
             "market_observed_at": market.observed_at.isoformat() if market.observed_at else None,
             "market_next_open": market.next_open.isoformat() if market.next_open else None,
         }
+        if options_desk_enabled:
+            record["options_deploy_quiet"] = options_deploy_quiet
         tmp = self.path.with_suffix(".tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

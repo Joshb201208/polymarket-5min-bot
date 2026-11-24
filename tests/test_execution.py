@@ -603,6 +603,36 @@ def test_capital_lock_serialises_opening_buys_but_not_protection(world, tmp_path
     assert res.status == IntentStatus.FILLED and len(_stops(world.alpaca, "AAA")) == 1
 
 
+def test_flagged_options_lock_wait_defers_actual_buy_and_preserves_protection(world, tmp_path, monkeypatch):
+    from stock_agent.options_desk_schedule import CapitalLock
+
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    intent = enqueue(eng, "AAA", "buy", ref=50)
+    fill_signals = []
+    eng.on_stock_fill = lambda: fill_signals.append("broker-confirmed")
+
+    async def go():
+        lock = CapitalLock()
+        eng._capital_lock = lock
+        await lock.acquire()  # a wedged option order worker keeps its reservation
+        try:
+            held = await asyncio.wait_for(eng.execute_intent(intent), 1)
+            assert held.status == IntentStatus.QUEUED and held.code == "capital_lock_busy"
+            world.assert_no_orders()
+            assert fill_signals == []
+            await asyncio.wait_for(eng.ensure_protection(), 1)
+            assert lock.locked()
+        finally:
+            lock.release()
+        return await eng.execute_intent(intent)
+
+    res = run(go())
+    assert res.status == IntentStatus.FILLED and len(_stops(world.alpaca, "AAA")) == 1
+    assert fill_signals == ["broker-confirmed"]
+
+
 def test_research_gate_rechecked_at_submission(world, tmp_path, monkeypatch):
     from decimal import Decimal
     from types import SimpleNamespace

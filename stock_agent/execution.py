@@ -166,6 +166,7 @@ class ExecutionEngine:
         self._market_gate = market_gate
         self._capital_lock = capital_lock
         self._research_gate = research_gate
+        self.on_stock_fill: Callable[[], None] | None = None
         self._research_refresh = research_refresh  # ResearchSources.refresh_entry_inputs(symbol, now)
         self._margin_controls = margin_controls  # scheduler: snapshot -> RiskControls (held convictions)
         self._notifier = notifier  # AlertService-like: send_normalise_plan / send_normalise_result
@@ -446,6 +447,7 @@ class ExecutionEngine:
             self._funnel(it, "ordered", order_id=order.id)
         self.ledger.ack_intent(it.intent_id, status, broker_order_id=order.id, meta=meta)
         if status == IntentStatus.FILLED:
+            self._signal_stock_fill(it.symbol)
             provenance = {
                 key: it.meta[key] for key in ("top_up_baseline_provenance", "top_up_baseline_grade") if key in it.meta
             }
@@ -466,6 +468,15 @@ class ExecutionEngine:
             await self._protect_symbol(it.symbol, fill_price=price)
             self._journal_entry_fill(it, filled, price, order.id)
         return ExecResult(it.intent_id, it.symbol, status, filled, price, order.status, order.id, code=code)
+
+    def _signal_stock_fill(self, symbol: str) -> None:
+        """Signal the desk without making stress work part of stock execution."""
+        callback = getattr(self, "on_stock_fill", None)
+        if callback is not None and not _is_option(symbol):
+            try:
+                callback()
+            except Exception:
+                logger.warning("Post-stock-fill desk signal unavailable")
 
     def _journal_entry_fill(self, it: OrderIntent, filled: float, price: float | None,
                            fill_id: str | None = None) -> None:
@@ -544,7 +555,7 @@ class ExecutionEngine:
         "symbol_blocked", "short_open", "research_stale", "position_changed", "risk_size_zero",
         "risk_refused", "risk_controls_unavailable", "insufficient_buying_power", "broker_rejected",
         "intent_expired", "duplicate", "top_up_already_today", "top_up_thesis_direction",
-        "nothing_to_sell", "exit_cap", "research_inputs_pending", "other"})
+        "nothing_to_sell", "exit_cap", "research_inputs_pending", "capital_lock_busy", "other"})
 
     def _funnel(self, it: OrderIntent, stage: str, code: str = "", reason: str = "", **extra: Any) -> None:
         """Journal event `execution.buy_funnel` for the daily entry funnel (A14d). Never raises."""
@@ -710,7 +721,12 @@ class ExecutionEngine:
         # the binding recheck inside the lock is network-free.
         await self._refresh_research_proof(intent)
         try:
-            async with (self._capital_lock or contextlib.nullcontext()):
+            async with self._buy_capital(self._capital_lock) as acquired:
+                if not acquired:
+                    return await self._hold(
+                        intent, "capital reserved by another order; retrying next tick",
+                        until=self.now() + timedelta(seconds=30), code="capital_lock_busy",
+                    )
                 # Held only from the fresh risk snapshot through submit/confirm, so the
                 # options engine cannot authorise against the same free cash meanwhile.
                 got = await self._authorise_and_submit_buy(intent, q, limit, ask)
@@ -729,6 +745,26 @@ class ExecutionEngine:
             await self.alert("info", f"Bought {intent.symbol}",
                              f"{res.filled_qty:g} shares at {res.avg_price or 0:.2f}", key=None)
         return res
+
+    @contextlib.asynccontextmanager
+    async def _buy_capital(self, lock):
+        if lock is None:
+            yield True
+            return
+        if not hasattr(lock, "generation"):
+            async with lock:
+                yield True
+            return
+        try:
+            async with asyncio.timeout(0.25):
+                await lock.acquire()
+        except TimeoutError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            lock.release()
 
     async def _authorise_and_submit_buy(self, intent: OrderIntent, q: Any, limit: float, ask: float):
         snap = await self._snapshot("pre-buy")
@@ -1165,6 +1201,8 @@ class ExecutionEngine:
             self.ledger.ack_intent(it.intent_id, IntentStatus.SUBMITTED, broker_order_id=last.id)
         self.ledger.ack_intent(it.intent_id, status, broker_order_id=last.id,
                                meta={"filled_qty": filled, "avg_price": avg})
+        if filled > 0:
+            self._signal_stock_fill(it.symbol)
         return ExecResult(it.intent_id, it.symbol, status, filled, avg, last.status, last.id)
 
     async def _free_shares(self, symbol: str, pos: BrokerPosition, *, own_only: bool = False) -> Decimal:

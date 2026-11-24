@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -25,8 +26,12 @@ from stock_agent.ledger import JobStatus, NewIntent
 from stock_agent.llm_client import LLMClient
 from stock_agent.market_calendar import GateDecision, MarketCalendar, MarketSource, MarketStatus
 from stock_agent.news_service import NewsService
-from stock_agent.options_book import KvOptionsStore, import_legacy_options
+from stock_agent.options_book import KvOptionsStore, StructState, import_legacy_options
+from stock_agent.options_desk_schedule import (
+    FREEZE_NAME, IDEA_TIMEOUT, MONITOR_TIMEOUT, SCAN_TIMEOUT, CapitalLock, DeskSchedule, Nomination, Scan,
+)
 from stock_agent.options_manager import OptionCandidate, OptionsError, OptionsManager
+from stock_agent.options_settings import resolve_mode
 from stock_agent.performance import DEPOSIT_KINDS, close_session
 from stock_agent.price_service import PriceService
 from stock_agent.research_gate import ResearchGate
@@ -189,7 +194,7 @@ class StockAgentScheduler:
             self.config, self.ledger, self.calendar, self.analyst, self.research_store,
             self.research_sources, self.research_gate, clock=_now_utc, focus=self._pollable_focus, alerts=self.alerts,
         ))
-        self.capital_lock = asyncio.Lock()
+        self.capital_lock = CapitalLock() if self._desk_enabled() else asyncio.Lock()
         self._asset_lock = asyncio.Lock()
         self.engine = service("engine", lambda: ExecutionEngine(
             self.broker, self.ledger, self.risk, self.calendar, self.prices, alert=self._alert,
@@ -201,7 +206,7 @@ class StockAgentScheduler:
         self.options_store = service("options_store", lambda: KvOptionsStore(self.store))
         self.options = service("options", lambda: OptionsManager(
             broker=self.broker, store=self.options_store, gate=self.research_gate, risk=self.risk,
-            snapshot=self._options_snapshot, calendar=self.calendar, market_gate=self.market_gate,
+            snapshot=self._options_snapshot, calendar=self.calendar, market_gate=self._option_order_gate,
             spot=self._option_spot, cover_short=getattr(self.engine, "cover_short", None),
             universe=self._option_universe, risk_controls=self._risk_controls, journal=self.journal,
             alerts=self.alerts, config=self.config, now=_now_utc,
@@ -209,6 +214,13 @@ class StockAgentScheduler:
         ))
         if isinstance(self.engine, ExecutionEngine):
             self.engine.options = self.options
+            if self._desk_enabled():
+                self.engine.on_stock_fill = self._queue_desk_stress
+        self._desk_schedule = DeskSchedule(self.ledger) if self._desk_enabled() else None
+        self._desk_ideas = getattr(services, "options_desk_ideas", None)
+        self._desk_freeze_read_at: datetime | None = None
+        self._desk_stress_requested = False
+        self._desk_stock_quantities: tuple[tuple[str, Decimal], ...] | None = None
         self.runtime = service("runtime", lambda: RuntimeStatus.for_data_dir(self.config.DATA_DIR))
         self.pause_file: Path = service("pause_file", lambda: self.config.DATA_DIR / "pause-trading")
         self._stop_event = asyncio.Event()
@@ -718,6 +730,26 @@ class StockAgentScheduler:
             return GateDecision(False, "shutdown in progress")
         return decision
 
+    def _desk_enabled(self) -> bool:
+        return getattr(getattr(self, "config", None), "OPTIONS_DESK_ENABLED", False) is True
+
+    def _desk_frozen(self) -> bool:
+        return (self.config.DATA_DIR / FREEZE_NAME).exists()
+
+    def _desk_entry_open(self, now: datetime) -> bool:
+        return (not self._desk_frozen() and resolve_mode(self.config).may_open
+                and self._options_window_open(now))
+
+    async def _option_order_gate(self, purpose: str) -> GateDecision:
+        if purpose != "entry" or not self._desk_enabled():
+            return await self.market_gate(purpose)
+        if not self._desk_entry_open(_now_et()):
+            return GateDecision(False, "options entry freeze, mode, or outside_options_window")
+        decision = await self.market_gate(purpose)
+        if decision.allowed and not self._desk_entry_open(_now_et()):
+            return GateDecision(False, "options entry freeze, mode, or outside_options_window")
+        return decision
+
     async def _reconcile_scheduler(self, reason: str) -> bool:
         try:
             async with asyncio.timeout(30):
@@ -738,8 +770,52 @@ class StockAgentScheduler:
         return self._reconciled
 
     def _publish_runtime(self):
+        desk_fields = {}
+        if self._desk_enabled():
+            desk_fields = {
+                "options_desk_enabled": True,
+                "options_deploy_quiet": bool(
+                    self._desk_frozen() and self._desk_freeze_read_at is not None
+                    and timedelta() <= _now_utc() - self._desk_freeze_read_at < timedelta(seconds=60)
+                    and "options" not in self._job_tasks
+                    and (self._options_task is None or self._options_task.done())
+                    and self._desk_options_quiet()
+                ),
+            }
         self.runtime.publish(self.calendar.state, ready=self._state_ready, reconciled=self._reconciled,
-                             entries_enabled=self._entries_enabled())
+                             entries_enabled=self._entries_enabled(), **desk_fields)
+
+    def _desk_options_quiet(self) -> bool:
+        if self.options is None:
+            return False
+        blocked = {StructState.PENDING, StructState.CLOSING, StructState.UNKNOWN, StructState.REPAIR}
+        return all(st.st not in blocked for st in self.options.live())
+
+    def _queue_desk_stress(self) -> None:
+        # Synchronous signal only: the equity fill/stop path never calls
+        # the desk evaluator or waits for an options provider or lock.
+        if not self._shutdown:
+            self._desk_stress_requested = True
+
+    def _drive_desk_stress(self, snapshot) -> None:
+        if self._shutdown:
+            return
+        if snapshot is not None and self._reconciled:
+            quantities = tuple(sorted((holding.symbol, holding.qty) for holding in snapshot.holdings))
+            if self._desk_stock_quantities is not None and quantities != self._desk_stock_quantities:
+                self._queue_desk_stress()  # includes stops and broker-side fills not in ExecutionEngine
+            self._desk_stock_quantities = quantities
+        refresh = getattr(self.options, "refresh_desk_stress", None)
+        if refresh is None or not self._desk_stress_requested or "options-stress" in self._job_tasks:
+            return
+        self._desk_stress_requested = False
+        self._job_tasks["options-stress"] = asyncio.create_task(
+            self._run_desk_stress(refresh), name="stock-agent:options-stress",
+        )
+
+    async def _run_desk_stress(self, refresh) -> None:
+        async with asyncio.timeout(15):
+            await refresh(reason="broker_stock_fill", now=_now_utc())
 
     async def startup(self) -> None:
         """Prepare the single-writer ledger and resume broker lifecycle before any orders."""
@@ -898,7 +974,16 @@ class StockAgentScheduler:
             return
         now_et = _now_et()
         day_key = now_et.date().isoformat()
+        if self._desk_enabled() and self._desk_frozen() and not self._is_market_open(now_et):
+            if (self._desk_freeze_read_at is None
+                    or _now_utc() - self._desk_freeze_read_at >= timedelta(seconds=30)):
+                if "options-freeze" not in self._job_tasks:
+                    self._job_tasks["options-freeze"] = asyncio.create_task(self._reconcile_options_freeze())
+        elif self._desk_enabled():
+            self._desk_freeze_read_at = None
         snapshot = self.ledger.last_snapshot()
+        if self._desk_enabled():
+            self._drive_desk_stress(snapshot)
         if self._is_market_open(now_et):
             await self._evaluate_margin_guard(snapshot, now_et)
         else:
@@ -926,9 +1011,12 @@ class StockAgentScheduler:
                 self._schedule_job("live_news", f"{day_key}:{slot}", self._run_news_slot, timeout=150)
                 if "catchup" not in self._job_tasks:
                     self._schedule_job("market_regime", f"{day_key}:{slot}", self._check_for_market_event, timeout=90)
-            if self._should_run_options_scan(now_et):
-                self._schedule_job("options", day_key, self._run_options_job, timeout=180)
-            self._drive_options_rescans(now_et)
+            if self._desk_enabled():
+                self._drive_desk_scans(now_et)
+            else:
+                if self._should_run_options_scan(now_et):
+                    self._schedule_job("options", day_key, self._run_options_job, timeout=180)
+                self._drive_options_rescans(now_et)
             if self.options is not None:
                 await self._drive_options_monitor(now_et)
 
@@ -1396,7 +1484,8 @@ class StockAgentScheduler:
     def request_options_rescan(self, rescan_key: str, now_et: datetime | None = None) -> str:
         """Ask for one extra options entry scan this session (market-move rescan).
 
-        Returns "queued", "already_queued", "outside_options_window" or "no_options_manager".
+        Returns "queued", "already_queued", "outside_options_window", "no_options_manager",
+        or the flagged desk's "session_scan_cap"/"desk_entry_frozen".
         Only persists the request, so a restart keeps it and the caller never waits on the
         options manager. The scan itself runs later as the ordinary "options" job in its own
         window (see _drive_options_rescans), with the daily scan's 180 s timeout: one options
@@ -1414,6 +1503,8 @@ class StockAgentScheduler:
         now_et = (now_et or _now_et()).astimezone(ET)
         if not self._options_window_open(now_et):
             return OPTIONS_RESCAN_OUTSIDE_WINDOW  # refused at both ends, never carried over (lead ruling)
+        if self._desk_enabled():
+            return self.nominate_options(Nomination(f"market_move:{key}", "market_move"), now_et)
         day = now_et.date().isoformat()
         state = self.ledger.risk_state_get(OPTIONS_RESCAN_STATE_KEY, {}) or {}
         keys = list(state.get("keys", ())) if state.get("session") == day else []
@@ -1422,6 +1513,97 @@ class StockAgentScheduler:
         keys.append(key)
         self.ledger.risk_state_set(OPTIONS_RESCAN_STATE_KEY, {"session": day, "keys": keys})
         return OPTIONS_RESCAN_QUEUED
+
+    def nominate_options(self, nomination: Nomination, now: datetime | None = None) -> str:
+        """Typed, bounded ingress for flow/news/earnings; it does not authorize orders."""
+        now = (now or _now_et()).astimezone(ET)
+        if not self._desk_enabled() or self.options is None:
+            return OPTIONS_RESCAN_NO_MANAGER
+        if not self._options_window_open(now):
+            return OPTIONS_RESCAN_OUTSIDE_WINDOW
+        if self._shutdown or self._desk_frozen() or not resolve_mode(self.config).may_open:
+            return "desk_entry_frozen"
+        return self._desk_schedule.enqueue(now, nomination)
+
+    async def _reconcile_options_freeze(self) -> None:
+        if self.options is None:
+            return
+        try:
+            async with asyncio.timeout(MONITOR_TIMEOUT):
+                report = await self.options.reconcile(_now_utc())
+        except Exception as exc:
+            self._desk_freeze_read_at = None
+            await self._alert("warning", "Options freeze not reconciled", type(exc).__name__, key="options-freeze")
+        else:
+            self._desk_freeze_read_at = (_now_utc() if report.clean and not report.short_stock
+                                         and not report.deliveries else None)
+
+    def _drive_desk_scans(self, now: datetime) -> None:
+        if (self.options is None or self._shutdown or "options" in self._job_tasks
+                or not self._desk_entry_open(now) or not self._entries_enabled()):
+            return
+        handed_off = []
+        for row in self.research_store.pending_option_ideas(now):
+            idea = OptionIdea.from_payload(row)
+            status = self.nominate_options(Nomination(f"research:{idea.story_id}", idea.source, idea.symbol,
+                                                       idea.direction.value, idea.story_id), now)
+            if status in {OPTIONS_RESCAN_QUEUED, OPTIONS_RESCAN_ALREADY_QUEUED}:
+                handed_off.append(idea.story_id)
+        if handed_off:
+            # The durable queue owns each accepted nomination. Keeping handed-off
+            # rows pending would hide newer rows behind the research query's limit.
+            self.research_store.acknowledge_options(tuple(handed_off))
+        bounds = self._options_window(now)
+        if not bounds or (scan := self._desk_schedule.claim(now, *bounds)) is None:
+            return
+        self._schedule_job("options", scan.key, lambda: self._run_desk_scan(scan), timeout=SCAN_TIMEOUT,
+                           replay=False)
+
+    async def _run_desk_scan(self, scan: Scan) -> JobOutcome:
+        now = _now_et()
+        if not (await self._option_order_gate("entry")).allowed:
+            return JobOutcome(JobStatus.SKIPPED, detail={"reason": "desk_entry_gate"})
+        candidates = tuple(n for n in scan.nominations if n.symbol is not None)
+        if not candidates:
+            symbols = self._desk_schedule.universe_batch(now, self._option_universe())
+            event = scan.nominations[0] if scan.nominations else None
+            source = event.source if event else "scan"
+            key = event.key if event else scan.key
+            candidates = tuple(Nomination(f"{key}:{s}", source, s) for s in symbols)
+        evaluated = 0
+        for nomination in candidates:
+            if not self._desk_entry_open(_now_et()):
+                break
+            try:
+                outcome = await self._desk_schedule.evaluate(
+                    nomination.symbol, lambda: self._evaluate_desk_idea(nomination),
+                )
+            except TimeoutError:
+                logger.warning("Options desk idea timed out")
+                continue
+            evaluated += outcome is not None
+        return JobOutcome(JobStatus.DONE, detail={"evaluated": evaluated})
+
+    async def _evaluate_desk_idea(self, nomination: Nomination):
+        evaluate = getattr(self.options, "evaluate_idea", None)
+        if evaluate is None:  # a desk flag alone must not open through the old evaluator
+            return None
+        deadline = _now_utc() + timedelta(seconds=IDEA_TIMEOUT)
+        # Deadlines cannot outlive the exchange window; the submit gate also
+        # rechecks the clock independently.
+        if getattr(self, "calendar", None) is not None and (bounds := self._options_window(_now_et())):
+            deadline = min(deadline, bounds[1])
+        if self._desk_ideas is not None:
+            ideas = tuple(islice(await self._desk_ideas(nomination, deadline=deadline), 3))
+            if ideas:
+                return [await evaluate(idea, deadline=deadline) for idea in ideas]
+        if nomination.source in {"scan", "news", "research", "market_move"}:
+            # The manager's §9 adapter constructs and revalidates equity thesis proof.
+            return await self.options.scan(
+                _now_utc(), candidates=[OptionCandidate(nomination.symbol, nomination.source, nomination.story_id,
+                                                         nomination.direction)],
+            )
+        return None
 
     @staticmethod
     def options_rescan_window(day: str, rescan_key: str) -> str:
@@ -1485,7 +1667,7 @@ class StockAgentScheduler:
             if not self._options_task.cancelled() and self._options_task.exception() is not None:
                 await self._alert("warning", "Option protection did not complete",
                                   type(self._options_task.exception()).__name__, key="options-monitor")
-        if "options" not in self._job_tasks and not self._shutdown:
+        if (self._desk_enabled() or "options" not in self._job_tasks) and not self._shutdown:
             self._options_task = asyncio.create_task(
                 self._run_options_lane(now), name="stock-agent:options-protection",
             )
@@ -1493,6 +1675,10 @@ class StockAgentScheduler:
             self._options_task = None
 
     async def _run_options_lane(self, now: datetime):
+        if self._desk_enabled():
+            async with asyncio.timeout(MONITOR_TIMEOUT):
+                await self._check_options_positions()
+            return
         await self._check_options_positions()
         if not self._entries_enabled():
             return

@@ -21,6 +21,11 @@ REMOTE_REF = "refs/remotes/origin/master"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 PAPER_URL = "https://paper-api.alpaca.markets"
 LIVE_URL = "https://api.alpaca.markets"
+FREEZE_NAME = "options-deploy-freeze"
+DESK_FLAG = re.compile(r"""^[ \t]*(?:export[ \t]+)?OPTIONS_DESK_ENABLED[ \t]*=[ \t]*['"]?(?:1|true|yes|on)\b""",
+                       re.I | re.M)
+ORDER_CLASSES = {"", "simple", "bracket", "oco", "oto"}
+EQUITY_CLASSES = {None, "us_equity", "equity"}
 
 
 class Deferred(Exception):
@@ -53,26 +58,51 @@ def stamp(value: str) -> datetime:
     return result
 
 
-def request_json(url: str, headers: dict) -> dict:
+def request_json(url: str, headers: dict):
     with urlopen(Request(url, headers=headers), timeout=8) as response:
         return json.load(response)
 
 
-def broker_clock() -> dict:
-    """Runs in a transient systemd unit with EnvironmentFile; never shell-sources it."""
+def broker_environment() -> tuple[str, dict]:
     mode = os.environ.get("STOCK_AGENT_MODE", "PAPER").upper()
     default_url = PAPER_URL if mode == "PAPER" else LIVE_URL
     url = os.environ.get("ALPACA_BASE_URL", PAPER_URL).rstrip("/")
     if mode not in {"PAPER", "LIVE"} or url != default_url:
         raise ValueError("broker mode and host disagree")
-    result = request_json(
-        f"{url}/v2/clock",
-        {
-            "APCA-API-KEY-ID": os.environ["ALPACA_API_KEY"],
-            "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"],
-        },
-    )
+    return url, {
+        "APCA-API-KEY-ID": os.environ["ALPACA_API_KEY"],
+        "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"],
+    }
+
+
+def broker_clock() -> dict:
+    """Runs in a transient systemd unit with EnvironmentFile; never shell-sources it."""
+    url, headers = broker_environment()
+    result = request_json(f"{url}/v2/clock", headers)
     return {field: result[field] for field in ("timestamp", "is_open", "next_open")}
+
+
+def broker_desk_quiet() -> bool:
+    """No broker mutations; an incomplete page is not evidence of quiescence."""
+    url, headers = broker_environment()
+    rows = request_json(f"{url}/v2/orders?status=open&nested=true&limit=500", headers)
+    if not isinstance(rows, list) or len(rows) >= 500:
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("order_class"), str):
+            return False
+        if row["order_class"] not in ORDER_CLASSES:
+            return False
+        # An open single-leg options order can also race a family rollout.
+        if row.get("asset_class") not in EQUITY_CLASSES:
+            return False
+        legs = row.get("legs")
+        if legs is not None and not isinstance(legs, list):
+            return False
+        if any(not isinstance(leg, dict) or leg.get("asset_class") not in EQUITY_CLASSES
+               for leg in legs or ()):
+            return False
+    return True
 
 
 class Updater:
@@ -145,6 +175,47 @@ class Updater:
             self.verify_closed(json.loads(reply.stdout))
         except (KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             raise Deferred("broker session could not be confirmed closed") from exc
+
+    def desk_quiet(self, *, force: bool = False) -> None:
+        """Require entry freeze and broker confirmation before restarting the service."""
+        marker = self.data / FREEZE_NAME
+        record = read_json(self.heartbeat)
+        try:
+            env_flag = DESK_FLAG.search((self.root / ".env").read_text()) is not None
+        except FileNotFoundError:
+            env_flag = False
+        if not (force or env_flag or record.get("options_desk_enabled") is True or marker.exists()):
+            return
+        if not marker.is_file() or marker.is_symlink():
+            raise Deferred("options desk deployment freeze is not set")
+        # Never mistake missing/stale health for a running legacy release.
+        # The explicitly selected first-release preflight is the only path
+        # that can use old-format health, with an external manual book review.
+        desk_running = record.get("options_desk_enabled")
+        if desk_running is True or not force:
+            try:
+                updated_at = stamp(record["updated_at"])
+                age = datetime.now(timezone.utc) - updated_at
+                ready = (record.get("pid") == self.pid() and record.get("ready") is True
+                         and record.get("reconciled") is True and timedelta() <= age < timedelta(seconds=60)
+                         and updated_at.timestamp() >= marker.stat().st_mtime
+                         and (desk_running is False or
+                              (desk_running is True and record.get("options_deploy_quiet") is True)))
+            except (KeyError, OSError, TypeError, ValueError):
+                ready = False
+            if not ready:
+                raise Deferred("running options desk has not acknowledged settled freeze")
+        try:
+            reply = self.run(
+                "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                "--property", f"EnvironmentFile={self.root / '.env'}",
+                "/usr/bin/python3", str(Path(__file__).resolve()), "--desk-quiet",
+                timeout=16,
+            )
+            if json.loads(reply.stdout) is not True:
+                raise Deferred("working or unverified options broker orders")
+        except (TypeError, ValueError, subprocess.SubprocessError) as exc:
+            raise Deferred("options broker orders could not be verified") from exc
 
     @staticmethod
     def verify_closed(clock: dict) -> None:
@@ -292,6 +363,7 @@ class Updater:
         self.ci(new, state)
         self.eligible(initial_state)
         self.clock_closed(use_heartbeat=not recovering)
+        self.desk_quiet()
         if not recovering and checkout_changed and (not paths or self.docs_only(paths)):
             self.git("reset", "--hard", new)
             say(f"advanced to {new[:12]} (documentation-only; no restart)")
@@ -316,6 +388,7 @@ class Updater:
             elif needs_reload:
                 self.systemctl("daemon-reload")
             self.eligible(initial_state)
+            self.desk_quiet()
             if recovering:
                 self.systemctl("reset-failed", UNIT)
                 activation_attempted = True
@@ -422,6 +495,23 @@ def main() -> int:
         except Exception:
             say("read-only broker clock failed")
             return 1
+        return 0
+    if sys.argv[1:] == ["--desk-quiet"]:
+        try:
+            print(json.dumps(broker_desk_quiet()))
+        except Exception:
+            say("read-only options verification failed")
+            return 1
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--desk-preflight":
+        try:
+            updater = Updater(Path(sys.argv[2]))
+            updater.clock_closed()
+            updater.desk_quiet(force=True)
+        except (Deferred, OSError, ValueError, subprocess.SubprocessError) as exc:
+            say(f"options preflight deferred: {error_kind(exc)}")
+            return 1
+        say("read-only options preflight passed")
         return 0
     return Updater(Path(sys.argv[1])).locked_update()
 
