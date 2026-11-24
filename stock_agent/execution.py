@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPosition, OrderRequest, round_price
+from stock_agent.broker_protocol import ALPACA_CAPABILITIES
 from stock_agent.config import Config
 from stock_agent.ledger import IntentStatus, LedgerError, NewIntent, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday
 
@@ -54,7 +55,10 @@ class ExecSettings:
     fill_poll_seconds: float = 2.0
     cancel_confirm_seconds: float = 30.0
     stop_renew_days: int = 7                # renew GTC stops this close to their expiry
-    gtc_life_days: int = 90                 # Alpaca cancels GTC orders after 90 days
+    # Alpaca cancels GTC orders after 90 days; IBKR's GTC life is shorter in practice
+    # (I23: 80 days, renewed stop_renew_days before), so one value serves both brokers.
+    gtc_life_days: int = 80
+    gap_exit_after_minutes: float = 5.0     # a long at/below its stop this long in session -> hard-stop exit
     max_model_exits_per_session: int = 4    # A8; hard stops / covers / normalise are uncapped
     uncapped_exit_rules: frozenset[str] = frozenset({"hard_stop", "cover_short", "normalise", "assignment",
                                                      "risk_limit", "margin_buffer"})
@@ -81,6 +85,9 @@ class ProtectionReport:
     uncoverable: list[str] = field(default_factory=list)
     breached: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    watch_only: list[str] = field(default_factory=list)       # I22: not the bot's; never touched
+    needs_write: list[str] = field(default_factory=list)      # I19: a stop change is due but writes are off
+    gap_exits: list[str] = field(default_factory=list)        # stop not filled after a gap at the open
 
 
 @dataclass
@@ -173,6 +180,7 @@ class ExecutionEngine:
         self.config = config
         self.s = settings or ExecSettings()
         self._alert_fn = alert
+        self._once: set[str] = set()
         self._now = now
         self._draining = False
         self._in_flight: set[str] = set()
@@ -225,6 +233,46 @@ class ExecutionEngine:
         except ValueError as e:
             raise ExecutionError(f"drawdown state unreadable: {e}") from e
         return rm.RiskControls(drawdown=dd)
+
+    # -------------------------------------------- broker capabilities / write state (I19, I22)
+    def _caps(self):
+        return getattr(self.broker, "capabilities", None) or ALPACA_CAPABILITIES
+
+    def _writable(self) -> bool:
+        """Opening writes allowed. Brokers without the notion (Alpaca) are always writable."""
+        return bool(getattr(self.broker, "writable", True))
+
+    def _exits_writable(self) -> bool:
+        """Risk-reducing writes (own exits, protective stops, own cancels) allowed."""
+        return bool(getattr(self.broker, "exits_writable", self._writable()))
+
+    def _read_only_reason(self) -> str:
+        return str(getattr(self.broker, "write_reason", None) or "the broker connection is read-only")
+
+    def _watch_only(self, symbol: str) -> bool:
+        """I22: a position the bot did not open is watched, never traded or protected."""
+        try:
+            meta = self.ledger.open_position_meta(symbol)
+        except Exception:  # noqa: BLE001 - a ledger read problem must not hide protection
+            return False
+        return bool(meta is not None and (getattr(meta, "notes", None) or {}).get("watch_only"))
+
+    async def _own_qty(self, pos: BrokerPosition) -> float:
+        """The bot's own shares of a long (IBKR: journal-based, foreign shares excluded)."""
+        fn = getattr(self.broker, "own_held_qty", None)
+        if fn is None:
+            return float(pos.qty)
+        return max(0.0, min(float(pos.qty), float(await fn(pos.symbol))))
+
+    async def _alert_once(self, key: str, severity: str, title: str, body: str) -> None:
+        """One alert per episode; `_clear_once(key)` ends the episode."""
+        if key in self._once:
+            return
+        self._once.add(key)
+        await self.alert(severity, title, body, key=key)
+
+    def _clear_once(self, key: str) -> None:
+        self._once.discard(key)
 
     async def _gate(self, purpose: str, rule: str | None = None):
         if self._market_gate is not None:
@@ -555,7 +603,8 @@ class ExecutionEngine:
         "symbol_blocked", "short_open", "research_stale", "position_changed", "risk_size_zero",
         "risk_refused", "risk_controls_unavailable", "insufficient_buying_power", "broker_rejected",
         "intent_expired", "duplicate", "top_up_already_today", "top_up_thesis_direction",
-        "nothing_to_sell", "exit_cap", "research_inputs_pending", "capital_lock_busy", "other"})
+        "nothing_to_sell", "exit_cap", "research_inputs_pending", "capital_lock_busy", "broker_read_only",
+        "other"})
 
     def _funnel(self, it: OrderIntent, stage: str, code: str = "", reason: str = "", **extra: Any) -> None:
         """Journal event `execution.buy_funnel` for the daily entry funnel (A14d). Never raises."""
@@ -704,6 +753,9 @@ class ExecutionEngine:
         if not self.normalised:
             return await self._hold(intent, "account clean-up has not finished; entries are held",
                                     code="cleanup_pending")
+        if not self._writable():
+            return await self._hold(intent, f"broker is read-only: {self._read_only_reason()}",
+                                    code="broker_read_only")
         block = self.ledger.trading_block()
         if block:
             return await self._hold(intent, f"trading blocked: {block}", code="books_untrusted")
@@ -1108,6 +1160,11 @@ class ExecutionEngine:
     async def exit(self, intent: OrderIntent) -> ExecResult:
         """Sell (part of) a long. Cancel our stop, confirm, sell, re-protect any rest."""
         rule = str((intent.meta or {}).get("rule") or "model")
+        if not self._exits_writable():
+            return await self._hold(intent, f"broker is read-only: {self._read_only_reason()}",
+                                    code="broker_read_only")
+        if self._watch_only(intent.symbol):
+            return self._skip(intent, "position was not opened by the bot (watch-only)", "symbol_blocked")
         gate = await self._gate("exit", rule=rule)
         if not gate.allowed:
             return await self._hold(intent, f"market gate: {gate.reason}", gate.next_open)
@@ -1250,14 +1307,15 @@ class ExecutionEngine:
                         ) -> tuple[float, float | None, BrokerOrder | None]:
         """Cancel our sell orders, confirm, then sell up to `qty` (capped at free shares)."""
         for o in await self._open_orders(symbol):
-            if o.side == "sell" and (not own_only or _is_own(o)):
+            # Foreign sells (TWS / phone) are watch-only on every broker (I22).
+            if o.side == "sell" and _is_own(o):
                 await self._cancel_confirm(o)
         pos = await self.broker.get_position(symbol)
         if pos is None or not pos.is_long:
             return 0.0, None, None
-        whole = min(_floor(qty), pos.free_whole_qty)
+        whole = min(_floor(qty), pos.free_whole_qty, _floor(_D(str(await self._own_qty(pos)))))
         frac = 0.0
-        if _D(qty) >= _D(pos.qty):  # selling everything: include any fraction
+        if self._caps().fractional_shares and _D(qty) >= _D(pos.qty):  # selling everything: include any fraction
             frac = float(_D(pos.qty) - pos.whole_qty)
             if _D(frac) > _D(pos.qty_available) - whole:
                 frac = 0.0
@@ -1305,6 +1363,8 @@ class ExecutionEngine:
         pos = await self.broker.get_position(symbol)
         if pos is None or not pos.is_short:
             return None
+        if self._watch_only(symbol) or not self._writable():
+            return None  # I22 a foreign short is watch-only; I19 a buy needs full write access
         gate = await self._gate("exit", rule="cover_short")
         if not gate.allowed:
             return None
@@ -1364,12 +1424,115 @@ class ExecutionEngine:
         for pos in positions:
             if pos.is_option or not pos.is_long or (only is not None and pos.symbol not in only):
                 continue
+            if self._watch_only(pos.symbol):
+                rep.watch_only.append(pos.symbol)
+                continue
             try:
                 await self._protect_position(pos, [o for o in orders if o.symbol == pos.symbol], rep)
+                await self._gap_check(pos, [o for o in orders if o.symbol == pos.symbol], rep)
             except (BrokerError, ExecutionError) as e:
                 rep.errors.append(f"{pos.symbol}: {e}")
                 await self.alert("critical", f"{pos.symbol}: stop not in place", f"Could not place or check the "
                                  f"protective stop: {e}", key=f"protect-{pos.symbol}")
+        await self._read_only_protection_notice(rep)
+        return rep
+
+    async def _read_only_protection_notice(self, rep: ProtectionReport) -> None:
+        """I19: while writes are off, protection is verify-only and says so once."""
+        if rep.needs_write:
+            await self._alert_once(
+                "protect-read-only", "warning", "Stops cannot be changed right now",
+                f"{self._read_only_reason()}. Stop changes are due for: {', '.join(sorted(set(rep.needs_write)))}. "
+                "Existing broker stops stay in place; changes are made once writes are allowed again.")
+        else:
+            self._clear_once("protect-read-only")
+
+    async def _gap_check(self, pos: BrokerPosition, orders: list[BrokerOrder], rep: ProtectionReport) -> None:
+        """Gap at the open (lead ruling 4): a long trading at/below its own resting stop
+        that has not filled within gap_exit_after_minutes of the regular session gets
+        one critical alert and a hard-stop exit (the manager sells it)."""
+        sym = pos.symbol
+        key = f"exec.gap_seen.{sym}"
+        stops = [o for o in orders if o.is_sell_stop and _is_own(o) and _f(o.stop_price) > 0]
+        price = _f(pos.current_price)
+        if not stops or price <= 0 or price > min(_f(o.stop_price) for o in stops):
+            if self._kv_get(key, None) is not None:
+                self._kv_set(key, None)
+            self._clear_once(f"gap-{sym}")
+            return
+        gate = await self._gate("exit", rule="hard_stop")
+        if not gate.allowed:
+            return  # the stop is RTH-only; the window starts with the session
+        first = self._kv_get(key, None)
+        now = self.now()
+        if first is None:
+            self._kv_set(key, now.isoformat())
+            return
+        if now - datetime.fromisoformat(first) < timedelta(minutes=self.s.gap_exit_after_minutes):
+            return
+        rep.gap_exits.append(sym)
+        stop = min(_f(o.stop_price) for o in stops)
+        await self._alert_once(f"gap-{sym}", "critical", f"{sym}: gapped through its stop",
+                               f"Price {price:.2f} is at or below the stop {stop:.2f} and the stop has not filled "
+                               f"after {self.s.gap_exit_after_minutes:g} minutes; selling through the exit manager.")
+        self._enqueue_hard_stop(sym, self.ledger.open_position_meta(sym))
+
+    _TRANSIENT_PROOF = ("not re-read from IBKR", "no permId yet")
+
+    async def verify_protection(self) -> ProtectionReport:
+        """Session start and after every reconnect (the scheduler wakes this): prove each of
+        the bot's longs has its broker-held stop; re-place a missing or unproven one (one
+        alert per episode). Brokers without stop proofs (Alpaca) run ensure_protection."""
+        verify = getattr(self.broker, "verify_stops", None)
+        if verify is None:
+            return await self.ensure_protection()
+        from stock_agent.ibkr.mapping import StopExpectation
+
+        rep = ProtectionReport()
+        positions = await self.broker.get_positions()
+        orders = await self.broker.list_orders("open")
+        exps, unproven = [], {}
+        for pos in positions:
+            if pos.is_option or not pos.is_long:
+                continue
+            if self._watch_only(pos.symbol):
+                rep.watch_only.append(pos.symbol)
+                continue
+            mine = [o for o in orders if o.symbol == pos.symbol and o.is_sell_stop and _is_own(o)]
+            if await self._coverable(pos, mine) < 1:
+                continue
+            if len(mine) != 1:
+                unproven[pos.symbol] = "no stop at the broker" if not mine else f"{len(mine)} stops at the broker"
+                continue
+            o = mine[0]
+            exps.append(StopExpectation(pos.symbol, _f(o.remaining_qty), _f(o.stop_price), o.client_order_id))
+        proofs = list(await verify(exps)) if exps else []
+        for exp, proof in zip(exps, proofs):
+            if proof.protecting:
+                rep.kept.append(exp.symbol)
+                self._clear_once(f"stop-proof-{exp.symbol}")
+            else:
+                unproven[exp.symbol] = proof.reason
+        for sym, why in unproven.items():
+            before = len(rep.placed) + len(rep.renewed)
+            if why.startswith(self._TRANSIENT_PROOF):
+                # the stop is there but this connection has not re-read it yet: never churn it
+                await self._alert_once(f"stop-proof-{sym}", "warning", f"{sym}: stop not yet re-confirmed",
+                                       f"{why}; it is checked again on the next pass.")
+                continue
+            try:
+                pos = await self.broker.get_position(sym)
+                if pos is not None and pos.is_long:
+                    await self._protect_position(pos, await self._open_orders(sym), rep, force=True)
+            except (BrokerError, ExecutionError) as e:
+                rep.errors.append(f"{sym}: {e}")
+            acted = len(rep.placed) + len(rep.renewed) > before
+            what = ("re-placed" if acted else
+                    "will be re-placed once writes are allowed" if sym in rep.needs_write else "could not be re-placed")
+            await self._alert_once(f"stop-proof-{sym}", "critical" if not acted else "warning",
+                                   f"{sym}: stop was not proven at the broker",
+                                   f"{why}; the stop {what}.")
+        await self._read_only_protection_notice(rep)
         return rep
 
     async def _protect_symbol(self, symbol: str, *, fill_price: float | None = None) -> None:
@@ -1383,10 +1546,28 @@ class ExecutionEngine:
             await self.alert("critical", f"{symbol}: stop not in place",
                              f"Filled, but the protective stop could not be placed: {e}", key=f"protect-{symbol}")
 
+    async def _coverable(self, pos: BrokerPosition, own_stops: list[BrokerOrder]) -> int:
+        """Whole shares one own stop should cover: free shares plus what our stops hold,
+        never more than the bot's own (I22) or the ledger's manageable quantity."""
+        stop_held = sum(_f(o.remaining_qty) for o in own_stops)
+        coverable = min(_floor(_D(pos.qty_available) + _D(stop_held)), pos.whole_qty,
+                        _floor(_D(str(await self._own_qty(pos)))))
+        cap = self._manageable_cap(pos.symbol)
+        if cap is not None:
+            coverable = min(coverable, int(cap))
+        return int(coverable)
+
     async def _protect_position(self, pos: BrokerPosition, orders: list[BrokerOrder], rep: ProtectionReport,
-                                *, fill_price: float | None = None, fresh_price: bool = False) -> None:
+                                *, fill_price: float | None = None, fresh_price: bool = False,
+                                force: bool = False) -> None:
         sym = pos.symbol
-        stops = [o for o in orders if o.is_sell_stop]
+        if self._watch_only(sym):
+            rep.watch_only.append(sym)
+            return
+        writable = self._exits_writable()
+        # Only OUR stops: a stop placed in TWS / on the phone is watch-only (I22) and is
+        # never cancelled, resized or counted as this position's protection.
+        stops = [o for o in orders if o.is_sell_stop and _is_own(o)]
         # Only OUR working exit defers protection (it re-protects when it finishes).
         # Someone else's resting sell holds its own shares (excluded from qty_available);
         # the free rest is still protected beside it.
@@ -1394,19 +1575,20 @@ class ExecutionEngine:
         if other_sells:
             rep.kept.append(sym)
             return
-        stop_held = sum(_f(o.remaining_qty) for o in stops)
-        coverable = _floor(_D(pos.qty_available) + _D(stop_held))
-        coverable = min(coverable, pos.whole_qty)
+        coverable = await self._coverable(pos, stops)
         if coverable < 1:
             if pos.whole_qty >= 1:
                 rep.uncoverable.append(sym)
+            if stops and not writable:
+                rep.needs_write.append(sym)
+                return
             for o in stops:
                 await self._cancel_confirm(o)
             return
         meta = self.ledger.open_position_meta(sym)
         now = self.now()
         renew_by = now + timedelta(days=self.s.stop_renew_days)
-        if len(stops) == 1 and not fresh_price:
+        if len(stops) == 1 and not fresh_price and not force:
             s = stops[0]
             exp = s.expires_at
             if exp is None and s.created_at is not None:
@@ -1435,6 +1617,9 @@ class ExecutionEngine:
                              f"Stop {price:.2f} is at or above the price {_f(pos.current_price):.2f}; selling.",
                              key=f"breach-{sym}")
             self._enqueue_hard_stop(sym, meta)
+            return
+        if not writable:
+            rep.needs_write.append(sym)  # verify-only: existing broker stops stay untouched
             return
         for o in stops:
             await self._cancel_confirm(o)
@@ -1513,7 +1698,7 @@ class ExecutionEngine:
             # no_shorting and reads it back first); afterwards any short is repaired here.
             positions = await self.broker.get_positions() if self.normalised else []
             for p in positions:
-                if not p.is_option and p.is_short:
+                if not p.is_option and p.is_short and not self._watch_only(p.symbol):
                     o = await self.cover_short(p.symbol, reason="short found at broker")
                     if o is not None:
                         rep.covered.append(p.symbol)
@@ -1543,13 +1728,14 @@ class ExecutionEngine:
         """Describe, from fresh broker state, what normalise would do."""
         steps: list[str] = []
         # Same order as _run_normalise (B3): buy back shorts FIRST, then turn shorting off.
-        positions = await self.broker.get_positions()
+        positions = [p for p in await self.broker.get_positions() if not self._watch_only(p.symbol)]
         for p in positions:
             if not p.is_option and p.is_short:
                 steps.append(f"buy back the short in {p.symbol} ({abs(p.qty):g} shares)")
-        cfg = await self.broker.get_account_config()
-        if not cfg.no_shorting:
-            steps.append("turn shorting off at the broker (no_shorting) and read it back")
+        if self._caps().account_config_writable:
+            cfg = await self.broker.get_account_config()
+            if not cfg.no_shorting:
+                steps.append("turn shorting off at the broker (no_shorting) and read it back")
         acct = await self.broker.get_account()
         equity = _f(acct.equity)
         cap = float(getattr(self.config, "MAX_POSITION_PCT", 0.15))
@@ -1559,8 +1745,12 @@ class ExecutionEngine:
             needs_trim = equity > 0 and _f(p.market_value) > cap * equity
             if needs_trim and await self._short_calls(p.symbol):
                 steps.append(f"close the short call on {p.symbol}")
-            if p.fractional_qty > 0:
+            if p.fractional_qty > 0 and self._caps().fractional_shares:
                 steps.append(f"sell the fractional {p.fractional_qty:g} share of {p.symbol}")
+            elif p.fractional_qty > 0:
+                await self._alert_once(f"fraction-dust-{p.symbol}", "warning", f"{p.symbol}: fractional share left alone",
+                                       f"{p.fractional_qty:g} share of {p.symbol} cannot be sold through this broker "
+                                       "(whole shares only); it is watched, not traded.")
             if needs_trim:
                 steps.append(f"trim {p.symbol} to {cap:.0%} of equity")
         for p in positions:
@@ -1603,6 +1793,9 @@ class ExecutionEngine:
 
     async def run_normalise(self) -> NormaliseStatus:
         """Run every clean-up step; any failure re-protects and leaves entries held."""
+        if not self._writable():
+            # I19: clean-up places orders; while read-only it waits (entries stay held), no alert
+            return NormaliseStatus("waiting", f"broker is read-only: {self._read_only_reason()}")
         done: list[str] = []
         try:
             return await self._run_normalise(done)
@@ -1618,6 +1811,8 @@ class ExecutionEngine:
     async def _ensure_no_shorting(self, done: list[str]) -> bool:
         """Set no_shorting=true and read it back. A failure alerts and continues:
         the submit-time sell guard still refuses any sell that could open a short."""
+        if not self._caps().account_config_writable:
+            return True  # no account-config API (IBKR): the submit-time sell guard is the protection
         try:
             cfg = await self.broker.get_account_config()
             if cfg.no_shorting:
@@ -1643,7 +1838,7 @@ class ExecutionEngine:
         self._kv_set(self.NORMALISE_KEY, st)
         # B3 order: buy back existing shorts FIRST, then turn shorting off.
         for p in await self.broker.get_positions():
-            if not p.is_option and p.is_short:
+            if not p.is_option and p.is_short and not self._watch_only(p.symbol):
                 o = await self.cover_short(p.symbol, reason="clean-up")
                 if o is None or _f(o.filled_qty) + 1e-9 < abs(p.qty):
                     return await self._norm_fail(f"short {p.symbol} not covered", done)
@@ -1654,17 +1849,17 @@ class ExecutionEngine:
         equity = _f(acct.equity)
         cap = float(getattr(self.config, "MAX_POSITION_PCT", 0.15))
         for p0 in await self.broker.get_positions():
-            if p0.is_option or not p0.is_long:
+            if p0.is_option or not p0.is_long or self._watch_only(p0.symbol):
                 continue
             sym = p0.symbol
-            needs_frac = p0.fractional_qty > 0
+            needs_frac = p0.fractional_qty > 0 and self._caps().fractional_shares
             needs_trim = equity > 0 and _f(p0.market_value) > cap * equity
             if not (needs_frac or needs_trim):
                 continue
             # Every step is derived from fresh broker state, so a rerun after a
             # crash or a cancelled child order simply does what is still left.
             for o in await self._open_orders(sym):
-                if o.side == "sell":
+                if o.side == "sell" and _is_own(o):  # foreign sells are watch-only (I22)
                     await self._cancel_confirm(o)
             if needs_trim:
                 for leg in await self._short_calls(sym):
@@ -1677,7 +1872,7 @@ class ExecutionEngine:
             p = await self.broker.get_position(sym)
             if p is None or not p.is_long:
                 continue
-            if p.fractional_qty > 0:
+            if p.fractional_qty > 0 and self._caps().fractional_shares:
                 cid = f"sa-{self.session_date():%Y%m%d}-{sym}-frac-{uuid.uuid4().hex[:10]}"
                 req = OrderRequest(symbol=sym, side="sell", qty=p.fractional_qty, type="market",
                                    time_in_force="day", client_order_id=cid, position_intent="sell_to_close")
@@ -1716,11 +1911,11 @@ class ExecutionEngine:
         acct = await self.broker.get_account()
         equity = _f(acct.equity)
         for p in await self.broker.get_positions():
-            if p.is_option:
+            if p.is_option or self._watch_only(p.symbol):
                 continue
             if p.is_short:
                 return await self._norm_fail(f"{p.symbol} is still short", done)
-            if p.fractional_qty > 0:
+            if p.fractional_qty > 0 and self._caps().fractional_shares:
                 return await self._norm_fail(f"{p.symbol} still has a fractional share", done)
             if equity > 0 and _f(p.market_value) - _f(p.current_price) > cap * equity:
                 return await self._norm_fail(f"{p.symbol} is still above {cap:.0%} of equity", done)

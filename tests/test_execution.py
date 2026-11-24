@@ -1205,3 +1205,166 @@ def test_stop_and_exit_are_sized_to_manageable_qty_not_the_broker_qty(world, tmp
     assert stop.qty == 6
     res = run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model")))
     assert res.filled_qty == 6 and a.position("AAA").qty == 4 and _no_shorts(a)
+
+
+# ------------------------------------------------- IBKR live safety on the engine (I19, I22, I23, gap)
+def _ibkr_caps(monkeypatch, eng):
+    from stock_agent.ibkr import IBKR_CAPABILITIES
+
+    monkeypatch.setattr(type(eng.broker), "capabilities", property(lambda self: IBKR_CAPABILITIES))
+
+
+def _protected(world, tmp_path, monkeypatch, sym="AAA", qty=10, px=50.0):
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price(sym, px, spread=0.02)
+    a.seed_position(sym, qty, px)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    run(eng.ledger.refresh("t"))
+    run(eng.ensure_protection())
+    return a, eng
+
+
+def test_gtc_life_is_80_days():
+    from stock_agent.execution import ExecSettings
+
+    assert ExecSettings().gtc_life_days == 80
+
+
+def test_read_only_broker_holds_buys_and_protection_is_verify_only(world, tmp_path, monkeypatch):
+    a, eng = _protected(world, tmp_path, monkeypatch)
+    a.corporate_action_cancel("AAA")                      # the stop is gone
+    eng.broker.writable = eng.broker.exits_writable = False
+    eng.broker.write_reason = "IBKR read-only: gateway mode is read_only"
+    n = len(world.orders_sent())
+    res = run(eng.execute_intent(enqueue(eng, "BBB", "buy", ref=20)))
+    assert res.status == IntentStatus.QUEUED and res.code == "broker_read_only"
+    sell = run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model")))
+    assert sell.status == IntentStatus.QUEUED and sell.code == "broker_read_only"
+    for _ in range(3):
+        rep = run(eng.ensure_protection())
+        assert rep.needs_write == ["AAA"] and not rep.placed
+    assert len(world.orders_sent()) == n
+    assert [(s, t) for s, t, _ in eng.alerts] == [("warning", "Stops cannot be changed right now")]
+    eng.broker.writable = eng.broker.exits_writable = True
+    assert run(eng.ensure_protection()).placed == ["AAA"]
+
+
+def test_exits_only_broker_sells_and_protects_but_holds_buys(world, tmp_path, monkeypatch):
+    a, eng = _protected(world, tmp_path, monkeypatch)
+    eng.broker.writable, eng.broker.exits_writable = False, True
+    assert run(eng.execute_intent(enqueue(eng, "BBB", "buy", ref=20))).code == "broker_read_only"
+    res = run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model", qty=4)))
+    assert res.status == IntentStatus.FILLED and res.filled_qty == 4
+    assert [o.qty for o in _stops(a, "AAA")] == [6]
+
+
+def test_read_only_normalise_waits_without_alerts(world, tmp_path, monkeypatch):
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 9, 36)
+    world.price("DDD", 100, spread=0.02)
+    a.seed_position("DDD", 10, 100)
+    eng = make_engine(world, tmp_path, monkeypatch, normalised=False)
+    eng._kv_set(eng.NORMALISE_KEY, {"state": "planned", "planned_at": "2026-11-20T12:00:00+00:00"})
+    eng.broker.writable = eng.broker.exits_writable = False
+    st = run(eng.normalise_step())
+    assert st.state == "waiting" and "read-only" in st.detail
+    assert not [x for x in eng.alerts if x[0] == "critical"] and world.orders_sent() == []
+
+
+def test_foreign_stop_is_never_cancelled_or_counted(world, tmp_path, monkeypatch):
+    from stock_agent.broker import OrderRequest
+
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    a.seed_position("AAA", 10, 50)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    ext = run(eng.broker.submit_order(OrderRequest(
+        symbol="AAA", side="sell", qty=3, type="stop", time_in_force="gtc", stop_price=40,
+        client_order_id="foreign:tws-1", position_intent="sell_to_close")))
+    run(eng.ledger.refresh("t"))
+    run(eng.ensure_protection())
+    mine = [o for o in _stops(a, "AAA") if o.client_order_id.startswith("sa-")]
+    assert [o.qty for o in mine] == [7]                   # protects beside the foreign stop
+    run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model")))
+    assert run(eng.broker.get_order(ext.id)).status in ("new", "accepted")
+    assert a.position("AAA").qty == 3 and _no_shorts(a)
+
+
+def test_watch_only_position_is_never_protected_traded_or_covered(world, tmp_path, monkeypatch):
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("WWW", 30, spread=0.02)
+    a.seed_position("WWW", 10, 30)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    run(eng.ledger.refresh("t"))
+    meta = eng.ledger.open_position_meta("WWW")
+    eng.ledger.update_position_notes(meta.position_id, watch_only=True)
+    rep = run(eng.ensure_protection())
+    assert rep.watch_only == ["WWW"] and _stops(a, "WWW") == []
+    res = run(eng.execute_intent(enqueue(eng, "WWW", "sell", rule="model")))
+    assert res.status == IntentStatus.SKIPPED and a.position("WWW").qty == 10
+    assert world.orders_sent() == []
+
+
+def test_whole_share_broker_leaves_fraction_and_never_sets_account_config(world, tmp_path, monkeypatch):
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 9, 36)
+    world.price("MMM", 500, spread=0.02)
+    a.seed_position("MMM", 3.5, 500)
+    a.configurations["no_shorting"] = False
+    eng = make_engine(world, tmp_path, monkeypatch, normalised=False)
+    _ibkr_caps(monkeypatch, eng)
+    calls = []
+    monkeypatch.setattr(eng.broker, "set_account_config", lambda **kw: calls.append(kw))
+    st = run(eng.normalise_step())
+    assert st.state == "done", st
+    assert a.position("MMM").qty == 3.5 and calls == []
+    assert all(float(r.json["qty"]).is_integer() for r in world.orders_sent())
+    assert [o.qty for o in _stops(a, "MMM")] == [3]
+    assert [t for s, t, _ in eng.alerts] == ["MMM: fractional share left alone"]
+    run(eng.monitor_tick())
+    assert calls == []
+
+
+def test_gap_through_stop_exits_after_the_window(world, tmp_path, monkeypatch):
+    a, eng = _protected(world, tmp_path, monkeypatch)
+    (stop,) = _stops(a, "AAA")
+    world.clock.set_et(2026, 11, 24, 9, 40)
+    real = eng.broker.get_positions
+
+    async def gapped():  # the broker marks AAA below its resting, not-yet-filled stop
+        return [p.model_copy(update={"current_price": stop.stop_price - 2}) if p.symbol == "AAA" else p
+                for p in await real()]
+
+    monkeypatch.setattr(eng.broker, "get_positions", gapped)
+    assert run(eng.ensure_protection()).gap_exits == []
+    world.clock.advance(minutes=6)
+    assert run(eng.ensure_protection()).gap_exits == ["AAA"]
+    run(eng.ensure_protection())
+    assert [t for s, t, _ in eng.alerts if s == "critical"] == ["AAA: gapped through its stop"]
+    due = [i for i in eng.ledger.due_intents(eng.now()) if i.symbol == "AAA"]
+    assert [(i.meta or {}).get("rule") for i in due] == ["hard_stop"]
+
+
+def test_verify_protection_replaces_missing_and_never_churns_unconfirmed(world, tmp_path, monkeypatch):
+    from stock_agent.ibkr.mapping import StopProof
+
+    a, eng = _protected(world, tmp_path, monkeypatch)
+    answers = {"reason": "not re-read from IBKR in the current connection generation"}
+
+    async def verify(exps):
+        return [StopProof(e.client_order_id, answers["reason"] is None, answers["reason"] or "ok") for e in exps]
+
+    eng.broker.verify_stops = verify
+    (first,) = _stops(a, "AAA")
+    rep = run(eng.verify_protection())
+    assert [o.id for o in _stops(a, "AAA")] == [first.id] and not rep.placed
+    answers["reason"] = None
+    assert run(eng.verify_protection()).kept == ["AAA"]
+    a.corporate_action_cancel("AAA")
+    rep = run(eng.verify_protection())
+    assert rep.placed == ["AAA"] and len(_stops(a, "AAA")) == 1
+    titles = [t for _, t, _ in eng.alerts]
+    assert titles.count("AAA: stop was not proven at the broker") == 1
