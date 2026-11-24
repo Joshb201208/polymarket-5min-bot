@@ -566,6 +566,14 @@ class Ledger:
     def now(self) -> datetime:
         return self._clock()
 
+    def unsettled_evidence(self, *, next_session=None):
+        """Journal proof of unsettled USD sale proceeds (see stock_agent.settlement).
+
+        The single production source for ``capacity.with_unsettled_usd_debits``: pass
+        ``.unsettled_usd_debits`` (None = incomplete, fall back to the broker schedule)."""
+        from .settlement import unsettled_usd_debits
+        return unsettled_usd_debits(self.store, self.now(), next_session=next_session)
+
     # --------------------------------------------------------------- book
     async def refresh(self, reason: str, *, rebuild: bool = False) -> BookSnapshot:
         """Reconcile with the broker now. Raises on any broker read failure

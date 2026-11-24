@@ -75,3 +75,10 @@ def test_implicit_alpaca_book_is_not_evidence(tmp_path):
 def test_settle_date_skips_weekend():
     from datetime import date
     assert settle_date(date(2026, 11, 27)) == date(2026, 12, 1)           # Fri -> Tue without calendar
+
+
+def test_ledger_facade_matches_module(tmp_path):
+    br = AccountBroker()
+    led = _led(tmp_path, br)
+    run(led.refresh("first"))
+    assert led.unsettled_evidence() == unsettled_usd_debits(led.store, led.now())
