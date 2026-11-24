@@ -41,7 +41,10 @@ def _transition(raw: str | None) -> datetime | None:
         return None
 
 
-def map_account(values: Sequence[AccountValue], *, at: datetime) -> Account:
+def map_account(
+    values: Sequence[AccountValue], *, at: datetime,
+    usd_ledger_cash: Decimal | None = None, unsettled_usd_debits: Decimal | None = None,
+) -> Account:
     """Build account telemetry; ambiguous margin evidence never enables entries.
 
     `at` is the gateway's verified completed read time, never the time a
@@ -92,10 +95,17 @@ def map_account(values: Sequence[AccountValue], *, at: datetime) -> Account:
     foreign_debt_or_unknown = any(v is None or v < 0 for v in foreign_balances)
     foreign_cash_present = any(v is not None and v > 0 for v in foreign_balances)
     settled = money("SettledCash", tighter="min")
+    if not any(tag in {"SettledCash", "SettledCash-S"} for tag, _ in fields):
+        if (isinstance(usd_ledger_cash, Decimal) and usd_ledger_cash.is_finite()
+                and isinstance(unsettled_usd_debits, Decimal) and unsettled_usd_debits.is_finite()
+                and unsettled_usd_debits >= 0):
+            settled = usd_ledger_cash - unsettled_usd_debits
     if foreign_cash_present:
         # Neither a base-currency converted balance nor foreign cash may
         # collateralize an implicit USD loan. Require actual USD cash evidence.
         usd_cash = _number(fields.get(("CashBalance", "USD")))
+        if usd_cash is None and isinstance(usd_ledger_cash, Decimal) and usd_ledger_cash.is_finite():
+            usd_cash = usd_ledger_cash
         settled = None if usd_cash is None or settled is None else min(usd_cash, settled)
     count = _number(scalar("DayTradesRemaining"))
     securities_excess = _number(fields.get(("ExcessLiquidity-S", "USD")))

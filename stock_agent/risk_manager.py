@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo
 
 from stock_agent.config import Config
+from stock_agent.broker_factory import broker_name
 from stock_agent.ledger import BookSnapshot
+from stock_agent.margin_capacity import ENTRY_BUFFER, TRIM_BUFFER, MarginCapacity, MarginProjection
 from stock_agent.options_desk_risk import (
     STANDARD_PROFILE,
     DeskRiskContext,
@@ -407,6 +409,7 @@ class _Stock:
     classification: Classification
     available: Decimal
     stop: Decimal | None
+    watch_only: bool = False
 
 
 @dataclass
@@ -419,6 +422,8 @@ class _Projection:
     option_count: int = 0
     unknown_pending: Decimal = Decimal(0)
     unpriced: dict[str, Decimal] = field(default_factory=dict)
+    watch_only_symbols: frozenset[str] = frozenset()
+    unmanaged_pending: set[str] = field(default_factory=set)
     regt_buying_power: Decimal | None = None
     options_buying_power: Decimal | None = None
     maintenance: Decimal | None = None
@@ -426,9 +431,14 @@ class _Projection:
     maintenance_known: bool = False
     option_book_unmatched: bool = False
     desk_risk: DeskRiskContext | None = None
+    capital_required: bool = False
+    capital: MarginProjection | None = None
+    capital_equity: Decimal | None = None
 
     def reserve(self, amount: Decimal) -> None:
         self.cash -= amount
+        if self.capital is not None:
+            self.capital = self.capital.reserve(funding=amount, maintenance=_ZERO)
         if self.regt_buying_power is not None:
             self.regt_buying_power -= amount
         if self.options_buying_power is not None:
@@ -436,6 +446,8 @@ class _Projection:
 
     def reserve_option(self, cash: Decimal, buying_power: Decimal, maintenance: Decimal) -> None:
         self.cash -= cash
+        if self.capital is not None:
+            self.capital = self.capital.reserve(funding=max(cash, buying_power), maintenance=maintenance)
         if self.regt_buying_power is not None:
             self.regt_buying_power -= max(cash, buying_power)
         if self.options_buying_power is not None:
@@ -456,22 +468,29 @@ class _Projection:
             by_sector[c.sector] = by_sector.get(c.sector, Decimal(0)) + value
             for cluster in c.clusters:
                 by_cluster[cluster] = by_cluster.get(cluster, Decimal(0)) + value
-        symbols = {stock.symbol for stock in self.stocks.values() if stock.qty > 0}
-        symbols.update(self.pending_values)
-        symbols.update(symbol for symbol, qty in self.unpriced.items() if qty > 0)
+        symbols = {stock.symbol for stock in self.stocks.values() if stock.qty > 0 and not stock.watch_only}
+        symbols.update(self.pending_values.keys() - self.unmanaged_pending)
+        symbols.update(symbol for symbol, qty in self.unpriced.items()
+                       if qty > 0 and symbol not in self.watch_only_symbols)
         return PortfolioTotals(
             self.equity, self.cash, sum(by_issuer.values(), Decimal(0)),
             by_issuer, by_sector, by_cluster, len(symbols),
             self.option_loss, self.option_count, self.regt_buying_power, self.maintenance,
         )
 
-    def add_buy(self, symbol: str, c: Classification, qty: Decimal, price: Decimal, mark: Decimal) -> None:
+    def add_buy(self, symbol: str, c: Classification, qty: Decimal, price: Decimal, mark: Decimal, *,
+                managed: bool = True) -> None:
         prior = self.pending_values.get(symbol)
         notional = qty * max(price, mark)
         self.pending_values[symbol] = (c, notional + (prior[1] if prior else 0))
+        if not managed:
+            self.unmanaged_pending.add(symbol)
         self.reserve(qty * price)
+        incremental = notional * _maintenance_rate(symbol, min(price, mark))
+        if self.capital is not None:
+            self.capital = self.capital.reserve(funding=_ZERO, maintenance=incremental)
         if self.maintenance is not None:
-            self.maintenance += notional * _maintenance_rate(symbol, min(price, mark))
+            self.maintenance += incremental
 
 
 def _maintenance_rate(symbol: str, price: Decimal) -> Decimal:
@@ -793,7 +812,18 @@ class RiskManager:
             reasons = self._entry_reasons(snapshot, intent, kind, now, controls)
             if reasons:
                 return RiskVerdict(False, tuple(reasons))
-            projection = self._project_book(snapshot, controls, stock_mark_floor=self._add_mark_floor(intent, kind))
+            projection = self._project_book(snapshot, controls, stock_mark_floor=self._add_mark_floor(intent, kind),
+                                            as_of=now)
+            if projection.capital_required:
+                if projection.capital is None:
+                    cap = getattr(snapshot, "margin_capacity", None)
+                    reason = ("convert_cash_to_usd" if isinstance(cap, MarginCapacity) and cap.foreign_cash_present
+                              and cap.settled_cash is None else "broker_margin_evidence_unavailable")
+                    return RiskVerdict(False, (reason,), projection.totals())
+                if projection.capital.deficiency(projection.equity):
+                    return RiskVerdict(False, ("broker_margin_deficit",), projection.totals())
+                if projection.capital.day_trade_brake():
+                    return RiskVerdict(False, ("day_trade_reserve",), projection.totals())
             if any(stock.qty < 0 for stock in projection.stocks.values()):
                 return RiskVerdict(False, ("unexpected_short",), projection.totals())
             if projection.option_book_unmatched and kind in {TradeKind.OPTION_OPEN, TradeKind.CASH_SECURED_PUT}:
@@ -1031,6 +1061,14 @@ class RiskManager:
     def _margin_status(self, book: _Projection) -> MarginStatus | None:
         if book.maintenance is None:
             return None
+        if book.capital is not None:
+            assert book.capital_equity is not None
+            dollars = book.capital.excess - max(_ZERO, book.capital_equity - book.equity)
+            excess = dollars / book.equity
+            deficient = book.capital.deficiency(book.equity)
+            trim = max(TRIM_BUFFER, self._ratio("MARGIN_TRIM_EXCESS_PCT"))
+            return MarginStatus(book.equity, max(_ZERO, book.equity - dollars), excess,
+                                deficient or excess < trim, deficient)
         excess = (book.equity - book.maintenance) / book.equity
         return MarginStatus(book.equity, book.maintenance, excess,
                             book.margin_call or excess < self._ratio("MARGIN_TRIM_EXCESS_PCT"),
@@ -1048,7 +1086,10 @@ class RiskManager:
             status = self._margin_status(book)
             if status is None or not (status.needs_trim or force):
                 return ()
-            required = status.maintenance_margin - status.equity * (1 - self._ratio("MARGIN_MIN_EXCESS_PCT"))
+            floor = self._ratio("MARGIN_MIN_EXCESS_PCT")
+            if book.capital is not None:
+                floor = max(floor, ENTRY_BUFFER)
+            required = status.maintenance_margin - status.equity * (1 - floor)
             if required <= 0:
                 return ()
             ranked = []
@@ -1057,6 +1098,9 @@ class RiskManager:
                     continue
                 holding = snapshot.holding(stock.symbol)
                 assert holding is not None
+                if (getattr(holding, "watch_only", False)
+                        or stock.symbol in getattr(snapshot, "watch_only_symbols", ())):
+                    continue
                 meta = holding.meta
                 grade = controls.holding_convictions.get(stock.symbol)
                 if grade is None and meta is not None:
@@ -1097,17 +1141,32 @@ class RiskManager:
     def _project_book(
         self, snapshot: "BookSnapshot", controls: RiskControls, *,
         include_pending: bool = True, allow_unpriced: bool = False,
-        stock_mark_floor: tuple[str, Decimal] | None = None,
+        stock_mark_floor: tuple[str, Decimal] | None = None, as_of: datetime | None = None,
     ) -> _Projection:
         equity, cash = _decimal(snapshot.equity), _decimal(snapshot.cash)
         if equity <= 0:
             raise ValueError("nonpositive broker equity")
         book = _Projection(equity, cash)
+        book.watch_only_symbols = getattr(snapshot, "watch_only_symbols", frozenset())
         desk = self._desk_enabled()
         if desk:
             book.desk_risk = controls.options_desk
         guess_maintenance = False
-        if self.config.MARGIN_ENABLED:
+        capacity = getattr(snapshot, "margin_capacity", None)
+        book.capital_required = capacity is not None or broker_name(self.config) == "ibkr"
+        if capacity is not None:
+            if not isinstance(capacity, MarginCapacity):
+                raise ValueError("invalid broker capital model")
+            book.capital = capacity.project(as_of or snapshot.as_of, borrowing=self.config.MARGIN_ENABLED)
+            if book.capital is not None and abs(equity - capacity.equity) <= Decimal(".01"):
+                book.capital_equity = equity
+                book.regt_buying_power = book.capital.stock_funds
+                book.options_buying_power = book.capital.option_funds
+                book.maintenance = max(_ZERO, capacity.maintenance_margin, equity - book.capital.excess)
+                book.maintenance_known = True
+            else:
+                book.capital = None
+        elif self.config.MARGIN_ENABLED and not book.capital_required:
             regt = getattr(snapshot, "regt_buying_power", None)
             book.regt_buying_power = max(_ZERO, cash) if regt is None else _decimal(regt)
             option_bp = getattr(snapshot, "options_buying_power", None)
@@ -1177,6 +1236,7 @@ class RiskManager:
             book.stocks[symbol] = _Stock(
                 symbol, qty, mark, classify_symbol(symbol, sector),
                 _decimal(getattr(stock, "qty_available", qty)), _decimal(stop) if stop else None,
+                getattr(stock, "watch_only", False) or symbol in book.watch_only_symbols,
             )
             if guess_maintenance and qty > 0:
                 book.maintenance += qty * mark * _maintenance_rate(symbol, mark)
@@ -1236,7 +1296,11 @@ class RiskManager:
                 c = held.classification if held else classify_symbol(
                     symbol, controls.pending_sectors.get(symbol) or getattr(meta, "sector", None),
                 )
-                book.add_buy(symbol, c, quantity, limit, held.mark if held else limit)
+                foreign_orders = getattr(snapshot, "foreign_order_ids", frozenset())
+                book.add_buy(symbol, c, quantity, limit, held.mark if held else limit,
+                             managed=(symbol not in book.watch_only_symbols
+                                      and order_id not in foreign_orders
+                                      and order.client_order_id not in foreign_orders))
                 if c.sector == CanonicalSector.UNKNOWN:
                     book.unknown_pending += quantity * limit
         return book
@@ -1252,18 +1316,24 @@ class RiskManager:
             if qty < 0:
                 breached.append(Breach("unexpected_short", symbol, -qty, Decimal(0)))
         floor_amount, floor_key = totals.free_cash, "cash_floor"
-        if self.config.MARGIN_ENABLED:
+        if self.config.MARGIN_ENABLED or book.capital is not None:
             floor_amount, floor_key = book.regt_buying_power, "buying_power_floor"
             status = self._margin_status(book)
             margin_min = self._ratio("MARGIN_MIN_EXCESS_PCT")
+            if book.capital is not None:
+                margin_min = max(margin_min, ENTRY_BUFFER)
+                if book.capital.foreign_cash_present and book.capital.stock_funds < _ZERO:
+                    breached.append(Breach("convert_cash_to_usd", "", _ZERO, _ZERO))
             if status is not None:
                 if status.excess_pct < margin_min:
                     breached.append(Breach("margin_buffer", "", status.excess_pct, margin_min))
                 if status.margin_call:
                     breached.append(Breach("margin_call", "", _ZERO, _ZERO))
         floor = _decimal(self.config.MIN_FREE_CASH_PCT)
-        floor_pct = floor_amount / totals.equity
-        if floor_pct < floor:
+        floor_pct = floor_amount / totals.equity if floor_amount is not None else None
+        if floor_pct is None and book.capital_required:
+            breached.append(Breach("broker_margin_evidence_unavailable", "", _ZERO, _ZERO))
+        elif floor_pct is not None and floor_pct < floor:
             breached.append(Breach(floor_key, "", floor_pct, floor))
         gross_pct = totals.gross_exposure / totals.equity
         gross_cap = _decimal(self.config.effective_max_gross_exposure_pct)
@@ -1676,7 +1746,9 @@ class RiskManager:
         ))
         if book.options_buying_power is None or book.options_buying_power < _ZERO:
             reasons.append("options_buying_power")
-        if book.maintenance is None or book.equity - book.maintenance < book.equity * Decimal(".25"):
+        status = self._margin_status(book)
+        if status is None or status.excess_pct < (max(ENTRY_BUFFER, self._ratio("MARGIN_MIN_EXCESS_PCT"))
+                                                   if book.capital is not None else ENTRY_BUFFER):
             reasons.append("margin_buffer")
         if book.margin_call:
             reasons.append("margin_call")
@@ -1778,8 +1850,12 @@ class RiskManager:
         price: Decimal, intent: TradeIntent,
     ) -> RiskVerdict:
         if kind == TradeKind.OPTION_CLOSE:
+            watched = getattr(snapshot, "watch_only_symbols", frozenset())
+            if symbol in watched or any(leg.symbol in watched for leg in intent.option_legs):
+                return RiskVerdict(False, ("watch_only_position",))
             if not any(symbol in {leg.underlying, leg.occ_symbol}
-                       and abs(leg.qty) >= qty for leg in snapshot.legs):
+                       and abs(leg.qty) >= qty and not getattr(leg, "watch_only", False)
+                       for leg in snapshot.legs):
                 return RiskVerdict(False, ("no_option_to_close",))
             debit = _decimal(intent.option_cash_debit)
             if debit < 0:
@@ -1788,6 +1864,8 @@ class RiskManager:
         stock = next((held for held in snapshot.holdings if held.symbol == symbol), None)
         if stock is None:
             return RiskVerdict(False, ("no_position",))
+        if getattr(stock, "watch_only", False) or symbol in getattr(snapshot, "watch_only_symbols", frozenset()):
+            return RiskVerdict(False, ("watch_only_position",))
         held = _decimal(stock.qty)
         if kind == TradeKind.BUY_TO_COVER:
             if held >= 0 or qty > -held:

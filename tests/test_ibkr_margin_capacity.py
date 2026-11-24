@@ -6,8 +6,12 @@ from decimal import Decimal as D
 
 import pytest
 
+from stock_agent.config import Config
 from stock_agent.ibkr.account_map import map_account
-from stock_agent.margin_capacity import ENTRY_BUFFER, MarginRegime
+from stock_agent.ledger import BookSnapshot
+from stock_agent.margin_capacity import ENTRY_BUFFER, MarginCapacity, MarginRegime
+from stock_agent.risk_manager import RiskManager, TradeIntent, TradeKind
+from tests.test_risk_projection import buy, order, snapshot, stock
 
 NOW = datetime(2026, 12, 15, 16, 0, tzinfo=timezone.utc)
 
@@ -105,3 +109,86 @@ def test_foreign_cash_allows_only_proved_settled_usd_even_with_positive_other_cu
                           at=NOW)
     projected = account.margin_capacity.project(NOW, borrowing=True)
     assert projected.foreign_cash_present and projected.option_funds == D(250)
+
+
+@dataclass(frozen=True)
+class CapacitySnapshot(BookSnapshot):
+    watch_only_symbols: frozenset[str] = frozenset()
+    foreign_order_ids: frozenset[str] = frozenset()
+    margin_capacity: MarginCapacity | None = None
+
+
+def live_sized_book(*holdings, orders=(), watched=frozenset(), **fields):
+    raw = {
+        "NetLiquidation": "10000", "TotalCashValue": "-200", "BuyingPower": "21000",
+        "EquityWithLoanValue": "9500", "InitMarginReq": "6400", "MaintMarginReq": "6300",
+        "FullInitMarginReq": "6800", "FullMaintMarginReq": "6400",
+        "LookAheadInitMarginReq": "7400", "LookAheadMaintMarginReq": "6500",
+        "AvailableFunds": "3100", "FullAvailableFunds": "2700", "LookAheadAvailableFunds": "2100",
+        "ExcessLiquidity": "3200", "FullExcessLiquidity": "3100", "LookAheadExcessLiquidity": "3000",
+        "SMA": "3200", "Cushion": ".32",
+    } | fields
+    account = map_account(rows(**raw), at=NOW)
+    base = snapshot(*holdings, cash=str(account.cash), equity=str(account.equity), orders=orders)
+    return CapacitySnapshot(**(vars(base) | {"margin_capacity": account.margin_capacity,
+                                             "watch_only_symbols": watched, "as_of": NOW}))
+
+
+def live_buy(qty="5"):
+    return buy(qty=qty, signal_at=NOW, quote_at=NOW, fee=D(1))
+
+
+def test_live_sized_borrowing_and_projected_margin_floor_use_broker_liquidation_headroom():
+    manager = RiskManager(Config())
+    book = live_sized_book()
+    assert manager.margin_status(book).excess_pct == D(".30")
+    result = manager.evaluate_trade(book, live_buy())
+    assert result.ok, result.reasons
+    assert result.after.free_cash == D(-701)
+    with_order = replace(book, open_orders=(order("BETA", qty="4", done="0"),))
+    tight = replace(with_order, margin_capacity=replace(book.margin_capacity, lookahead_excess=D(2600)))
+    assert "margin_buffer" in manager.evaluate_trade(tight, live_buy()).reasons
+    insufficient = live_sized_book(LookAheadAvailableFunds="300")
+    assert manager.evaluate_trade(insufficient, live_buy()).reasons == ("buying_power_floor",)
+
+
+def test_reductions_bypass_day_trade_brake_and_watch_only_holdings_count_for_risk_not_slots():
+    manager = RiskManager(Config())
+    managed = stock("HELD", 2, "Industrials")
+    watched = stock("WATCH", 3, "Energy")
+    book = live_sized_book(managed, watched, watched=frozenset({"WATCH"}), DayTradesRemaining="1")
+    assert manager.evaluate_trade(book, live_buy()).reasons == ("day_trade_reserve",)
+    assert manager.evaluate_trade(book, TradeIntent(TradeKind.SELL, "HELD", D(1), D(100))).ok
+    assert manager.evaluate_trade(book, TradeIntent(TradeKind.SELL, "WATCH", D(1), D(100))).reasons == (
+        "watch_only_position",
+    )
+    projected = manager.evaluate_trade(replace(book, margin_capacity=replace(book.margin_capacity,
+                                                                            day_trades_remaining=-1)), live_buy())
+    assert projected.ok and projected.after.gross_exposure == D(1000) and projected.after.positions == 2
+    low = replace(book, margin_capacity=replace(book.margin_capacity, lookahead_excess=D(1300)))
+    assert {trade.symbol for trade in manager.plan_margin_trim(low)} == {"HELD"}
+
+
+def test_missing_or_expired_margin_evidence_never_falls_back_to_fake_alpaca_cash():
+    manager = RiskManager(Config())
+    account = live_sized_book()
+    bad = replace(account, margin_capacity=replace(account.margin_capacity, at=NOW - timedelta(seconds=211)))
+    assert manager.evaluate_trade(bad, live_buy()).reasons == ("broker_margin_evidence_unavailable",)
+    deficit = replace(account, margin_capacity=replace(account.margin_capacity, lookahead_excess=D(-1)))
+    assert manager.evaluate_trade(deficit, live_buy()).reasons == ("broker_margin_deficit",)
+
+
+def test_ibkr_mode_rejects_open_if_reconcile_did_not_provide_capacity(monkeypatch):
+    monkeypatch.setenv("BROKER", "ibkr")
+    manager = RiskManager(Config())
+    book = replace(live_sized_book(), margin_capacity=None)
+    assert manager.evaluate_trade(book, live_buy()).reasons == ("broker_margin_evidence_unavailable",)
+
+
+def test_missing_settled_tag_uses_only_proved_usd_ledger_and_settlement_debits():
+    raw = [row for row in rows() if row.tag != "SettledCash"]
+    assert map_account(raw, at=NOW, usd_ledger_cash=D(400)).margin_capacity.settled_cash is None
+    mapped = map_account(raw, at=NOW, usd_ledger_cash=D(400), unsettled_usd_debits=D(120))
+    assert mapped.margin_capacity.settled_cash == D(280)
+    assert map_account(rows(SettledCash="bad"), at=NOW, usd_ledger_cash=D(400),
+                       unsettled_usd_debits=D(120)).margin_capacity.settled_cash is None
