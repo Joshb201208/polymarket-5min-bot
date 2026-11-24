@@ -124,3 +124,20 @@ def test_legacy_secrets_surfaces_are_absent() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     assert not (repo_root / ".mcp.json").exists()
     assert not (repo_root / "stock_agent" / "tipranks_client.py").exists()
+
+
+def test_bot_and_bearer_words_in_plain_english_are_not_redacted():
+    from stock_agent.logging_setup import redact_text
+
+    for text in ("clears when the bot finishes corrective orders", "Yesterday's Actual Bot Activity",
+                 "the bot re-checks quotes", "a bearer instrument"):
+        assert redact_text(text) == text
+
+
+def test_bot_and_bearer_credentials_still_redacted():
+    from stock_agent.logging_setup import redact_text
+
+    for text in ("Bot AAAA0000.BBBB.CCCC0000dddd", "Bearer abcdefgh.ijklmnop.qrstuvwx",
+                 "bearer tok0000000000", "Bot Tok_en/0000+==", "Bot tokenwithnodigits.x"):
+        out = redact_text(text)
+        assert "[REDACTED]" in out and text.split()[1] not in out
