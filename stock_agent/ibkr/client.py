@@ -117,6 +117,7 @@ class IbkrClient:
         self._account_mapper = account_mapper
         self._poll_s = poll_s
         self._clock = clock
+        self.settlement: Any = None             # SettlementEvidence of the last get_account()
         self._admission: Callable[[], str | None] | None = None
         # set by the scheduler after broker_preflight binds the book epoch (None = unbound)
         self.book_epoch_id: str | None = None
@@ -368,9 +369,27 @@ class IbkrClient:
         if "usd_ledger_cash" in params:
             usd = [v for v in rows if v.tag == "TotalCashValue" and v.currency == "USD"]
             kw["usd_ledger_cash"] = Decimal(usd[0].value) if usd and not unset(usd[0].value) else None
+        usd_ledger = kw.get("usd_ledger_cash")
+        if usd_ledger is None:
+            usd = [v for v in rows if v.tag == "TotalCashValue" and v.currency == "USD"]
+            usd_ledger = Decimal(usd[0].value) if usd and not unset(usd[0].value) else None
+        self.settlement = self._settlement_evidence(rows, usd_ledger, kw["at"])
         if "unsettled_usd_debits" in params:
-            kw["unsettled_usd_debits"] = None  # no documented tag carries it: unknown, never 0
+            # I17: TotalCashValue less unsettled sale proceeds (journal, corroborated by
+            # SettledCashByDate when published); None only when it cannot be derived.
+            kw["unsettled_usd_debits"] = self.settlement.unsettled_usd
+        if "settled_cash_source" in params:
+            kw["settled_cash_source"] = self.settlement.source
         return mapper(rows, **kw)
+
+    def _settlement_evidence(self, rows: list[Any], usd_ledger: Decimal | None, at: datetime):
+        from stock_agent.ibkr.settlement import SettlementEvidence, unsettled_usd
+
+        try:
+            acts = list(self.fills.activities())
+        except Exception as e:  # noqa: BLE001 - unknown, never 0
+            return SettlementEvidence(None, "unavailable", f"fill journal unreadable: {e}")
+        return unsettled_usd(rows, acts, usd_ledger=usd_ledger, now=at)
 
     def accrued_usd(self) -> dict[str, Decimal | None]:
         """AccruedCash (month-to-date interest) and AccruedDividend (declared, unpaid), USD
