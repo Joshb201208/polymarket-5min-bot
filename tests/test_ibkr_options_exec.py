@@ -116,3 +116,15 @@ def test_what_if_never_transmits(world):
     r = run(opts.what_if(body(OPEN_CREDIT, -1.05, "sa-wi")))
     assert r.at is not None and r.currency
     assert not gw.orders and opts.store.lookup("sa-wi") is None
+
+
+def test_factory_attaches_options_to_the_ibkr_client(tmp_path, world):
+    from types import SimpleNamespace
+
+    from stock_agent.broker_factory import make_broker
+
+    gw, ib, _ = world
+    cfg = SimpleNamespace(BROKER="ibkr", DATA_DIR=str(tmp_path / "d"))
+    b = make_broker(cfg, environ={"BROKER": "ibkr", "IBKR_ACCOUNT": ACCT, "IBKR_ALLOW_LIVE": "true"}, ib=FakeIbkr(gw))
+    assert b.options is not None and b.options.store is b.orders and b.options.journal is b.fills
+    assert b.orders.persistent and b.fills.persistent

@@ -40,11 +40,11 @@ def _dec(v: Any) -> Decimal | None:
 
 
 class IbkrOptions:
-    def __init__(self, ib: Any, *, account: str, client_id: int, store: SqliteOrderStore, journal: FillJournal,
+    def __init__(self, ib: Any, *, account: str | Callable[[], str], client_id: int, store: SqliteOrderStore, journal: FillJournal,
                  cache: ConIdCache | None = None, quotes: QuoteSource | None = None,
                  to_order: Callable[[Any], Any] | None = None, clock: Callable[[], datetime] | None = None) -> None:
         self.ib = ib
-        self.account = account
+        self._account = account
         self.client_id = int(client_id)
         self.store = store
         self.journal = journal
@@ -52,6 +52,22 @@ class IbkrOptions:
         self.quotes = quotes
         self.to_order = to_order or (lambda trade: trade)
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.data: Any = None
+
+    async def get_option_contracts(self, underlying: str, **kw: Any) -> list[dict]:
+        if self.data is None:
+            raise BrokerError("rejected", "IBKR options data is not installed", path="ibkr:get_option_contracts")
+        return await self.data.get_option_contracts(underlying, **kw)
+
+    async def get_option_snapshots(self, symbols: list[str], *, feed: str | None = None) -> dict[str, dict]:
+        if self.data is None:
+            raise BrokerError("rejected", "IBKR options data is not installed", path="ibkr:get_option_snapshots")
+        return await self.data.get_option_snapshots(symbols, feed=feed)
+
+    @property
+    def account(self) -> str:
+        a = self._account() if callable(self._account) else self._account
+        return str(a or "")
 
     async def _quotes_for(self, body: Mapping[str, Any]) -> Mapping[str, Quote] | None:
         if self.quotes is None:
@@ -127,4 +143,32 @@ class IbkrOptions:
             equity_with_loan_after=_dec(getattr(st, "equityWithLoanAfter", None)))
 
 
-__all__ = ["IbkrOptions"]
+def attach_ibkr_options(client: Any) -> IbkrOptions:
+    """Build IbkrOptions over an IbkrClient's connection and stores and attach it.
+    Option data (contracts/snapshots) comes from news_data's IbkrOptionsData when
+    installed; until then those two calls refuse plainly."""
+    opts = IbkrOptions(client.ib, account=lambda: client.account, client_id=client.settings.client_id,
+                       store=client.orders, journal=client.fills, to_order=client._view)
+    try:  # news_data's neutral factory (notes/ibkr/options_data.md)
+        from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]
+    except ImportError:
+        data = None
+    else:
+        data = make_options_data(client.config, client)
+    if data is not None:
+        opts.data = data
+
+        async def _quotes(symbols: list[str]) -> Mapping[str, Quote]:
+            snaps = await data.get_option_snapshots(symbols)
+            out: dict[str, Quote] = {}
+            for sym, snap in (snaps or {}).items():
+                q = (snap or {}).get("latestQuote") or {}
+                out[sym] = (q.get("bp"), q.get("ap"))
+            return out
+
+        opts.quotes = _quotes
+    client.attach_options(opts)
+    return opts
+
+
+__all__ = ["IbkrOptions", "attach_ibkr_options"]

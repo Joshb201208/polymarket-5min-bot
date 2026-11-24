@@ -26,8 +26,11 @@ def make_broker(config: Any = None, *, environ: Any = None, **kw: Any) -> Broker
     name = broker_name(config, environ)
     if name == "ibkr":
         from stock_agent.ibkr import IbkrClient  # lazy: only for BROKER=ibkr
+        from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
 
-        return IbkrClient(config=config, **kw)
+        client = IbkrClient(config=config, environ=environ, **kw)
+        attach_ibkr_options(client)
+        return client
     from stock_agent.broker import AlpacaClient
 
     return AlpacaClient(config=config, **kw) if config is not None else AlpacaClient(**kw)

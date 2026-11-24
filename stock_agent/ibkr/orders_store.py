@@ -80,4 +80,10 @@ class SqliteOrderStore:
         return self._row("perm_id", int(perm_id)) if perm_id else None
 
 
-__all__ = ["OrderRecord", "SqliteOrderStore"]
+def make_order_store(config: object) -> SqliteOrderStore:
+    """DATA_DIR/ibkr_orders.sqlite3; in memory (so the client stays read-only) without a DATA_DIR."""
+    d = getattr(config, "DATA_DIR", None) if config is not None else None
+    return SqliteOrderStore(Path(d) / "ibkr_orders.sqlite3" if d else ":memory:")
+
+
+__all__ = ["OrderRecord", "SqliteOrderStore", "make_order_store"]
