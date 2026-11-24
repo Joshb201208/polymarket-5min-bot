@@ -19,6 +19,12 @@ class MarginRegime(StrEnum):
     PORTFOLIO = "portfolio"
 
 
+class SettledCashSource(StrEnum):
+    BROKER_SETTLED_CASH = "broker_settled_cash"
+    BROKER_SETTLEMENT_SCHEDULE = "broker_settlement_schedule"
+    DERIVED_USD_LEDGER = "derived_usd_ledger"
+
+
 @dataclass(frozen=True)
 class FxToUsd:
     """Account-stream translation rate, not a fill-time FX quote or conversion."""
@@ -56,41 +62,67 @@ class MarginCapacity:
     foreign_cash_present: bool = False
     ready: bool = False
     fx_rates: tuple[tuple[str, FxToUsd], ...] = ()
+    usd_ledger_cash: Decimal | None = None
+    settled_cash_source: SettledCashSource | None = None
+    no_pending_margin_change: bool = False
 
     @property
     def fx_to_usd(self) -> dict[str, FxToUsd]:
         return dict(self.fx_rates)
 
-    def project(self, now: datetime, *, borrowing: bool) -> "MarginProjection | None":
+    def with_unsettled_usd_debits(self, debits: Decimal | None) -> "MarginCapacity":
+        """Apply a verified journal reserve to the same account's USD wallet; None is unknown."""
+        if (self.currency != "USD" or not isinstance(debits, Decimal) or not debits.is_finite() or debits < ZERO
+                or not isinstance(self.usd_ledger_cash, Decimal) or not self.usd_ledger_cash.is_finite()
+                or self.settled_cash_source is SettledCashSource.BROKER_SETTLED_CASH):
+            return self
+        derived = self.usd_ledger_cash - debits
+        if self.settled_cash is not None and self.settled_cash < derived:
+            return self
+        return replace(self, settled_cash=derived, settled_cash_source=SettledCashSource.DERIVED_USD_LEDGER)
+
+    def project(self, now: datetime, *, borrowing: bool, flat: bool = False) -> "MarginProjection | None":
         if (not self.ready or self.currency != "USD" or self.regime is None
                 or now.utcoffset() is None or self.at.utcoffset() is None
-                or not timedelta() <= now - self.at <= ACCOUNT_MAX_AGE
-                or self.lookahead_next_change is None or self.lookahead_next_change.utcoffset() is None
-                or self.lookahead_next_change <= now):
+                or not timedelta() <= now - self.at <= ACCOUNT_MAX_AGE):
             return None
+        no_transition = self.no_pending_margin_change and flat is True
+        regular = (self.lookahead_next_change is not None and self.lookahead_next_change.utcoffset() is not None
+                   and self.lookahead_next_change > now)
+        lookahead = (self.lookahead_initial_margin, self.lookahead_maintenance_margin, self.lookahead_available,
+                     self.lookahead_excess)
+        if no_transition:
+            current = (self.initial_margin, self.maintenance_margin, self.available, self.excess)
+            if (self.lookahead_next_change is not None
+                    or (self.initial_margin, self.maintenance_margin, self.full_initial_margin,
+                        self.full_maintenance_margin) != (ZERO,) * 4
+                    or any(v is not None and v != c for v, c in zip(lookahead, current, strict=True))):
+                return None
+            lookahead = current
+        elif not regular:
+            return None
+        ahead_initial, ahead_maintenance, ahead_available, ahead_excess = lookahead
         required = (
             self.equity, self.buying_power, self.equity_with_loan, self.initial_margin, self.maintenance_margin,
             self.available, self.excess, self.full_initial_margin, self.full_maintenance_margin, self.full_available,
-            self.full_excess, self.lookahead_initial_margin, self.lookahead_maintenance_margin,
-            self.lookahead_available, self.lookahead_excess, self.cushion,
+            self.full_excess, ahead_initial, ahead_maintenance, ahead_available, ahead_excess, self.cushion,
         )
         if (any(not isinstance(value, Decimal) or not value.is_finite() for value in required)
                 or self.equity <= ZERO
                 or any(v < ZERO for v in (self.initial_margin, self.maintenance_margin, self.full_initial_margin,
-                                           self.full_maintenance_margin, self.lookahead_initial_margin,
-                                           self.lookahead_maintenance_margin))
+                                           self.full_maintenance_margin, ahead_initial, ahead_maintenance))
                 or abs(self.cushion - self.excess / self.equity) > Decimal(".005")):
             return None
         cash_funded = (not borrowing or self.regime == MarginRegime.CASH or self.foreign_cash_present
                        or self.equity < BORROWING_MIN_EQUITY)
-        initial = min(self.available, self.full_available, self.lookahead_available)
+        initial = min(self.available, self.full_available, ahead_available)
         if cash_funded:
             if not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite():
                 return None
             initial = min(initial, self.settled_cash)
         if self.regime == MarginRegime.REG_T and (not isinstance(self.sma, Decimal) or not self.sma.is_finite()):
             return None
-        excess = min(self.excess, self.full_excess, self.lookahead_excess)
+        excess = min(self.excess, self.full_excess, ahead_excess)
         if self.securities_excess is not None:
             if not isinstance(self.securities_excess, Decimal) or not self.securities_excess.is_finite():
                 return None

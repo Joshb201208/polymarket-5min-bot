@@ -9,9 +9,10 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 from stock_agent.broker import Account
-from stock_agent.margin_capacity import FxToUsd, MarginCapacity, MarginRegime
+from stock_agent.margin_capacity import FxToUsd, MarginCapacity, MarginRegime, SettledCashSource
 
 
 class AccountValue(Protocol):
@@ -30,7 +31,7 @@ def _number(raw: str | None) -> Decimal | None:
 
 
 def _transition(raw: str | None) -> datetime | None:
-    if not raw:
+    if raw in (None, "", "0"):
         return None
     try:
         if raw.isascii() and raw.isdecimal():
@@ -39,6 +40,36 @@ def _transition(raw: str | None) -> datetime | None:
         return value if value.utcoffset() is not None else None
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def _settlement_schedule(raw: str | None, at: datetime) -> Decimal | None:
+    """Bound funds by proved current USD cash, reserving future debits but never credits."""
+    if raw is None:
+        return None
+    today = at.astimezone(timezone.utc).date()
+    schedule = []
+    for row in raw.split(";"):
+        day, separator, amount = row.partition(":")
+        if not separator or len(day) != 8 or not day.isascii() or not day.isdecimal():
+            return None
+        try:
+            date = datetime.strptime(day, "%Y%m%d").date()
+        except ValueError:
+            return None
+        value = _number(amount)
+        if value is None or (schedule and date <= schedule[-1][0]):
+            return None
+        schedule.append((date, value))
+    # The date zone is undocumented. At the UTC/US securities calendar boundary,
+    # don't treat tomorrow's settlement as available on account of UTC rollover.
+    baseline, settled = schedule[0]
+    if baseline != today or baseline != at.astimezone(ZoneInfo("America/New_York")).date():
+        return None
+    previous = settled
+    for _, value in schedule[1:]:
+        settled -= max(Decimal(0), previous - value)
+        previous = value
+    return settled
 
 
 def map_account(
@@ -95,18 +126,26 @@ def map_account(
     foreign_debt_or_unknown = any(v is None or v < 0 for v in foreign_balances)
     foreign_cash_present = any(v is not None and v > 0 for v in foreign_balances)
     settled = money("SettledCash", tighter="min")
-    if not any(tag in {"SettledCash", "SettledCash-S"} for tag, _ in fields):
-        if (isinstance(usd_ledger_cash, Decimal) and usd_ledger_cash.is_finite()
-                and isinstance(unsettled_usd_debits, Decimal) and unsettled_usd_debits.is_finite()
-                and unsettled_usd_debits >= 0):
-            settled = usd_ledger_cash - unsettled_usd_debits
+    broker_settled_seen = any(tag in {"SettledCash", "SettledCash-S"} for tag, _ in fields)
+    settled_source = SettledCashSource.BROKER_SETTLED_CASH if settled is not None else None
+    usd_schedule_present = False
+    if not broker_settled_seen:
+        total_key, securities_key = ("SettledCashByDate", "USD"), ("SettledCashByDate-S", "USD")
+        usd_schedule_present = total_key in fields or securities_key in fields
+        settled = _settlement_schedule(fields.get(total_key), at)
+        if securities_key in fields:
+            securities = _settlement_schedule(fields[securities_key], at)
+            settled = None if settled is None or securities is None else min(settled, securities)
+        if settled is not None:
+            settled_source = SettledCashSource.BROKER_SETTLEMENT_SCHEDULE
+    usd_wallet = _number(fields.get(("CashBalance", "USD")))
+    if ("CashBalance", "USD") not in fields and not foreign_cash_present:
+        usd_wallet = (usd_ledger_cash if isinstance(usd_ledger_cash, Decimal) and usd_ledger_cash.is_finite()
+                      else None)
     if foreign_cash_present:
         # Neither a base-currency converted balance nor foreign cash may
         # collateralize an implicit USD loan. Require actual USD cash evidence.
-        usd_cash = _number(fields.get(("CashBalance", "USD")))
-        if usd_cash is None and isinstance(usd_ledger_cash, Decimal) and usd_ledger_cash.is_finite():
-            usd_cash = usd_ledger_cash
-        settled = None if usd_cash is None or settled is None else min(usd_cash, settled)
+        settled = None if usd_wallet is None or settled is None else min(usd_wallet, settled)
     count = _number(scalar("DayTradesRemaining"))
     securities_excess = _number(fields.get(("ExcessLiquidity-S", "USD")))
     # ExchangeRate is a currency's rate to the account base, not to USD by
@@ -128,6 +167,13 @@ def map_account(
             and len(currency) == 3 and currency.isascii() and currency.isalpha() and currency.isupper()
             and (rate := _number(raw)) is not None and rate > 0
         ))
+    transition = scalar("LookAheadNextChange")
+    ahead_tags = {"LookAheadInitMarginReq", "LookAheadMaintMarginReq",
+                  "LookAheadAvailableFunds", "LookAheadExcessLiquidity"}
+    no_pending_change = transition in {"0", ""} and bool(readiness) and all(
+        _number(raw) is not None for (tag, currency), raw in fields.items()
+        if currency == "USD" and tag.removesuffix("-S") in ahead_tags
+    )
     capacity = MarginCapacity(
         at=at, currency="USD", regime=regime, equity=equity, buying_power=money("BuyingPower"),
         settled_cash=settled, equity_with_loan=money("EquityWithLoanValue"),
@@ -141,7 +187,7 @@ def map_account(
         lookahead_maintenance_margin=money("LookAheadMaintMarginReq", tighter="max"),
         lookahead_available=money("LookAheadAvailableFunds", tighter="min"),
         lookahead_excess=money("LookAheadExcessLiquidity", tighter="min"),
-        lookahead_next_change=_transition(scalar("LookAheadNextChange")),
+        lookahead_next_change=_transition(transition),
         sma=money("SMA", tighter="min"), cushion=_number(scalar("Cushion")),
         securities_excess=securities_excess,
         day_trades_remaining=int(count) if count is not None and count == count.to_integral_value() else None,
@@ -150,7 +196,10 @@ def map_account(
                and scalar("BaseCurrency") in {None, "USD"}
                and (("ExcessLiquidity-S", "USD") not in fields or securities_excess is not None)),
         fx_rates=fx_rates,
-    )
+        usd_ledger_cash=None if broker_settled_seen or (usd_schedule_present and settled is None) else usd_wallet,
+        settled_cash_source=settled_source if settled is not None else None,
+        no_pending_margin_change=no_pending_change,
+    ).with_unsettled_usd_debits(unsettled_usd_debits)
     # Keep raw broker equity/cash even when the detailed capacity is incomplete.
     # No fake Alpaca multiplier, overnight BP, or options-specific buying power.
     return Account(

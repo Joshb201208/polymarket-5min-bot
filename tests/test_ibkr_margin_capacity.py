@@ -9,9 +9,9 @@ import pytest
 from stock_agent.config import Config
 from stock_agent.ibkr.account_map import map_account
 from stock_agent.ledger import BookSnapshot
-from stock_agent.margin_capacity import ENTRY_BUFFER, MarginCapacity, MarginRegime
-from stock_agent.risk_manager import RiskManager, TradeIntent, TradeKind
-from tests.test_risk_projection import buy, order, snapshot, stock
+from stock_agent.margin_capacity import ENTRY_BUFFER, MarginCapacity, MarginRegime, SettledCashSource
+from stock_agent.risk_manager import OptionCommitment, RiskControls, RiskManager, TradeIntent, TradeKind
+from tests.test_risk_projection import buy, leg, order, snapshot, stock
 
 NOW = datetime(2026, 12, 15, 16, 0, tzinfo=timezone.utc)
 
@@ -191,8 +191,112 @@ def test_missing_settled_tag_uses_only_proved_usd_ledger_and_settlement_debits()
     assert map_account(raw, at=NOW, usd_ledger_cash=D(400)).margin_capacity.settled_cash is None
     mapped = map_account(raw, at=NOW, usd_ledger_cash=D(400), unsettled_usd_debits=D(120))
     assert mapped.margin_capacity.settled_cash == D(280)
+    assert mapped.margin_capacity.settled_cash_source is SettledCashSource.DERIVED_USD_LEDGER
+    assert map_account(raw, at=NOW, usd_ledger_cash=D(400)).margin_capacity.with_unsettled_usd_debits(
+        D(120),
+    ) == mapped.margin_capacity
     assert map_account(rows(SettledCash="bad"), at=NOW, usd_ledger_cash=D(400),
                        unsettled_usd_debits=D(120)).margin_capacity.settled_cash is None
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("20261215:400", D(400)),
+    ("20261215:400;20261216:1300;20261217:1100;20261218:1050", D(150)),
+    ("20261215:400;20261216:-100", D(-100)),
+    ("20261214:400;20261215:500", None),
+    ("20261216:400", None),
+    ("20261215:400;20261215:900", None),
+    ("20261215:400;20261216:NaN", None),
+    ("20261215:400;20261301:100", None),
+])
+def test_settlement_schedule_uses_only_current_cash_less_downward_steps(raw, expected):
+    data = [*rows(SettledCash=None), Value("SettledCashByDate", raw),
+            Value("SettledCashByDate", "20261215:8888", "BASE")]
+    cap = map_account(data, at=NOW).margin_capacity
+    assert cap.settled_cash == expected
+    if expected is not None:
+        assert cap.settled_cash_source is SettledCashSource.BROKER_SETTLEMENT_SCHEDULE
+    conflict = map_account([*data, Value("SettledCashByDate", "20261215:9000")], at=NOW).margin_capacity
+    assert conflict.project(NOW, borrowing=False) is None
+
+
+def test_missing_settled_tag_never_uses_foreign_or_aggregate_wallet():
+    data = [*rows(SettledCash=None), Value("CashBalance", "200", "SGD"),
+            Value("SettledCashByDate", "20261215:9000", "BASE")]
+    assert map_account(data, at=NOW, usd_ledger_cash=D(400),
+                       unsettled_usd_debits=D(0)).margin_capacity.settled_cash is None
+    cap = map_account([*data, Value("CashBalance", "600")], at=NOW, usd_ledger_cash=D(400),
+                      unsettled_usd_debits=D(50)).margin_capacity
+    assert cap.settled_cash == D(550) and cap.project(NOW, borrowing=True).stock_funds == D(550)
+
+
+def test_usd_settlement_schedule_caps_journal_and_rejects_unconfirmed_dates_or_segment():
+    data = [*rows(SettledCash=None), Value("CashBalance", "1000"), Value("SettledCashByDate", "20261215:900")]
+    assert map_account(data, at=NOW, unsettled_usd_debits=D(150)).margin_capacity.settled_cash == D(850)
+    combined = [*data, Value("SettledCashByDate-S", "20261215:600")]
+    assert map_account(combined, at=NOW, unsettled_usd_debits=D(150)).margin_capacity.settled_cash == D(600)
+    malformed = [*data, Value("SettledCashByDate-S", "malformed")]
+    assert map_account(malformed, at=NOW, unsettled_usd_debits=D(150)).margin_capacity.settled_cash is None
+    utc_rollover = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)
+    assert map_account(data, at=utc_rollover).margin_capacity.settled_cash is None
+
+
+def flat_singapore_capacity(**overrides):
+    values = {
+        "NetLiquidation": "10000", "TotalCashValue": "10000", "CashBalance": "10000", "SettledCash": None,
+        "BuyingPower": "20000", "EquityWithLoanValue": "10000",
+        "InitMarginReq": "0", "MaintMarginReq": "0", "FullInitMarginReq": "0", "FullMaintMarginReq": "0",
+        "AvailableFunds": "10000", "ExcessLiquidity": "10000",
+        "FullAvailableFunds": "10000", "FullExcessLiquidity": "10000",
+        "LookAheadNextChange": "0", "LookAheadInitMarginReq": "0", "LookAheadMaintMarginReq": "0",
+        "LookAheadAvailableFunds": None, "LookAheadExcessLiquidity": None,
+        "SMA": "10000", "Cushion": "1", "DayTradesRemaining": "-1",
+    } | overrides
+    return map_account(rows(**values), at=NOW).margin_capacity
+
+
+@pytest.mark.parametrize("transition", ["0", ""])
+@pytest.mark.parametrize("borrowing", [True, False])
+def test_flat_singapore_no_pending_transition_uses_current_without_waiving_funding(transition, borrowing):
+    cap = flat_singapore_capacity(LookAheadNextChange=transition)
+    assert cap.lookahead_next_change is None
+    assert cap.project(NOW, borrowing=borrowing) is None
+    assert (cap.project(NOW, borrowing=borrowing, flat=True) is not None) is borrowing
+    funded = cap.with_unsettled_usd_debits(D(125))
+    assert funded.project(NOW, borrowing=borrowing, flat=True).stock_funds == D(10000 if borrowing else 9875)
+    book = replace(snapshot(cash="10000", equity="10000", margin_capacity=funded), as_of=NOW)
+    manager = RiskManager(Config(MARGIN_ENABLED=borrowing))
+    assert manager.evaluate_trade(book, live_buy("1")).ok
+    assert not manager.evaluate_trade(book, live_buy("100")).ok
+    low_headroom = replace(book, margin_capacity=replace(
+        funded, excess=D(2510), full_excess=D(2510), cushion=D(".251"),
+    ))
+    assert "margin_buffer" in manager.evaluate_trade(low_headroom, live_buy("1")).reasons
+    for nonflat in (replace(book, open_orders=(order("BETA", qty="1", done="0"),)),
+                    replace(book, legs=(leg("BETA", 1),)),
+                    replace(book, holdings=(stock("BETA", 1, "Industrials"),))):
+        assert manager.evaluate_trade(nonflat, live_buy("1")).reasons == ("broker_margin_evidence_unavailable",)
+    pending = RiskControls(option_commitments=(OptionCommitment("pending-opt", D(100), D(100)),))
+    assert manager.evaluate_trade(book, live_buy("1"), controls=pending).reasons == (
+        "broker_margin_evidence_unavailable",
+    )
+
+
+@pytest.mark.parametrize("overrides", [
+    {"LookAheadNextChange": None},
+    {"LookAheadNextChange": "00"},
+    {"LookAheadNextChange": " 0 "},
+    {"LookAheadNextChange": NOW.isoformat()},
+    {"LookAheadInitMarginReq": "1"},
+    {"LookAheadMaintMarginReq": "1", "MaintMarginReq": "1"},
+    {"LookAheadAvailableFunds": "0"},
+    {"LookAheadExcessLiquidity": "invalid"},
+    {"FullMaintMarginReq": None},
+    {"AccountReady": None},
+])
+def test_unknown_or_contradictory_transition_does_not_borrow_current_values(overrides):
+    cap = flat_singapore_capacity(**overrides).with_unsettled_usd_debits(D(0))
+    assert cap.project(NOW, borrowing=True, flat=True) is None
 
 
 def test_account_stream_fx_exposes_only_exact_timestamped_usd_translation():

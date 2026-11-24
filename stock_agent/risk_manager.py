@@ -1162,7 +1162,10 @@ class RiskManager:
         if capacity is not None:
             if not isinstance(capacity, MarginCapacity):
                 raise ValueError("invalid broker capital model")
-            book.capital = capacity.project(as_of or snapshot.as_of, borrowing=self.config.MARGIN_ENABLED)
+            flat = not (snapshot.holdings or snapshot.legs or snapshot.open_orders or snapshot.foreign_order_ids
+                        or snapshot.long_mv or snapshot.short_mv or snapshot.options_mv or snapshot.diffs
+                        or snapshot.blocked_symbols or controls.option_commitments)
+            book.capital = capacity.project(as_of or snapshot.as_of, borrowing=self.config.MARGIN_ENABLED, flat=flat)
             if book.capital is not None and abs(equity - capacity.equity) <= Decimal(".01"):
                 book.capital_equity = equity
                 book.regt_buying_power = book.capital.stock_funds
