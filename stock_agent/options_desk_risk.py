@@ -295,6 +295,11 @@ class PackageRisk:
     earnings_loss: Decimal | None = None  # certified admission loss for a held R10 structure
     net_credit: bool | None = None
     directional_groups: tuple[str, ...] = ()
+    certified_loss: Decimal | None = None
+
+    @property
+    def certified_open_loss(self) -> Decimal:
+        return self.max_loss if self.certified_loss is None else max(self.max_loss, self.certified_loss)
 
     @property
     def verified_xsp(self) -> bool:
@@ -312,6 +317,8 @@ class PackageRisk:
         if (not self.structure_id or not self.issuer or not self.sector or not self.expirations
                 or not self.max_loss.is_finite() or not self.assignment.is_finite()
                 or min(self.max_loss, self.assignment) < ZERO
+                or (self.certified_loss is not None
+                    and (not self.certified_loss.is_finite() or self.certified_loss <= ZERO))
                 or (self.earnings_loss is not None
                     and (not self.earnings_loss.is_finite() or self.earnings_loss < self.max_loss))):
             raise ValueError("invalid option package risk")
@@ -471,7 +478,8 @@ def package_reasons(
     total = profile.total_loss if tier is None or tier.tier is IbkrTier.STANDARD else tier.total
     slots = profile.structures if tier is None or tier.tier is IbkrTier.STANDARD else tier.slots
     new_risk = profile.session_risk if tier is None or tier.tier is IbkrTier.STANDARD else tier.new_risk
-    if sum((p.max_loss for p in packages), ZERO) > equity * total:
+    excess_loss = sum(((p.max_loss if tier is None else p.certified_open_loss) for p in packages), ZERO)
+    if excess_loss > equity * total:
         reasons.append("desk_total_loss")
     if len(packages) > slots:
         reasons.append("desk_structure_count")
@@ -489,10 +497,11 @@ def package_reasons(
     assignment: dict[str, Decimal] = defaultdict(Decimal)
     for p in packages:
         if tier is None or not p.verified_xsp:
-            issuer[p.issuer] += p.max_loss
-            sector[p.sector] += p.max_loss
+            charge = p.max_loss if tier is None else p.certified_open_loss
+            issuer[p.issuer] += charge
+            sector[p.sector] += charge
             for week in {(x.isocalendar().year, x.isocalendar().week) for x in p.expirations}:
-                expiry[week] += p.max_loss
+                expiry[week] += charge
         if p.earnings_spanning:
             earnings[p.issuer] += p.max_loss if p.earnings_loss is None else p.earnings_loss
             if not p.earnings_eligible:
@@ -523,9 +532,9 @@ def tier_concentration(
     """Gross authenticated risk, including working reservations. No cross-package IV credit."""
     reasons = []
     xsp = tuple(p for p in packages if p.verified_xsp)
-    if sum((p.max_loss for p in packages if p.short_premium), ZERO) > tier.short_premium * equity:
+    if sum((p.certified_open_loss for p in packages if p.short_premium), ZERO) > tier.short_premium * equity:
         reasons.append("ibkr_short_premium_concentration")
-    if sum((p.max_loss for p in xsp), ZERO) > tier.xsp_total * equity:
+    if sum((p.certified_open_loss for p in xsp), ZERO) > tier.xsp_total * equity:
         reasons.append("ibkr_xsp_concentration")
     if len(xsp) > tier.xsp_slots:
         reasons.append("ibkr_xsp_slots")
@@ -535,7 +544,7 @@ def tier_concentration(
     weeks = defaultdict(Decimal)
     bias = defaultdict(int)
     for p in xsp:
-        weeks[p.expirations[0].isocalendar()[:2]] += p.max_loss
+        weeks[p.expirations[0].isocalendar()[:2]] += p.certified_open_loss
         if p.short_premium:
             for right in {leg.right for leg in p.stress_legs if leg.shares < 0}:
                 bias[right] += 1
@@ -569,7 +578,7 @@ def tier_concentration(
             signs |= {"down" if leg.right == "put" else "up" for leg in p.stress_legs if leg.shares < 0}
         for group in set(groups(p)) or known_groups:
             for sign in signs:
-                directional[group, sign] += p.max_loss
+                directional[group, sign] += p.certified_open_loss
     if max(directional.values(), default=ZERO) > tier.directional_cluster * equity:
         reasons.append("ibkr_directional_cluster")
     return tuple(reasons)

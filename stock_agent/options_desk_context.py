@@ -184,6 +184,8 @@ class DeskContextService:
                 row.sid, classified.issuer, sector, exps, row.max_loss, greeks_from_stress_legs(risk_legs, day),
                 assignment, spanning, earnings_eligible, risk_legs, earnings_loss, net_credit=credit,
                 directional_groups=classified.clusters,
+                certified_loss=(_money(row.certified_max_loss)
+                                if enabled(self.config) and row.certified_max_loss is not None else None),
             ))
         return PreparedDeskRisk(positions, tuple(packages), recovery)
 

@@ -121,6 +121,14 @@ def test_gross_concentration_charges_same_direction_and_expiry_but_never_nets_op
     assert {"ibkr_xsp_concentration", "ibkr_xsp_delta"} <= set(reasons)
 
 
+def test_i30_charges_held_certificate_even_after_more_favorable_execution():
+    held = replace(risk("held", loss=250), certified_loss=D("500.01"))
+    candidate = risk("next", loss=500, right="call")
+    assert held.certified_open_loss == D("500.01")
+    assert admit(candidate, portfolio=(held,)) == ("ibkr_xsp_expiry_week",)
+    assert admit(candidate, portfolio=(replace(held, certified_loss=D(500)),)) == ()
+
+
 def test_exact_settlement_removes_delivery_simulation_but_not_stress_and_is_not_ticker_based():
     package = risk("cash")
     scenario = StressScenario("index", None, D("-.07"), D(".10"), NOW.date())

@@ -1724,6 +1724,8 @@ class RiskManager:
         existing_legs = tuple(leg for row in packages for leg in row)
         if not self._desk_book_matches(snapshot, controls, context.portfolio, existing_legs):
             return reject("desk_option_book_mismatch")
+        if tier is not None and any(row.certified_loss is None for row in context.portfolio):
+            return reject("ibkr_certified_book_unproved")
         if not verified_xsp and any(row.stress_legs[0].underlying == symbol for row in context.portfolio):
             return reject("desk_underlying_already_open")
         if any(not mark.fresh(now) for mark in existing_legs):
