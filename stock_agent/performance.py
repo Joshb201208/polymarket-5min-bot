@@ -129,6 +129,17 @@ class Realised:
     unmatched: list[str] = field(default_factory=list)   # closes with no opening lot in the history
     # one row per closing match: (symbol, activity transaction_time, realised P&L of that lot)
     lots: list[tuple[str, str, Decimal]] = field(default_factory=list)
+    # live (IBKR fills carry ``commission``): commissions in USD, already inside the P&L above
+    # (opening fee in the lot's cost, closing fee off the proceeds). Provisional orders are
+    # charged the schedule minimum until the commission report lands; a non-USD fee with no
+    # broker rate is never added as USD (lead rulings).
+    commissions: Decimal = ZERO
+    provisional_orders: list[str] = field(default_factory=list)
+    unknown_currencies: list[str] = field(default_factory=list)
+
+    @property
+    def commissions_final(self) -> bool:
+        return not self.provisional_orders
 
     def between(self, symbol: str, start: datetime | None = None, end: datetime | None = None) -> Decimal | None:
         """Realised P&L of ``symbol`` lots closed in ``[start, end]`` (None if none closed).
@@ -154,27 +165,84 @@ def _in_window(ts: str, start: datetime | None, end: datetime | None) -> bool:
     return (start is None or t >= start) and (end is None or t <= end)
 
 
-def realised_fifo(activities: Iterable[dict]) -> Realised:
-    """FIFO realised P&L from Alpaca activities (oldest first is not required).
+# Provisional per-order minimum until the commission report lands (lead ruling 2/1).
+# IBKR fixed-rate US stock minimum per order:
+# https://www.interactivebrokers.com/en/pricing/commissions-stocks.php (ASSUMPTIONS D-10).
+FX_MAX_AGE = timedelta(days=3)
+
+
+def live_min_stock_fee_per_order() -> Decimal:
+    import os
+    return _d(os.getenv("LIVE_MIN_STOCK_FEE_PER_ORDER_USD", "1.00")) or Decimal("1.00")
+
+
+def _fill_fees(acts: Sequence[dict], fx_to_usd: Mapping[str, Any] | None, out: Realised) -> dict[str, Decimal]:
+    """USD commission per FILL activity id, only for fills that carry a ``commission`` key
+    (IBKR shape; Alpaca fills have none and stay fee-free here). Missing report or a
+    non-USD fee with no broker rate -> the order is charged the provisional minimum once."""
+    from .options_ledger import LIVE_MIN_FEE_PER_LEG_USD
+    fees: dict[str, Decimal] = {}
+    pending: dict[str, list[dict]] = {}
+    for a in acts:
+        if a.get("activity_type") != "FILL" or "commission" not in a:
+            continue
+        aid, fee = str(a.get("id") or ""), a.get("commission")
+        ccy = str(a.get("commission_currency") or "USD").upper()
+        v = _d(fee) if fee is not None else None
+        if v is not None and ccy != "USD":
+            raw = (fx_to_usd or {}).get(ccy)
+            rate = _d(getattr(raw, "usd_per_unit", raw)) if raw is not None else None
+            at, when = getattr(raw, "at", None), _ts(a.get("transaction_time"))
+            if rate is not None and isinstance(at, datetime) and when is not None \
+                    and abs(at - when) > FX_MAX_AGE:
+                rate = None       # a rate from a different time is not this fill's: stay provisional
+            if rate is None or rate <= 0:
+                if ccy not in out.unknown_currencies:
+                    out.unknown_currencies.append(ccy)
+                v = None
+            else:
+                v = v * rate
+        if v is None:
+            pending.setdefault(str(a.get("order_id") or aid), []).append(a)
+            fees[aid] = ZERO
+        else:
+            fees[aid] = abs(v)
+    for oid, fs in pending.items():
+        sym = str(fs[0].get("symbol") or "")
+        floor = Decimal(str(LIVE_MIN_FEE_PER_LEG_USD)) if _is_option(sym) else live_min_stock_fee_per_order()
+        known = sum((fees[str(f.get("id") or "")] for f in fs), ZERO)
+        if known < floor:
+            fees[str(fs[0].get("id") or "")] += floor - known
+        out.provisional_orders.append(oid)
+    out.commissions = sum(fees.values(), ZERO)
+    return fees
+
+
+def realised_fifo(activities: Iterable[dict], *, fx_to_usd: Mapping[str, Any] | None = None) -> Realised:
+    """FIFO realised P&L from broker activities (oldest first is not required).
 
     Long and short lots are both supported; options use a multiplier of 100.
     OPEXP/OPASN/OPEXC close the option leg at zero (the stock side of an
     assignment arrives as its own OPTRD/FILL and is handled as a trade).
+    Live fills with ``commission`` are charged it (``fx_to_usd``: broker rate per currency).
+    Recomputed from the stored fills each time, so a corrected execution re-scores.
     """
     acts = sorted(activities, key=lambda a: (str(a.get("transaction_time") or a.get("date") or ""),
                                              str(a.get("id") or "")))
-    lots: dict[str, deque[list[Decimal]]] = defaultdict(deque)   # symbol -> [qty(signed), price]
+    lots: dict[str, deque[list[Decimal]]] = defaultdict(deque)   # symbol -> [qty(signed), price, fee/unit]
     out = Realised()
+    fees = _fill_fees(acts, fx_to_usd, out)
 
-    def trade(sym: str, qty: Decimal, price: Decimal, ts: str = "") -> None:
+    def trade(sym: str, qty: Decimal, price: Decimal, ts: str = "", fee: Decimal = ZERO) -> None:
         mult = Decimal(100) if _is_option(sym) else Decimal(1)
         q = lots[sym]
         remaining = qty
+        per_unit_fee = fee / abs(qty) if qty else ZERO
         while remaining != 0 and q and (q[0][0] > 0) != (remaining > 0):
             lot = q[0]
             take = min(abs(remaining), abs(lot[0]))
             sign = Decimal(1) if lot[0] > 0 else Decimal(-1)          # closing a long (+) or a short (-)
-            pnl = (price - lot[1]) * take * sign * mult
+            pnl = (price - lot[1]) * take * sign * mult - (lot[2] + per_unit_fee) * take
             out.by_symbol[sym] = out.by_symbol.get(sym, ZERO) + pnl
             out.total += pnl
             out.lots.append((sym, ts, pnl))
@@ -183,7 +251,7 @@ def realised_fifo(activities: Iterable[dict]) -> Realised:
             if lot[0] == 0:
                 q.popleft()
         if remaining != 0:
-            q.append([remaining, price])
+            q.append([remaining, price, per_unit_fee])
 
     for a in acts:
         t = a.get("activity_type")
@@ -195,7 +263,7 @@ def realised_fifo(activities: Iterable[dict]) -> Realised:
                 continue
             side = str(a.get("side") or "")
             signed = (-abs(qty) if side.startswith("sell") else abs(qty)) if t == "FILL" or side else qty
-            trade(sym, signed, price, when)
+            trade(sym, signed, price, when, fees.get(str(a.get("id") or ""), ZERO))
         elif t in OPTION_CLOSE_AT_ZERO and sym:
             held = sum((lot[0] for lot in lots[sym]), ZERO)
             if held == 0:

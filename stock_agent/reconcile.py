@@ -239,6 +239,24 @@ def fill_corrections(store: Any) -> list[dict]:
     return list(store.kv_get(FILL_CORRECTIONS_KEY, []) or [])
 
 
+def _late_commission(c, ledger: Ledger, a: dict, aid: str) -> None:
+    """The commission report lands after the execution (IBKR: commissionReport arrives
+    separately, https://interactivebrokers.github.io/tws-api/executions_commissions.html):
+    the same fill id comes back with ``commission`` set.  Keep the stored fill's fee in
+    step so stock realised P&L moves from the provisional minimum to the real figure."""
+    row = c.execute("SELECT raw_json FROM broker_activities WHERE activity_id=?", (aid,)).fetchone()
+    if not row:
+        return
+    old = json.loads(row[0] or "{}")
+    if (old.get("commission"), old.get("commission_currency")) == (a.get("commission"), a.get("commission_currency")):
+        return
+    old.update(commission=a.get("commission"), commission_currency=a.get("commission_currency"))
+    c.execute("UPDATE broker_activities SET raw_json=? WHERE activity_id=?", (json.dumps(old, default=str), aid))
+    ledger.journal.append("state_event", event="fill_fee_reported", activity_id=aid, symbol=a.get("symbol"),
+                          order_id=a.get("order_id"), commission=a.get("commission"),
+                          commission_currency=a.get("commission_currency"))
+
+
 def _ingest_activities(ledger: Ledger, acts: list[dict]) -> list[dict]:
     new: list[dict] = []
     with ledger.store.transaction() as c:
@@ -256,6 +274,8 @@ def _ingest_activities(ledger: Ledger, acts: list[dict]) -> list[dict]:
                  a.get("side"), a.get("order_id"),
                  float(_dec(a.get("net_amount")) or 0) if a.get("net_amount") is not None else None,
                  json.dumps(a, default=str)))
+            if not cur.rowcount and a.get("activity_type") == "FILL" and a.get("commission") is not None:
+                _late_commission(c, ledger, a, str(aid))
             if cur.rowcount and a.get("_replaces"):
                 continue      # a correction of a fill already seen: not a new broker event
             if cur.rowcount:

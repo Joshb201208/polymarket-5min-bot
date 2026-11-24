@@ -321,6 +321,7 @@ def test_ibkr_epoch_refuses_state_paths_outside_data_dir(tmp_path, monkeypatch):
     d = tmp_path / "ibkr"
     b = prepare_ledger(build_ledger(d, clock=Clock(T0)), d, broker_name="ibkr")
     assert b.epoch_block and "STATE_DB_PATH" in b.epoch_block and b.health.trading_block
+    assert not (other / "state.db").exists()                       # nothing created/stamped outside
     b.ledger.store.close()
     monkeypatch.delenv("STATE_DB_PATH")
     monkeypatch.setenv("JOURNAL_DIR", str(d / "journal"))         # inside DATA_DIR is fine
@@ -429,3 +430,17 @@ def test_option_contracts_closed_outside_the_bot_cap_manageable_qty(tmp_path):
     assert by[long_k].managed_qty == 3 and by[long_k].manageable_qty == 3
     assert by[short_k].managed_qty == -3 and by[short_k].manageable_qty == -1
     assert [d for d in snap.diffs if d.kind == DiffKind.MANAGED_QTY_REDUCED and d.symbol == short_k]
+
+
+def test_late_commission_report_updates_the_stored_fill(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    a = _own(br, "BOT", "buy", 10, 50, 21)
+    a["commission"], a["commission_currency"] = None, None
+    led = live_ledger(tmp_path, br)
+    run(led.refresh("first"))
+    a["commission"], a["commission_currency"] = "1.05", "USD"           # report lands later, same exec id
+    run(led.refresh("report"))
+    raw = json.loads(led.store.query("SELECT raw_json FROM broker_activities WHERE activity_id=?",
+                                     (a["id"],))[0][0])
+    assert raw["commission"] == "1.05" and raw["commission_currency"] == "USD"

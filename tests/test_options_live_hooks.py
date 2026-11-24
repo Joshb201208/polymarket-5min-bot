@@ -113,3 +113,30 @@ def test_collapse_for_reproof_sums_slices():
     rec = next(f for f in out if f["cid"] == "c")
     assert rec["qty"] == 4 and rec["price"] == 1.75 and rec["proof"] == "order_record" and rec["at"] == "b"
     assert any(f["cid"] == "d" for f in out)
+
+
+def test_correction_with_failed_order_lookup_is_reproved_by_the_retry(world, tmp_path, monkeypatch):
+    m, st, s, cid = _open(world, tmp_path, monkeypatch)
+    st.kv_set(FILL_CORRECTIONS_KEY, [{"replaced": [s.leg_fills[0]["slice_id"]], "activity_id": "new-2",
+                                      "order_id": None, "client_order_id": cid, "symbol": None, "at": "t"}])
+    real = m.broker.get_order_by_client_id
+    calls = {"n": 0}
+
+    async def flaky(c):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("lookup down")
+        return await real(c)
+
+    monkeypatch.setattr(m.broker, "get_order_by_client_id", flaky)
+    assert run(m.retry_fill_proofs()) == 1          # same pass: the order_record fallback is re-proved
+    assert {f["proof"] for f in s.leg_fills} == {"activity"} and m.meta["fill_corrections_seen"] == ["new-2"]
+
+
+def test_retry_with_nothing_to_do_does_not_save(world, tmp_path, monkeypatch):
+    m, st, s, cid = _open(world, tmp_path, monkeypatch)
+    saves = {"n": 0}
+    orig = m._save
+    monkeypatch.setattr(m, "_save", lambda *a, **k: (saves.__setitem__("n", saves["n"] + 1), orig(*a, **k)))
+    run(m.retry_fill_proofs())
+    assert saves["n"] == 0

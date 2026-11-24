@@ -1255,7 +1255,12 @@ class DeskEngineMixin:
         and re-scores). Matched by client order id, or by the replaced activity ids."""
         meta = self.meta  # type: ignore[attr-defined]
         seen: list = meta.setdefault("fill_corrections_seen", [])
-        for corr in live_hooks.new_corrections(self.store, seen):  # type: ignore[attr-defined]
+        todo = live_hooks.new_corrections(self.store, seen)  # type: ignore[attr-defined]
+        if not todo:
+            return
+        # keep this order: a failed order lookup still leaves the cid on order_record, so the
+        # retry loop in retry_fill_proofs re-proves it (options_engineer review)
+        for corr in todo:
             replaced = {str(x) for x in corr.get("replaced") or ()}
             for st in list(self.structures):  # type: ignore[attr-defined]
                 cids = {f["cid"] for f in st.leg_fills
@@ -1277,6 +1282,8 @@ class DeskEngineMixin:
 
     async def _retry_live_fees(self) -> None:
         pending: dict = dict(self.meta.get("fee_pending") or {})  # type: ignore[attr-defined]
+        if not pending:
+            return
         by_id = {st.id: st for st in self.structures}  # type: ignore[attr-defined]
         for cid, info in pending.items():
             st = by_id.get(info.get("structure_id"))

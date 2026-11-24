@@ -73,6 +73,13 @@ def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = No
     ``broker_name`` is the configured broker from the loaded settings (``.env`` values
     are not in ``os.environ``); without it the process environment is read."""
     broker = (broker_name or broker_epoch.configured_broker()).strip().lower()
+    if broker != broker_epoch.DEFAULT_BROKER:
+        # checked BEFORE opening: a stray override must not create or stamp a database
+        # outside the epoch's DATA_DIR. The store stays closed; the scheduler refuses.
+        bad = _epoch_paths_problem(ledger, Path(data_dir))
+        if bad:
+            return Boot(ledger=ledger, health=StoreHealth(ok=False, trading_block=bad, notes=[bad]),
+                        migration=None, epoch_block=bad)
     health = ledger.store.open()
     migration = None
     # legacy v0 JSON is Alpaca-era state: it is never imported into another broker's epoch
@@ -82,8 +89,6 @@ def prepare_ledger(ledger: Ledger, data_dir: Path, *, options_importer: Any = No
         health.migrated_v0 = migration.ran
         health.notes.append(migration.summary())
     reason = broker_epoch.boot_check(ledger.store, ledger.store.now(), broker=broker)
-    if reason is None and broker != broker_epoch.DEFAULT_BROKER:
-        reason = _epoch_paths_problem(ledger, Path(data_dir))
     if reason:
         ledger.store.block_for_session(reason)
         health.trading_block = ledger.store.trading_block()
