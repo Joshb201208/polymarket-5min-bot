@@ -27,7 +27,7 @@ import inspect
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -160,11 +160,16 @@ def _f(x: Any) -> float | None:
 def _parse_ts(x: Any) -> datetime | None:
     if not x:
         return None
+    if isinstance(x, datetime):
+        return x if x.tzinfo else x.replace(tzinfo=timezone.utc)
     try:
         dt = datetime.fromisoformat(str(x).replace("Z", "+00:00"))
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+_CONTRACT_QUOTE_FIELDS = frozenset(f.name for f in dataclass_fields(ContractQuote))
 
 
 def _cid(kind: str, structure_id: str, attempt: int = 0) -> str:
@@ -572,6 +577,65 @@ class OptionsManager(DeskEngineMixin):
             q = snap.get("latestQuote") or {}
             g = snap.get("greeks") or {}
             c = (contracts or {}).get(sym) or {}
+            meta = snap.get("ibkr_meta")
+            if isinstance(meta, Mapping):
+                bid_at = _parse_ts(meta.get("bid_gateway_observed_at"))
+                ask_at = _parse_ts(meta.get("ask_gateway_observed_at"))
+                und_at = _parse_ts(meta.get("underlying_gateway_observed_at"))
+                greeks_at = _parse_ts(meta.get("greeks_gateway_observed_at"))
+                raw_mdt = meta.get("market_data_type")
+                mdt = int(raw_mdt) if isinstance(raw_mdt, int) and not isinstance(raw_mdt, bool) else None
+                cleared = bool(meta.get("initial_cache_cleared", False))
+                if mdt == 1 and cleared and bid_at is not None and ask_at is not None:
+                    quote_at = min(bid_at, ask_at)
+                elif mdt == 3:
+                    quote_at = _parse_ts(q.get("t"))
+                else:
+                    quote_at = None
+                oi = c.get("open_interest")
+                if oi in (None, ""):
+                    oi = meta.get("open_interest", snap.get("open_interest"))
+                vol = meta.get("volume", snap.get("volume"))
+                q_grade = str(meta.get("grade") or QuoteGrade.UNAVAILABLE.value)
+                q_source = str(meta.get("source") or "ibkr_opra")
+                g_source = meta.get("greeks_source")
+                extra = {
+                    "volume": int(float(vol)) if vol not in (None, "") else None,
+                    "quote_clock_source": str(meta.get("quote_clock_source") or "ibkr_gateway"),
+                    "market_data_type": mdt,
+                    "connection_epoch": meta.get("connection_epoch"),
+                    "subscription_epoch": meta.get("subscription_epoch"),
+                    "initial_cache_cleared": cleared,
+                    "exchange_observed_at": None,
+                    "bid_gateway_observed_at": bid_at,
+                    "ask_gateway_observed_at": ask_at,
+                    "underlying_gateway_observed_at": und_at,
+                    "greeks_gateway_observed_at": greeks_at,
+                    "gamma": _f(meta.get("gamma", g.get("gamma"))),
+                    "theta": _f(meta.get("theta", g.get("theta"))),
+                    "vega": _f(meta.get("vega", g.get("vega"))),
+                    "xsp_settlement_verified": bool(
+                        meta.get("xsp_settlement_verified", snap.get("xsp_settlement_verified", False)),
+                    ),
+                    "xsp_settlement_reason": meta.get(
+                        "xsp_settlement_reason", snap.get("xsp_settlement_reason"),
+                    ),
+                }
+                ctor_extra = {k: v for k, v in extra.items() if k in _CONTRACT_QUOTE_FIELDS}
+                cq = ContractQuote(
+                    sym, occ.underlying, occ.expiry, occ.type, occ.strike,
+                    _f(q.get("bp")), _f(q.get("ap")), quote_at,
+                    int(float(oi)) if oi not in (None, "") else None,
+                    _f(g.get("delta")), _f(snap.get("impliedVolatility")),
+                    grade=q_grade, source=q_source,
+                    greeks_source=str(g_source) if g_source else None,
+                    **ctor_extra,
+                )
+                for k, v in extra.items():
+                    if k not in _CONTRACT_QUOTE_FIELDS:
+                        object.__setattr__(cq, k, v)
+                out[sym] = cq
+                continue
             oi = c.get("open_interest")
             out[sym] = ContractQuote(
                 sym, occ.underlying, occ.expiry, occ.type, occ.strike,

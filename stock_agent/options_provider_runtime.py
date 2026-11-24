@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any
 
 import httpx
 
 from stock_agent.health import HealthState
 from stock_agent.options_funnel import OptionsFunnel, StrategistBudget
+from stock_agent.options_native_data import make_options_data
 from stock_agent.options_strategist import OpenAIStrategist
 from stock_agent.orats_client import OratsClient, probe_alpaca_opra_entitlement
 from stock_agent.uw_client import UnusualWhalesClient
@@ -20,15 +23,29 @@ OPRA_RECHECK = timedelta(minutes=15)
 _SCAN_REASONS = frozenset({
     "cheap_vol_earnings_overlap", "earnings_calendar_unavailable", "earnings_overlap",
     "event_outside_entry_window", "event_unconfirmed",
-    "finnhub_missing_key", "macro_calendar_unavailable", "macro_release_buffer", "no_verified_setup",
-    "orats_disabled", "orats_earnings_unavailable", "orats_event_stale_or_unmatched", "orats_missing_key",
-    "orats_surface_stale", "orats_surface_unavailable", "short_vol_brake_unknown", "short_vol_halted",
+    "finnhub_missing_key", "macro_calendar_unavailable", "macro_release_buffer",
+    "native_index_evidence_required", "native_vol_adapter_unavailable", "native_vol_evidence_unavailable",
+    "no_verified_setup", "orats_disabled", "orats_earnings_unavailable", "orats_event_stale_or_unmatched",
+    "orats_missing_key", "orats_surface_stale", "orats_surface_unavailable",
+    "short_vol_brake_unknown", "short_vol_halted",
 })
 _BRAKE_HALTS = frozenset({"desk_session_loss", "desk_rolling_pause"})
+_NATIVE_INDEX_SYMBOLS = frozenset({"XSP"})
+
+
+def _accepts_kwarg(factory: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
 
 
 class OptionsProviderRuntime:
-    def __init__(self, scheduler, services, hooks, *, clock):
+    def __init__(self, scheduler, services, hooks, *, clock, native: Any | None = None):
         config = scheduler.config
         snapshot_factory = getattr(services, "options_snapshot_factory", None)
         if snapshot_factory is None:
@@ -46,29 +63,65 @@ class OptionsProviderRuntime:
         self._config, self._alert = config, scheduler._alert
         self._http = scheduler.http
         self._clock = clock
-        self._data_url = getattr(scheduler.broker, "data_url", None)
+        broker = getattr(scheduler, "broker", None)
+        caps = getattr(broker, "capabilities", None)
+        self._native_cap = bool(getattr(caps, "native_vol_history", False))
+        self._real_commissions = bool(getattr(caps, "real_commissions", False))
+        self._data_url = None if self._native_cap else getattr(broker, "data_url", None)
         self._opra_entitled = False
         self._opra_next_check = None
         self._opra_inflight = False
         self._warned_missing: set[str] = set()
+        self._fallback_spot = getattr(scheduler, "_option_spot", None)
+
+        supplied_native = native if native is not None else getattr(services, "options_native_data", None)
+        self.native = (
+            supplied_native
+            if supplied_native is not None
+            else (
+                make_options_data(config, broker, clock=clock, calendar=getattr(scheduler, "calendar", None))
+                if self._native_cap
+                else None
+            )
+        )
+
+        spot_fn = self.option_spot if self._native_cap else self._fallback_spot
+        if self._native_cap and hasattr(scheduler, "options") and hasattr(scheduler.options, "_spot"):
+            scheduler.options._spot = self.option_spot
+
         self.orats = OratsClient(config, http=scheduler.http, health=self.health, store=scheduler.store, now=clock)
         self.uw = UnusualWhalesClient.from_config(config, http=getattr(services, "options_uw_http", None), clock=clock)
         self.context = context_factory(
             config=config, options=lambda: scheduler.options, ledger=scheduler.options_ledger,
-            calendar=scheduler.calendar, spot=scheduler._option_spot, clock=clock,
+            calendar=scheduler.calendar, spot=spot_fn, clock=clock,
         )
-        self.snapshot = snapshot_factory(
-            config=config, orats=self.orats, uw=self.uw, options=scheduler.options, ledger=self._ledger,
-            prices=scheduler.prices, research_store=scheduler.research_store, clock=clock, http=scheduler.http,
-            short_vol_brake=self.short_vol_brake,
-        )
+        snap_kw: dict[str, Any] = {
+            "config": config,
+            "orats": self.orats,
+            "uw": self.uw,
+            "options": scheduler.options,
+            "ledger": self._ledger,
+            "prices": scheduler.prices,
+            "research_store": scheduler.research_store,
+            "clock": clock,
+            "http": scheduler.http,
+            "short_vol_brake": self.short_vol_brake,
+        }
+        if self.native is not None and _accepts_kwarg(snapshot_factory, "native"):
+            snap_kw["native"] = self.native
+        self.snapshot = snapshot_factory(**snap_kw)
+        if self.native is not None and not hasattr(self.snapshot, "native"):
+            self.snapshot.native = self.native
+
         hooks.context = self.context.context
         if hasattr(hooks, "prepare"):
             hooks.prepare = self.context.prepare
         hooks.vol = self.snapshot.options_vol
         hooks.earnings = self.snapshot.earnings
         hooks.stage_of = scheduler._option_family_stage
-        if self._data_url is not None:
+        if self._real_commissions and callable(getattr(self.context, "current_ibkr_policy", None)):
+            hooks.ibkr_policy = self.context.current_ibkr_policy
+        if not self._native_cap and self._data_url is not None:
             hooks.alpaca_option_feed = self.alpaca_feed
             hooks.alpaca_opra_denied = self._alpaca_opra_denied
         self.poll = self.snapshot.poll
@@ -90,6 +143,29 @@ class OptionsProviderRuntime:
             strategist=strategist, budget=budget,
         )
 
+    async def option_spot(self, symbol: str) -> Any:
+        """Route IBKR spot directly via native gateway data; never fall back ``XSP`` to ``SPY``/equity feeds."""
+        sym = str(symbol or "").strip().upper()
+        if self.native is not None:
+            return await self.native.spot_quote(sym, self._clock(), require_realtime=True)
+        if sym in _NATIVE_INDEX_SYMBOLS or self._native_cap:
+            return None
+        if self._fallback_spot is None:
+            return None
+        res = self._fallback_spot(sym)
+        return await res if inspect.isawaitable(res) else res
+
+    def option_quote_grade(self, now: datetime | None = None) -> str:
+        """Confirmed runtime option quote grade (never inferred from static capabilities)."""
+        if self._native_cap:
+            if self.native is None:
+                return "unavailable"
+            grade = self.native.confirmed_option_quote_grade(now or self._clock())
+            if hasattr(self.context, "quote_grade"):
+                self.context.quote_grade = grade
+            return grade
+        return "realtime" if self.alpaca_feed() == "opra" else "indicative"
+
     def _current_brake_snapshot(self, snapshot, now) -> bool:
         if (snapshot is None or snapshot is not self._ledger.last_snapshot() or snapshot.quality != "live"
                 or not timedelta(0) <= now - snapshot.as_of <= timedelta(seconds=60)
@@ -103,6 +179,8 @@ class OptionsProviderRuntime:
         try:
             if not self._current_brake_snapshot(snapshot, now):
                 return None
+            if getattr(self, "_native_cap", False):
+                self.option_quote_grade(now)
             prepared = await self.context.prepare(now)
             current = self._clock()
             if not self._current_brake_snapshot(snapshot, current):
@@ -131,13 +209,17 @@ class OptionsProviderRuntime:
         return "no_validated_idea"
 
     async def probe(self) -> None:
-        await asyncio.gather(
+        tasks = [
             self._bounded(self._probe_orats, "ORATS probe"),
             self._bounded(self._probe_uw, "Unusual Whales probe"),
-            self.refresh_alpaca_feed(),
-        )
+        ]
+        if not self._native_cap:
+            tasks.append(self.refresh_alpaca_feed())
+        await asyncio.gather(*tasks)
 
     def alpaca_feed(self) -> str:
+        if self._native_cap:
+            return "indicative"
         if self._opra_entitled and self._opra_next_check is not None and self._clock() < self._opra_next_check:
             return "opra"
         return "indicative"
@@ -155,7 +237,7 @@ class OptionsProviderRuntime:
         self._record_alpaca_feed(False)
 
     async def refresh_alpaca_feed(self) -> None:
-        if (self._data_url is None or self._opra_inflight or self._opra_next_check is not None
+        if (self._native_cap or self._data_url is None or self._opra_inflight or self._opra_next_check is not None
                 and self._clock() < self._opra_next_check):
             return
         self._opra_inflight = True
