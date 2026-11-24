@@ -217,7 +217,26 @@ def _supersede(c, ledger: Ledger, a: dict, aid: str) -> bool:
                               price=a.get("price"), order_id=a.get("order_id"))
     if older:
         a["_replaces"] = older
+        row = c.execute("SELECT value_json FROM kv WHERE key=?", (FILL_CORRECTIONS_KEY,)).fetchone()
+        log = (json.loads(row[0]) if row else [])[-(FILL_CORRECTIONS_KEEP - 1):]
+        log.append({"replaced": older, "activity_id": aid, "order_id": a.get("order_id"),
+                    "client_order_id": a.get("client_order_id"), "symbol": a.get("symbol"),
+                    "at": ledger.now().isoformat()})
+        c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?, ?, ?)",
+                  (FILL_CORRECTIONS_KEY, json.dumps(log, default=str), ledger.now().isoformat()))
     return True
+
+
+FILL_CORRECTIONS_KEY = "fill_corrections"
+FILL_CORRECTIONS_KEEP = 500
+
+
+def fill_corrections(store: Any) -> list[dict]:
+    """Corrections applied by reconcile, oldest first: {replaced: [old activity ids],
+    activity_id, order_id, client_order_id, symbol, at}.  Consumers that hold fill
+    evidence by activity id (the options desk book) re-prove the order, re-record its
+    fees and re-score; brakes read the re-scored rows (lead ruling 5)."""
+    return list(store.kv_get(FILL_CORRECTIONS_KEY, []) or [])
 
 
 def _ingest_activities(ledger: Ledger, acts: list[dict]) -> list[dict]:
@@ -534,6 +553,11 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
     except ReconcileError as e:
         journal.append("reconcile", ok=False, reason=reason, error=str(e))
         raise
+    # I7: a MarginCapacity is stamped by the broker when its read completes, after ``now``.
+    # The snapshot then dates from the completed read (local clock), so the capacity is
+    # never "from the future"; MarginCapacity.at itself is never changed.  Without a
+    # capacity (Alpaca) as_of keeps its meaning: the start of this reconcile.
+    read_done = ledger.now() if _g(account, "margin_capacity") is not None else now
     try:
         _validate_read(account, positions)
     except ReconcileError as e:
@@ -809,7 +833,7 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
         quality = "indicative"
     run_id = new_id("rc")
     snap = BookSnapshot(
-        as_of=now, run_id=run_id, equity=equity, cash=cash,
+        as_of=read_done, run_id=run_id, equity=equity, cash=cash,
         long_mv=_dec(_g(account, "long_market_value")) or ZERO,
         short_mv=_dec(_g(account, "short_market_value")) or ZERO,
         options_mv=options_mv, last_equity=_dec(_g(account, "last_equity")),

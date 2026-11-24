@@ -375,6 +375,12 @@ class FillEvidence:
 # R2/R6: scored by slice J's model (stock_agent/options_haircut.py, v1 agreed with
 # strategy_analyst); the ledger only assembles its inputs and never re-implements it.
 HAIRCUT_MODEL = f"options_haircut/{_hc.HAIRCUT_MODEL_VERSION}"
+# I10: on a live account P&L is real: real executions and real commissions, no haircut.
+LIVE_MODEL = "live_real/v1"
+LIVE_PROVISIONAL = "+provisional_fees"   # suffix while any commission report is missing
+# lead ruling: until a commission report arrives, charge the schedule's per-leg minimum
+# (and never less than the per-contract model rate), marked provisional
+LIVE_MIN_FEE_PER_LEG_USD = float(os.getenv("LIVE_MIN_OPTION_FEE_PER_LEG_USD", "1.00"))
 
 
 # ------------------------------------------------------------------ helpers
@@ -441,6 +447,14 @@ class OptionsLedger:
 
     def _txn(self):
         return self.store.transaction()
+
+    def _live(self) -> bool:
+        """The book belongs to a live broker account (broker epoch stamp, I9/I10)."""
+        try:
+            from stock_agent import broker_epoch
+            return broker_epoch.read(self.store).live
+        except Exception:
+            return False
 
     def _q(self, c, sql: str, args: Sequence[Any] = ()) -> list[dict[str, Any]]:
         return [dict(r) for r in c.execute(sql, tuple(args)).fetchall()]
@@ -724,9 +738,10 @@ class OptionsLedger:
         ratio = {lg["contract"]: int(lg["ratio"]) for lg in leg_rows}
         execs: list[Any] = []
         reason = None
+        live = self._live()
         for o in self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? AND filled_qty > 0 ORDER BY prepared_at,"
                             " CASE purpose WHEN 'open' THEN 0 ELSE 1 END, attempt", (sid,)):
-            got = self._order_slices(c, o, ratio)
+            got = self._order_slices(c, o, ratio, live=live)
             if isinstance(got, str):
                 reason = reason or got
                 continue
@@ -738,6 +753,9 @@ class OptionsLedger:
                                 proven=True)
                  for lg in leg_rows if lg["resolved_kind"] in ("expiry", "assignment", "exercise")]
         ml = float(s["max_loss_usd"]) or None
+        if live:
+            self._score_live(c, sid, execs, setts, reason)
+            return
         if reason is None:
             try:
                 base = _hc.pnl_live_equiv(execs, setts, max_loss=ml, max_quote_age_s=self.max_quote_age_s)
@@ -754,7 +772,81 @@ class OptionsLedger:
                     fees_usd=None if fees is None else round(fees, 2), live_equiv_reason=reason,
                     haircut_model=HAIRCUT_MODEL)
 
-    def _order_slices(self, c, o: Mapping[str, Any], ratio: Mapping[str, int]) -> list[Any] | str:
+    def _score_live(self, c, sid: str, execs: list[Any], setts: list[Any], reason: str | None) -> None:
+        """I10: real P&L = real fill cash + settlements - real commissions.  No quotes, no
+        haircut.  A missing commission is charged provisionally (per-leg minimum, never
+        below the per-contract model rate) and the model label says so until it lands."""
+        pnl = fees = None
+        provisional = False
+        if reason is None:
+            try:
+                cash = fees = 0.0
+                net: dict[str, int] = {}
+                for ex in sorted(execs, key=lambda e: e.at):
+                    for lg in ex.legs:
+                        q = lg.ratio * ex.units
+                        cash += (1 if lg.side == "sell" else -1) * lg.price * q * MULTIPLIER
+                        net[lg.symbol] = net.get(lg.symbol, 0) + (q if ex.kind == "open" else -q)
+                    if ex.actual_fees is None:
+                        provisional = True
+                        fees += sum(max(LIVE_MIN_FEE_PER_LEG_USD, _hc.MODEL_FEE_FLOOR_PER_CONTRACT * lg.ratio * ex.units)
+                                    for lg in ex.legs)
+                    else:
+                        fees += float(ex.actual_fees)
+                if not any(e.kind == "open" for e in execs):
+                    raise ValueError("no opening execution")
+                for st in setts:
+                    cash += st.cashflow
+                    net[st.symbol] = net.get(st.symbol, 0) - st.contracts
+                if any(v for v in net.values()):
+                    raise ValueError("structure not flat: " + ", ".join(sorted(k for k, v in net.items() if v)))
+                pnl = cash - fees
+            except ValueError as e:
+                pnl = fees = None
+                reason = str(e)
+        self._touch(c, sid, pnl_live_equiv_usd=None if pnl is None else round(pnl, 2),
+                    pnl_live_equiv_stress_usd=None if pnl is None else round(pnl, 2),
+                    fees_usd=None if fees is None else round(fees, 2), live_equiv_reason=reason,
+                    haircut_model=LIVE_MODEL + (LIVE_PROVISIONAL if provisional else ""))
+
+    def record_fees(self, cid: str, fills: Sequence[Mapping[str, Any]], *,
+                    fx_to_usd: Mapping[str, float] | None = None) -> dict[str, Any]:
+        """Real commissions for one order from its FILL activities (``commission``,
+        ``commission_currency``).  Lead rulings: a missing report keeps the order on the
+        provisional fee; a non-USD commission is converted only with a broker-reported
+        rate in ``fx_to_usd`` ({currency: usd per unit}), otherwise the fee stays unknown
+        (provisional) and ``status='unknown_currency'`` tells the caller to alert once.
+        Never adds a non-USD number as USD.  Writes ``actual_fees_usd`` only when every
+        fill's fee is known in USD, then re-scores the structure if it is closed."""
+        total, missing, unknown_ccy = 0.0, 0, set()
+        for a in fills:
+            fee, ccy = a.get("commission"), str(a.get("commission_currency") or "USD").upper()
+            if fee is None:
+                missing += 1
+                continue
+            if ccy != "USD":
+                rate = (fx_to_usd or {}).get(ccy)
+                if not rate or rate <= 0:
+                    unknown_ccy.add(ccy)
+                    continue
+                fee = float(fee) * float(rate)
+            total += abs(float(fee))
+        status = ("unknown_currency" if unknown_ccy else "provisional" if missing or not fills else "final")
+        with self._txn() as c:
+            o = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
+            if o is None:
+                raise LedgerError(f"fees for unknown order {cid}")
+            if status == "final":
+                c.execute("UPDATE opt_orders SET actual_fees_usd=? WHERE client_order_id=?", (round(total, 4), cid))
+                s = self._struct(c, o["structure_id"])
+                if s["state"] == "closed":
+                    self._score(c, s["structure_id"])
+                self._write_mirror(c)
+        return {"status": status, "fees_usd": round(total, 4) if status == "final" else None,
+                "missing_reports": missing, "unknown_currencies": sorted(unknown_ccy)}
+
+    def _order_slices(self, c, o: Mapping[str, Any], ratio: Mapping[str, int], *,
+                      live: bool = False) -> list[Any] | str:
         """The order's fills as proved structure-unit slices, or the reason they can't be.
 
         Proof (lead's R6 ruling): only broker evidence counts (``PROVED_FILL_SOURCES``:
@@ -805,7 +897,7 @@ class OptionsLedger:
                 if q == 0 or q % r_:
                     return f"{k} fill of {q} on {cid} is not a whole number of {r_}-lots"
                 units.add(q // r_)
-                qt = quotes.get(k)
+                qt = None if live else quotes.get(k)    # live P&L is real: quotes are not inputs
                 lq = None
                 if qt is not None:
                     ts = _dt(qt[2]) if qt[2] else None

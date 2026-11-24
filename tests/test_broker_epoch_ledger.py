@@ -235,6 +235,25 @@ def test_margin_capacity_passes_through_unchanged(tmp_path):
     assert run(led.refresh("y")).margin_capacity is None
 
 
+def test_snapshot_with_margin_capacity_dates_from_the_completed_read(tmp_path):
+    clock = Clock(T0)
+
+    class Late(StubBroker):
+        async def get_activities(self, *a, **k):
+            clock.t = T0 + timedelta(seconds=3)       # the read completes 3 s after reconcile starts
+            return []
+
+    cap = object()
+    sb = Late()
+    sb.account_extra = {"margin_capacity": cap}
+    led = make_ledger(tmp_path, broker=sb, clock=clock)
+    snap = run(led.refresh("x"))
+    assert snap.as_of == T0 + timedelta(seconds=3) and snap.margin_capacity is cap
+    sb.account_extra = {}
+    clock.t = T0
+    assert run(led.refresh("alpaca")).as_of == T0                  # unchanged without a capacity
+
+
 # ------------------------------------------------------------------ rollback window
 def test_restore_after_seven_days_reads_fills_since_the_archive(tmp_path):
     clock = Clock(T0)
