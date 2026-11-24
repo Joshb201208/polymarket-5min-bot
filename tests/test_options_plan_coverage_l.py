@@ -903,3 +903,223 @@ def test_r2_r6_ledger_live_equiv_unscorable_on_missing_quotes_and_clamps_sub_mid
     finally:
         store.close()
 
+
+def test_r2_r6_scorecard_excludes_unscorable_closes_instead_of_falling_back_to_raw_paper_pnl() -> None:
+    """DEFECT-H-01 regression: unscorable closes (pnl_live_equiv_usd=None) must never promote via raw paper P&L."""
+    rep_mod = _require_module("stock_agent.options_reporting")
+
+    base_dt = datetime(2026, 9, 1, 15, 0, tzinfo=timezone.utc)
+    unscorable_rows = [
+        {
+            "structure_id": f"pcs-unscorable-{i}",
+            "family": "put_credit_spread",
+            "idea_source": "scan",
+            "fill_provenance": "activity",
+            "realised_usd": 120.0,
+            "pnl_live_equiv_usd": None,
+            "r_multiple": None,
+            "max_loss_usd": 300.0,
+            "opened_at": (base_dt + timedelta(days=2 * i)).isoformat(),
+            "closed_at": (base_dt + timedelta(days=2 * i + 1)).isoformat(),
+        }
+        for i in range(32)
+    ]
+    verdict = rep_mod.evaluate_family_verdict_r6(
+        "put_credit_spread",
+        unscorable_rows,
+        current_stage="probation",
+        quote_grade="realtime",
+        as_of=base_dt + timedelta(days=70),
+    )
+    assert verdict.closed_trades == 32
+    assert verdict.scorable_trades == 0, (
+        f"Unscorable closes (pnl_live_equiv_usd=None) were counted as scorable ({verdict.scorable_trades})"
+    )
+    assert verdict.verdict == "HOLD" and verdict.size_up_allowed is False
+    assert verdict.effective_stage_recommendation == "probation"
+    assert verdict.expectancy_r is None and verdict.lower_bound_r is None
+
+    # A >1.05x stated max-loss breach on raw paper P&L must still PAUSE even when pnl_live_equiv_usd is None.
+    breach_rows = [*unscorable_rows, {**unscorable_rows[0], "structure_id": "pcs-breach", "realised_usd": -330.0}]
+    breach_verdict = rep_mod.evaluate_family_verdict_r6(
+        "put_credit_spread",
+        breach_rows,
+        current_stage="probation",
+        quote_grade="realtime",
+    )
+    assert breach_verdict.verdict == "PAUSE" and breach_verdict.max_loss_breach is True
+
+    # Close card must not present raw paper P&L as a scored live-equivalent result when pnl_live_equiv is None.
+    embed = rep_mod.build_option_close_embed(
+        underlying="AAA",
+        family="put_credit_spread",
+        realized_pnl=120.0,
+        pnl_live_equiv=None,
+        max_loss=300.0,
+        exit_reason="profit_target",
+        quote_grade="indicative",
+    )
+    scored_field = next(f for f in embed["fields"] if "Live-Equiv" in f["name"])
+    assert "unscorable" in scored_field["value"].lower(), (
+        f"Unscorable close embed misrepresented paper P&L in Live-Equiv field: {scored_field['value']!r}"
+    )
+
+
+def test_r6_legacy_family_desk_open_and_monitor_close_records_close_quotes_for_scoring(tmp_path) -> None:
+    """DEFECT-A-03 regression: legacy families closed via OptionsManager._close must record close leg quotes."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    book_mod = _require_module("stock_agent.options_ledger_book")
+    from stock_agent.broker import BrokerOrder
+    from stock_agent.options_book import Leg, StructState, Structure
+    from stock_agent.options_manager import OptionsManager
+    from stock_agent.options_policy import ExitReason
+    from stock_agent.options_settings import OptionsMode
+    from stock_agent.state_store import StateStore
+
+    c100 = occ_symbol("AAA", EXPIRY_35D, "call", 100.0)
+    c105 = occ_symbol("AAA", EXPIRY_35D, "call", 105.0)
+    open_fill_at = NOW_UTC + timedelta(seconds=1)
+    close_now = NOW_UTC + timedelta(minutes=30)
+    close_fill_at = close_now + timedelta(seconds=1)
+
+    store = StateStore(tmp_path / "legacy_close_r6.db", clock=lambda: close_now)
+    book, ledger = book_mod.build_options_store(store, None, {"OPTIONS_DESK_LEDGER": "true"}, clock=lambda: close_now)
+    store.open()
+    book_mod.boot_options_ledger(ledger)
+    try:
+        close_order = BrokerOrder(
+            id="ord-close-cds1",
+            client_order_id="sa-opt-close-cds1-0",
+            status="filled",
+            order_class="mleg",
+            qty=1,
+            filled_qty=1,
+            filled_at=close_fill_at,
+            legs=[
+                BrokerOrder(
+                    id="cl-1",
+                    symbol=c100,
+                    side="sell",
+                    status="filled",
+                    filled_qty=1,
+                    filled_avg_price=4.00,
+                    filled_at=close_fill_at,
+                ),
+                BrokerOrder(
+                    id="cl-2",
+                    symbol=c105,
+                    side="buy",
+                    status="filled",
+                    filled_qty=1,
+                    filled_avg_price=1.00,
+                    filled_at=close_fill_at,
+                ),
+            ],
+        )
+
+        async def _submit_close(body: dict) -> BrokerOrder:
+            close_order.client_order_id = str(body.get("client_order_id") or close_order.client_order_id)
+            return close_order
+
+        broker = AsyncMock()
+        broker.submit_raw_order = AsyncMock(side_effect=_submit_close)
+        broker.get_order = AsyncMock(return_value=close_order)
+        broker.get_activities = AsyncMock(return_value=[])
+
+        mgr = OptionsManager(
+            broker=broker,
+            store=book,
+            risk=AsyncMock(),
+            snapshot=lambda: None,
+            gate=AsyncMock(return_value=(True, "ok")),
+            calendar=AsyncMock(),
+            market_gate=AsyncMock(),
+            spot=AsyncMock(return_value=104.0),
+            settings=OptionsSettings(mode=OptionsMode.DEFINED_RISK, engine_v2=True, desk_enabled=True),
+            now=lambda: close_now,
+        )
+        mgr._quotes = AsyncMock(
+            return_value={
+                c100: LegacyContractQuote(c100, "AAA", EXPIRY_35D, "call", 100.0, 3.90, 4.10, close_now, 500, 0.70, 0.25),
+                c105: LegacyContractQuote(c105, "AAA", EXPIRY_35D, "call", 105.0, 0.90, 1.10, close_now, 500, 0.35, 0.25),
+            }
+        )
+        mgr._wait_or_cancel = AsyncMock(return_value=close_order)
+        mgr._trading_days = lambda _today, _exp: 20
+
+        st = Structure(
+            id="cds1",
+            underlying="AAA",
+            strategy="call_debit_spread",
+            family="call_debit_spread",
+            direction="bullish",
+            qty=1,
+            expiry=EXPIRY_35D.isoformat(),
+            legs=[
+                Leg(c100, "buy", "call", 100.0, EXPIRY_35D.isoformat(), 1),
+                Leg(c105, "sell", "call", 105.0, EXPIRY_35D.isoformat(), 1),
+            ],
+            state=StructState.OPEN.value,
+            source="scan",
+            opened_at=NOW_UTC.isoformat(),
+            entry_debit=2.00,
+            net_open_ps=2.00,
+            width=5.0,
+            max_loss=200.0,
+            certified_max_loss=200.0,
+            limit_debit=2.00,
+            open_client_id="sa-opt-open-cds1-0",
+            open_order_id="ord-open-cds1",
+            quote_grade="indicative",
+            stage_at_entry="probation",
+            reservation={"cash": 200.0, "options_bp": 200.0, "maintenance": 0.0},
+            leg_fills=[
+                {
+                    "cid": "sa-opt-open-cds1-0",
+                    "purpose": "open",
+                    "contract": c100,
+                    "qty": 1,
+                    "price": 3.00,
+                    "at": open_fill_at.isoformat(),
+                    "proof": "order_record",
+                    "slice_id": "order",
+                },
+                {
+                    "cid": "sa-opt-open-cds1-0",
+                    "purpose": "open",
+                    "contract": c105,
+                    "qty": -1,
+                    "price": 1.00,
+                    "at": open_fill_at.isoformat(),
+                    "proof": "order_record",
+                    "slice_id": "order",
+                },
+            ],
+            order_quotes={
+                "sa-opt-open-cds1-0": {
+                    c100: [2.90, 3.10, NOW_UTC.isoformat()],
+                    c105: [0.90, 1.10, NOW_UTC.isoformat()],
+                }
+            },
+            order_grades={"sa-opt-open-cds1-0": "indicative"},
+        )
+        assert mgr.is_v2(st) is False  # monitor() dispatches legacy families to _close, not _close_v2
+        mgr.structures.append(st)
+        mgr._save()
+
+        asyncio.run(mgr._close(st, ExitReason.PROFIT_TARGET, close_now))
+
+        assert st.st is StructState.CLOSED
+        assert st.close_client_id in st.order_quotes and set(st.order_quotes[st.close_client_id]) == {c100, c105}, (
+            f"Legacy _close failed to record close order_quotes: {st.order_quotes}"
+        )
+        assert ledger is not None
+        row = ledger.get("cds1")
+        assert row["pnl_live_equiv_usd"] is not None, (
+            f"Legacy desk trade closed via _close scored NULL ({row['live_equiv_reason']})"
+        )
+    finally:
+        store.close()
+
