@@ -358,7 +358,7 @@ class DeskRiskContext:
 def stress_legs_from(
     selection: "Selection", chain: "ChainView", *, lots: int = 1, issuer: str | None = None,
     dividends: tuple[Dividend, ...] | None = None, beta: Decimal = D(1), rate: Decimal = D(".04"),
-    quote_delay_s: int = 0,
+    quote_delay_s: int = 0, assignment_maintenance_floor: Decimal = ZERO,
 ) -> tuple[StressLeg, ...]:
     """Link each exact selected leg to its own quote; do not trust aggregate IV/Greeks."""
     if type(lots) is not int or lots < 1:
@@ -378,6 +378,7 @@ def stress_legs_from(
             decimal(q.bid), decimal(q.ask), None if q.iv is None else decimal(q.iv), dividends, beta, 100, rate,
             quote_at=q.quote_at, spot_at=chain.spot_at, quote_grade=grade,
             quote_delay_s=quote_delay_s if grade == "delayed" else 0,
+            assignment_maintenance_floor=assignment_maintenance_floor,
         ), chain.today))
     return tuple(result)
 

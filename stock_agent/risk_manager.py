@@ -20,7 +20,7 @@ from stock_agent.options_desk_risk import (
     package_reasons,
     risk_profile_from_config,
 )
-from stock_agent.options_desk_stress import StressStock, stress_reasons
+from stock_agent.options_desk_stress import StressStock, hedge_reduces_stress, stress_reasons
 
 if TYPE_CHECKING:
     from stock_agent.options_ideas import EntryProof
@@ -907,7 +907,9 @@ class RiskManager:
             book = self._project_book(snapshot, controls, include_pending=False)
             if not book.maintenance_known or book.maintenance is None:
                 return ("desk_broker_capital_unavailable",)
-            existing = tuple(leg for row in context.portfolio for leg in row.stress_legs)
+            packages = tuple(tuple(self._delivery_floor(leg) for leg in row.stress_legs)
+                             for row in context.portfolio)
+            existing = tuple(leg for row in packages for leg in row)
             if any(not row.stress_legs for row in context.portfolio) or any(
                 not leg.fresh(now) for leg in existing
             ):
@@ -918,7 +920,7 @@ class RiskManager:
             reasons = list(stress_reasons(
                 existing=existing, candidate=(), stocks=stocks, equity=book.equity,
                 maintenance=book.maintenance, as_of=context.as_of, next_session=context.next_session,
-                friction=_ZERO, report_existing=True,
+                friction=_ZERO, report_existing=True, existing_packages=packages,
             ))
             beta_delta = sum((s.shares * s.spot * s.beta for s in stocks), _ZERO)
             beta_delta += sum((greeks_from_stress_legs(row.stress_legs, context.as_of).delta * row.stress_legs[0].beta
@@ -1527,6 +1529,16 @@ class RiskManager:
             return reject("desk_underlying_mismatch")
         classified = classify_symbol(symbol, intent.sector)
         sector = "Broad Index ETF" if symbol in {"SPY", "QQQ", "IWM"} else classified.sector.value
+        hedge = family.family in {"protective_put", "index_put_hedge"}
+        pending_stock = any(c.issuer == classified.issuer for c, _ in book.pending_values.values())
+        if pending_stock and not hedge:
+            return reject("desk_pending_stock_buy_priority")
+        if family.family == "protective_put":
+            held = snapshot.holding(symbol)
+            proof = intent.option_entry_proof
+            if (held is None or held.meta is None or proof is None or proof.kind != "protect_lot"
+                    or held.meta.position_id != proof.position_id or _decimal(held.qty) < qty * 100):
+                return reject("desk_protective_put_uncovered")
         legs = intent.option_legs
         if (len(legs) != family.legs or len({leg.symbol for leg in legs}) != len(legs)
                 or len({leg.expiry for leg in legs}) != 1
@@ -1574,7 +1586,7 @@ class RiskManager:
                     or mark.strike != _decimal(leg.strike)):
                 return reject("desk_option_stress_mismatch")
         candidate_legs = tuple(
-            replace(mark, issuer=classified.issuer) for mark in intent.option_stress_legs
+            self._delivery_floor(replace(mark, issuer=classified.issuer)) for mark in intent.option_stress_legs
         )
         if any(not mark.fresh(now) for mark in candidate_legs):
             return reject("desk_option_stress_stale")
@@ -1588,7 +1600,9 @@ class RiskManager:
         short_call = any(mark.right == "call" and mark.contracts < 0 for mark in candidate_legs)
         if unknown_dividends and (intent.option_dividend_event_known or short_call and (not paper or not probation)):
             return reject("desk_dividend_schedule_required")
-        existing_legs = tuple(leg for row in context.portfolio for leg in row.stress_legs)
+        packages = tuple(tuple(self._delivery_floor(leg) for leg in row.stress_legs)
+                         for row in context.portfolio)
+        existing_legs = tuple(leg for row in packages for leg in row)
         if not self._desk_book_matches(snapshot, controls, context.portfolio, existing_legs):
             return reject("desk_option_book_mismatch")
         if any(row.stress_legs[0].underlying == symbol for row in context.portfolio):
@@ -1663,11 +1677,17 @@ class RiskManager:
                     or (after_delta > high and after_delta >= before_delta)):
                 reasons.append("account_beta_delta")
             midpoint = sum((mark.midpoint * mark.shares for mark in candidate_legs), _ZERO)
+            scenario_friction = costs.cash_reserved - max(_ZERO, worst_net) + max(_ZERO, worst_net - midpoint)
+            if hedge and not hedge_reduces_stress(
+                existing_packages=packages, candidate=candidate_legs, stocks=stocks, as_of=context.as_of,
+                issuer=classified.issuer if family.family == "protective_put" else None,
+                friction=scenario_friction,
+            ):
+                reasons.append("desk_pending_stock_buy_priority" if pending_stock else "desk_hedge_stress_benefit")
             reasons.extend(stress_reasons(
                 existing=existing_legs, candidate=candidate_legs, stocks=stocks, equity=equity_before,
                 maintenance=book.maintenance, as_of=context.as_of, next_session=context.next_session,
-                friction=costs.cash_reserved - max(_ZERO, worst_net) + max(_ZERO, worst_net - midpoint),
-                baseline_maintenance=maintenance_before,
+                friction=scenario_friction, baseline_maintenance=maintenance_before, existing_packages=packages,
             ))
         return RiskVerdict(not reasons, tuple(dict.fromkeys(reasons)), book.totals(),
                            allowed_existing_breaches=tolerated if not reasons else (), option_order_risk=costs)
@@ -1687,6 +1707,12 @@ class RiskManager:
                                           if mark.contract == broker.occ_symbol and mark.contracts * broker.qty > 0)
                     for broker in snapshot.legs)
         )
+
+    @staticmethod
+    def _delivery_floor(leg: StressLeg) -> StressLeg:
+        floor = (Decimal(".75") if leg.underlying in _LEVERAGED_3X else
+                 Decimal(".50") if leg.underlying in _LEVERAGED_2X else _ZERO)
+        return replace(leg, assignment_maintenance_floor=floor) if floor > leg.assignment_maintenance_floor else leg
 
     @staticmethod
     def _desk_stocks(book: _Projection, context: DeskRiskContext) -> tuple[StressStock, ...]:

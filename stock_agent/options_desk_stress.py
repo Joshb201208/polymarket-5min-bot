@@ -45,14 +45,16 @@ class StressLeg:
     spot_at: datetime | None = None
     quote_grade: str | None = None
     quote_delay_s: int = 0
+    assignment_maintenance_floor: Decimal = ZERO
 
     def __post_init__(self) -> None:
-        numbers = (self.strike, self.spot, self.bid, self.ask, self.beta, self.rate)
+        numbers = (self.strike, self.spot, self.bid, self.ask, self.beta, self.rate, self.assignment_maintenance_floor)
         if (not self.contract or not self.underlying or not self.issuer or self.right not in {"call", "put"}
                 or any(not x.is_finite() for x in numbers) or min(self.strike, self.spot) <= ZERO
                 or not ZERO <= self.bid <= self.ask or self.ask <= ZERO
                 or type(self.contracts) is not int or self.contracts == 0 or self.multiplier != 100
                 or type(self.quote_delay_s) is not int or self.quote_delay_s not in {0, 900}
+                or not ZERO <= self.assignment_maintenance_floor <= 1
                 or (self.quote_delay_s != 0 and self.quote_grade != "delayed")
                 or (self.quote_grade is not None and self.quote_grade not in {"realtime", "delayed", "indicative"})
                 or (self.iv is not None and (not self.iv.is_finite() or not ZERO < self.iv <= 5))):
@@ -226,7 +228,7 @@ def stress_grid(issuers: set[str], at: date, next_session: date) -> tuple[Stress
 def _leg_stress(
     leg: StressLeg, scenario: StressScenario, as_of: date,
 ) -> tuple[Decimal, Decimal, Decimal]:
-    """Return conservative P&L, early-delivery margin, and same-spot intrinsic."""
+    """Return conservative P&L, unpaired delivery maintenance, and shocked spot."""
     sp = leg.spot * scenario.spot_factor(leg.issuer, leg.beta)
     carried_dividend = sum((d.amount for d in (leg.dividends or ()) if as_of < d.ex_date <= scenario.at), ZERO)
     sp = max(D(".01"), sp - carried_dividend)
@@ -248,14 +250,66 @@ def _leg_stress(
         if intrinsic > ZERO:
             stock_delivery = (intrinsic - leg.midpoint) * leg.shares
             pnl = min(pnl, stock_delivery - abs(leg.shares) * sp * D(".0025"))
-            assigned_margin = abs(leg.shares) * sp
-    return pnl, assigned_margin, intrinsic
+            assigned_margin = abs(leg.shares) * _stock_delivery_margin_per_share(leg, sp)
+    return pnl, assigned_margin, sp
+
+
+def _stock_delivery_margin_per_share(leg: StressLeg, spot: Decimal) -> Decimal:
+    """Alpaca overnight house schedule, not gross settlement cash or initial margin.
+
+    https://docs.alpaca.markets/us/docs/margin-and-short-selling
+    A higher known asset requirement may tighten, never reduce, this baseline.
+    """
+    if leg.right == "put":  # short put assignment delivers long stock
+        rate = D(1) if spot < D("2.50") else D(".50") if spot <= D(6) else D(".30")
+        house = spot * rate
+    else:  # short call assignment creates short stock
+        house = max(D("2.50"), spot) if spot < D(5) else max(D(5), spot * D(".30"))
+    return max(house, spot * leg.assignment_maintenance_floor)
+
+
+def _package_stress(
+    legs: tuple[StressLeg, ...], scenario: StressScenario, as_of: date,
+) -> tuple[Decimal, Decimal]:
+    shocks = [_leg_stress(leg, scenario, as_of) for leg in legs]
+    pnl = sum((item[0] for item in shocks), ZERO)
+    delivery = sum((item[1] for item in shocks), ZERO)
+    if len(legs) == 2 and delivery > ZERO:
+        buy_idx = next((i for i, leg in enumerate(legs) if leg.contracts > 0), None)
+        if buy_idx is not None:
+            buy, sell = legs[buy_idx], legs[1 - buy_idx]
+            _, _, spot = shocks[1 - buy_idx]
+            if (sell.contracts < 0 and buy.shares == -sell.shares and buy.right == sell.right
+                    and buy.underlying == sell.underlying and buy.expiry == sell.expiry
+                    and spot == shocks[buy_idx][2]
+                    and buy.intrinsic(spot) > sell.intrinsic(spot) > ZERO):
+                # Matched debit-vertical expiration delivers offsetting shares
+                # only when both legs finish safely ITM. Before expiration or
+                # near pin, test the one-sided early-assignment branch at house
+                # maintenance; never assume the broker exercises our long early.
+                if scenario.at >= sell.expiry and sell.intrinsic(spot) > max(D(".05"), spot * D(".005")):
+                    delivery = ZERO
+    return pnl, delivery
+
+
+def hedge_reduces_stress(
+    *, existing_packages: tuple[tuple[StressLeg, ...], ...], candidate: tuple[StressLeg, ...],
+    stocks: tuple[StressStock, ...], as_of: date, issuer: str | None, friction: Decimal,
+) -> bool:
+    """Independently prove a >=10% downside-loss reduction for the hedge mandate."""
+    scenario = StressScenario("index" if issuer is None else "name", issuer,
+                              INDEX_SHOCK if issuer is None else D("-.10"), ZERO, as_of)
+    stock_pnl = sum((s.shares * s.spot * (scenario.spot_factor(s.issuer, s.beta) - 1) for s in stocks), ZERO)
+    before = stock_pnl + sum((_package_stress(p, scenario, as_of)[0] for p in existing_packages), ZERO)
+    improvement = _package_stress(candidate, scenario, as_of)[0] - friction
+    return before < ZERO and improvement >= -before * D(".10")
 
 
 def stress_reasons(
     *, existing: tuple[StressLeg, ...], candidate: tuple[StressLeg, ...], stocks: tuple[StressStock, ...],
     equity: Decimal, maintenance: Decimal, as_of: date, next_session: date, friction: Decimal,
     report_existing: bool = False, baseline_maintenance: Decimal | None = None,
+    existing_packages: tuple[tuple[StressLeg, ...], ...] | None = None,
 ) -> tuple[str, ...]:
     if not all(x.is_finite() for x in (equity, maintenance, friction)) or min(equity, maintenance, friction) < ZERO:
         raise ValueError("invalid account stress inputs")
@@ -263,13 +317,16 @@ def stress_reasons(
     if (not candidate and not report_existing) or equity <= ZERO:
         raise ValueError("option order missing its stress legs")
     issuers = {s.issuer for s in stocks} | {leg.issuer for leg in all_legs}
+    packages = existing_packages if existing_packages is not None else tuple((leg,) for leg in existing)
+    if existing_packages is not None and tuple(leg for row in existing_packages for leg in row) != existing:
+        raise ValueError("existing stress package legs do not match the book")
     reasons: set[str] = set()
     for scenario in stress_grid(issuers, as_of, next_session):
         # Positions with the same security are deliberately not netted across packages.
-        existing_shocks = [_leg_stress(x, scenario, as_of) for x in existing]
-        new_shocks = [_leg_stress(x, scenario, as_of) for x in candidate]
+        existing_shocks = [_package_stress(row, scenario, as_of) for row in packages]
+        candidate_pnl, candidate_delivery = _package_stress(candidate, scenario, as_of)
         existing_pnl = sum((i[0] for i in existing_shocks), ZERO)
-        new_pnl = sum((i[0] for i in new_shocks), ZERO) - friction
+        new_pnl = candidate_pnl - friction
         options_pnl = existing_pnl + new_pnl
         stock_pnl = sum((s.shares * s.spot * (scenario.spot_factor(s.issuer, s.beta) - 1) for s in stocks), ZERO)
         if -options_pnl * 14 > scenario.desk_cap * equity * 20:
@@ -279,7 +336,7 @@ def stress_reasons(
                 and (report_existing or account_loss >= -(existing_pnl + stock_pnl))):
             reasons.add(f"account_stress_{scenario.kind}")
         equity_after = equity - account_loss
-        delivery_maintenance = sum((i[1] for i in (*existing_shocks, *new_shocks)), ZERO)
+        delivery_maintenance = sum((i[1] for i in existing_shocks), candidate_delivery)
         if equity_after <= ZERO:
             reasons.add("account_stress_maintenance")
         else:

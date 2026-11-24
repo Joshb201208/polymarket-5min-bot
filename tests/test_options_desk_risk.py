@@ -24,7 +24,10 @@ from stock_agent.options_desk_risk import (
 from stock_agent.options_desk_stress import (
     Dividend,
     StressLeg,
+    StressScenario,
     StressStock,
+    _package_stress,
+    _stock_delivery_margin_per_share,
     american_mark,
     infer_iv,
     stress_grid,
@@ -231,10 +234,10 @@ def stress_leg(right="call", strike="100", *, contracts=1, **override):
     return StressLeg(**(default | override))
 
 
-def stress(candidate, *, existing=(), stocks=(), equity=EQUITY, maintenance=D(0), friction=D(0)):
+def stress(candidate, *, existing=(), stocks=(), equity=EQUITY, maintenance=D(0), friction=D(0), **kwargs):
     return stress_reasons(existing=existing, candidate=candidate, stocks=stocks, equity=equity,
                           maintenance=maintenance, as_of=TODAY, next_session=TODAY + timedelta(days=1),
-                          friction=friction)
+                          friction=friction, **kwargs)
 
 
 def test_stress_grid_is_symmetric_for_names_and_shocks_iv_in_both_directions_next_session():
@@ -266,8 +269,52 @@ def test_stress_reprices_cancelled_delta_straddle_and_counts_gross_delivery_agai
     short_call = stress_leg(contracts=-3, contract="SYN-C")
     short_put = stress_leg("put", contracts=-3, contract="SYN-P")
     assert "desk_stress_name" in stress((short_call, short_put))
-    assert "account_stress_maintenance" in stress((stress_leg(contracts=-1),), maintenance=D("97000"))
-    assert "account_stress_maintenance" not in stress((stress_leg(),), maintenance=D("97000"))
+    assert "account_stress_maintenance" in stress((stress_leg(contracts=-1),), maintenance=D("102000"))
+    assert "account_stress_maintenance" not in stress((stress_leg(),), maintenance=D("102000"))
+
+
+def debit_put(symbol, spot, upper, lower):
+    return (
+        stress_leg("put", upper, contract=f"{symbol}-L", underlying=symbol, issuer=symbol,
+                   spot=D(spot), bid=D("10"), ask=D("10.10")),
+        stress_leg("put", lower, contract=f"{symbol}-S", underlying=symbol, issuer=symbol,
+                   spot=D(spot), bid=D("4"), ask=D("4.10"), contracts=-1),
+    )
+
+
+def test_early_stock_delivery_uses_house_maintenance_and_respects_tighter_asset_floor():
+    short_put, short_call = stress_leg("put", contracts=-1), stress_leg(contracts=-1)
+    assert _stock_delivery_margin_per_share(short_put, D(100)) == D(30)
+    assert _stock_delivery_margin_per_share(short_put, D(5)) == D("2.50")
+    assert _stock_delivery_margin_per_share(short_put, D(2)) == D(2)
+    assert _stock_delivery_margin_per_share(short_call, D(10)) == D(5)
+    assert _stock_delivery_margin_per_share(short_call, D(2)) == D("2.50")
+    assert _stock_delivery_margin_per_share(replace(short_put, assignment_maintenance_floor=D(1)), D(100)) == D(100)
+
+
+def test_matched_debit_assignment_only_offsets_deep_expiry_not_pin_or_early_assignment():
+    put = debit_put("SYN", "500", "500", "470")
+    stressed = StressScenario("name", "SYN", D("-.10"), D(0), TODAY)
+    assert _package_stress(put, stressed, TODAY)[1] == D(13500)
+    expiry = replace(stressed, at=EXPIRY)
+    assert _package_stress(put, expiry, TODAY)[1] == D(0)
+    assert sum((_package_stress((leg,), expiry, TODAY)[1] for leg in put), D(0)) == D(13500)
+    pin = replace(expiry, price_move=D("-.0605"))
+    assert _package_stress(put, pin, TODAY)[1] > D(0)
+    credit = (replace(put[0], contracts=-1), replace(put[1], contracts=1))
+    assert _package_stress(credit, expiry, TODAY)[1] == D(13500)
+
+
+def test_two_etf_debit_spreads_do_not_reserve_full_stock_notional_as_maintenance():
+    existing = debit_put("QQQ", "500", "500", "470")
+    new = debit_put("SPY", "580", "580", "550")
+    assert "account_stress_maintenance" not in stress(
+        new, existing=existing, existing_packages=(existing,), equity=D(100000),
+    )
+    assert "account_stress_maintenance" not in stress(
+        new, equity=D(100000), maintenance=D(37500),
+        stocks=(StressStock("OTHER", D(1500), D(100)),),
+    )
 
 
 def test_risk_reduction_improves_a_preexisting_name_stress_breach():
@@ -500,3 +547,59 @@ def test_stock_fill_then_blocks_new_stress_but_not_a_stress_reducing_option():
                   option_stress_legs=(stress_leg("put", contract=contract, beta=D(2)),))
     result = risk.evaluate_trade(after, put, controls=controls)
     assert result.ok, result.reasons
+
+
+def pending_buy(symbol="SYN"):
+    return OpenOrder("equity-order", "equity-client", symbol, "buy", "limit", D(10), D(0), D(10),
+                     D(100), None, "day", "us_equity", NOW, position_intent="buy_to_open")
+
+
+def test_same_name_working_stock_buy_has_priority_but_unrelated_orders_do_not():
+    intent, controls = desk_fixture(credit=False)
+    risk = manager()
+    denied = risk.evaluate_trade(account(orders=(pending_buy(),)), intent, controls=controls)
+    assert denied.reasons == ("desk_pending_stock_buy_priority",)
+    assert risk.evaluate_trade(account(orders=(pending_buy("OTHER"),)), intent, controls=controls).ok
+
+
+def test_protective_put_requires_actual_matching_held_lot_and_reduces_pending_buy_stress():
+    structures = pytest.importorskip("stock_agent.options_structs")
+    registry = pytest.importorskip("stock_agent.options_registry")
+    ideas = pytest.importorskip("stock_agent.options_ideas")
+    at, controls = desk_fixture(credit=False)
+    family = registry.spec("protective_put")
+    proof = ideas.EntryProof(ideas.ProofKind.PROTECT_LOT, 1, "SYN", next(iter(family.views)),
+                             (family.family,), {"risk": True}, ("synthetic-mandate",), asof=NOW,
+                             expires_at=NOW + timedelta(minutes=5), position_id="held-lot")
+    contract = "SYN261218P00100000"
+    at = replace(at, option_family=family.family, option_entry_proof=proof,
+                 option_legs=(structures.LegSpec(contract, "buy", "put", 100.0, EXPIRY),),
+                 option_stress_legs=(stress_leg("put", contract=contract),))
+    snap = account(orders=(pending_buy(),))
+    held = Holding("SYN", D(100), D(0), D(100), D(100), True, D(10000), None,
+                   meta=PositionMeta("held-lot", "SYN"))
+    risk = manager()
+    assert risk.evaluate_trade(snap, at, controls=controls).reasons == ("desk_protective_put_uncovered",)
+    for bad in (replace(held, qty=D(99)), replace(held, meta=PositionMeta("wrong-lot", "SYN"))):
+        assert risk.evaluate_trade(replace(snap, holdings=(bad,)), at,
+                                   controls=controls).reasons == ("desk_protective_put_uncovered",)
+    covered = replace(snap, holdings=(held,), long_mv=D(10000))
+    allowed = risk.evaluate_trade(covered, at, controls=controls)
+    assert allowed.ok, allowed.reasons  # qty_available=0 does not cancel/override the existing stop.
+    contract = "SYN261218P00070000"
+    insufficient = replace(at, option_legs=(structures.LegSpec(contract, "buy", "put", 70.0, EXPIRY),),
+                           option_stress_legs=(stress_leg("put", "70", contract=contract),))
+    assert "desk_pending_stock_buy_priority" in risk.evaluate_trade(covered, insufficient, controls=controls).reasons
+
+
+def test_high_notional_credit_keeps_gross_assignment_limit_despite_lower_house_maintenance():
+    structures = pytest.importorskip("stock_agent.options_structs")
+    at, controls = desk_fixture()
+    short, long = "SYN261218P00395000", "SYN261218P00390000"
+    at = replace(at, option_legs=(structures.LegSpec(short, "sell", "put", 395.0, EXPIRY),
+                                  structures.LegSpec(long, "buy", "put", 390.0, EXPIRY)),
+                 option_stress_legs=(stress_leg("put", "395", spot=D(400), contracts=-1, contract=short),
+                                     stress_leg("put", "390", spot=D(400), contract=long)))
+    verdict = manager().evaluate_trade(account(), at, controls=controls)
+    assert verdict.option_order_risk.assignment_notional == D(39500)
+    assert "desk_assignment_issuer" in verdict.reasons
