@@ -372,6 +372,11 @@ class DeskEngineMixin:
             )
 
         intent = intent_for(sel.ladder_ps[0])
+        # S12 reconcile-before-trade: a fresh broker read inside this same locked evaluation
+        # (manager lock held, nothing reserved or sent yet); any unknown position vetoes.
+        veto = await self._reconcile_before_open_locked(sym, now=self._now())  # type: ignore[attr-defined]
+        if veto:
+            return ScanOutcome(sym, None, veto, final=False)
         async with self._capital_lock_cm():  # type: ignore[attr-defined]
             if generation is not None and getattr(lock, "generation", None) != generation:
                 return ScanOutcome(sym, None, "capital changed while pricing", final=False)
