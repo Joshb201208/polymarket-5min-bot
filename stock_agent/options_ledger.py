@@ -33,6 +33,10 @@ from stock_agent.market_calendar import ET
 
 MULTIPLIER = 100
 FLAG = "OPTIONS_DESK_LEDGER"
+# R6 fill provenance (lead ruling): broker evidence only; legs of one package pair
+# when their broker fill times are within this window
+PROVED_FILL_SOURCES = frozenset({"broker_fill", "book_order_complete", "book_activity"})
+PAIR_WINDOW_S = 2.0
 OWNER = "options"
 MIRROR_KEY = "options.book.v1"
 MIRROR_DIGEST_KEY = "options.desk.mirror_sha256"
@@ -750,21 +754,26 @@ class OptionsLedger:
                     fees_usd=None if fees is None else round(fees, 2), live_equiv_reason=reason,
                     haircut_model=HAIRCUT_MODEL)
 
-    @staticmethod
-    def _order_slices(c, o: Mapping[str, Any], ratio: Mapping[str, int]) -> list[Any] | str:
+    def _order_slices(self, c, o: Mapping[str, Any], ratio: Mapping[str, int]) -> list[Any] | str:
         """The order's fills as proved structure-unit slices, or the reason they can't be.
 
-        Per contract the fills are taken in broker-time order and the i-th fill of every
-        leg forms slice i; each must be ``units x ratio`` of the same whole ``units``.
-        Fees are the order's, apportioned to slices by units."""
+        Proof (lead's R6 ruling): only broker evidence counts (``PROVED_FILL_SOURCES``:
+        a broker fill event, an order first seen complete with its broker filled_at, or
+        a FILL account activity).  A slice is one fill per leg, the i-th of each leg in
+        broker-time order, ``units x ratio`` contracts each, with the legs' fill times
+        within ``PAIR_WINDOW_S``.  Each leg's quote is checked against that leg's own
+        fill time: after it, or older than the quote window, is unscorable.  Fees are
+        the order's, apportioned to slices by units."""
         cid = o["client_order_id"]
         rows = [dict(r) for r in c.execute(
-            "SELECT evidence_id, contract, qty, price, at FROM opt_fills WHERE client_order_id=?"
+            "SELECT evidence_id, contract, qty, price, at, source FROM opt_fills WHERE client_order_id=?"
             " ORDER BY at, evidence_id", (cid,)).fetchall()]
         if not rows:
             return f"no leg fills for {cid}"
         by: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
+            if r["source"] not in PROVED_FILL_SOURCES:
+                return f"fill {r['evidence_id']} on {cid} is not proved by the broker ({r['source']})"
             try:
                 r["at_dt"] = _dt(r["at"]) if r["at"] not in (None, "", "None") else None
             except ValueError:
@@ -774,28 +783,48 @@ class OptionsLedger:
             if r["contract"] not in ratio:
                 return f"fill on {cid} for {r['contract']} is not a leg of the structure"
             by.setdefault(r["contract"], []).append(r)
+        for fs in by.values():
+            fs.sort(key=lambda r: (r["at_dt"], r["evidence_id"]))
         counts = {len(v) for v in by.values()}
         if len(counts) != 1:
             return f"leg fills on {cid} do not pair into slices"
         quotes = json.loads(o["leg_quotes_json"] or "{}")
         kind = "open" if o["purpose"] == "open" else "close"
+        age = float(self.max_quote_age_s)
         slices: list[tuple[datetime, int, list[Any]]] = []
         for i in range(counts.pop()):
+            group = {k: fs[i] for k, fs in by.items()}
+            times = [f["at_dt"] for f in group.values()]
+            if (max(times) - min(times)).total_seconds() > PAIR_WINDOW_S:
+                return f"leg fills of slice {i + 1} on {cid} are {(max(times) - min(times)).total_seconds():.0f}s" \
+                       f" apart: not proved to pair (window {PAIR_WINDOW_S:.0f}s)"
             units = set()
             legs = []
-            for k, fs in by.items():
-                f = fs[i]
+            for k, f in group.items():
                 q, r_ = abs(int(f["qty"])), ratio[k]
                 if q == 0 or q % r_:
                     return f"{k} fill of {q} on {cid} is not a whole number of {r_}-lots"
                 units.add(q // r_)
                 qt = quotes.get(k)
+                lq = None
+                if qt is not None:
+                    ts = _dt(qt[2]) if qt[2] else None
+                    if ts is None:
+                        return f"quote for {k} on {cid} has no time"
+                    gap = (f["at_dt"] - ts).total_seconds()
+                    if gap < 0:
+                        return f"quote for {k} on {cid} is after its own fill"
+                    if gap > age:
+                        return f"stale quote for {k} on {cid} ({gap:.0f}s before its fill)"
+                    lq = _hc.LegQuote(qt[0], qt[1], ts)
                 legs.append(_hc.LegFill(symbol=k, side="buy" if int(f["qty"]) > 0 else "sell", ratio=r_,
-                                        price=float(f["price"]),
-                                        quote=None if qt is None else _hc.LegQuote(qt[0], qt[1], _dt(qt[2]))))
+                                        price=float(f["price"]), quote=lq))
             if len(units) != 1:
                 return f"leg fills of slice {i + 1} on {cid} break the lot ratio"
-            slices.append((max(fs[i]["at_dt"] for fs in by.values()), units.pop(), legs))
+            # each quote is checked above against its own leg's fill; the model re-checks
+            # against the slice's earliest leg, which can only reject more, never accept more
+            # (its after-fill test is stricter; its staleness test is covered by ours)
+            slices.append((min(times), units.pop(), legs))
         total = sum(u for _, u, _ in slices)
         if total != int(o["filled_qty"]):
             return f"leg fills on {cid} prove {total} of {o['filled_qty']} filled units"
