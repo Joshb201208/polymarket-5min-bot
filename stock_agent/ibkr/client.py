@@ -109,6 +109,8 @@ class IbkrClient:
         self.session.add_resync(self._resync)
         self.orders: OrderStore = order_store if order_store is not None else _default_order_store(config)
         self.fills: Any = fill_journal if fill_journal is not None else _default_fill_journal(config)
+        if hasattr(self.fills, "our_client_id"):
+            self.fills.our_client_id = self.settings.client_id
         if not getattr(self.orders, "persistent", False):
             self.session.set_write_block("id_map", "order id map is not persistent")
         self._account_mapper = account_mapper

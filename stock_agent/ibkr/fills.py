@@ -89,7 +89,8 @@ def _symbol(contract: Any) -> str:
 
 
 class FillJournal:
-    def __init__(self, path: str | Path = ":memory:", *, clock: Any = None) -> None:
+    def __init__(self, path: str | Path = ":memory:", *, clock: Any = None, our_client_id: int = 17) -> None:
+        self.our_client_id = int(our_client_id)
         self.persistent = str(path) != ":memory:"
         if self.persistent:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -164,8 +165,9 @@ class FillJournal:
             if after is not None and t <= _aware(after):
                 continue
             ours = r["order_ref"].startswith(OUR_PREFIX)
-            if r["perm_id"] == 0 and ours:
+            if r["perm_id"] == 0 and ours and r["client_id"] == self.our_client_id:
                 continue  # our order without a permId yet: hold, never a pending: id
+            # a manual (TWS/mobile, other client id) fill with a typed "sa-" ref is shown, foreign
             out.append({
                 "activity_type": "FILL", "id": r["exec_id"], "order_id": str(r["perm_id"]),
                 "client_order_id": r["order_ref"], "symbol": r["symbol"], "side": r["side"],

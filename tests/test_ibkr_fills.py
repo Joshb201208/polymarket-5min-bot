@@ -74,3 +74,12 @@ def test_liquidation_flag_maps_to_a_recognised_broker_liquidation_source():
     o = BrokerOrder.model_validate({"id": "700", "client_order_id": "x", "symbol": "AAA261218P00095000",
                                     "status": "filled", "source": LIQUIDATION_SOURCE})
     assert is_broker_liquidation(o)
+
+
+def test_manual_fill_with_a_typed_sa_ref_is_shown_foreign_not_held():
+    j = FillJournal()
+    e = ex("0005.aa.01.01", perm=0, ref="sa-typed")
+    e.clientId = 0  # TWS / mobile
+    j.record_execution(OPT2, e)
+    (a,) = j.activities()
+    assert a["foreign"] is True and a["client_order_id"] == "sa-typed"
