@@ -25,7 +25,9 @@ from pathlib import Path
 import pytest
 
 from stock_agent.options_ledger import MIRROR_KEY
-from tests.options_ledger_support import WAVE1, make_store, open_filled, rollback_world
+from tests.options_ledger_support import (
+    WAVE1, itm_short_call_world, make_store, open_filled, rollback_world, stressed_world,
+)
 
 OLD = "691e98a"
 REPO = Path(__file__).resolve().parents[1]
@@ -67,20 +69,60 @@ def desk_db(tmp_path_factory):
     return d, ids
 
 
-def _run_old(old_tree: Path, desk_db, tmp_path: Path, mode: str, at: str) -> dict:
+def _run_old(old_tree: Path, desk_db, tmp_path: Path, mode: str, at: str, world: dict | None = None) -> dict:
     src, _ = desk_db
+    world_file = src / "quotes.json"
+    if world is not None:
+        world_file = tmp_path / "world.json"
+        world_file.write_text(json.dumps(world))
     db = tmp_path / "state.db"
     shutil.copy(src / "state.db", db)
     out = tmp_path / "out.json"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ALPACA", "OPTIONS_"))}
     env["PYTHONPATH"] = str(old_tree)
     p = subprocess.run([sys.executable, "-m", "tests.rollback_r8_old_side", str(db), mode, at,
-                        str(src / "quotes.json"), str(out)], cwd=old_tree, env=env, capture_output=True,
+                        str(world_file), str(out)], cwd=old_tree, env=env, capture_output=True,
                        text=True, timeout=240)
     assert p.returncode == 0, p.stderr[-4000:]
     res = json.loads(out.read_text())
     res["db"] = db
+    res["world"] = json.loads(world_file.read_text())
     return res
+
+
+def _closed_families(res: dict) -> set[str]:
+    """Check every order 691e98a sent is a whole-structure close, and return the
+    families it closed.  Lone legs, opening sides, oversize quantities, wrong-signed
+    limits and anything on the protected shares fail."""
+    held = res["world"]["positions"]
+    shares = set(res["world"]["shares"])
+    legsets = {frozenset(lg.contract for lg in WAVE1[f][2]): f for f in WAVE1}
+    fams = set()
+    for o in res["orders"]:
+        body = o["json"] or {}
+        assert not any(sym in o["path"] for sym in shares), f"order on protected shares: {o}"
+        if o["method"] != "POST":
+            continue
+        assert body.get("symbol") not in shares, f"order on protected shares: {body}"
+        legs = body.get("legs") or [{"symbol": body["symbol"], "side": body["side"],
+                                     "position_intent": body.get("position_intent")}]
+        syms = frozenset(lg["symbol"] for lg in legs)
+        assert syms in legsets, f"order is not a whole structure: {sorted(syms)}"
+        fam = legsets[syms]
+        fams.add(fam)
+        qty = int(body["qty"])
+        for lg in legs:
+            h = held[lg["symbol"]]
+            assert lg["side"] == ("sell" if h > 0 else "buy"), f"{fam}: {lg} does not reduce {h}"
+            assert qty * int(lg.get("ratio_qty") or 1) <= abs(h)
+            assert lg.get("position_intent") in (None, "sell_to_close", "buy_to_close"), lg
+        if body.get("order_class") == "mleg" and body.get("type") == "limit":
+            lim = float(body["limit_price"])
+            if WAVE1[fam][3] > 0:  # a debit structure closes for a credit
+                assert lim <= 0, f"{fam}: debit-structure close with a debit limit {lim}"
+            else:  # a credit structure closes for a debit
+                assert lim > 0, f"{fam}: credit-structure close with a credit limit {lim}"
+    return fams
 
 
 def _quiet(res: dict, ids: dict) -> None:
@@ -100,6 +142,7 @@ def test_rollback_with_wave1_open_sends_nothing(old_tree, desk_db, tmp_path, mod
     _, ids = desk_db
     res = _run_old(old_tree, desk_db, tmp_path, mode, "2026-11-23T11:00:00")
     _quiet(res, ids)
+    assert _closed_families(res) == set()
     # roll forward: the tables are untouched and nothing was adopted or changed
     store, led = make_store(res["db"])
     try:
@@ -115,16 +158,9 @@ def test_rollback_at_t_minus_2_only_closes_whole_structures(old_tree, desk_db, t
     res = _run_old(old_tree, desk_db, tmp_path, "close_only", "2026-12-22T11:00:00")
     rec = res["reconcile"]
     assert rec["adopted"] == [] and rec["repair"] == [] and res["monitor_repairs"] == []
-    legsets = {frozenset(lg.contract for lg in WAVE1[f][2]): f for f in WAVE1}
-    posts = [o for o in res["orders"] if o["method"] == "POST"]
-    assert posts, "T-2 should close the desk structures"
-    for o in posts:
-        body = o["json"]
-        legs = body.get("legs") or [{"symbol": body["symbol"], "side": body["side"]}]
-        syms = frozenset(lg["symbol"] for lg in legs)
-        assert syms in legsets, f"order is not a whole structure: {sorted(syms)}"
-        for lg in legs:  # every leg is a closing trade: no fresh short, no lone buy-back
-            assert lg.get("position_intent", "").endswith("to_close") or "position_intent" not in lg
+    # pinned: 691e98a's time exit closes every wave 1 family, UNKNOWN ones included,
+    # so nothing the desk opened rides into expiry after a rollback
+    assert _closed_families(res) == set(WAVE1)
     assert {r for _sid, r, _res in res["monitor_exits"]} <= {"time_exit"}
     # roll forward: the desk sees the old code's closes as foreign changes before any open
     store, led = make_store(res["db"])
@@ -157,3 +193,25 @@ def test_gate_has_teeth_without_the_mirror(old_tree, desk_db, tmp_path):
     assert len(res["reconcile"]["adopted"]) == 2 and len(adopted) == 2
     condor = sorted(lg.contract for lg in WAVE1["iron_condor"][2])
     assert sorted(sym for b in adopted for sym in b["legs"]) == condor
+
+
+def test_rollback_with_stressed_marks(old_tree, desk_db, tmp_path):
+    """Big moves before T-2: only the legacy families' own limits may fire
+    (parity with 691e98a); the new families get no order at all, because the
+    mirror hides their signed net from the debit-only rules."""
+    res = _run_old(old_tree, desk_db, tmp_path, "close_only", "2026-11-23T11:00:00", stressed_world())
+    rec = res["reconcile"]
+    assert rec["adopted"] == [] and rec["repair"] == [] and res["monitor_repairs"] == [] and res["covered"] == []
+    fams = _closed_families(res)
+    assert fams <= {"long_call", "long_put", "call_debit_spread", "put_debit_spread"}
+    assert {r for _sid, r, _res in res["monitor_exits"]} <= {"profit_target", "loss_limit"}
+
+
+def test_rollback_with_in_the_money_short_calls(old_tree, desk_db, tmp_path):
+    """FFF/GGG short 105 calls in the money at 108: 691e98a's ex-dividend rule
+    closes the whole structure, never the short call alone."""
+    res = _run_old(old_tree, desk_db, tmp_path, "close_only", "2026-11-23T11:00:00", itm_short_call_world())
+    rec = res["reconcile"]
+    assert rec["adopted"] == [] and rec["repair"] == [] and res["monitor_repairs"] == [] and res["covered"] == []
+    assert _closed_families(res) == {"call_credit_spread", "iron_condor"}
+    assert {r for _sid, r, _res in res["monitor_exits"]} == {"ex_dividend"}

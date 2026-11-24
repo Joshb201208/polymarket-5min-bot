@@ -102,3 +102,31 @@ def rollback_world(qty: int = 1) -> dict:
             mids[lg.contract] = mid
             pos[lg.contract] = pos.get(lg.contract, 0) + lg.sign * lg.ratio * qty
     return {"mids": mids, "positions": pos, "shares": {"KKK": 100 * qty}}
+
+
+def stressed_world() -> dict:
+    """Marks moved hard: credit shapes at about 2x their credit against them,
+    debit shapes up about 60%, long volatility down 50%."""
+    w = rollback_world()
+    m = w["mids"]
+    for fam, (_und, _view, legs, *_rest) in WAVE1.items():
+        for lg in legs:
+            if fam in ("put_credit_spread", "call_credit_spread", "iron_condor"):
+                if lg.open_side == "sell":
+                    m[lg.contract] = round(m[lg.contract] + (4.0 if fam == "iron_condor" else 3.0), 2)
+            elif fam in ("long_straddle", "long_strangle"):
+                m[lg.contract] = round(m[lg.contract] * 0.5, 2)
+            elif lg.open_side == "buy":
+                m[lg.contract] = round(m[lg.contract] * 1.6, 2) if len(legs) == 1 else round(m[lg.contract] + 1.2, 2)
+    return w
+
+
+def itm_short_call_world(spot: float = 108.0) -> dict:
+    """FFF and GGG at 108: their short 105 calls are in the money with 0.10 of extrinsic."""
+    w = rollback_world()
+    for und, fam in (("FFF", "call_credit_spread"), ("GGG", "iron_condor")):
+        w["mids"][und] = spot
+        for lg in WAVE1[fam][2]:
+            if lg.right == "call":
+                w["mids"][lg.contract] = round(max(spot - lg.strike, 0.0) + 0.10, 2)
+    return w
