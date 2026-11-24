@@ -94,21 +94,51 @@ def test_cancelled_partial_quantity_is_durable_without_proof(tmp_path):
     store.close()
 
 
-def test_one_order_record_slice_labels_the_trade_and_a_retry_upgrades_it(tmp_path):
+def _open_struct_order_record():
+    """The open proved only by the broker's terminal order record: one averaged slice."""
+    st = _open_struct()
+    st.leg_fills = [_fill("o1", "open", 2, 5.00, T0, "order_record", "rec")]
+    return st
+
+
+def _fills_at(store, cid):
+    return sorted((r["qty"], r["price"], r["at"], r["source"]) for r in store.conn.execute(
+        "SELECT qty, price, at, source FROM opt_fills WHERE client_order_id=?", (cid,)))
+
+
+def test_retry_replacing_an_averaged_fallback_with_two_activity_slices_rescores_in_the_sync(tmp_path):
+    store, led, book = _book(tmp_path)
+    st = _open_struct_order_record()
+    _close_in_two_attempts(book, st, "activity")
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-2.60)  # 2 x $5 at a $5 market: fees only
+    assert led.closed()[0]["fill_provenance"] == "order_record"
+    # the engine's retry reconciles the FILL activities: 1 x $4.00 then 1 x $6.00 (same $5 average)
+    acts = [_fill("o1", "open", 1, 4.00, T0, "activity", 0),
+            _fill("o1", "open", 1, 6.00, T0 + timedelta(seconds=5), "activity", 1)]
+    st.leg_fills = acts + [f for f in st.leg_fills if f["cid"] != "o1"]
+    book.save([st], {}, {})
+    # the same transaction re-scored: J clamps the $4 buy and keeps the $6 one
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)
+    assert led.closed()[0]["fill_provenance"] == "activity"
+    assert _fills_at(store, "o1") == [(1, 4.0, _iso(T0), "book_activity"),
+                                      (1, 6.0, _iso(T0 + timedelta(seconds=5)), "book_activity")]
+    assert led.rescore_unscorable() == [] and led.rescore_unscorable() == []
+    book.save([st], {}, {})
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)
+    assert _fills_at(store, "o1")[0][2] == _iso(T0)  # raw broker times untouched
+    store.close()
+
+
+def test_retry_with_a_different_activity_price_is_not_left_on_the_fallback_score(tmp_path):
+    """K's reproduction: c2's fallback said $5, its FILL activity says $3."""
     store, led, book = _book(tmp_path)
     st = _open_struct()
     _close_in_two_attempts(book, st, "order_record")
     assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)
-    assert led.closed()[0]["fill_provenance"] == "order_record"
-    assert led.rescore_unscorable() == []  # nothing new: idempotent, score unchanged
-    raw_at = st.leg_fills[-1]["at"]
-    st.leg_fills[-1] = {**st.leg_fills[-1], "proof": "activity"}  # the engine's retry reconciled activities
+    st.leg_fills[-1] = {**st.leg_fills[-1], "proof": "activity", "price": 3.00, "slice_id": "c2-act"}
     book.save([st], {}, {})
-    led.rescore_unscorable()
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-302.60)
     assert led.closed()[0]["fill_provenance"] == "activity"
-    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)
-    ats = [r["at"] for r in store.conn.execute("SELECT at FROM opt_fills WHERE client_order_id='c2'")]
-    assert ats == [raw_at]  # the raw broker time, as given
     assert led.rescore_unscorable() == []
     store.close()
 
@@ -121,8 +151,7 @@ def test_retry_makes_an_unscorable_trade_scorable(tmp_path):
     for f in st.leg_fills:
         f["proof"] = "activity"
     book.save([st], {}, {})
-    assert led.rescore_unscorable() == ["os-1"]
-    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-102.60)  # re-scored by the sync
     assert led.rescore_unscorable() == []
     store.close()
 
@@ -190,3 +219,42 @@ def test_card_shows_the_provenance_buckets_and_unscorable_count():
     embeds, payload = render_weekly_options_scorecard(as_of_date=datetime(2026, 10, 1).date(), closed_rows=rows)
     text = str(embeds)
     assert "2 broker activity" in text and "3 order record" in text and "1 unscorable" in text
+
+
+def test_report_retry_rescores_evidence_written_outside_the_book_sync(tmp_path):
+    store, led, book = _book(tmp_path)
+    _close_in_two_attempts(book, _open_struct(), "activity")
+    store.conn.execute("UPDATE opt_fills SET price=3.0 WHERE client_order_id='c2'")  # a direct broker event
+    assert led.rescore_unscorable() == ["os-1"]
+    assert led.get("os-1")["pnl_live_equiv_usd"] == pytest.approx(-302.60)
+    assert led.rescore_unscorable() == []
+    store.close()
+
+
+def _hedges(n, prov, benefit_pct, start=0):
+    rows = _rows(n, prov, -20.0, start)
+    for r in rows:
+        r["family"], r["stress_benefit_pct"] = "index_put_hedge", benefit_pct
+    return rows
+
+
+def test_hedge_promotion_is_judged_on_activity_hedges_alone():
+    as_of = datetime(2027, 3, 1, tzinfo=timezone.utc)
+    rows = _hedges(30, "activity", 0.01) + _hedges(28, "order_record", 0.25, start=40)
+    v = evaluate_family_verdict_r6("index_put_hedge", rows, quote_grade="realtime", as_of=as_of)
+    assert v.verdict != "PROMOTE"
+    v = evaluate_family_verdict_r6("index_put_hedge", _hedges(30, "activity", 0.25), quote_grade="realtime",
+                                   as_of=as_of)
+    assert v.verdict == "PROMOTE"
+
+
+def test_rows_without_fill_proof_are_unscorable_for_every_route():
+    v = evaluate_family_verdict_r6("put_credit_spread", _rows(15, None, -60.0))
+    assert v.verdict == "HOLD" and v.scorable_trades == 0 and len(v.unscorable_structure_ids) == 15
+    unproved = {**_rows(1, None, -500.0)[0], "pnl_live_equiv_usd": None}
+    v = evaluate_family_verdict_r6("put_credit_spread", [unproved])
+    assert v.verdict == "HOLD" and not v.max_loss_breach  # an unproved raw number is no bug proof
+    proved = {**unproved, "fill_provenance": "order_record"}  # proved fills, missing quote
+    v = evaluate_family_verdict_r6("put_credit_spread", [proved])
+    assert v.verdict == "PAUSE" and v.max_loss_breach
+    assert (v.activity_trades, v.order_record_trades, v.unscorable_structure_ids) == (0, 0, (proved["structure_id"],))

@@ -157,9 +157,9 @@ def test_r_denominator_is_the_certified_max_loss_pinned_at_open(tmp_path):
 def test_unscorable_trades_do_not_count_and_are_listed():
     rows = [{"structure_id": f"s{i}", "family": "long_call", "realised_usd": 100.0, "pnl_live_equiv_usd": 80.0,
              "max_loss_usd": 400.0, "closed_at": f"2026-11-{10 + i:02d}T20:00:00+00:00",
-             "opened_at": f"2026-11-{10 + i:02d}T15:00:00+00:00"} for i in range(3)]
+             "opened_at": f"2026-11-{10 + i:02d}T15:00:00+00:00", "fill_provenance": "activity"} for i in range(3)]
     rows.append({"structure_id": "sx", "family": "long_call", "realised_usd": 5000.0, "pnl_live_equiv_usd": None,
-                 "max_loss_usd": 400.0, "closed_at": "2026-11-20T20:00:00+00:00",
+                 "fill_provenance": "activity", "max_loss_usd": 400.0, "closed_at": "2026-11-20T20:00:00+00:00",
                  "opened_at": "2026-11-20T15:00:00+00:00"})
     card = evaluate_family_verdict_r6("long_call", rows, quote_grade="realtime")
     assert card.unscorable_structure_ids == ("sx",)

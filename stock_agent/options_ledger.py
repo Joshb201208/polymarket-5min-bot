@@ -1071,24 +1071,21 @@ class OptionsLedger:
         return label
 
     def rescore_unscorable(self) -> list[str]:
-        """Re-run R6 scoring for closed trades not yet activity-proved: unscorable ones
-        (pnl NULL) and ``order_record`` ones, after a later FILL-activities fetch synced
-        new evidence.  Scoring is a pure function of the stored evidence, so a retry
-        with unchanged evidence changes nothing and an ``activity`` trade is never
-        touched.  Returns the structure ids whose score or provenance changed."""
+        """Report-time retry: re-run R6 scoring for every closed trade from its stored
+        evidence (a book sync already re-scores on evidence change; this also covers
+        evidence written by direct broker events after the close).  Scoring is a pure
+        function of the evidence, so a second run changes nothing; raw broker times are
+        never rewritten.  Returns the structure ids whose score changed."""
         changed: list[str] = []
         with self._txn() as c:
-            for r in self._q(c, "SELECT structure_id, pnl_live_equiv_usd, pnl_live_equiv_stress_usd,"
-                                " live_equiv_reason FROM opt_structures WHERE state='closed'"
-                                " ORDER BY closed_at, structure_id"):
+            for r in self._q(c, "SELECT * FROM opt_structures WHERE state='closed' ORDER BY closed_at, structure_id"):
                 sid = r["structure_id"]
-                before = self._provenance(c, sid)
-                if before == "activity" and r["pnl_live_equiv_usd"] is not None:
-                    continue
+                before = (r["pnl_live_equiv_usd"], r["pnl_live_equiv_stress_usd"], r["live_equiv_reason"],
+                          r["fees_usd"])
                 self._score(c, sid)
-                after = self._struct(c, sid)
-                if (after["pnl_live_equiv_usd"], after["live_equiv_reason"]) != \
-                        (r["pnl_live_equiv_usd"], r["live_equiv_reason"]) or self._provenance(c, sid) != before:
+                a = self._struct(c, sid)
+                if (a["pnl_live_equiv_usd"], a["pnl_live_equiv_stress_usd"], a["live_equiv_reason"],
+                        a["fees_usd"]) != before:
                     changed.append(sid)
         return changed
 
@@ -1247,10 +1244,14 @@ class OptionsLedger:
                           " started_at) VALUES (?,?,?,?,?,?)",
                           (_sha(sid, el.get("position_id"), el.get("role")), sid, str(el.get("position_id")),
                            el.get("role") or "protects", int(el.get("shares") or 0), now))
+            fp = self._evidence_fp(c, sid) if old is not None and old["state"] == "closed" else None
             self._sync_orders(c, sid, d, st, q_init, entry)
             self._sync_leg_evidence(c, sid, d)
             self._sync_events(c, sid, old, d, st, q_closed, realised)
-            if st == "closed" and (old is None or old["state"] != "closed"):
+            # score on close, and re-score in the same transaction whenever a closed
+            # trade's scored evidence changes (e.g. a FILL-activities retry replaces an
+            # order-record slice): the score never lags the evidence it is labelled with
+            if st == "closed" and (fp is None or fp != self._evidence_fp(c, sid)):
                 self._score(c, sid)
 
     def _sync_leg_evidence(self, c, sid: str, d: Mapping[str, Any]) -> None:
@@ -1346,6 +1347,20 @@ class OptionsLedger:
                           " WHERE client_order_id=?",
                           (status, oid, filled, avg if filled else None, status, self._now(), cid))
         self._sync_superseded(c, sid, d, q_init)
+
+    def _evidence_fp(self, c, sid: str) -> tuple:
+        """Everything ``_score`` reads for a structure, for change detection."""
+        return (tuple(tuple(r) for r in c.execute(
+                    "SELECT evidence_id, client_order_id, contract, qty, price, at, source FROM opt_fills"
+                    " WHERE structure_id=? ORDER BY evidence_id", (sid,)).fetchall()),
+                tuple(tuple(r) for r in c.execute(
+                    "SELECT client_order_id, purpose, attempt, filled_qty, leg_quotes_json, quote_grade,"
+                    " actual_fees_usd, prepared_at FROM opt_orders WHERE structure_id=? ORDER BY client_order_id",
+                    (sid,)).fetchall()),
+                tuple(tuple(r) for r in c.execute(
+                    "SELECT leg_no, resolved_kind, resolved_qty, resolved_net FROM opt_legs WHERE structure_id=?"
+                    " ORDER BY leg_no", (sid,)).fetchall()),
+                tuple(c.execute("SELECT max_loss_usd FROM opt_structures WHERE structure_id=?", (sid,)).fetchone()))
 
     def _sync_superseded(self, c, sid: str, d: Mapping[str, Any], q_init: int) -> None:
         """Attempts the book no longer names (a cancelled/replaced open rung or close)

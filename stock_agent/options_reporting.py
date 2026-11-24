@@ -71,6 +71,9 @@ R6_PROMOTE_MIN_MEAN_R = 0.10
 R6_CUT_MIN_TRADES = 15
 R6_PAUSE_MIN_TRADES = 8
 R6_PAUSE_MEAN_R = -0.50
+# fill provenance a scored trade may have (lead's R6 terminal-order ruling); only
+# "activity" counts toward PROMOTE
+R6_PROVED_PROVENANCE = frozenset({"activity", "order_record"})
 R6_MAX_LOSS_BREACH_MULT = 1.05
 
 # One-sided >=90% Student-t critical values by cluster count G (Slice K)
@@ -1219,11 +1222,13 @@ def _evaluate_family_verdict_r6(
         if ml_raw is None:
             ml_raw = r.get("max_loss")
         ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
-        if live_eq is None:
-            # R6: unscorable (missing quote / unproved fill slice) is listed, never scored
-            # with paper P&L; the raw loss still trips the max-loss bug check
+        proved = r.get("fill_provenance") in R6_PROVED_PROVENANCE
+        if live_eq is None or not proved or ml is None:
+            # R6: unscorable (missing quote, unproved fill slice, no certified loss) is
+            # listed, never scored with paper P&L.  A broker-proved raw loss still trips
+            # the max-loss bug check; an unproved raw number does not.
             unscorable_ids.append(sid)
-            if ml is not None and raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
+            if proved and ml is not None and raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
                 breach_ids.append(sid)
             continue
         live_val = float(live_eq)
@@ -1284,8 +1289,6 @@ def _evaluate_family_verdict_r6(
             ref_p = max(promo_dates)
         promo_span = max(0, (ref_p - first_p).days)
     promo_mean_r, promo_lb_r, _ = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in promo])
-    n_activity_closed = sum(1 for r in fam_rows if r.get("fill_provenance") == "activity"
-                            and r.get("pnl_live_equiv_usd", r.get("pnl_live_equiv")) is not None)
 
     # Priority 1 (applies to ALL families including hedges): >1.05x max-loss breach = bug -> PAUSE + owner alert
     if has_breach:
@@ -1323,7 +1326,11 @@ def _evaluate_family_verdict_r6(
     # Hedge Track (R6 / playbook_rules.md: judged on book stress reduction & 0.75% 30d premium budget, NOT standalone R)
     if meta.is_hedge:
         stress_benefits: list[float] = []
+        promo_benefits: list[float] = []  # activity-proved hedges only
+        unscored = set(unscorable_ids)
         for r in fam_rows:
+            if str(r.get("structure_id") or r.get("id") or "?") in unscored:
+                continue
             sb = r.get("stress_benefit_pct")
             if sb is None and r.get("notes_json"):
                 try:
@@ -1336,6 +1343,8 @@ def _evaluate_family_verdict_r6(
                 val_sb = float(sb)
                 # Normalise percentage e.g. 12.0 -> 0.12 if given in percent points > 1.5
                 stress_benefits.append(val_sb / 100.0 if abs(val_sb) > 1.5 else val_sb)
+                if r.get("fill_provenance") == "activity":
+                    promo_benefits.append(stress_benefits[-1])
 
         def _median(vals: Sequence[float]) -> float:
             s = sorted(vals)
@@ -1366,18 +1375,18 @@ def _evaluate_family_verdict_r6(
             rec_stage = "probation"
             reason_txt = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
         elif (
-            n_closed >= R6_PROMOTE_MIN_TRADES
-            and n_activity_closed >= R6_PROMOTE_MIN_TRADES
-            and span_days >= R6_PROMOTE_MIN_DAYS
-            and len(stress_benefits) >= R6_PROMOTE_MIN_TRADES
-            and _median(stress_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
+            n_promo >= R6_PROMOTE_MIN_TRADES
+            and promo_span >= R6_PROMOTE_MIN_DAYS
+            and len(promo_benefits) >= R6_PROMOTE_MIN_TRADES
+            and _median(promo_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
         ):
-            med_all = _median(stress_benefits[-R6_PROMOTE_WINDOW_CAP:])
+            # promotion is judged on activity-proved hedges alone; CUT/PAUSE above use both labels
+            med_all = _median(promo_benefits[-R6_PROMOTE_WINDOW_CAP:])
             verdict = "PROMOTE"
             size_up_ok = q_grade == "realtime"
             rec_stage = "active" if size_up_ok else "probation"
             reason_txt = (
-                f"Hedge passed R6 ({n_closed} closes over {span_days}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
+                f"Hedge passed R6 ({n_promo} broker-proved closes over {promo_span}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
                 if size_up_ok
                 else (
                     f"Hedge passed R6 ({med_all:.1%} median stress reduction ≥ 10%). "
