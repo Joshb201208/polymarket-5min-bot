@@ -16,6 +16,7 @@ from decimal import Decimal as D
 import pytest
 
 from stock_agent.options_book import StructState
+from stock_agent.options_structs import QuoteGrade
 from stock_agent.options_desk_engine import DeskHooks
 from stock_agent.options_desk_risk import OptionOrderRisk
 from stock_agent.options_desk_schedule import CapitalLock
@@ -344,10 +345,16 @@ def test_desk_opened_legacy_family_close_records_its_own_quote_defect_a03(world,
     st = m.get(out.opened)
     assert not m.is_v2(st)  # the legacy exit path
     st.close_attempts = 1
+    real_quotes = m._quotes
+
+    async def opra_quotes(symbols):  # L: an OPRA-entitled feed grades each quote realtime
+        return {k: replace(q, grade=QuoteGrade.REALTIME) for k, q in (await real_quotes(symbols)).items()}
+
+    m._quotes = opra_quotes
     run(m._close(st, ExitReason.TIME_EXIT, world.clock.now()))
     assert st.st is StructState.CLOSED, st.notes
     assert st.close_client_id in st.order_quotes and st.order_quotes[st.close_client_id]
-    assert st.order_grades[st.close_client_id] == "indicative"
+    assert st.order_grades[st.close_client_id] == "realtime"  # the exit's own quote grade, not a static hook
     closes = [f for f in st.leg_fills if f["purpose"] == "close"]
     assert closes and {f["proof"] for f in closes} == {"activity"}
 

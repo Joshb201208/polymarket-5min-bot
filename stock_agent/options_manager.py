@@ -71,7 +71,7 @@ from stock_agent.options_policy import (
 from stock_agent.options_desk_engine import DeskEngineMixin, DeskHooks, DeskStressReadout
 from stock_agent.options_exec import classify_error
 from stock_agent.options_settings import OptionsSettings, load_options_settings
-from stock_agent.options_structs import QuoteGrade
+from stock_agent.options_structs import QuoteGrade, weakest
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
 logger = logging.getLogger(__name__)
@@ -1408,8 +1408,10 @@ class OptionsManager(DeskEngineMixin):
                             raise
                         quotes = {}
                 st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
-                st.order_grades[st.close_client_id] = (
-                    self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value)
+                exit_grade = weakest(  # the exit's own per-quote grades (OPRA realtime when entitled)
+                    getattr(quotes.get(lg.symbol), "grade", None) or QuoteGrade.UNAVAILABLE for lg in st.legs)
+                st.order_grades[st.close_client_id] = (QuoteGrade.INDICATIVE if exit_grade is QuoteGrade.UNAVAILABLE
+                                                       else exit_grade).value
             st.exit_reason = reason.value
             st.state = StructState.CLOSING.value
             self._save()  # write-ahead
