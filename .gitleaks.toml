@@ -87,9 +87,9 @@ regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeh
 [[rules]]
 id = "ibkr-account-pin"
 description = "IBKR live/paper/advisor account identifier in IBKR_ACCOUNT or literal U/DU/FA/DF id"
-regex = '''\b(?:IBKR_ACCOUNT\s*[:=]\s*['\"]?(?:DU|DF|FA|U)\d{6,10}|(?:DU|DF|FA|U)(?!0{4,}\d+\b)\d{6,10})\b'''
+regex = '''\b(?:IBKR_ACCOUNT[ \t]*[:=][ \t]*['\"]?)?(?:DU|DF|FA|U)\d{6,10}\b'''
 keywords = ["IBKR_ACCOUNT", "U", "DU", "FA", "DF"]
 [rules.allowlist]
 paths = ['''^tests/''']
-regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted|U00000\d+|DU00000\d+|U1234567|DU1234567)''']
+regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted|(?:DU|DF|FA|U)0000\d+|U1234567|DU1234567)''']
 
