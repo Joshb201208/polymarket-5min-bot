@@ -8,10 +8,13 @@ from decimal import Decimal
 import pytest
 
 from stock_agent.config import Config
-from stock_agent.ledger import JobStatus
+from stock_agent.ledger import JobStatus, ThesisRole
 from stock_agent.options_desk_schedule import Nomination
 from stock_agent.scheduler import StockAgentScheduler
 from tests.fakes.providers import CannedService, LLMReply
+from tests.fakes.world import PLACEHOLDER_CREDENTIALS
+from tests.options_desk_shapes import seed_bs_chain
+from tests.options_support import main_config
 
 
 class _SyntheticUW(CannedService):
@@ -22,15 +25,71 @@ class _SyntheticUW(CannedService):
         self.on("GET", "/api/option-trades/flow-alerts", {"data": []})
 
 
+@pytest.mark.parametrize(("family", "direction"), [
+    ("long_call", "BUY"), ("call_debit_spread", "BUY"),
+    ("long_put", "BEARISH"), ("put_debit_spread", "BEARISH"),
+])
+def test_scheduled_directional_families_do_not_need_vendor_keys(world, monkeypatch, family, direction):
+    asyncio.run(_scheduled_directional_without_keys(world, monkeypatch, family, direction))
+
+
+async def _scheduled_directional_without_keys(world, monkeypatch, family, direction):
+    world.clock.advance(minutes=45)
+    monkeypatch.delenv("ORATS_API_TOKEN", raising=False)
+    monkeypatch.delenv("UNUSUAL_WHALES_API_KEY", raising=False)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    symbol = "ZZZ"
+    config = main_config(
+        MODE="PAPER", STOCK_DATA_DIR=world.data_dir, PRIORITY_SYMBOLS=symbol,
+        OPTIONS_ENGINE_V2=True, OPTIONS_DESK_ENABLED=True, OPTIONS_DESK_LEDGER=True, OPTIONS_EXEC_V2=True,
+        OPTIONS_FAMILIES=f"{family},put_credit_spread,call_credit_spread,iron_condor,long_straddle,long_strangle",
+        ORATS_ENABLED=True, ORATS_API_TOKEN="", UNUSUAL_WHALES_ENABLED=True, UNUSUAL_WHALES_API_KEY="",
+        **PLACEHOLDER_CREDENTIALS,
+    )
+    world.price(symbol, 100)
+    world.alpaca.set_options_level(3)
+    seed_bs_chain(world.alpaca, symbol, 100, today=world.clock.now_et().date(), vol=.24, half_spread=.01)
+
+    async def install_thesis(sched):
+        now = world.clock.now()
+        assert symbol in (await sched.prices.get_quotes([symbol], purpose="order_sizing")).quotes
+        await sched.research_sources.background((symbol,))
+        sched.ledger.record_thesis(
+            symbol, {"draft": {"symbol": symbol, "direction": direction}, "raw_conviction": 10,
+                     "effective_conviction": 10, "generated_at": now.isoformat(), "inputs_as_of": now.isoformat()},
+            ThesisRole.ENTRY_CANDIDATE, source="synthetic", generated_at=now, activate=True,
+        )
+        verdict = sched.options.gate.is_entry_eligible(symbol, now)
+        assert verdict.ok, verdict
+
+    sched = StockAgentScheduler(config)
+    try:
+        outcome, why = await _run_production_slot(sched, world, symbol, install_state=install_thesis)
+        assert not world.openai.prompts  # F hands off an existing verified equity thesis.
+        orders = world.orders_sent()
+        assert orders, (outcome, why)
+        assert orders[0].status == 200
+        is_spread = family.endswith("_spread")
+        assert (orders[0].json.get("order_class") == "mleg") == is_spread
+        assert Decimal(str(orders[0].json["qty"])) == 1
+        assert Decimal(str(orders[0].json["limit_price"])) > 0
+        assert not world.net.requests(service="orats")
+        assert not world.net.requests(service="uw")
+    finally:
+        await sched._cleanup()
+
+
 @pytest.mark.parametrize(("family", "orats_key"), [
-    ("long_straddle", True), ("long_strangle", True), ("long_straddle", False),
-], ids=["straddle-submits", "strangle-submits", "required-key-missing"])
+    ("long_straddle", True), ("long_strangle", True), ("long_straddle", False), ("long_strangle", False),
+    ("put_credit_spread", False), ("call_credit_spread", False), ("iron_condor", False),
+], ids=["straddle-submits", "strangle-submits", "required-key-missing-straddle", "required-key-missing-strangle",
+        "required-key-missing-put-credit", "required-key-missing-call-credit", "required-key-missing-condor"])
 def test_scheduled_scan_production_http_only(world, monkeypatch, family, orats_key):
     asyncio.run(_scheduled_scan(world, monkeypatch, family, orats_key))
 
 
 async def _scheduled_scan(world, monkeypatch, family, orats_key):
-    symbol = "ZZZ"
+    symbol = "SPY" if family == "iron_condor" else "ZZZ"
     event, expiry = date(2026, 11, 25), date(2026, 12, 4)
     world.clock.advance(minutes=45)
     monkeypatch.delenv("ORATS_API_TOKEN", raising=False)
@@ -40,7 +99,7 @@ async def _scheduled_scan(world, monkeypatch, family, orats_key):
         OPTIONS_ENGINE_V2=True, OPTIONS_DESK_ENABLED=True, OPTIONS_DESK_LEDGER=True, OPTIONS_EXEC_V2=True,
         OPTIONS_FAMILIES=[family], ORATS_ENABLED=True,
         ORATS_API_TOKEN="synthetic-orats" if orats_key else "",
-        UNUSUAL_WHALES_ENABLED=True, UNUSUAL_WHALES_API_KEY="a" * 40,
+        UNUSUAL_WHALES_ENABLED=True, UNUSUAL_WHALES_API_KEY="a" * 40 if orats_key else "",
     )
     world.net.add(_SyntheticUW(world.clock))
     world.price(symbol, 100)
@@ -72,6 +131,7 @@ async def _scheduled_scan(world, monkeypatch, family, orats_key):
             world.assert_no_orders()
             assert outcome.detail["no_idea_reasons"] == {"orats_missing_key": 1}
             assert not world.net.requests(service="orats")
+            assert not world.net.requests(service="uw")
             assert not world.openai.prompts
             return
         assert len(world.openai.prompts) == 1, (outcome, why)
@@ -185,13 +245,15 @@ async def _scheduled_cheap(world, family, case, reason):
         await sched._cleanup()
 
 
-async def _run_production_slot(sched, world, symbol):
+async def _run_production_slot(sched, world, symbol, *, install_state=None):
     await sched.startup()
     # Exercise the real first-run broker policy and asset refresh before
     # claiming a slot, rather than overriding readiness or admission.
     await sched.engine.run_normalise()
     assert await sched._reconcile_scheduler("normalise completed")
     await sched._job_tasks["assets_startup"]
+    if install_state is not None:
+        await install_state(sched)
     gate = await sched._option_order_gate("entry")
     assert gate.allowed, gate
     now = world.clock.now()
