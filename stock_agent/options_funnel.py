@@ -8,7 +8,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from statistics import median
@@ -110,6 +110,7 @@ class VolFacts:
     ex_event_iv20: float | None = None
     ex_event_iv60: float | None = None
     short_vol_halted: bool = False
+    verified_delay_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,8 @@ class EventFacts:
     prior_comparable_count: int
     median_abs_move: float
     implied_move: float
+    implied_evidence: EvidenceRef | None = None
+    verified_delay_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -165,7 +168,14 @@ class TemplateFacts:
     abs_net_delta: float | None = None
     worst_debit_fraction_of_spot: float | None = None
     no_earnings_through_expiry: bool = False
-    condor_universe_verified: bool = False
+
+
+@dataclass(frozen=True)
+class CondorRanking:
+    """As-of membership in the certified 20-completed-session options-volume top 10."""
+
+    evidence: EvidenceRef
+    symbols: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -181,6 +191,7 @@ class CandidateSnapshot:
     event: EventFacts | None = None
     hedge: HedgeFacts | None = None
     flow: FlowAlert | None = None
+    condor_ranking: CondorRanking | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +286,30 @@ def _fresh(ref: EvidenceRef, now: datetime) -> bool:
             and ref.observed_at <= ref.available_at <= now < ref.expires_at)
 
 
+def _market_ref(ref: EvidenceRef | None, now: datetime, delay_seconds: int) -> EvidenceRef | None:
+    # A loader may claim the 15m adjustment only after verifying the feed delay.
+    # Both observation and availability keep their true timestamps.
+    if ref is None or not _fresh(ref, now) or type(delay_seconds) is not int or delay_seconds not in {0, 900}:
+        return None
+    latency = (now - ref.observed_at).total_seconds()
+    if not delay_seconds <= latency < delay_seconds + 120:
+        return None
+    expires = min(ref.expires_at, ref.observed_at + timedelta(seconds=delay_seconds + 120))
+    return replace(ref, expires_at=expires)
+
+
+def _condor_rank(s: CandidateSnapshot, now: datetime) -> EvidenceRef | None:
+    ranking = s.condor_ranking
+    if not ranking or not _fresh(ranking.evidence, now):
+        return None
+    ref = ranking.evidence
+    if (now - ref.observed_at >= timedelta(days=10) or s.symbol not in ranking.symbols
+            or not 1 <= len(ranking.symbols) <= 10 or len(set(ranking.symbols)) != len(ranking.symbols)
+            or not all(_SYMBOL.fullmatch(symbol) for symbol in ranking.symbols)):
+        return None
+    return replace(ref, expires_at=min(ref.expires_at, ref.observed_at + timedelta(days=10)))
+
+
 def _finite(value: object) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
 
@@ -360,22 +395,24 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
         return None
     if family in {"long_straddle", "long_strangle"} and s.event:
         e = s.event
+        implied_ref = _market_ref(e.implied_evidence, now, e.verified_delay_seconds)
         if (_fresh(e.evidence, now) and e.event_id and e.timing_confirmed is True and _time(e.event_at)
                 and now < e.event_at and 1 <= e.sessions_until <= 3 and t.event_expiry_buffer >= 3
                 and e.prior_comparable_count >= 6 and _between(e.median_abs_move, .0001, 1)
                 and _between(e.implied_move, .0001, e.median_abs_move / 1.10)
-                and _between(t.worst_debit_fraction_of_spot, .0001, e.median_abs_move / 1.05)):
-            return "event_vol", (e.evidence,), e.event_id
+                and _between(t.worst_debit_fraction_of_spot, .0001, e.median_abs_move / 1.05) and implied_ref):
+            return "event_vol", (e.evidence, implied_ref), e.event_id
         # The independent cheap track still requires its own clear calendar.
     v = s.vol
-    if not (v and _fresh(v.evidence, now) and v.comparable_forecast is True and v.calendar_complete is True
+    vol_ref = _market_ref(v.evidence, now, v.verified_delay_seconds) if v else None
+    if not (v and vol_ref and v.comparable_forecast is True and v.calendar_complete is True
             and v.hazard_free is True and _between(v.iv_pct_1y, 0, 100) and _between(v.implied, .0001, 5)
             and _between(v.forecast, .0001, 5)):
         return None
     if family in {"long_straddle", "long_strangle"}:
         if (v.iv_pct_1y <= 40 and v.forecast >= max(v.implied * 1.10, v.implied + .02)
                 and _between(t.worst_debit_fraction_of_spot, .0001, v.forecast * math.sqrt(10 / 252))):
-            return "vol_cheap", (v.evidence,), "non_event_vol"
+            return "vol_cheap", (vol_ref,), "non_event_vol"
         return None
     condor = family == "iron_condor"
     floor, ratio, gap = (60, 1.15, .04) if condor else (55, 1.12, .03)
@@ -384,18 +421,21 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
         return None
     trend = v.trend_vs_ma20
     current = (
-        thesis.view if thesis and thesis.active is True and thesis.gate_ok is True
-        and _fresh(thesis.evidence, now) and type(thesis.effective_conviction) is int
-        and 8 <= thesis.effective_conviction <= 10 else None
+        thesis.view if thesis and thesis.active is True and thesis.thesis_id
+        and _fresh(thesis.evidence, now) and thesis.view in {"bullish", "bearish"} else None
     )
+    strong = current is not None and type(thesis.effective_conviction) is int and thesis.effective_conviction >= 8
+    refs = (vol_ref, thesis.evidence) if current is not None else (vol_ref,)
     if family == "put_credit_spread":
-        aligned = current != "bearish" and (current == "bullish" or _finite(trend) and trend >= 0)
+        aligned = current != "bearish" and (strong and current == "bullish" or _finite(trend) and trend >= 0)
     elif family == "call_credit_spread":
-        aligned = current != "bullish" and (current == "bearish" or _finite(trend) and trend <= 0)
+        aligned = current != "bullish" and (strong and current == "bearish" or _finite(trend) and trend <= 0)
     else:
-        aligned = ((s.symbol in _BENCHMARKS or t.condor_universe_verified is True)
-                   and current is None and _between(trend, -.04, .04) and _between(t.abs_net_delta, 0, .12))
-    refs = (v.evidence, thesis.evidence) if current is not None else (v.evidence,)
+        rank_ref = None if s.symbol in _BENCHMARKS else _condor_rank(s, now)
+        aligned = ((s.symbol in _BENCHMARKS or rank_ref is not None)
+                   and not strong and _between(trend, -.04, .04) and _between(t.abs_net_delta, 0, .12))
+        if rank_ref is not None:
+            refs += (rank_ref,)
     return ("vol_rich", refs, "rich_vol") if aligned else None
 
 
@@ -473,7 +513,7 @@ class OptionsFunnel:
         self, *, enabled: bool = False, families: Iterable[str] = (),
         load: Callable[..., Awaitable[CandidateSnapshot | None]], clock: Callable[[], datetime],
         strategist: Strategist | None = None, budget: Budget | None = None,
-        deterministic: Iterable[str] = (),
+        deterministic: Iterable[str] = ("equity_thesis",),
     ):
         self._enabled = enabled is True
         self._families = frozenset(families) & _TEMPLATE.keys()
@@ -490,11 +530,11 @@ class OptionsFunnel:
         try:
             async with asyncio.timeout(remaining):
                 snapshot = await self._load(nomination, deadline=deadline)
-                if snapshot is None:
-                    return ()
-                return await self._ideas(nomination, snapshot, deadline)
         except TimeoutError:
             return ()
+        if snapshot is None:
+            return ()
+        return await self._ideas(nomination, snapshot, deadline)
 
     async def _ideas(self, n: NominationLike, s: CandidateSnapshot, deadline: datetime) -> tuple[DeskIdea, ...]:
         now = self._clock()
@@ -510,10 +550,16 @@ class OptionsFunnel:
 
         checked.sort(key=lambda c: (-c.score, min(r.expires_at for r in c.evidence), c.candidate_id))
         ranked: list[DeskIdea] = []
+        review_deadline = deadline - timedelta(milliseconds=100)
         for c in checked:
-            if c.score < 65 or self._clock() >= deadline:
+            remaining = (review_deadline - self._clock()).total_seconds()
+            if c.score < 65 or remaining <= 0:
                 break
-            priority = await self._strategy(n, s, c, deadline)
+            try:
+                async with asyncio.timeout(remaining):
+                    priority = await self._strategy(n, s, c, review_deadline)
+            except TimeoutError:
+                break
             now = self._clock()
             if priority is None or c.score + priority * 2.5 < 70 or any(not _fresh(r, now) for r in c.evidence):
                 continue
@@ -539,6 +585,8 @@ class OptionsFunnel:
                 ))
         # Same-symbol alternative templates compete before handoff. A stress-
         # reducing hedge stays eligible separately; A arbitrates against the book.
+        now = self._clock()
+        ranked = [i for i in ranked if now < i.expires_at]
         ranked.sort(key=lambda i: (-i.score, i.expires_at, i.idea_id))
         hedge = next((i for i in ranked if i.role == "hedge"), None)
         primary = next((i for i in ranked if i.role != "hedge"), None)

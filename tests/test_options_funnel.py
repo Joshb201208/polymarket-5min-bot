@@ -12,6 +12,7 @@ import pytest
 
 from stock_agent.options_funnel import (
     CandidateSnapshot,
+    CondorRanking,
     EventFacts,
     EvidenceRef,
     FlowNomination,
@@ -99,16 +100,56 @@ def test_credit_eligibility_ignores_optional_flow_but_rejects_missing_required_i
     assert not check(replace(s, thesis=replace(THESIS, view="bearish")), family="put_credit_spread")
     assert not check(s, family="iron_condor")
     assert check(replace(s, symbol="SPY"), replace(ORDINARY, symbol="SPY"), family="iron_condor")
-    assert not check(s, family="iron_condor", condor_universe_verified=True, abs_net_delta=.121)
+    assert not check(replace(s, condor_ranking=CondorRanking(REF, ("ZZZ",))), family="iron_condor", abs_net_delta=.121)
+
+
+@pytest.mark.parametrize(("family", "trend", "view"), [
+    ("put_credit_spread", .02, "bearish"),
+    ("call_credit_spread", -.02, "bullish"),
+])
+def test_active_opposite_verdict_below_open_threshold_vetoes_credit(family, trend, view):
+    low = replace(THESIS, effective_conviction=7, view=view, gate_ok=False)
+    s = snapshot(vol=replace(RICH, trend_vs_ma20=trend), thesis=low)
+    assert not check(s, family=family)
+    assert check(replace(s, thesis=replace(low, active=False)), family=family)
+
+
+def test_condor_requires_dated_top_ten_and_blocks_only_strong_directional_conflict():
+    rank = CondorRanking(REF, ("ZZZ",))
+    s = snapshot(vol=RICH, condor_ranking=rank)
+    assert check(s, family="iron_condor").kind == "vol_rich"
+    assert check(replace(s, thesis=replace(THESIS, effective_conviction=7)), family="iron_condor")
+    assert not check(replace(s, thesis=THESIS), family="iron_condor")
+    old = replace(rank, evidence=replace(REF, observed_at=NOW - timedelta(days=10, seconds=1)))
+    assert not check(replace(s, condor_ranking=old), family="iron_condor")
+    future = replace(rank, evidence=replace(REF, available_at=FUTURE))
+    assert not check(replace(s, condor_ranking=future), family="iron_condor")
+    not_top_ten = replace(rank, symbols=("ZZZ", *(f"Z{i:02}" for i in range(10))))
+    assert not check(replace(s, condor_ranking=not_top_ten), family="iron_condor")
+
+
+def test_vol_uses_observation_clock_with_only_verified_lag_not_chain_expiry():
+    month_old = replace(REF, observed_at=NOW - timedelta(days=30))
+    assert not check(snapshot(vol=replace(RICH, evidence=month_old)), family="put_credit_spread")
+    delayed = replace(REF, observed_at=NOW - timedelta(seconds=930))
+    s = snapshot(vol=replace(RICH, evidence=delayed))
+    assert not check(s, family="put_credit_spread")
+    assert check(replace(s, vol=replace(s.vol, verified_delay_seconds=900)), family="put_credit_spread")
+    assert not check(replace(s, vol=replace(s.vol, verified_delay_seconds=800)), family="put_credit_spread")
+    late = replace(REF, observed_at=NOW - timedelta(seconds=119))
+    got = check(snapshot(vol=replace(RICH, evidence=late)), family="put_credit_spread")
+    assert min(ref.expires_at for ref in got.evidence) == NOW + timedelta(seconds=1)
 
 
 def test_long_vol_requires_point_in_time_calendar_or_named_timed_event():
-    event = EventFacts(REF, "event-1", NOW + timedelta(days=2), True, 2, 6, .08, .06)
+    event = EventFacts(REF, "event-1", NOW + timedelta(days=2), True, 2, 6, .08, .06,
+                       replace(REF, key="implied"))
     s = snapshot(event=event)
     assert check(s, family="long_straddle").kind == "event_vol"
     assert not check(s, family="long_strangle", event_expiry_buffer=2)
     assert not check(s, family="long_strangle", worst_debit_fraction_of_spot=.078)
     assert not check(replace(s, event=replace(event, timing_confirmed=False)), family="long_straddle")
+    assert not check(replace(s, event=replace(event, implied_evidence=None)), family="long_straddle")
     assert check(snapshot(vol=CHEAP), family="long_straddle").kind == "vol_cheap"
     assert not check(snapshot(vol=replace(CHEAP, comparable_forecast=False)), family="long_straddle")
 
@@ -241,9 +282,15 @@ def test_ranked_handoff_matches_A_contract_after_integration(tmp_path):
     state.open()
     route = SimpleNamespace(choose=choose, max_cost_microusd=1000)
     funnel = OptionsFunnel(enabled=True, families=("long_call", "call_debit_spread"), load=load,
-                           clock=lambda: clock[0], strategist=route, budget=StrategistBudget(state))
+                           clock=lambda: clock[0], strategist=route, budget=StrategistBudget(state),
+                           deterministic=())
     (desk,) = asyncio.run(funnel.ideas(ORDINARY, deadline=FUTURE))
     assert isinstance(desk, shared.DeskIdea) and desk.family_hint == "call_debit_spread"
     assert desk.proof.effective_conviction == 9 and len(seen) == 2
     assert asyncio.run(funnel.ideas(ORDINARY, deadline=FUTURE)) == ()
+    # Independently authorized equity does not depend on the strategist,
+    # budget, UW, or ORATS. Unapproved families remain unavailable.
+    legacy = OptionsFunnel(enabled=True, families=("call_debit_spread",), load=load, clock=lambda: NOW)
+    (desk,) = asyncio.run(legacy.ideas(ORDINARY, deadline=FUTURE))
+    assert desk.family_hint == "call_debit_spread" and desk.proof.effective_conviction == 9
     state.close()
