@@ -122,7 +122,10 @@ class Structure:
     rolled_to: str | None = None
     policy_version: str | None = None
     reservation: dict[str, float] | None = None  # V2 write-ahead: cash / options_bp / maintenance
-    certified_max_loss: float | None = None  # V2: B's certified loss at admission; never rewritten (R6 denominator)
+    certified_max_loss: float | None = None
+    # R6 scoring evidence for the ledger: per-leg fills and the leg quotes each order was priced on
+    leg_fills: list[dict[str, Any]] = field(default_factory=list)  # {cid, purpose, contract, qty(+/-), price, at}
+    order_quotes: dict[str, dict[str, list[Any]]] = field(default_factory=dict)  # cid -> {occ: [bid, ask, at]}  # V2: B's certified loss at admission; never rewritten (R6 denominator)
 
     @property
     def st(self) -> StructState:

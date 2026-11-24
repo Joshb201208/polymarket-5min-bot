@@ -711,7 +711,7 @@ class OptionsLedger:
         execs: list[Any] = []
         reason = None
         for o in self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? AND filled_qty > 0 ORDER BY prepared_at,"
-                            " attempt", (sid,)):
+                            " CASE purpose WHEN 'open' THEN 0 ELSE 1 END, attempt", (sid,)):
             fills = self._q(c, "SELECT contract, SUM(qty) AS q, SUM(qty * price) AS v, MAX(at) AS at FROM opt_fills"
                                " WHERE client_order_id=? GROUP BY contract", (o["client_order_id"],))
             if not fills:
@@ -1035,9 +1035,38 @@ class OptionsLedger:
                           (_sha(sid, el.get("position_id"), el.get("role")), sid, str(el.get("position_id")),
                            el.get("role") or "protects", int(el.get("shares") or 0), now))
             self._sync_orders(c, sid, d, st, q_init, entry)
+            self._sync_leg_evidence(c, sid, d)
             self._sync_events(c, sid, old, d, st, q_closed, realised)
             if st == "closed" and (old is None or old["state"] != "closed"):
                 self._score(c, sid)
+
+    def _sync_leg_evidence(self, c, sid: str, d: Mapping[str, Any]) -> None:
+        """R6 inputs the manager carries on the structure (slice A): per-leg fills and the
+        leg quotes each order was priced on.  Idempotent; quotes never overwrite ones
+        already recorded (order_terminal's fill-time quotes win)."""
+        for cid, q in (d.get("order_quotes") or {}).items():
+            if q:
+                c.execute("UPDATE opt_orders SET leg_quotes_json=? WHERE client_order_id=? AND structure_id=?"
+                          " AND leg_quotes_json='{}'", (_quotes_json(q), cid, sid))
+        for f in d.get("leg_fills") or []:
+            if not self._one(c, "SELECT 1 AS x FROM opt_orders WHERE client_order_id=?", (f["cid"],)):
+                continue
+            c.execute("INSERT OR IGNORE INTO opt_fills(evidence_id, structure_id, client_order_id, contract, qty,"
+                      " price, at, source) VALUES (?,?,?,?,?,?,?,?)",
+                      (_sha(f["cid"], f["contract"], f["qty"], f["price"], f["at"]), sid, f["cid"], f["contract"],
+                       int(f["qty"]), float(f["price"]), str(f["at"]), "book_sync"))
+
+    @staticmethod
+    def _cid_units(d: Mapping[str, Any], cid: str) -> int:
+        """Whole units filled under ``cid`` from the carried per-leg fills (0 if unknown)."""
+        ratio = {lg["symbol"]: int(lg.get("ratio") or 1) for lg in d.get("legs") or []}
+        by: dict[str, int] = {}
+        for f in d.get("leg_fills") or []:
+            if f.get("cid") == cid:
+                by[f["contract"]] = by.get(f["contract"], 0) + abs(int(f["qty"]))
+        if not ratio or set(by) != set(ratio):
+            return 0
+        return min(by[k] // ratio[k] for k in ratio)
 
     def _sync_orders(self, c, sid: str, d: Mapping[str, Any], st: str, q_init: int, entry: float | None) -> None:
         for purpose, cid, oid in (("open", d.get("open_client_id"), d.get("open_order_id")),
@@ -1052,6 +1081,13 @@ class OptionsLedger:
             else:
                 status = "filled" if st == "closed" else "canceled"
             filled = q_init if (purpose == "open" and status == "filled") else 0
+            avg = entry
+            if purpose == "close" and status == "filled":
+                # the close fill counts for scoring only with its per-leg evidence
+                filled = self._cid_units(d, cid)
+                avg = None if d.get("exit_credit") is None else -float(d["exit_credit"])
+                if filled and avg is None:
+                    filled = 0
             row = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
             if row is None:
                 n = self._one(c, "SELECT COALESCE(MAX(attempt), 0) AS n FROM opt_orders WHERE structure_id=? AND"
@@ -1061,14 +1097,14 @@ class OptionsLedger:
                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (cid, sid, purpose, n, max(q_init, 1), status,
                            d.get("limit_debit") if purpose == "open" else None, d.get("quote_grade") or "indicative",
-                           oid, filled, entry if filled else None, self._now(),
+                           oid, filled, avg if filled else None, self._now(),
                            d.get("exit_reason") if purpose == "close" else None))
             elif row["status"] not in TERMINAL_ORDER:
                 c.execute("UPDATE opt_orders SET status=?, broker_order_id=COALESCE(?, broker_order_id),"
                           " filled_qty=MAX(filled_qty, ?), avg_net=COALESCE(?, avg_net),"
                           " terminal_at=CASE WHEN ? IN ('prepared','submitted') THEN NULL ELSE ? END"
                           " WHERE client_order_id=?",
-                          (status, oid, filled, entry if filled else None, status, self._now(), cid))
+                          (status, oid, filled, avg if filled else None, status, self._now(), cid))
 
     def _sync_events(self, c, sid: str, old: Mapping[str, Any] | None, d: Mapping[str, Any], st: str,
                      q_closed: int, realised: Any) -> None:

@@ -956,6 +956,7 @@ class OptionsManager(DeskEngineMixin):
             st.state = StructState.OPEN.value
             if st.reservation is not None or self.is_v2(st):
                 self._v2_after_fill(st)  # every fill path (submit, reconcile, restart): payoff max loss
+                self._note_leg_fills(st, order, "open")
         elif order.is_terminal:
             st.state = StructState.VOID.value
             st.note(f"open order ended {order.status} with no fill")
@@ -1396,6 +1397,8 @@ class OptionsManager(DeskEngineMixin):
                            fallback_state: StructState | None = None, count_attempt: bool = True) -> None:
         st.close_order_id = order.id
         filled, credit = self._net_fill(order, st.legs, closing=True)
+        if filled > 0 and (st.reservation is not None or self.is_v2(st)):
+            self._note_leg_fills(st, order, "close")
         if order.status == _FILLED and filled >= st.qty:
             st.exit_credit = credit
             st.closed_at = now.isoformat()

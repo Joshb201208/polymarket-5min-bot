@@ -401,6 +401,8 @@ class DeskEngineMixin:
             st.open_client_id = _cid("open", st.id)
             self.structures.append(st)  # type: ignore[attr-defined]
             self._save()  # type: ignore[attr-defined]
+        st.order_quotes[st.open_client_id] = self._leg_quotes(chain.quotes, sel.legs)
+        self._save()  # type: ignore[attr-defined]
         return await self._v2_submit(st, sel, intent_for, risk)
 
     async def _desk_verdict(self, intent: TradeIntent, exclude: str | None) -> tuple[Any, str | None]:
@@ -478,7 +480,9 @@ class DeskEngineMixin:
                         st.note("reprice refused: " + (err or "; ".join(verdict.reasons)))
                         self._save()  # type: ignore[attr-defined]
                         break
+                    prev = st.order_quotes.get(st.open_client_id or "", {})
                     st.open_client_id = _cid("open", st.id, attempt)
+                    st.order_quotes[st.open_client_id] = prev  # same priced chain, re-laddered
                     st.state = StructState.PENDING.value
                     self._save()  # type: ignore[attr-defined]
             st.limit_debit = limit
@@ -536,6 +540,36 @@ class DeskEngineMixin:
             st.max_loss = round(po.max_loss * st.qty, 2)
             st.max_profit = None if po.max_profit is None else round(po.max_profit * st.qty, 2)
             st.breakevens = list(po.breakevens)
+
+    # ------------------------------------------------------------ R6 evidence
+    @staticmethod
+    def _leg_quotes(quotes: Any, legs: Any) -> dict[str, list[Any]]:
+        """{occ: [bid, ask, quote time]} for the legs; a missing quote is simply absent
+        so the ledger scores the structure NULL instead of zero slippage."""
+        out: dict[str, list[Any]] = {}
+        for lg in legs:
+            q = quotes.get(lg.symbol) if quotes else None
+            if q is None or q.quote_at is None:
+                continue
+            out[lg.symbol] = [q.bid, q.ask, q.quote_at.isoformat()]
+        return out
+
+    def _note_leg_fills(self, st: Structure, order: Any, purpose: str) -> None:
+        """Per-leg fill evidence from the broker order (idempotent per order and contract)."""
+        cid = order.client_order_id or (st.open_client_id if purpose == "open" else st.close_client_id) or ""
+        seen = {(f.get("cid"), f.get("contract")) for f in st.leg_fills}
+        children = list(order.legs or ())
+        if not children and len(st.legs) == 1:
+            children = [order]
+        for bo in children:
+            sym = bo.symbol or (st.legs[0].symbol if len(st.legs) == 1 else "")
+            qty = int(round(bo.filled_qty or 0))
+            if not sym or qty <= 0 or bo.filled_avg_price is None or (cid, sym) in seen:
+                continue
+            at = bo.filled_at or order.filled_at or order.updated_at or self._now()  # type: ignore[attr-defined]
+            st.leg_fills.append({"cid": cid, "purpose": purpose, "contract": sym,
+                                 "qty": qty if bo.side == "buy" else -qty, "price": float(bo.filled_avg_price),
+                                 "at": at.isoformat()})
 
     # ------------------------------------------------------------ exits
     @staticmethod
@@ -693,13 +727,14 @@ class DeskEngineMixin:
                 if not ok:
                     break
             limit: float | None = None
+            quotes: dict[str, Any] = {}
+            try:  # also read for a market close: the ledger scores the exit against these quotes
+                quotes = await self._quotes([lg.symbol for lg in st.legs])  # type: ignore[attr-defined]
+            except BrokerError as e:
+                if e.uncertain or e.kind == "auth":
+                    raise
+                quotes = {}
             if frac is not None:
-                try:
-                    quotes = await self._quotes([lg.symbol for lg in st.legs])  # type: ignore[attr-defined]
-                except BrokerError as e:
-                    if e.uncertain or e.kind == "auth":
-                        raise
-                    quotes = {}
                 mid = self._value(st, quotes, "mid")  # type: ignore[attr-defined]
                 natural = self._value(st, quotes, "natural")  # type: ignore[attr-defined]
                 if mid is not None and natural is not None:
@@ -716,6 +751,7 @@ class DeskEngineMixin:
                         self._save()  # type: ignore[attr-defined]
                         return "no usable quote"
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
+            st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
             st.exit_reason = reason.value
             st.state = StructState.CLOSING.value
             self._save()  # type: ignore[attr-defined]
