@@ -174,3 +174,15 @@ def test_short_vol_brake_rejects_stale_or_replaced_book_before_context():
     provider.context.prepare.side_effect = replace
     assert asyncio.run(provider.short_vol_brake(now=START, snapshot=snapshot)) is None
     provider.context.context.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [
+    "short_vol_brake_unknown", "short_vol_halted", "orats_surface_unavailable", "orats_surface_stale",
+    "macro_release_buffer", "macro_calendar_unavailable", "earnings_overlap",
+])
+def test_scan_journal_uses_fixed_credit_rejection_codes(code):
+    provider = OptionsProviderRuntime.__new__(OptionsProviderRuntime)
+    provider.snapshot = SimpleNamespace(reason=Mock(side_effect=[code, code + ": untrusted provider detail"]))
+    nomination = Nomination("scan:AAA", "orats_scan", "AAA")
+    assert provider.scan_reason(nomination) == code
+    assert provider.scan_reason(nomination) == "no_validated_idea"
