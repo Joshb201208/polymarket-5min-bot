@@ -146,3 +146,17 @@ def test_final_gate_carries_risk_reducing_and_a_refusal_leaves_no_intent(world):
     run(opts.submit_raw_order(body(CLOSE_CREDIT, 1.00, "sa-gate-2"), risk_reducing=True))
     assert calls == [("submit_raw_order", False), ("submit_raw_order", True)]
     assert opts.store.lookup("sa-gate-2").qty == 1.0
+
+
+def test_attached_desk_uses_the_client_clock(tmp_path, world):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from stock_agent.broker_factory import make_broker
+
+    gw, ib, _ = world
+    cfg = SimpleNamespace(BROKER="ibkr", DATA_DIR=str(tmp_path / "d"))
+    b = make_broker(cfg, environ={"BROKER": "ibkr", "IBKR_ACCOUNT": ACCT, "IBKR_ALLOW_LIVE": "true"}, ib=FakeIbkr(gw))
+    fixed = datetime(2026, 11, 23, 15, tzinfo=UTC)
+    b.now = lambda: fixed
+    assert b.options.clock() == fixed

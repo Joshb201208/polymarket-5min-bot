@@ -160,7 +160,8 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
     installed; until then those two calls refuse plainly."""
     opts = IbkrOptions(client.ib, account=lambda: client.account, client_id=client.settings.client_id,
                        store=client.orders, journal=client.fills, to_order=client._view,
-                       require_write=client.session.require_write, await_ack=getattr(client, "_await_ack", None))
+                       require_write=client.session.require_write, await_ack=getattr(client, "_await_ack", None),
+                       clock=(lambda: client.now()) if hasattr(client, "now") else None)
     try:  # news_data's neutral factory (notes/ibkr/options_data.md)
         from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]
     except ImportError:
