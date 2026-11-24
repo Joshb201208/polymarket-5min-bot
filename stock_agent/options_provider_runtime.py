@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 
 import httpx
 
@@ -20,6 +21,7 @@ _SCAN_REASONS = frozenset({
     "finnhub_missing_key", "no_verified_setup", "orats_disabled", "orats_earnings_unavailable",
     "orats_event_stale_or_unmatched", "orats_missing_key",
 })
+_BRAKE_HALTS = frozenset({"desk_session_loss", "desk_rolling_pause"})
 
 
 class OptionsProviderRuntime:
@@ -37,15 +39,17 @@ class OptionsProviderRuntime:
             context_factory = DeskContextService
 
         self.health = scheduler.health
+        self._ledger, self._clock = scheduler.ledger, clock
         self.orats = OratsClient(config, http=scheduler.http, health=self.health, store=scheduler.store, now=clock)
         self.uw = UnusualWhalesClient.from_config(config, http=getattr(services, "options_uw_http", None), clock=clock)
-        self.snapshot = snapshot_factory(
-            config=config, orats=self.orats, uw=self.uw, options=scheduler.options, ledger=scheduler.ledger,
-            prices=scheduler.prices, research_store=scheduler.research_store, clock=clock, http=scheduler.http,
-        )
         self.context = context_factory(
             config=config, options=lambda: scheduler.options, ledger=scheduler.options_ledger,
             calendar=scheduler.calendar, spot=scheduler._option_spot, clock=clock,
+        )
+        self.snapshot = snapshot_factory(
+            config=config, orats=self.orats, uw=self.uw, options=scheduler.options, ledger=self._ledger,
+            prices=scheduler.prices, research_store=scheduler.research_store, clock=clock, http=scheduler.http,
+            short_vol_brake=self.short_vol_brake,
         )
         hooks.context = self.context.context
         if hasattr(hooks, "prepare"):
@@ -71,6 +75,36 @@ class OptionsProviderRuntime:
             enabled=True, families=scheduler.options.settings.families, load=self.snapshot.load, clock=clock,
             strategist=strategist, budget=budget,
         )
+
+    def _current_brake_snapshot(self, snapshot, now) -> bool:
+        if (snapshot is None or snapshot is not self._ledger.last_snapshot() or snapshot.quality != "live"
+                or not timedelta(0) <= now - snapshot.as_of <= timedelta(seconds=60)
+                or self._ledger.trading_block()):
+            return False
+        report = self._ledger.last_reconcile()
+        return bool(report and report.get("clean") is True and report.get("ok") is True)
+
+    async def short_vol_brake(self, *, now, snapshot) -> bool | None:
+        """Read the brake for candidate selection; A/Risk rechecks before any order."""
+        try:
+            if not self._current_brake_snapshot(snapshot, now):
+                return None
+            prepared = await self.context.prepare(now)
+            current = self._clock()
+            if not self._current_brake_snapshot(snapshot, current):
+                return None
+            context = self.context.context(current, snapshot=snapshot, prepared=prepared, observe=False)
+            brake = context.brake
+            if context.session_index is None or brake.state.last_observed != context.session_index:
+                return None
+            reasons = frozenset(brake.reasons)
+            if reasons - _BRAKE_HALTS:
+                return None
+            # Probation-only is a sizing limit, not a halt. A/Risk owns that size check.
+            return bool(reasons)
+        except Exception as exc:
+            logger.debug("Options candidate brake unavailable: %s", type(exc).__name__)
+            return None
 
     def scan_reason(self, nomination) -> str:
         getter = getattr(self.snapshot, "reason", None)
