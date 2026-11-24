@@ -377,3 +377,30 @@ def test_production_ask_source_refuses_a_delayed_sell_leg_but_the_exit_goes(worl
     w.opts.open_asks = asks
     assert "no current ask" in _no_new_open(w, "sa-fc-9")
     _exit_still_goes(w, "sa-fc-x9")
+
+
+def test_new_york_date_rolling_over_during_the_ask_read_refuses_the_open(world):
+    w = world
+    real = w.opts.open_asks
+
+    async def slow(symbols):  # the snapshot read straddles New York midnight
+        out = await real(symbols)
+        w.clock.set_et(2026, 11, 25, 0, 0, 1)
+        return out
+
+    w.opts.open_asks = slow
+    assert "another route or day" in _no_new_open(w, "sa-fc-10")
+
+
+def test_schedule_expiring_during_the_ask_read_refuses_the_open(world, monkeypatch):
+    w = world
+    real = w.opts.open_asks
+    from dataclasses import replace
+
+    async def slow(symbols):
+        out = await real(symbols)
+        monkeypatch.setattr(fees, "SCHEDULES", (replace(fees.SCHEDULES[0], through=date(2026, 11, 23)),))
+        return out
+
+    w.opts.open_asks = slow
+    assert "no IBKR option fee schedule" in _no_new_open(w, "sa-fc-11")

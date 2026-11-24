@@ -215,6 +215,15 @@ class IbkrOptions:
         from stock_agent.ibkr.fees import option_fee_bound, sell_proceeds_cap
 
         legs = body.get("legs") or [{"symbol": body.get("symbol"), "side": body.get("side")}]
+        sells = [str(lg.get("symbol")) for lg in legs if lg.get("side") == "sell"] if guard else []
+        asks: Mapping[str, Any] = {}
+        if sells:  # the only await: every date / schedule / cap check below runs after it
+            if self.open_asks is None:
+                raise self._open_refused("a sell leg has no current ask")
+            try:
+                asks = await self.open_asks(sells) or {}
+            except Exception:  # noqa: BLE001 - no proof of a current ask
+                asks = {}
         now = self.clock()
         try:
             root = parse_occ(str(legs[0].get("symbol"))).root
@@ -245,15 +254,6 @@ class IbkrOptions:
             raise self._open_refused("no IBKR option fee schedule in force") from None
         if in_force != cap:  # never grow (or quietly change) the certified number at send
             raise self._open_refused(f"fee bound for {root} changed since certification")
-        sells = [str(lg.get("symbol")) for lg in legs if lg.get("side") == "sell"]
-        asks: Mapping[str, Any] = {}
-        if sells:
-            if self.open_asks is None:
-                raise self._open_refused("a sell leg has no current ask")
-            try:
-                asks = await self.open_asks(sells) or {}
-            except Exception:  # noqa: BLE001 - no proof of a current ask
-                asks = {}
         for sym in sells:
             try:
                 a = Decimal(str(asks.get(sym)))
