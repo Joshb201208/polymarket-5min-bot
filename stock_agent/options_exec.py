@@ -134,6 +134,8 @@ def order_body(legs: Sequence[ExecLeg], qty: int, net_limit: float | None, clien
         raise ExecSpecError(f"{len(legs)} legs; Alpaca allows at most {MAX_LEGS}")
     if len({lg.symbol for lg in legs}) != len(legs):
         raise ExecSpecError("a contract appears twice in one order")
+    if len({lg.occ.underlying for lg in legs}) != 1:
+        raise ExecSpecError("all legs of one order must share one underlying")
     if not isinstance(qty, int) or qty < 1:
         raise ExecSpecError(f"qty must be a positive whole number, got {qty!r}")
     if not client_order_id:

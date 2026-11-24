@@ -82,12 +82,13 @@ def uncovered_option_open(body: dict[str, Any]) -> str:
             ratio = int(str(leg.get("ratio_qty", "1")))
         except ValueError:
             return f"leg {sym} has a bad ratio_qty"
-        kind, expiry = sym[-9], sym[-15:-9]  # C/P and YYMMDD from the OCC symbol
+        # underlying + C/P, and YYMMDD, from the OCC symbol: cover only counts on the same underlying
+        kind, expiry = (sym[:-15], sym[-9]), sym[-15:-9]
         if intent == "sell_to_open":
             shorts.append((kind, expiry, ratio))
         elif intent == "buy_to_open":
             longs.append((kind, expiry, ratio))
-    for kind in ("C", "P"):
+    for kind in sorted({k for k, _, _ in shorts}):
         ks = sorted((e, r) for k, e, r in shorts if k == kind)
         kl = sorted((e, r) for k, e, r in longs if k == kind)
         # match the latest-expiring shorts first against longs expiring no earlier
@@ -96,7 +97,8 @@ def uncovered_option_open(body: dict[str, Any]) -> str:
             need += r
             have = sum(lr for le, lr in kl if le >= exp)
             if have < need:
-                return f"mleg {('call' if kind == 'C' else 'put')} short legs are not covered by long legs"
+                return (f"mleg {kind[0]} {('call' if kind[1] == 'C' else 'put')} short legs are not covered "
+                        f"by long legs on the same underlying")
     return ""
 _EPS = 1e-9
 

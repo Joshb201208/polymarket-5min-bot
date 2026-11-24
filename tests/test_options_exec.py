@@ -568,3 +568,11 @@ def test_manager_expires_soon_is_quiet_only_with_flag(world, tmp_path, flag):
         assert any("expiry_cutoff" in o.reason for o in out)
     else:
         assert crit and "options.open_skipped" not in m.journal.kinds()
+
+
+def test_cross_underlying_cover_is_refused():
+    other = occ_symbol("BBB", EXP, "call", 12)
+    body = _mleg((C105, "sell", 1, "sell_to_open"), (other, "buy", 1, "buy_to_open"))
+    assert "not covered" in uncovered_option_open(body)
+    with pytest.raises(ExecSpecError, match="one underlying"):
+        order_body(open_legs([(C105, "sell", 1), (other, "buy", 1)]), 1, -1.0, "c")
