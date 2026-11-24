@@ -299,6 +299,33 @@ def test_strangle_must_be_cheaper_than_straddle():
     assert p.strike < 100 < c.strike
 
 
+@pytest.mark.parametrize("ceiling", ["breakeven", "eighty_percent"])
+def test_strangle_fractional_cent_debit_cap_is_floored(ceiling):
+    quotes = make_chain(dtes=(14,), strikes=[97, 100, 103])
+
+    def candidate(mid):
+        result = {}
+        for occ, q in quotes.items():
+            if (q.strike, q.type) in {(97, "put"), (103, "call")}:
+                result[occ] = replace(q, bid=mid - .01, ask=mid + .01, delta=.34 if q.type == "call" else -.34)
+            elif ceiling == "eighty_percent" and q.strike == 100:
+                # The 5.5075 straddle midpoint makes 80% exactly 4.406.
+                bid, ask = (2.74, 2.77) if q.type == "call" else (2.75, 2.755)
+                result[occ] = replace(q, bid=bid, ask=ask)
+        return result
+
+    def select_at(mid):
+        # 100 × .07406 - 3 = 4.406 for the independent breakeven ceiling.
+        move = .07406 if ceiling == "breakeven" else .15
+        return select(req(Family.LONG_STRANGLE, View.LONG_VOL, candidate(mid), track="event",
+                          event_date=TODAY + timedelta(days=2), event_move=move))
+
+    eligible = select_at(2.20)
+    assert isinstance(eligible, Selection) and eligible.ladder_ps[-1] == 4.40
+    rejected = select_at(2.205)
+    assert isinstance(rejected, SelectReject) and rejected.reason == "max_debit"
+
+
 # ------------------------------------------------------------------ hedges
 def test_protective_put_needs_shares_and_strike_floor():
     assert select(req(Family.PROTECTIVE_PUT, View.PROTECT, make_chain(dtes=(45,)))).reason == "no_shares"

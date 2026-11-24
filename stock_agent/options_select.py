@@ -433,24 +433,23 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
             cap = None
             if req.track == "cheap":
                 f = req.chain.vol.fcst_atm_iv if req.chain.vol else None
-                if f is None or f <= 0:
+                if f is None or not math.isfinite(f) or f <= 0:
                     fails.append("vol_unavailable")
                     continue
-                move = spot * f * math.sqrt(10 / 252)  # 10-session forecast move, dollars
-                cap = round(move, 2)
+                move = Decimal(str(spot)) * Decimal(str(f)) * (Decimal(10) / Decimal(252)).sqrt()
+                cap = _floor_cent(move)
             else:
                 h = req.event_move
                 if h is None or not math.isfinite(h) or not 0 < h <= 1:
                     fails.append("event_move_unavailable")
                     continue
-                move = spot * h
+                move = Decimal(str(spot)) * Decimal(str(h))
                 # playbook long_vol_event_v1: H >= 1.05 C, C = worst debit incl. modeled fees / spot
-                exact_cap = (Decimal(str(spot)) * Decimal(str(h)) / Decimal("1.05")
-                             - 2 * Decimal(str(FEE_PER_CONTRACT)) / MULTIPLIER)
-                cap = float(exact_cap.quantize(Decimal(".01"), rounding=ROUND_FLOOR))
+                cap = _floor_cent(move / Decimal("1.05") - 2 * Decimal(str(FEE_PER_CONTRACT)) / MULTIPLIER)
             # both expiry breakevens must sit inside the move: strike offset + debit <= move
-            offset = max(c.strike - spot, spot - p.strike, 0.0)
-            be_cap = round(move - offset, 2)
+            spot_d = Decimal(str(spot))
+            offset = max(Decimal(str(c.strike)) - spot_d, spot_d - Decimal(str(p.strike)), Decimal(0))
+            be_cap = _floor_cent(move - offset)
             cap = be_cap if cap is None else min(cap, be_cap)
             if cap <= 0:
                 fails.append("breakeven_beyond_move")
@@ -458,7 +457,7 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
             if not straddle:
                 straddle_debit = _straddle_debit(req, exp)
                 if straddle_debit is not None:
-                    lim = round(rule.strangle_vs_straddle_max * straddle_debit, 2)
+                    lim = _floor_cent(Decimal(str(rule.strangle_vs_straddle_max)) * straddle_debit)
                     cap = lim if cap is None else min(cap, lim)
             key = ((exp - req.chain.today).days, rule.long.dist(c.delta) + rule.long.dist(p.delta),
                    abs(c.strike - p.strike), (c.symbol, p.symbol))
@@ -466,15 +465,20 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
     return out
 
 
-def _straddle_debit(req: SelectionRequest, exp: date) -> float | None:
+def _floor_cent(value: Decimal) -> float:
+    return float(value.quantize(Decimal(".01"), rounding=ROUND_FLOOR))
+
+
+def _straddle_debit(req: SelectionRequest, exp: date) -> Decimal | None:
     """Mid debit of the nearest-ATM straddle on the same expiry, when both legs quote."""
     calls = {q.strike: q for q in _side(req, exp, "call")}
     puts = {q.strike: q for q in _side(req, exp, "put")}
     common = sorted(set(calls) & set(puts), key=lambda k: (abs(k - req.chain.spot), k))
     for k in common:
         c, p = calls[k], puts[k]
+        bounds = (c.bid, c.ask, p.bid, p.ask)
         if c.mid is not None and p.mid is not None:
-            return c.mid + p.mid
+            return sum(Decimal(str(v)) for v in bounds) / 2
     return None
 
 
