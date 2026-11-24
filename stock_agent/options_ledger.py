@@ -706,8 +706,8 @@ class OptionsLedger:
         the order; resolved legs become proven Settlements.  Anything missing
         leaves pnl NULL with the model's reason: never the paper number."""
         s = self._struct(c, sid)
-        ratio = {lg["contract"]: int(lg["ratio"]) for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=?",
-                                                                    (sid,))}
+        leg_rows = self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? ORDER BY leg_no", (sid,))
+        ratio = {lg["contract"]: int(lg["ratio"]) for lg in leg_rows}
         execs: list[Any] = []
         reason = None
         for o in self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? AND filled_qty > 0 ORDER BY prepared_at,"
@@ -715,7 +715,11 @@ class OptionsLedger:
             fills = self._q(c, "SELECT contract, SUM(qty) AS q, SUM(qty * price) AS v, MAX(at) AS at FROM opt_fills"
                                " WHERE client_order_id=? GROUP BY contract", (o["client_order_id"],))
             if not fills:
-                reason = reason or f"no leg fills for {o['client_order_id']}"
+                one = self._single_leg_exec(o, leg_rows)
+                if one is None:
+                    reason = reason or f"no leg fills for {o['client_order_id']}"
+                else:
+                    execs.append(one)
                 continue
             quotes = json.loads(o["leg_quotes_json"] or "{}")
             at = _dt(max(f["at"] for f in fills)) or _dt(o["terminal_at"])
@@ -733,8 +737,8 @@ class OptionsLedger:
                                 contracts=int(lg["ratio"]) * int(lg["resolved_qty"] or 0),
                                 cashflow=round(-float(lg["resolved_net"]) * MULTIPLIER * int(lg["resolved_qty"] or 0), 2),
                                 proven=True)
-                 for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? AND resolved_kind IS NOT NULL",
-                                   (sid,))]
+                 for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? AND resolved_kind IN"
+                                      " ('expiry','assignment','exercise')", (sid,))]
         ml = float(s["max_loss_usd"]) or None
         if reason is None:
             base = _hc.pnl_live_equiv(execs, setts, max_loss=ml, max_quote_age_s=self.max_quote_age_s)
@@ -746,6 +750,25 @@ class OptionsLedger:
                     pnl_live_equiv_stress_usd=None if spnl is None else round(spnl, 2),
                     fees_usd=None if fees is None else round(fees, 2), live_equiv_reason=reason,
                     haircut_model=HAIRCUT_MODEL)
+
+    @staticmethod
+    def _single_leg_exec(o: Mapping[str, Any], leg_rows: Sequence[Mapping[str, Any]]) -> Any:
+        """A one-leg structure's order is its leg: the order's signed nets are the
+        leg's price and quote (mid, and natural = the side paid), so it scores
+        without per-leg fills.  None when any of avg/mid/natural is missing, or
+        the structure has more legs (then per-leg data is required)."""
+        if len(leg_rows) != 1 or any(o[k] is None for k in ("avg_net", "mid_net", "natural_net")):
+            return None
+        lg = leg_rows[0]
+        buy = (lg["open_side"] == "buy") == (o["purpose"] == "open")
+        mid, nat = abs(float(o["mid_net"])), abs(float(o["natural_net"]))
+        bid, ask = (2 * mid - nat, nat) if buy else (nat, 2 * mid - nat)
+        ts = _dt(o["prepared_at"])
+        return _hc.Execution(
+            kind="open" if o["purpose"] == "open" else "close", at=_dt(o["terminal_at"]) or ts,
+            units=int(o["filled_qty"]), grade=o["quote_grade"], actual_fees=o["actual_fees_usd"],
+            legs=[_hc.LegFill(symbol=lg["contract"], side="buy" if buy else "sell", ratio=int(lg["ratio"]),
+                              price=abs(float(o["avg_net"])), quote=_hc.LegQuote(bid, ask, ts))])
 
     # ---------------------------------------------------------- activities
     def record_activity(self, activity: Mapping[str, Any], *, underlying_price: float | None = None) -> bool:
@@ -792,7 +815,7 @@ class OptionsLedger:
             s = self._struct(c, sid)
             left = self._unresolved_legs(c, sid)
             if not left:
-                total = sum(float(r["resolved_net"]) for r in
+                total = sum(float(r["resolved_net"] or 0.0) for r in
                             self._q(c, "SELECT resolved_net FROM opt_legs WHERE structure_id=?", (sid,)))
                 if s["exit_reason"] is None:
                     self._touch(c, sid, exit_reason=ek)
@@ -937,10 +960,152 @@ class OptionsLedger:
                 out.append(OptionCommitment(s["structure_id"], Decimal(str(round(ml, 2))), cash, order_ids=ids))
         return tuple(out)
 
+    # ------------------------------------------------- manager write-through
+    def sync_book(self, c, structures: Iterable[Mapping[str, Any]]) -> None:
+        """Bring the tables in line with the manager's book (``asdict(Structure)``
+        rows), inside the caller's transaction, and emit one event per lifecycle
+        step seen.  Used by ``LedgerBookStore.save`` so every manager path (open,
+        close, partial close, expiry, assignment, repair, adoption) writes the
+        tables and the mirror together."""
+        now = self._now()
+        for d in structures:
+            legs = d.get("legs") or []
+            if not legs:
+                continue
+            sid = d["id"]
+            old = self._one(c, "SELECT * FROM opt_structures WHERE structure_id=?", (sid,))
+            st = d.get("state") or "pending"
+            qty = int(d.get("qty") or 0)
+            pq = int(d.get("partial_qty") or 0)
+            live_qty = st in ("open", "closing", "unknown", "repair")
+            q_open = qty if live_qty else 0
+            q_closed = pq + (qty if st == "closed" else 0)
+            q_init = max(qty + pq, 1)
+            entry = d.get("net_open_ps") if d.get("net_open_ps") is not None else d.get("entry_debit")
+            exit_net = None if d.get("exit_credit") is None else -float(d["exit_credit"])
+            realised = d.get("realized_pnl") if st == "closed" else d.get("partial_pnl")
+            fam = d.get("family") or FAMILY_OF_LEGACY.get(d.get("strategy") or "unknown", "custom")
+            src = d.get("idea_source") or ("legacy_adopted" if d.get("source") == "adopted" else d.get("source") or "scan")
+            ml_now = float(d["max_loss"]) if d.get("max_loss") is not None else 0.0
+            res = d.get("reservation") or {}
+            exps = sorted(str(lg["expiry"]) for lg in legs)
+            opened = d.get("opened_at") or (old or {}).get("opened_at") or (now if st != "pending" else None)
+            closed_at = (d.get("closed_at") or (old or {}).get("closed_at") or now) if st in ("closed", "void") \
+                else d.get("closed_at")  # an unfilled open rung goes void -> pending again
+            if old is None:
+                c.execute(
+                    "INSERT INTO opt_structures(structure_id, underlying, family, direction, idea_source, idea_ref,"
+                    " thesis_id, story_id, conviction, state, qty_initial, qty_open, qty_closed, first_expiry,"
+                    " last_expiry, entry_limit_net, entry_net, exit_net, width, max_loss_usd, max_loss_open_usd,"
+                    " max_profit_usd, cash_reserved_usd, stage_at_entry, quote_grade, parent_structure_id,"
+                    " exit_reason, realised_usd, created_at, opened_at, closed_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, d["underlying"], fam, d.get("view") or d.get("direction"), src, d.get("idea_id"),
+                     d.get("thesis_id"), d.get("story_id"), d.get("conviction"), st, q_init, q_open, q_closed,
+                     exps[0], exps[-1], d.get("limit_debit"), entry, exit_net, d.get("width"), ml_now,
+                     ml_now if q_open else 0.0, d.get("max_profit"),
+                     float(res.get("cash", ml_now)) if st == "pending" else 0.0,
+                     d.get("stage_at_entry") or "active", d.get("quote_grade") or "indicative", d.get("roll_of"),
+                     d.get("exit_reason"), float(realised or 0.0), now, opened, closed_at, now))
+                for i, lg in enumerate(legs):
+                    c.execute('INSERT INTO opt_legs(structure_id, leg_no, contract, "right", strike, expiry,'
+                              " open_side, ratio) VALUES (?,?,?,?,?,?,?,?)",
+                              (sid, i, lg["symbol"], lg["type"], float(lg["strike"]), str(lg["expiry"]),
+                               lg["side"], int(lg.get("ratio") or 1)))
+                c.execute("INSERT OR IGNORE INTO opt_signals(structure_id, captured_at, quote_grade, signal_schema)"
+                          " VALUES (?,?,?,0)", (sid, now, d.get("quote_grade") or "indicative"))
+            else:
+                self._touch(c, sid, state=st, qty_initial=max(old["qty_initial"], q_init), qty_open=q_open,
+                            qty_closed=q_closed, entry_net=entry, exit_net=exit_net,
+                            max_loss_open_usd=ml_now if q_open else 0.0,
+                            max_loss_usd=max(float(old["max_loss_usd"]), ml_now),
+                            cash_reserved_usd=float(res.get("cash", ml_now)) if st == "pending" else 0.0,
+                            exit_reason=d.get("exit_reason"), realised_usd=float(realised or 0.0),
+                            opened_at=opened, closed_at=closed_at)
+                # legs the book dropped (an assigned or expired leg) are resolved here
+                now_syms = {lg["symbol"] for lg in legs}
+                for lg in self._unresolved_legs(c, sid):
+                    if lg["contract"] not in now_syms and st not in ("closed", "void"):
+                        c.execute("UPDATE opt_legs SET resolved_kind='book_removed', resolved_at=? WHERE"
+                                  " structure_id=? AND leg_no=?", (now, sid, lg["leg_no"]))
+            if d.get("equity_link"):
+                el = d["equity_link"]
+                c.execute("INSERT OR IGNORE INTO opt_lot_links(link_id, structure_id, position_id, role, shares,"
+                          " started_at) VALUES (?,?,?,?,?,?)",
+                          (_sha(sid, el.get("position_id"), el.get("role")), sid, str(el.get("position_id")),
+                           el.get("role") or "protects", int(el.get("shares") or 0), now))
+            self._sync_orders(c, sid, d, st, q_init, entry)
+            self._sync_events(c, sid, old, d, st, q_closed, realised)
+            if st == "closed" and (old is None or old["state"] != "closed"):
+                self._score(c, sid)
+
+    def _sync_orders(self, c, sid: str, d: Mapping[str, Any], st: str, q_init: int, entry: float | None) -> None:
+        for purpose, cid, oid in (("open", d.get("open_client_id"), d.get("open_order_id")),
+                                  ("close", d.get("close_client_id"), d.get("close_order_id"))):
+            if not cid:
+                continue
+            working = (purpose == "open" and st == "pending") or (purpose == "close" and st == "closing")
+            if working:
+                status = "submitted" if oid else "prepared"
+            elif purpose == "open":
+                status = "canceled" if st == "void" else "filled"
+            else:
+                status = "filled" if st == "closed" else "canceled"
+            filled = q_init if (purpose == "open" and status == "filled") else 0
+            row = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
+            if row is None:
+                n = self._one(c, "SELECT COALESCE(MAX(attempt), 0) AS n FROM opt_orders WHERE structure_id=? AND"
+                                 " purpose=?", (sid, purpose))["n"] + 1
+                c.execute("INSERT INTO opt_orders(client_order_id, structure_id, purpose, attempt, qty, status,"
+                          " limit_net, quote_grade, broker_order_id, filled_qty, avg_net, prepared_at, reason)"
+                          " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (cid, sid, purpose, n, max(q_init, 1), status,
+                           d.get("limit_debit") if purpose == "open" else None, d.get("quote_grade") or "indicative",
+                           oid, filled, entry if filled else None, self._now(),
+                           d.get("exit_reason") if purpose == "close" else None))
+            elif row["status"] not in TERMINAL_ORDER:
+                c.execute("UPDATE opt_orders SET status=?, broker_order_id=COALESCE(?, broker_order_id),"
+                          " filled_qty=MAX(filled_qty, ?), avg_net=COALESCE(?, avg_net),"
+                          " terminal_at=CASE WHEN ? IN ('prepared','submitted') THEN NULL ELSE ? END"
+                          " WHERE client_order_id=?",
+                          (status, oid, filled, entry if filled else None, status, self._now(), cid))
+
+    def _sync_events(self, c, sid: str, old: Mapping[str, Any] | None, d: Mapping[str, Any], st: str,
+                     q_closed: int, realised: Any) -> None:
+        was = None if old is None else old["state"]
+        if st == was and (old is None or old["qty_closed"] == q_closed):
+            return
+        key = (st, q_closed, d.get("close_client_id"))
+        if was in (None, "pending") and st in ("open", "closing", "repair", "unknown", "closed"):
+            self._event(c, sid, "adopt" if d.get("source") == "adopted" else "open", key=("open", d.get("open_client_id")),
+                        qty=int(d.get("qty") or 0) + int(d.get("partial_qty") or 0),
+                        detail={"net": d.get("net_open_ps") if d.get("net_open_ps") is not None else d.get("entry_debit")})
+        if old is not None and q_closed > old["qty_closed"] and st != "closed":
+            self._event(c, sid, "partial_close", key=key, qty=q_closed - old["qty_closed"],
+                        realised_usd=None if realised is None else float(realised) - float(old["realised_usd"] or 0))
+        if st == was:
+            return
+        reason = str(d.get("exit_reason") or "").lower()
+        if st == "closed":
+            kind = ("assignment" if "assign" in reason else "exercise" if "exercis" in reason
+                    else "expiry" if "expir" in reason else "close")
+            self._event(c, sid, kind, key=key, qty=int(d.get("qty") or 0),
+                        realised_usd=None if realised is None else float(realised),
+                        detail={"exit_reason": d.get("exit_reason"), "exit_credit": d.get("exit_credit")})
+        elif st in ("void", "unknown"):
+            self._event(c, sid, st, key=key, detail={"from": was})
+        elif was is not None:
+            self._event(c, sid, "state", key=key, detail={"from": was, "to": st})
+
     # --------------------------------------------------------------- mirror
-    def _write_mirror(self, c) -> None:
+    def _write_mirror(self, c, *, cooldowns: Mapping[str, Any] | None = None,
+                      meta: Mapping[str, Any] | None = None) -> None:
         row = c.execute("SELECT value_json FROM kv WHERE key=?", (MIRROR_KEY,)).fetchone()
         blob = json.loads(row[0]) if row else {}
+        if cooldowns is not None:
+            blob["cooldowns"] = dict(cooldowns)
+        if meta is not None:
+            blob["meta"] = dict(meta)
         cutoff = _iso(self._clock() - timedelta(days=CLOSED_KEEP_DAYS))
         mine = self._q(c, "SELECT * FROM opt_structures WHERE state NOT IN ('closed','void') OR closed_at >= ?"
                           " ORDER BY created_at, structure_id", (cutoff,))
@@ -972,7 +1137,7 @@ class OptionsLedger:
         exit_credit = None if s["exit_net"] is None else round(-float(s["exit_net"]), 4)
         d: dict[str, Any] = {
             "id": s["structure_id"], "underlying": s["underlying"],
-            "strategy": LEGACY_STRATEGY_OF.get(s["family"], s["family"]),
+            "strategy": LEGACY_STRATEGY_OF.get(s["family"], "unknown" if s["family"] == "custom" else s["family"]),
             # thesis exits and profit/loss limits only for the four legacy families: the
             # old rules don't know credit or volatility shapes, so they get T-2 and ex-div only
             "direction": s["direction"] if legacy and s["direction"] in ("bullish", "bearish") else None,
@@ -981,7 +1146,8 @@ class OptionsLedger:
                       "strike": float(lg["strike"]), "expiry": lg["expiry"], "ratio": int(lg["ratio"])}
                      for lg in legs],
             "state": state,
-            "source": "news" if s["idea_source"] == "news" else "scan",
+            # adopted by the manager stays adopted (its T-2 rule); desk opens are never 'adopted'
+            "source": {"news": "news", "legacy_adopted": "adopted"}.get(s["idea_source"], "scan"),
             "thesis_id": s["thesis_id"], "conviction": s["conviction"], "story_id": s["story_id"],
             "opened_at": s["opened_at"],
             "entry_debit": entry if legacy else None,

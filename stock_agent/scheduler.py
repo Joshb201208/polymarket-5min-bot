@@ -26,7 +26,8 @@ from stock_agent.ledger import JobStatus, NewIntent
 from stock_agent.llm_client import LLMClient
 from stock_agent.market_calendar import GateDecision, MarketCalendar, MarketSource, MarketStatus
 from stock_agent.news_service import NewsService
-from stock_agent.options_book import KvOptionsStore, StructState, import_legacy_options
+from stock_agent.options_book import StructState, import_legacy_options
+from stock_agent.options_ledger_book import boot_options_ledger, build_options_store
 from stock_agent.options_desk_schedule import (
     FREEZE_NAME, IDEA_TIMEOUT, MONITOR_TIMEOUT, SCAN_TIMEOUT, SOURCE_ALIASES, CapitalLock, DeskSchedule, Nomination, Scan,
 )
@@ -203,7 +204,13 @@ class StockAgentScheduler:
             capital_lock=self.capital_lock, research_gate=self.research_gate,
             research_refresh=getattr(self.research_sources, "refresh_entry_inputs", None), notifier=self.alerts,
         ))
-        self.options_store = service("options_store", lambda: KvOptionsStore(self.store))
+        # OPTIONS_DESK_LEDGER off: the plain KvOptionsStore, nothing registered (691e98a behaviour)
+        self.options_ledger = None
+        supplied_store = getattr(services, "options_store", None)
+        if supplied_store is not None:
+            self.options_store = supplied_store
+        else:
+            self.options_store, self.options_ledger = build_options_store(self.store, self.config, clock=_now_utc)
         self.options = service("options", lambda: OptionsManager(
             broker=self.broker, store=self.options_store, gate=self.research_gate, risk=self.risk,
             snapshot=self._options_snapshot, calendar=self.calendar, market_gate=self._option_order_gate,
@@ -840,6 +847,7 @@ class StockAgentScheduler:
         if isinstance(self.macro, MacroMonitor):
             self.macro.load_state()
         if isinstance(self.options, OptionsManager):
+            boot_options_ledger(self.options_ledger)  # first switch-on only; no-op with the flag off
             self.options.load_state()
         if not boot.health.ok:
             await self._alert("critical", "State needs broker rebuild",

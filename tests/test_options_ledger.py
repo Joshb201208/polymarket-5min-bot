@@ -399,3 +399,24 @@ def test_brake_round_trip_and_events_idempotent(led):
     assert [e["kind"] for e in led.events()] == ["desk_rolling_pause_latched"]
     with pytest.raises(LedgerError):
         led.save_brake(state, [("open", "x", {})])
+
+
+def test_single_leg_order_scores_from_its_own_nets_and_strips_sub_mid_fills(tmp_path):
+    """DEFECT-D-01 (slice L): a one-leg structure scores from the order's mid/natural
+    with J's grade lambda; an impossible sub-mid paper fill is fully stripped.
+    Multi-leg orders without per-leg fills stay unscorable (NULL), never paper."""
+    store, ledger = make_store(tmp_path / "s.sqlite3")
+    sid = open_filled(ledger, "long_call", fill_net=3.90)  # mid 4.00, natural 4.10, indicative -> 4.05
+    cid = ledger.prepare_order(sid, "close", -5.00, {}, quote_grade="realtime", mid_net=-5.00, natural_net=-4.90,
+                               reason="tp")
+    ledger.order_terminal(cid, "filled", 1, -5.00)  # realtime lambda 0.25 -> -4.975
+    row = ledger.get(sid)
+    assert row["realised_usd"] == pytest.approx(110.0)
+    assert row["pnl_live_equiv_usd"] is not None and 85.0 < row["pnl_live_equiv_usd"] <= 92.5
+    assert row["pnl_live_equiv_stress_usd"] < row["pnl_live_equiv_usd"]
+    sid2 = open_filled(ledger, "call_debit_spread")
+    cid2 = ledger.prepare_order(sid2, "close", -3.0, {}, quote_grade="realtime", mid_net=-3.0, natural_net=-2.9,
+                                reason="tp")
+    ledger.order_terminal(cid2, "filled", 1, -3.0)
+    row2 = ledger.get(sid2)
+    assert row2["pnl_live_equiv_usd"] is None and "no leg fills" in row2["live_equiv_reason"]
