@@ -20,7 +20,7 @@ IBKR_CAPABILITIES = BrokerCapabilities(
     native_vol_history=True,
     account_config_writable=False,
     activities_history_days=0,
-    market_orders_for_options=True,
+    market_orders_for_options=False,  # live money: every option order is a capped limit
     min_commission_per_option_leg=Decimal("1.00"),
 )
 

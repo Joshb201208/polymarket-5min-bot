@@ -41,6 +41,7 @@ def test_ibkr_capabilities_import_without_ib_async():
     from stock_agent.ibkr.ib_types import ComboLeg, Contract, Order
 
     assert IBKR_CAPABILITIES.name == "ibkr" and not IBKR_CAPABILITIES.fractional_shares
+    assert not IBKR_CAPABILITIES.market_orders_for_options
     bag = Contract(secType="BAG", symbol="SPY", currency="USD", exchange="SMART",
                    comboLegs=[ComboLeg(conId=1, ratio=1, action="BUY", exchange="SMART")])
     assert bag.comboLegs[0].action == "BUY" and Order(orderRef="x").orderRef == "x"
