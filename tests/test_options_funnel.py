@@ -46,7 +46,8 @@ T = TemplateFacts("call_debit_spread", REF, True, True, True, True, True, True, 
                   False, .9, .9, .9, .9, 3, .1, .02, True)
 THESIS = ThesisFacts(REF, "thesis-1", True, True, "bullish", 8)
 RICH = VolFacts(REF, True, True, True, 60, .32, .25, None, .01)
-CHEAP = VolFacts(REF, True, True, True, 39, .20, .24, None, .01)
+CHEAP = VolFacts(REF, True, True, True, 39, .20, .24, None, .01,
+                 ex_earnings_iv_pair=True, forecast_asof=REF.observed_at)
 
 
 def snapshot(**kwargs):

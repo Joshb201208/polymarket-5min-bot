@@ -126,6 +126,17 @@ class VolFacts:
     short_vol_halted: bool = False
     verified_delay_seconds: int = 0
     ex_earnings_iv_pair: bool = False
+    forecast_asof: datetime | None = None
+
+
+def cheap_forecast_meta(vol: VolFacts, expiry: datetime) -> dict[str, str]:
+    if vol.forecast_asof is None:
+        return {}
+    return {
+        "vol_forecast": str(vol.forecast),
+        "vol_forecast_asof": vol.forecast_asof.isoformat(),
+        "vol_forecast_expires_at": expiry.isoformat(),
+    }
 
 
 @dataclass(frozen=True)
@@ -187,6 +198,7 @@ class TemplateFacts:
     credit_earnings_date: date | None = None
     credit_event_exit_at: datetime | None = None
     credit_earnings_sessions: int | None = None
+    long_vol_track: str | None = None
 
 
 @dataclass(frozen=True)
@@ -466,7 +478,7 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
                 and _between(h.beta_fraction, .30, 10) and _between(h.beta_reduction, .10, .35)):
             return "hedge_beta", (h.evidence,), h.evidence.key
         return None
-    if family in {"long_straddle", "long_strangle"} and s.event:
+    if family in {"long_straddle", "long_strangle"} and t.long_vol_track != "cheap" and s.event:
         e = s.event
         implied_ref = _market_ref(e.implied_evidence, now, e.verified_delay_seconds)
         history_ref = _history_ref(e.history_evidence, now)
@@ -485,7 +497,9 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
             and _between(v.forecast, .0001, 5)):
         return None
     if family in {"long_straddle", "long_strangle"}:
-        if (v.iv_pct_1y <= 40 and v.forecast >= max(v.implied * 1.10, v.implied + .02)
+        if (t.long_vol_track != "event" and v.ex_earnings_iv_pair is True
+                and _time(v.forecast_asof) and timedelta(0) <= now - v.forecast_asof < timedelta(days=1)
+                and v.iv_pct_1y <= 40 and v.forecast >= max(v.implied * 1.10, v.implied + .02)
                 and _between(t.worst_debit_fraction_of_spot, .0001, v.forecast * math.sqrt(10 / 252))):
             return "vol_cheap", (vol_ref,), "non_event_vol"
         return None
@@ -673,6 +687,8 @@ class OptionsFunnel:
                     "event_implied_asof": s.event.implied_evidence.observed_at.isoformat(),
                     "event_move_expires_at": expiry.isoformat(),
                 }
+            if c.kind == "vol_cheap":
+                meta = cheap_forecast_meta(s.vol, expiry)
             if c.credit_earnings_date is not None and c.credit_event_exit_at is not None:
                 meta |= {
                     "credit_earnings_date": c.credit_earnings_date.isoformat(),

@@ -20,7 +20,7 @@ from stock_agent.http_safety import SafeHttpError
 from stock_agent.options_families import Family, Role, View
 from stock_agent.options_funnel import (
     CandidateSnapshot, EventFacts, EvidenceRef, FlowNomination, NominationLike, TemplateFacts, ThesisFacts,
-    VolFacts, event_facts_from_orats, nominate_flow,
+    VolFacts, cheap_forecast_meta, event_facts_from_orats, nominate_flow,
 )
 from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
 from stock_agent.options_registry import REGISTRY
@@ -31,7 +31,7 @@ from stock_agent.uw_client import FlowAlert, UWError
 
 _ET = ZoneInfo("America/New_York")
 _FINNHUB = "https://finnhub.io/api/v1/calendar/earnings"
-_EVENT_FAMILIES = (Family.LONG_STRADDLE,)
+_LONG_VOL = (Family.LONG_STRADDLE, Family.LONG_STRANGLE)
 _RICH = {
     Family.PUT_CREDIT_SPREAD: View.BULLISH,
     Family.CALL_CREDIT_SPREAD: View.BEARISH,
@@ -263,17 +263,11 @@ class OptionsSnapshotService:
             day = session.date
         return day
 
-    async def _rich_vol(self, symbol: str, now: datetime, expiry: datetime) -> tuple[_RichVol | None, str]:
+    async def _surface(self, symbol: str, expiry: datetime) -> tuple[tuple[VolFacts, date | None] | None, str]:
         etf = symbol in CONDOR_ETFS
         if not self.orats.enabled:
             reason = "orats_missing_key" if getattr(self.config, "ORATS_ENABLED", False) else "orats_disabled"
             return None, reason
-        book = self.ledger.last_snapshot()
-        if self._short_vol_brake is None or book is None:
-            return None, "short_vol_brake_unknown"
-        brake = await self._short_vol_brake(now=now, snapshot=book)
-        if brake is not False:
-            return None, "short_vol_halted" if brake is True else "short_vol_brake_unknown"
         if not etf and not await self._update_calendar():
             return None, "earnings_calendar_unavailable"
         try:
@@ -299,23 +293,60 @@ class OptionsSnapshotService:
         if (implied is None or forecast is None or rank.iv_pct_1y is None
                 or not (0 < implied <= 5 and 0 < forecast <= 5 and 0 <= rank.iv_pct_1y <= 100)):
             return None, "orats_surface_unavailable"
-        if rank.iv_pct_1y < 55 or implied < max(forecast * 1.12, forecast + .03):
-            return None, "no_verified_setup"
+        expiry = min(expiry, summary.quote_at + timedelta(seconds=delay + 120),
+                     core.updated_at + _FORECAST_LIMIT, rank.updated_at + _FORECAST_LIMIT)
         today = now.astimezone(_ET).date()
-        if etf:
+        earnings = None
+        if not etf:
+            listed = self._calendar.get(symbol)
+            if not listed or not core.next_ern or core.next_ern < today or self._calendar_at is None:
+                return None, "event_unconfirmed"
+            earnings = min(listed.day, core.next_ern)
+            expiry = min(expiry, self._calendar_at + _CALENDAR_TTL)
+        if now >= expiry:
+            return None, "orats_surface_stale"
+        evidence = EvidenceRef(
+            f"orats:ex-earnings-20s:{symbol}:{summary.quote_at.isoformat()}:"
+            f"{core.updated_at.isoformat()}:{rank.updated_at.isoformat()}",
+            summary.quote_at, max(ce.fetched_at, se.fetched_at, re.fetched_at), expiry,
+        )
+        facts = VolFacts(evidence, True, True, False, rank.iv_pct_1y, implied, forecast, core.or_hv_20d,
+                         verified_delay_seconds=delay, ex_earnings_iv_pair=True, forecast_asof=core.updated_at)
+        return (facts, earnings), "orats_surface_ready"
+
+    def _cheap_vol(self, surface: tuple[VolFacts, date | None], now: datetime) -> tuple[VolFacts | None, str]:
+        facts, earnings = surface
+        if facts.iv_pct_1y > 40 or facts.forecast < max(facts.implied * 1.10, facts.implied + .02):
+            return None, "no_verified_setup"
+        through = self._sessions_forward(now.astimezone(_ET).date(), 12)
+        if through is None:
+            return None, "earnings_calendar_unavailable"
+        if earnings is not None and earnings <= through:
+            return None, "cheap_vol_earnings_overlap"
+        return replace(facts, hazard_free=True), "cheap_vol_ready"
+
+    async def _rich_vol(self, symbol: str, now: datetime,
+                        surface: tuple[VolFacts, date | None]) -> tuple[_RichVol | None, str]:
+        facts, earnings = surface
+        if facts.iv_pct_1y < 55 or facts.implied < max(facts.forecast * 1.12, facts.forecast + .03):
+            return None, "no_verified_setup"
+        book = self.ledger.last_snapshot()
+        if self._short_vol_brake is None or book is None:
+            return None, "short_vol_brake_unknown"
+        brake = await self._short_vol_brake(now=now, snapshot=book)
+        if brake is not False:
+            return None, "short_vol_halted" if brake is True else "short_vol_brake_unknown"
+        today = now.astimezone(_ET).date()
+        event_exit_at, sessions = None, None
+        if earnings is None:
             through = self._sessions_forward(today, 7)
             hazard = await self._macro_hazard(symbol, now, through) if through else None
             if hazard is not False:
                 return None, "macro_release_buffer" if hazard else "macro_calendar_unavailable"
-            earnings = None
-            event_exit_at = None
-            sessions = None
         else:
-            listed = self._calendar.get(symbol)
             hold_end = self._sessions_forward(today, 7)
-            if not listed or not core.next_ern or core.next_ern < today or hold_end is None:
+            if hold_end is None:
                 return None, "event_unconfirmed"
-            earnings = min(listed.day, core.next_ern)
             if earnings <= hold_end:
                 return None, "earnings_overlap"
             preceding = self.options.calendar.previous_session(earnings)
@@ -323,9 +354,6 @@ class OptionsSnapshotService:
             if preceding is None or sessions is None or sessions <= 7:
                 return None, "event_unconfirmed"
             event_exit_at = preceding.closes_at
-            if self._calendar_at is None:
-                return None, "event_unconfirmed"
-            expiry = min(expiry, self._calendar_at + _CALENDAR_TTL)
         bars = (await self.prices.get_daily_bars([symbol], sessions=20, end_date=today - timedelta(days=1))).get(
             symbol, ())
         last = self.options.calendar.previous_session(today)
@@ -335,18 +363,9 @@ class OptionsSnapshotService:
             ma20 = sum(float(b.close) for b in bars) / 20
         # Trend uses the same underlier quote as A's verified preview; the
         # completed MA can be absent only when a current thesis supplies bias.
-        expiry = min(expiry, summary.quote_at + timedelta(seconds=delay + 120),
-                     core.updated_at + _FORECAST_LIMIT, rank.updated_at + _FORECAST_LIMIT)
-        if self.clock() >= expiry:
+        if self.clock() >= facts.evidence.expires_at:
             return None, "orats_surface_stale"
-        evidence = EvidenceRef(
-            f"orats:ex-earnings-20s:{symbol}:{summary.quote_at.isoformat()}:"
-            f"{core.updated_at.isoformat()}:{rank.updated_at.isoformat()}",
-            summary.quote_at, max(ce.fetched_at, se.fetched_at, re.fetched_at), expiry,
-        )
-        facts = VolFacts(evidence, True, True, True, rank.iv_pct_1y, implied, forecast, core.or_hv_20d,
-                         verified_delay_seconds=delay, ex_earnings_iv_pair=True)
-        return _RichVol(facts, earnings, event_exit_at, sessions, ma20), "rich_vol_ready"
+        return _RichVol(replace(facts, hazard_free=True), earnings, event_exit_at, sessions, ma20), "rich_vol_ready"
 
     def _thesis(self, symbol: str, now: datetime, expiry: datetime) -> ThesisFacts | None:
         verdict = self.options.gate.is_entry_eligible(symbol, now)
@@ -372,16 +391,17 @@ class OptionsSnapshotService:
         self._reason(nomination, "no_verified_setup")
         families = settings.families
         event, reason = None, "no_verified_setup"
-        if any(f.value in families for f in _EVENT_FAMILIES) and nomination.source not in {"news", "uw_flow"}:
+        long_vol = tuple(f for f in _LONG_VOL if f.value in families)
+        provider_nomination = nomination.source not in {"news", "uw_flow"}
+        if long_vol and provider_nomination:
             event, reason = await self._event(symbol, now)
         self._reason(nomination, reason)
         probes: list[tuple[Family, View, DeskIdea]] = []
         if event and event.implied_evidence and event.history_evidence:
-            expiry = min(expiry, event.evidence.expires_at,
-                         event.implied_evidence.expires_at, event.history_evidence.expires_at)
-            for family in _EVENT_FAMILIES:
-                if family.value in families:
-                    probes.append((family, View.LONG_VOL, self._event_preview(symbol, family, event, now, expiry)))
+            event_expiry = min(expiry, event.evidence.expires_at,
+                               event.implied_evidence.expires_at, event.history_evidence.expires_at)
+            for family in long_vol:
+                probes.append((family, View.LONG_VOL, self._event_preview(symbol, family, event, now, event_expiry)))
         # News is not reclassified as research, and UW always requires F's
         # independent active thesis plus a current exact alert ID.
         thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
@@ -404,13 +424,30 @@ class OptionsSnapshotService:
                                    expiry, thesis_id=thesis.thesis_id, effective_conviction=thesis.effective_conviction)
                 probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
                                                       Role.DIRECTIONAL, proof, 0, now, expiry, family_hint=family)))
-        rich, rich_facts = None, None
+        rich, rich_facts, cheap = None, None, None
         credit = tuple((family, view) for family, view in _RICH.items() if family.value in families
                        and (family is not Family.IRON_CONDOR or symbol in CONDOR_ETFS))
-        if credit and nomination.source not in {"news", "uw_flow"}:
-            rich, rich_reason = await self._rich_vol(symbol, now, expiry)
-            if rich is None and not probes:
-                self._reason(nomination, rich_reason)
+        if (credit or long_vol) and provider_nomination:
+            surface, surface_reason = await self._surface(symbol, expiry)
+            if surface is None and not probes:
+                self._reason(nomination, surface_reason)
+            if surface is not None and credit:
+                rich, rich_reason = await self._rich_vol(symbol, now, surface)
+                if rich is None and not probes:
+                    self._reason(nomination, rich_reason)
+            if surface is not None and long_vol:
+                cheap, cheap_reason = self._cheap_vol(surface, now)
+                if cheap is None and not probes and (not credit or cheap_reason != "no_verified_setup"):
+                    self._reason(nomination, cheap_reason)
+            if cheap is not None:
+                ref = cheap.evidence
+                for family in long_vol:
+                    proof = EntryProof(ProofKind.VOL_CHEAP, 1, symbol, View.LONG_VOL, (family,), {}, (ref.key,),
+                                       ref.observed_at, ref.expires_at)
+                    probes.append((family, View.LONG_VOL, DeskIdea(
+                        nomination.key, IdeaSource(nomination.source), symbol, Role.VOLATILITY, proof, 0, now,
+                        ref.expires_at, family_hint=family, meta=cheap_forecast_meta(cheap, ref.expires_at),
+                    )))
         if rich is not None:
             for family, view in credit:
                 ref = rich.facts.evidence
@@ -420,6 +457,8 @@ class OptionsSnapshotService:
                                                       Role.INCOME, proof, 0, now, ref.expires_at, family_hint=family)))
         templates = []
         for family, view, probe in probes:
+            if any(t.family == family.value for t in templates):
+                continue
             if self.clock() >= expiry:
                 break
             if self.clock() >= probe.expires_at:
@@ -436,6 +475,7 @@ class OptionsSnapshotService:
                         trend = result.spot / rich.ma20 - 1 if rich.ma20 else None
                         rich_facts = replace(rich.facts, trend_vs_ma20=trend)
                 template = self._template(nomination, result, event, thesis, probe.expires_at,
+                                          kind=probe.proof.kind, cheap=cheap,
                                           rich=rich_facts if family in _RICH else None,
                                           credit=rich if family in _RICH else None)
                 if template:
@@ -446,7 +486,7 @@ class OptionsSnapshotService:
             return None
         self._reason(nomination, "snapshot_ready")
         return CandidateSnapshot(symbol, session, now, expiry, tuple(templates), thesis=thesis, event=event,
-                                 vol=rich_facts,
+                                 vol=cheap or rich_facts,
                                  flow=self._flows.get(nomination.key))
 
     @staticmethod
@@ -466,7 +506,8 @@ class OptionsSnapshotService:
                         })
 
     def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None, thesis: ThesisFacts | None,
-                  expiry: datetime, *, rich: VolFacts | None = None, credit: _RichVol | None = None) \
+                  expiry: datetime, *, kind: ProofKind, cheap: VolFacts | None = None,
+                  rich: VolFacts | None = None, credit: _RichVol | None = None) \
             -> TemplateFacts | None:
         now, snapshot = self.clock(), self.ledger.last_snapshot()
         if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
@@ -481,17 +522,21 @@ class OptionsSnapshotService:
                                   for o in snapshot.open_orders))
         existing = any(s.underlying == symbol for s in self.options.live())
         delta = sel.greeks.get("delta")
-        is_event = sel.family in _EVENT_FAMILIES
+        is_event = kind is ProofKind.EVENT_VOL
+        cheap = cheap if kind is ProofKind.VOL_CHEAP else None
         buffer = (self.options.calendar.trading_days_between(event.event_at.astimezone(_ET).date(), sel.expiry)
                   if event and is_event else 0)
         debit_fraction = ((sel.ladder_ps[-1] + FEE_PER_CONTRACT * sum(l.ratio for l in sel.legs) / 100) / sel.spot
-                          if is_event else None)
+                          if is_event else sel.ladder_ps[-1] / sel.spot if cheap else None)
         # In-policy edge starts at .75; additional margin to the cap improves
         # rank. Hard source/quote/conflict gates are independent of these scores.
         edge = 0.0
         if is_event and event and debit_fraction and event.median_abs_move > 0:
             headroom = 1 - max(event.implied_move * 1.10, debit_fraction * 1.05) / event.median_abs_move
             edge = max(0.0, min(1.0, .75 + headroom))
+        elif cheap is not None:
+            threshold = max(cheap.implied * 1.10, cheap.implied + .02)
+            edge = max(0.0, min(1.0, .75 + (cheap.forecast - threshold) / threshold))
         elif rich is not None:
             condor = sel.family is Family.IRON_CONDOR
             threshold = max(rich.forecast * (1.15 if condor else 1.12), rich.forecast + (.04 if condor else .03))
@@ -499,8 +544,8 @@ class OptionsSnapshotService:
         elif thesis is not None:
             edge = thesis.effective_conviction / 10
         evidence_quality = (.9 if (is_event and event and not event.verified_delay_seconds
-                                    or rich is not None and not rich.verified_delay_seconds) else
-                            .8 if is_event or thesis is not None or rich is not None else 0.0)
+                                    or any(x is not None and not x.verified_delay_seconds for x in (cheap, rich))) else
+                            .8 if is_event or thesis is not None or rich is not None or cheap is not None else 0.0)
         return TemplateFacts(
             family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
             standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
@@ -521,4 +566,5 @@ class OptionsSnapshotService:
             credit_earnings_date=credit.next_earnings if credit else None,
             credit_event_exit_at=credit.event_exit_at if credit else None,
             credit_earnings_sessions=credit.earnings_sessions if credit else None,
+            long_vol_track="event" if is_event else "cheap" if cheap is not None else None,
         )

@@ -22,12 +22,14 @@ class _SyntheticUW(CannedService):
         self.on("GET", "/api/option-trades/flow-alerts", {"data": []})
 
 
-@pytest.mark.parametrize("orats_key", [True, False], ids=["straddle-submits", "required-key-missing"])
-def test_scheduled_scan_production_http_only(world, monkeypatch, orats_key):
-    asyncio.run(_scheduled_scan(world, monkeypatch, orats_key))
+@pytest.mark.parametrize(("family", "orats_key"), [
+    ("long_straddle", True), ("long_strangle", True), ("long_straddle", False),
+], ids=["straddle-submits", "strangle-submits", "required-key-missing"])
+def test_scheduled_scan_production_http_only(world, monkeypatch, family, orats_key):
+    asyncio.run(_scheduled_scan(world, monkeypatch, family, orats_key))
 
 
-async def _scheduled_scan(world, monkeypatch, orats_key):
+async def _scheduled_scan(world, monkeypatch, family, orats_key):
     symbol = "ZZZ"
     event, expiry = date(2026, 11, 25), date(2026, 12, 4)
     world.clock.advance(minutes=45)
@@ -36,16 +38,13 @@ async def _scheduled_scan(world, monkeypatch, orats_key):
     config = Config(
         MODE="PAPER", PRIORITY_SYMBOLS=[symbol],
         OPTIONS_ENGINE_V2=True, OPTIONS_DESK_ENABLED=True, OPTIONS_DESK_LEDGER=True, OPTIONS_EXEC_V2=True,
-        OPTIONS_FAMILIES=["long_straddle"], ORATS_ENABLED=True,
+        OPTIONS_FAMILIES=[family], ORATS_ENABLED=True,
         ORATS_API_TOKEN="synthetic-orats" if orats_key else "",
         UNUSUAL_WHALES_ENABLED=True, UNUSUAL_WHALES_API_KEY="a" * 40,
     )
     world.net.add(_SyntheticUW(world.clock))
     world.price(symbol, 100)
     world.alpaca.set_options_level(3)
-    contracts = world.alpaca.add_option_chain(symbol, expiry, [100])
-    for contract in contracts:
-        world.alpaca.set_option_quote(contract.symbol, 2.95, 3.05)
     world.finnhub.on("GET", "/api/v1/calendar/earnings", {
         "earningsCalendar": [{"symbol": symbol, "date": event.isoformat(), "hour": "amc"}],
     })
@@ -57,19 +56,12 @@ async def _scheduled_scan(world, monkeypatch, orats_key):
         core[f"ernDate{i}"] = date(*year_month, 10).isoformat()
         core[f"ernMv{i}"] = -10 if i % 2 else 10
     world.orats.summary_rows[symbol]["impliedEarningsMove"] = .05
-    world.orats.strike_rows[symbol][0].update(
-        expirDate=expiry.isoformat(), dte=11,
-        callBidPrice=2.95, callAskPrice=3.05, putBidPrice=2.95, putAskPrice=3.05, delta=.50,
-    )
+    bought = _seed_long_vol_chain(world, symbol, expiry, family)
 
     def choose(body):
         assert body["tools"] == [] and body["store"] is False
         packet = json.loads(body["input"])
-        assert packet["template_id"] == "long_straddle" and packet["proof_kind"] == "event_vol"
-        return LLMReply(json.dumps({
-            "candidate_id": packet["candidate_id"], "template_id": "long_straddle", "verdict": "nominate",
-            "claim_ids": packet["claims"], "veto": "none", "priority": 2,
-        }), input_tokens=320, output_tokens=92)
+        return _approve(body, family, "event_vol")
 
     world.openai.respond_with(choose)
 
@@ -90,7 +82,99 @@ async def _scheduled_scan(world, monkeypatch, orats_key):
         assert order.json["order_class"] == "mleg"
         assert Decimal(str(order.json["qty"])) == 1
         assert Decimal(str(order.json["limit_price"])) > 0
-        assert {leg["symbol"] for leg in order.json["legs"]} == {c.symbol for c in contracts}
+        assert {leg["symbol"] for leg in order.json["legs"]} == bought
+        assert {leg["position_intent"] for leg in order.json["legs"]} == {"buy_to_open"}
+    finally:
+        await sched._cleanup()
+
+
+def _approve(body, family, proof_kind):
+    packet = json.loads(body["input"])
+    assert packet["template_id"] == family and packet["proof_kind"] == proof_kind
+    return LLMReply(json.dumps({
+        "candidate_id": packet["candidate_id"], "template_id": family, "verdict": "nominate",
+        "claim_ids": packet["claims"], "veto": "none", "priority": 2,
+    }), input_tokens=320, output_tokens=92)
+
+
+def _seed_long_vol_chain(world, symbol, expiry, family):
+    strikes = [(100, .50, 2.95, 3.05)]
+    if family == "long_strangle":
+        strikes.extend([(97, .66, 1.83, 1.87), (103, .34, 1.83, 1.87)])
+    base = world.orats.strike_rows[symbol][0]
+    rows, bought = [], set()
+    for strike, delta, bid, ask in strikes:
+        for contract in world.alpaca.add_option_chain(symbol, expiry, [strike]):
+            world.alpaca.set_option_quote(contract.symbol, bid, ask)
+            if (family == "long_straddle" or strike == 97 and contract.type == "put"
+                    or strike == 103 and contract.type == "call"):
+                bought.add(contract.symbol)
+        rows.append(dict(base) | {
+            "expirDate": expiry.isoformat(), "dte": (expiry - world.clock.now_et().date()).days,
+            "strike": strike, "delta": delta, "callBidPrice": bid, "callAskPrice": ask,
+            "putBidPrice": bid, "putAskPrice": ask,
+        })
+    world.orats.strike_rows[symbol] = rows
+    return bought
+
+
+@pytest.mark.parametrize(("family", "case", "reason"), [
+    ("long_straddle", "clear", None),
+    ("long_strangle", "clear", None),
+    ("long_straddle", "earnings-session-12", "cheap_vol_earnings_overlap"),
+    ("long_straddle", "calendar-missing", "event_unconfirmed"),
+    ("long_strangle", "unmatched-forecast", "orats_surface_unavailable"),
+    ("long_strangle", "stale-summary", "orats_surface_stale"),
+])
+def test_scheduled_cheap_vol_uses_matched_forecast_and_clear_12_sessions(world, family, case, reason):
+    asyncio.run(_scheduled_cheap(world, family, case, reason))
+
+
+async def _scheduled_cheap(world, family, case, reason):
+    symbol, expiry, earnings = "ZZZ", date(2026, 12, 24), date(2027, 1, 14)
+    world.clock.advance(minutes=45)
+    config = Config(
+        MODE="PAPER", PRIORITY_SYMBOLS=[symbol],
+        OPTIONS_ENGINE_V2=True, OPTIONS_DESK_ENABLED=True, OPTIONS_DESK_LEDGER=True, OPTIONS_EXEC_V2=True,
+        OPTIONS_FAMILIES=[family], ORATS_ENABLED=True, ORATS_API_TOKEN="synthetic-orats",
+    )
+    world.price(symbol, 100)
+    world.alpaca.set_options_level(3)
+    world.orats.seed_synthetic_symbol(symbol, spot=100)
+    core = world.orats.core_rows[symbol]
+    # Deliberately misleading other forecast horizons. These rungs fit the
+    # 20-session 0.40 forecast, not the 0.05 alternate values.
+    core.update(nextErn=earnings.isoformat(), nextErnTod=3, orIvXern20d=30, orFcst20d=40,
+                orFcst30d=5, orFcstInf=5)
+    world.orats.ivrank_rows[symbol]["ivPct1y"] = 35
+    if case == "unmatched-forecast":
+        del core["orFcst20d"]
+    if case == "stale-summary":
+        world.orats.summary_rows[symbol]["quoteDate"] = (world.clock.now() - timedelta(minutes=3)).isoformat()
+    listed = date(2026, 12, 10) if case == "earnings-session-12" else earnings
+    world.finnhub.on("GET", "/api/v1/calendar/earnings", {
+        "earningsCalendar": [] if case == "calendar-missing" else [
+            {"symbol": symbol, "date": listed.isoformat(), "hour": "amc"},
+        ],
+    })
+    bought = _seed_long_vol_chain(world, symbol, expiry, family)
+    world.openai.respond_with(lambda body: _approve(body, family, "vol_cheap"))
+    sched = StockAgentScheduler(config)
+    try:
+        outcome, why = await _run_production_slot(sched, world, symbol)
+        if reason:
+            assert why == reason, outcome
+            world.assert_no_orders()
+            assert not world.openai.prompts
+            return
+        assert len(world.openai.prompts) == 1, (outcome, why)
+        orders = world.orders_sent()
+        assert len(orders) == 1, (outcome, why)
+        order = orders[0]
+        assert order.status == 200 and order.json["order_class"] == "mleg"
+        assert Decimal(str(order.json["qty"])) == 1
+        assert 3 < Decimal(str(order.json["limit_price"])) < 8
+        assert {leg["symbol"] for leg in order.json["legs"]} == bought
         assert {leg["position_intent"] for leg in order.json["legs"]} == {"buy_to_open"}
     finally:
         await sched._cleanup()
