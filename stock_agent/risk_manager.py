@@ -419,7 +419,6 @@ class _Projection:
     options_buying_power: Decimal | None = None
     maintenance: Decimal | None = None
     margin_call: bool = False
-    options_bp_known: bool = False
     maintenance_known: bool = False
     option_book_unmatched: bool = False
     desk_risk: DeskRiskContext | None = None
@@ -1111,7 +1110,6 @@ class RiskManager:
             if option_bp is None:
                 option_bp = getattr(snapshot, "non_marginable_buying_power", None)
             book.options_buying_power = max(_ZERO, cash) if option_bp is None else _decimal(option_bp)
-            book.options_bp_known = option_bp is not None
             maintenance = getattr(snapshot, "maintenance_margin", None)
             guess_maintenance = maintenance is None
             book.maintenance_known = maintenance is not None
@@ -1507,7 +1505,7 @@ class RiskManager:
         if (context.brake.state.last_observed is None
                 or context.session_index is None or context.brake.state.last_observed != context.session_index):
             return reject("desk_pnl_history_unavailable")
-        if not book.options_bp_known or not book.maintenance_known:
+        if book.options_buying_power is None or not book.maintenance_known:
             return reject("desk_broker_capital_unavailable")
         if qty != qty.to_integral_value() or qty < 1 or not intent.structure_id:
             return reject("invalid_option_quantity_or_structure")
@@ -1653,8 +1651,6 @@ class RiskManager:
             family_limit=Decimal(min(200, max(100, family.per_trade_max_loss_bps))) / 10_000,
             probation=probation, all_families_probation=context.all_families_probation,
             session_risk=context.session_risk, session_count=context.session_count,
-            settled_assignment_cash=(None if context.settled_assignment_cash is None else
-                                     min(context.settled_assignment_cash, book.cash)),
             profile=context.profile,
         ))
         if book.options_buying_power is None or book.options_buying_power < _ZERO:

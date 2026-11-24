@@ -24,10 +24,12 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from stock_agent import options_haircut as _hc
+from stock_agent.market_calendar import ET
 
 MULTIPLIER = 100
 FLAG = "OPTIONS_DESK_LEDGER"
@@ -35,6 +37,7 @@ OWNER = "options"
 MIRROR_KEY = "options.book.v1"
 MIRROR_DIGEST_KEY = "options.desk.mirror_sha256"
 BRAKE_KEY = "options.desk.brake.v1"
+BRAKE_CHECKPOINT_KEY = "options.desk.brake_checkpoint.v1"
 MIRROR_SCHEMA = 1  # options_book.SCHEMA_VERSION at 691e98a
 CLOSED_KEEP_DAYS = 30
 
@@ -49,7 +52,8 @@ MARK_QUALITY = ("mid", "intrinsic", "untrusted")
 STAGES = ("probation", "active", "demoted", "paused", "killed")
 EVENT_KINDS = ("open", "partial_open", "partial_close", "close", "roll_out", "roll_in", "assignment",
                "exercise", "expiry", "adopt", "unknown", "resolve", "void", "leg_abandoned", "state",
-               "desk_rolling_pause_latched", "desk_rolling_pause_released", "desk_session_loss_latched")
+               "desk_rolling_pause_latched", "desk_rolling_pause_released", "desk_session_loss_latched",
+               "desk_pnl_inception")
 
 # 691e98a Strategy strings for the four legacy families (INTERFACES.md §2 LEGACY_STRATEGY, inverted)
 LEGACY_STRATEGY_OF = {"long_call": "long_call", "long_put": "long_put",
@@ -875,11 +879,15 @@ class OptionsLedger:
                              (self._now(), position_id)).rowcount
 
     # ---------------------------------------------------------------- brake
-    def save_brake(self, state: Mapping[str, Any], events: Iterable[tuple[str, str, Mapping[str, Any]]]) -> None:
+    def save_brake(self, state: Mapping[str, Any], events: Iterable[tuple[str, str, Mapping[str, Any]]],
+                   *, checkpoint: Mapping[str, Any] | None = None) -> None:
         """Slice B's BrakeState record plus its latch/release events, atomically."""
         with self._txn() as c:
             c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?,?,?)",
                       (BRAKE_KEY, _canon(dict(state)), self._now()))
+            if checkpoint is not None:
+                c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?,?,?)",
+                          (BRAKE_CHECKPOINT_KEY, _canon(dict(checkpoint)), self._now()))
             for name, at, detail in events:
                 if not name.startswith("desk_"):
                     raise LedgerError(f"not a desk event {name!r}")
@@ -887,6 +895,49 @@ class OptionsLedger:
 
     def load_brake(self) -> dict[str, Any] | None:
         return self.store.kv_get(BRAKE_KEY, None)
+
+    def load_desk_brake(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        with self._txn() as c:
+            rows = {row["key"]: json.loads(row["value_json"]) for row in self._q(
+                c, "SELECT key, value_json FROM kv WHERE key IN (?,?)", (BRAKE_KEY, BRAKE_CHECKPOINT_KEY),
+            )}
+        return rows.get(BRAKE_KEY), rows.get(BRAKE_CHECKPOINT_KEY)
+
+    def desk_risk_totals(self, session: date, *, through: datetime) -> tuple[
+        Decimal, tuple[tuple[str, Decimal], ...],
+    ]:
+        """Cumulative fill-based realized P&L and gross session opens/reservations.
+
+        Read each structure's cumulative realized figure exactly once. A final
+        close event can contain P&L already booked by partial closes.
+        """
+        start = datetime.combine(session, time.min, ET)
+        stamp = _iso(through)
+        with self._txn() as c:
+            unresolved = self._one(
+                c, "SELECT 1 FROM opt_events WHERE kind IN ('partial_close','close','assignment','exercise','expiry')"
+                   " AND qty > 0 AND realised_usd IS NULL AND julianday(at) BETWEEN julianday(?) AND julianday(?)"
+                   " LIMIT 1", (_iso(start), stamp),
+            )
+            if unresolved is not None:
+                raise LedgerError("desk realized P&L has missing close evidence")
+            rows = self._q(
+                c, "SELECT structure_id, state, max_loss_usd, qty_closed, realised_usd, created_at, opened_at"
+                   " FROM opt_structures",
+            )
+        realized = sum((Decimal(str(row["realised_usd"])) for row in rows), Decimal(0))
+        session_openings = []
+        for row in rows:
+            reserved_at = datetime.fromisoformat(row["opened_at"] or row["created_at"])
+            if reserved_at.tzinfo is None:
+                raise LedgerError("desk opening timestamp unverified")
+            if not start <= reserved_at <= through or row["state"] == "void" and not row["qty_closed"]:
+                continue
+            loss = Decimal(str(row["max_loss_usd"]))
+            if not loss.is_finite() or loss <= 0:
+                raise LedgerError("desk session risk unverified")
+            session_openings.append((row["structure_id"], loss))
+        return realized, tuple(session_openings)
 
     # ---------------------------------------------------------------- reads
     def get(self, structure_id: str) -> dict[str, Any] | None:
@@ -940,8 +991,6 @@ class OptionsLedger:
     def commitments(self) -> tuple:
         """Same shape as OptionsManager.commitments(): max loss for every live
         structure, plus the reserved cash and order ids while it is pending."""
-        from decimal import Decimal
-
         from stock_agent.risk_manager import OptionCommitment
         out = []
         with self._txn() as c:

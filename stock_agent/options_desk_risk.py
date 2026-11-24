@@ -349,7 +349,6 @@ class DeskRiskContext:
     session_count: int
     all_families_probation: bool
     brake: BrakeDecision
-    settled_assignment_cash: Decimal | None
     profile: RiskProfile = STANDARD_PROFILE
     stock_betas: Mapping[str, Decimal] | None = None
     session_index: int | None = None
@@ -427,13 +426,12 @@ def greek_reasons(packages: Sequence[PackageRisk], equity: Decimal) -> tuple[str
 def package_reasons(
     *, candidate: PackageRisk, portfolio: Sequence[PackageRisk], equity: Decimal,
     lots: int, family_limit: Decimal, probation: bool, all_families_probation: bool,
-    session_risk: Decimal, session_count: int, settled_assignment_cash: Decimal | None,
+    session_risk: Decimal, session_count: int,
     profile: RiskProfile = STANDARD_PROFILE,
 ) -> tuple[str, ...]:
     if (not equity.is_finite() or equity <= ZERO or type(lots) is not int or lots < 1
             or type(session_count) is not int or session_count < 0
-            or not session_risk.is_finite() or session_risk < ZERO
-            or settled_assignment_cash is not None and not settled_assignment_cash.is_finite()):
+            or not session_risk.is_finite() or session_risk < ZERO):
         raise ValueError("invalid desk admission input")
     packages = (*portfolio, candidate)
     if len({p.structure_id for p in packages}) != len(packages):
@@ -480,7 +478,5 @@ def package_reasons(
     gross_assignment = sum(assignment.values(), ZERO)
     if gross_assignment > equity * profile.assignment_total:
         reasons.append("desk_assignment_total")
-    if gross_assignment > ZERO and (settled_assignment_cash is None or gross_assignment > settled_assignment_cash):
-        reasons.append("desk_assignment_cash")
     reasons.extend(greek_reasons(packages, equity))
     return tuple(dict.fromkeys(reasons))

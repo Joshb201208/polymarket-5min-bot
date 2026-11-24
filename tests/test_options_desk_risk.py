@@ -46,7 +46,7 @@ def package(id_, loss="1000", *, issuer="Issuer", sector="Energy", **kwargs):
 
 def evaluate(candidate, portfolio=(), **kwargs):
     defaults = dict(lots=1, family_limit=D(".0175"), probation=False, all_families_probation=False,
-                    session_risk=D(0), session_count=0, settled_assignment_cash=D("70000"))
+                    session_risk=D(0), session_count=0)
     return package_reasons(candidate=candidate, portfolio=portfolio, equity=kwargs.pop("equity", EQUITY),
                            **(defaults | kwargs))
 
@@ -122,10 +122,9 @@ def test_earnings_does_not_count_different_issuers_against_candidate_issuer():
     assert evaluate(p, [replace(p, structure_id="other")]) == ("desk_earnings_issuer",)
 
 
-def test_assignment_limits_do_not_offset_short_legs_or_ignore_settled_cash():
+def test_assignment_limits_use_gross_stock_notional_and_equity():
     p = package(1, assignment=D(30500))
-    assert evaluate(p, settled_assignment_cash=D(30500)) == ()
-    assert evaluate(p, settled_assignment_cash=D("30499.99")) == ("desk_assignment_cash",)
+    assert evaluate(p) == ()
     assert evaluate(replace(p, assignment=D("30500.01"))) == ("desk_assignment_issuer",)
     assert evaluate(p, [package(2, issuer="other", assignment=D("18300.01"))]) == ("desk_assignment_total",)
 
@@ -400,7 +399,7 @@ def desk_fixture(*, credit=True):
         pr = (stress_leg(contract=legs[0].symbol),)
         proof = None
     brake = observe_brake(BrakeState(), session=1, pnl=D(0), equity=EQUITY)
-    context = DeskRiskContext(TODAY, TODAY + timedelta(days=1), (), D(0), 0, False, brake, D(70000), session_index=1)
+    context = DeskRiskContext(TODAY, TODAY + timedelta(days=1), (), D(0), 0, False, brake, session_index=1)
     intent = TradeIntent(
         TradeKind.OPTION_OPEN, symbol, qty=D(1), price=D(0), signal_at=NOW,
         raw_conviction=9, effective_conviction=9, structure_id="new-package",
@@ -422,9 +421,29 @@ def test_final_v2_uses_real_registry_payoff_for_signed_credit_and_separate_buyin
     assert verdict.option_order_risk.options_bp_reserved == D(510)
     assert verdict.option_order_risk.notes == ("dividend date unknown",)
     assert risk.evaluate_trade(account(bp="509.99"), intent, controls=controls).reasons == ("options_buying_power",)
-    assert risk.evaluate_trade(account(bp=None), intent, controls=controls).reasons == ("desk_broker_capital_unavailable",)
+    assert risk.evaluate_trade(account(bp=None), intent, controls=controls).ok  # cash fallback
     assert risk.evaluate_trade(account(), replace(intent, option_cash_debit=D(120)),
                                controls=controls).reasons == ("desk_option_premium_sign",)
+
+
+def test_paper_122k_one_lot_credit_uses_broker_buying_power_waterfall_not_settled_cash():
+    intent, controls = desk_fixture()
+    intent = replace(intent, option_stage="probation", option_quote_grade="indicative",
+                     option_stress_legs=tuple(replace(leg, quote_grade="indicative")
+                                              for leg in intent.option_stress_legs))
+    snap = replace(account(bp="76000"), equity=D(122000), cash=D(54000), non_marginable_buying_power=D(300))
+    risk = manager()
+    verdict = risk.evaluate_trade(snap, intent, controls=controls)
+    assert verdict.ok, verdict.reasons
+    assert verdict.option_order_risk.options_bp_reserved == D(510)
+    assert verdict.option_order_risk.assignment_notional == D(9500)
+    fallback = replace(snap, options_buying_power=None)
+    assert risk.evaluate_trade(fallback, intent, controls=controls).reasons == ("options_buying_power",)
+    assert risk.evaluate_trade(replace(fallback, non_marginable_buying_power=D(510)), intent, controls=controls).ok
+    assert risk.evaluate_trade(replace(fallback, non_marginable_buying_power=None), intent, controls=controls).ok
+    assert risk.evaluate_trade(replace(snap, options_buying_power=D(0)), intent, controls=controls).reasons == (
+        "options_buying_power",
+    )
 
 
 def test_final_v2_low_grade_is_paper_one_lot_only_and_drawdown_at_equality_wins():
@@ -515,7 +534,7 @@ def stock_fill_books():
     betas = {holding.symbol: D(2) for holding in holdings}
     betas["SYN"] = D(2)
     brake = observe_brake(BrakeState(), session=1, pnl=D(0), equity=base.equity)
-    ctx = DeskRiskContext(TODAY, TODAY + timedelta(days=1), (), D(0), 0, False, brake, D(60000),
+    ctx = DeskRiskContext(TODAY, TODAY + timedelta(days=1), (), D(0), 0, False, brake,
                           stock_betas=betas, session_index=1)
     buy = TradeIntent(TradeKind.BUY, holdings[-1].symbol, D(100), D(100), D(100), sectors[-1],
                       raw_conviction=10, effective_conviction=10, analysis_price=D(100),
