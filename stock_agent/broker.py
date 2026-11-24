@@ -36,6 +36,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from stock_agent.broker_protocol import ALPACA_CAPABILITIES
 from stock_agent.config import Config
 from stock_agent.margin_capacity import MarginCapacity, MarginRegime
 
@@ -523,6 +524,10 @@ class AlpacaClient:
     """Async Alpaca Trading API client. One instance per process, shared by
     the stock execution engine and the options module."""
 
+    # Broker seam facts (notes/ibkr/INTERFACES.md §4). A plain class attribute so tests
+    # may shadow it per instance.
+    capabilities = ALPACA_CAPABILITIES
+
     def __init__(
         self,
         base_url: str | None = None,
@@ -553,12 +558,6 @@ class AlpacaClient:
     def is_paper(self) -> bool:
         return is_paper_url(self.base_url)
 
-    @property
-    def capabilities(self):
-        """Broker seam facts (notes/ibkr/INTERFACES.md §4)."""
-        from stock_agent.broker_protocol import ALPACA_CAPABILITIES
-
-        return ALPACA_CAPABILITIES
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:
