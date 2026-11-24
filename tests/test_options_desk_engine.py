@@ -18,6 +18,7 @@ import pytest
 from stock_agent.options_book import StructState
 from stock_agent.options_desk_engine import DeskHooks
 from stock_agent.options_desk_risk import OptionOrderRisk
+from stock_agent.options_desk_schedule import CapitalLock
 from stock_agent.options_families import Family, Role, Stage, View
 from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
 from stock_agent.options_policy import ExitReason
@@ -139,6 +140,60 @@ def test_write_ahead_commitment_carries_b_reserves_while_pending(world, tmp_path
     run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
     (c,) = seen["c"]
     assert c.options_bp_reserved == D(500) and c.cash_reserved == D(5)
+
+
+def test_production_context_prefetch_is_unlocked_and_reuses_exact_snapshot(world, tmp_path):
+    lock = CapitalLock()
+    calls = []
+
+    class Risk(DeskRisk):
+        def evaluate_trade(self, snapshot, intent, *, now=None, controls=None):
+            assert controls.options_desk is snapshot and lock.locked()
+            return super().evaluate_trade(snapshot, intent, now=now, controls=controls)
+
+        def desk_stress_status(self, snapshot, *, controls, now=None):
+            assert controls.options_desk is snapshot
+            return super().desk_stress_status(snapshot, controls=controls, now=now)
+
+    async def prepare(now, *, exclude=None):
+        assert not lock.locked()
+        calls.append(("prepare", exclude))
+        return exclude, now
+
+    def context(now, *, snapshot, prepared, exclude=None, observe=True):
+        assert lock.locked() == observe
+        assert prepared[0] == exclude and prepared[1] <= now
+        calls.append(("context", exclude))
+        return snapshot
+
+    hooks = DeskHooks(context=context, prepare=prepare, vol=orats, earnings=lambda s: (True, None))
+    m, _ = desk_manager(world, tmp_path, risk=Risk(), hooks=hooks)
+    m._capital_lock = lock
+    original_submit = m.broker.submit_raw_order
+    attempts = []
+
+    async def submit(body):
+        attempts.append(body)
+        return await original_submit(body)
+
+    async def wait(order):
+        if order.status != "filled":
+            await m.broker.cancel_order(order.id)
+            return await m.broker.get_order(order.id)
+        return order
+
+    m.broker.submit_raw_order = submit
+    m._wait_or_cancel = wait
+    now = world.clock.now()
+    seed_put_pair(world, short=(2.20, 2.22), wing=(1.09, 1.11))
+    outcome = run(m.evaluate_idea(idea(now), deadline=now + timedelta(seconds=10)))
+    assert calls[:2] == [("prepare", None), ("context", None)], outcome.reason
+    assert len(attempts) >= 2, outcome.reason
+    excluded = calls[2][1]
+    assert excluded and calls[2:4] == [("prepare", excluded), ("context", excluded)]
+    readout = run(m.refresh_desk_stress(reason="broker_stock_fill"))
+    assert not readout.breached
+    assert calls[-2:] == [("prepare", None), ("context", None)]
 
 
 def test_risk_refusal_and_stress_breach_send_nothing(world, tmp_path):

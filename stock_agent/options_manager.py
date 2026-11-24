@@ -1492,6 +1492,8 @@ class OptionsManager(DeskEngineMixin):
         blocker = self.open_blocker()
         if blocker and self.mode.may_open:
             lines.append(f"Options entries blocked: {blocker}")
+        if self._desk_on() and self._desk is not None and self._desk.prepare is not None:
+            lines.append("Desk P&L history starts at inception; earlier gains and losses are not included.")
         if self.last_desk_stress is not None and self._desk_on():
             lines.append(self.last_desk_stress.line())
         for st in self.live():

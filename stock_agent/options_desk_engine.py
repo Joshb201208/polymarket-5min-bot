@@ -75,6 +75,9 @@ class DeskHooks:
     monetize_allowed: Callable[[Structure], Any] | None = None
     option_feed_grade: str = QuoteGrade.INDICATIVE.value  # Alpaca feed grade unless the account proves realtime
     quote_delay_s: int = 0  # only for a verified delayed feed
+    # With prepare configured, context is synchronous and receives the exact reconciled
+    # snapshot used in the risk verdict, plus the immutable pre-fetched option marks.
+    prepare: Callable[..., Any] | None = None
 
 
 # exits that must happen even without a usable quote (market fallback, urgent on retry)
@@ -403,13 +406,16 @@ class DeskEngineMixin:
         veto = await self._reconcile_before_open_locked(sym, now=self._now())  # type: ignore[attr-defined]
         if veto:
             return ScanOutcome(sym, None, veto, final=False)
+        prepared, err = await self._prepare_desk_risk()
+        if err:
+            return ScanOutcome(sym, None, err, final=False)
         async with self._capital_lock_cm():  # type: ignore[attr-defined]
             if generation is not None and getattr(lock, "generation", None) != generation:
                 return ScanOutcome(sym, None, "capital changed while pricing", final=False)
             # every option open is judged against the whole current book, stocks included
             if idea.source == IdeaSource.UW_FLOW and (lots != 1 or bps > PROBATION_BPS and probation):
                 return ScanOutcome(sym, None, "flow-sourced ideas open one probation lot only")
-            verdict, err = await self._desk_verdict(intent, exclude=None)
+            verdict, err = await self._desk_verdict(intent, exclude=None, prepared=prepared)
             if err:
                 return ScanOutcome(sym, None, err, final=False)
             if not verdict.ok:
@@ -427,6 +433,8 @@ class DeskEngineMixin:
             if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now_at_reserve) is None:
                 return ScanOutcome(sym, None, "event_move_unavailable", final=False)
             st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
+            for note in risk.notes:
+                st.note(note)
             st.open_client_id = _cid("open", st.id)
             self.structures.append(st)  # type: ignore[attr-defined]
             self._save()  # type: ignore[attr-defined]
@@ -435,22 +443,42 @@ class DeskEngineMixin:
         self._save()  # type: ignore[attr-defined]
         return await self._v2_submit(st, sel, intent_for, risk, idea=idea)
 
-    async def _desk_verdict(self, intent: TradeIntent, exclude: str | None) -> tuple[Any, str | None]:
+    async def _prepare_desk_risk(self, *, exclude: str | None = None) -> tuple[Any, str | None]:
+        hooks = self._desk
+        assert hooks is not None
+        if hooks.prepare is None:
+            return None, None
+        try:
+            return await _maybe(hooks.prepare(self._now(), exclude=exclude)), None  # type: ignore[attr-defined]
+        except Exception as e:
+            return None, f"desk marks unavailable: {type(e).__name__}"
+
+    async def _desk_verdict(self, intent: TradeIntent, exclude: str | None, *, prepared: Any = None) -> tuple[Any, str | None]:
         hooks = self._desk
         assert hooks is not None
         try:
             controls = await _maybe(self._risk_controls())  # type: ignore[attr-defined]
+            if hooks.prepare is None:
+                context = await _maybe(hooks.context(self._now()))  # type: ignore[attr-defined]
+            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
             risk_now = self._now()  # type: ignore[attr-defined]
-            context = await _maybe(hooks.context(risk_now))
+            if hooks.prepare is not None:
+                context = hooks.context(risk_now, snapshot=snap, prepared=prepared, exclude=exclude)
             commitments = tuple(c for c in self.commitments() if c.structure_id != exclude)  # type: ignore[attr-defined]
             full = RiskControls(
                 pause_new_buys=getattr(controls, "pause_new_buys", False),
                 drawdown=getattr(controls, "drawdown", RiskControls().drawdown),
                 option_commitments=commitments, options_desk=context,
             )
-            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
-            risk_now = self._now()  # type: ignore[attr-defined]
-            return self.risk.evaluate_trade(snap, intent, now=risk_now, controls=full), None  # type: ignore[attr-defined]
+            verdict = self.risk.evaluate_trade(snap, intent, now=risk_now, controls=full)  # type: ignore[attr-defined]
+            if hooks.prepare is not None and verdict.ok:
+                reasons = tuple(self.risk.desk_stress_status(snap, controls=full, now=risk_now))  # type: ignore[attr-defined]
+                self.last_desk_stress = DeskStressReadout(risk_now, "option_entry_recheck", reasons)
+                # Only B's hedge families can pass a breached baseline. Their
+                # directional benefit is independently proved by evaluate_trade.
+                if reasons and intent.option_family not in (Family.PROTECTIVE_PUT, Family.INDEX_PUT_HEDGE):
+                    return None, "desk stress over limit: only stress-reducing hedges open"
+            return verdict, None
         except BrokerError:
             raise
         except Exception as e:
@@ -503,8 +531,11 @@ class DeskEngineMixin:
                     break
                 # every reprice is re-judged against the original authoritative reservation,
                 # with this package excluded from the projection (its old order is terminal)
+                prepared, prefetch_error = await self._prepare_desk_risk(exclude=st.id)
                 async with self._capital_lock_cm():  # type: ignore[attr-defined]
-                    verdict, err = await self._desk_verdict(intent_for(limit, risk), exclude=st.id)
+                    verdict, err = (None, prefetch_error) if prefetch_error else await self._desk_verdict(
+                        intent_for(limit, risk), exclude=st.id, prepared=prepared,
+                    )
                     if err or not verdict.ok:
                         st.state = StructState.VOID.value
                         st.note("reprice refused: " + (err or "; ".join(verdict.reasons)))
@@ -922,15 +953,22 @@ class DeskEngineMixin:
         assert hooks is not None
         now = now or self._now()  # type: ignore[attr-defined]
         try:
+            prepared, error = await self._prepare_desk_risk()
+            if error is not None:
+                raise ValueError(error)
             controls = await _maybe(self._risk_controls())  # type: ignore[attr-defined]
-            context = await _maybe(hooks.context(now))
+            if hooks.prepare is None:
+                context = await _maybe(hooks.context(now))
+            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
+            risk_now = self._now()  # type: ignore[attr-defined]
+            if hooks.prepare is not None:
+                context = hooks.context(risk_now, snapshot=snap, prepared=prepared, observe=False)
             full = RiskControls(
                 pause_new_buys=getattr(controls, "pause_new_buys", False),
                 drawdown=getattr(controls, "drawdown", RiskControls().drawdown),
                 option_commitments=self.commitments(), options_desk=context,  # type: ignore[attr-defined]
             )
-            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
-            reasons = tuple(self.risk.desk_stress_status(snap, controls=full, now=self._now()))  # type: ignore[attr-defined]
+            reasons = tuple(self.risk.desk_stress_status(snap, controls=full, now=risk_now))  # type: ignore[attr-defined]
         except Exception as e:
             reasons = (f"desk_stress_unavailable:{type(e).__name__}",)
         self.last_desk_stress = DeskStressReadout(now, reason, reasons)
