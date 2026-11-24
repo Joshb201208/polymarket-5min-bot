@@ -17,7 +17,8 @@ from stock_agent.uw_client import UnusualWhalesClient
 logger = logging.getLogger(__name__)
 PROVIDER_TIMEOUT = 10
 _SCAN_REASONS = frozenset({
-    "earnings_calendar_unavailable", "earnings_overlap", "event_outside_entry_window", "event_unconfirmed",
+    "cheap_vol_earnings_overlap", "earnings_calendar_unavailable", "earnings_overlap",
+    "event_outside_entry_window", "event_unconfirmed",
     "finnhub_missing_key", "macro_calendar_unavailable", "macro_release_buffer", "no_verified_setup",
     "orats_disabled", "orats_earnings_unavailable", "orats_event_stale_or_unmatched", "orats_missing_key",
     "orats_surface_stale", "orats_surface_unavailable", "short_vol_brake_unknown", "short_vol_halted",

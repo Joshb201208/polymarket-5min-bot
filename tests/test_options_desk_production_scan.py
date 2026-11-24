@@ -168,6 +168,7 @@ async def _scheduled_cheap(world, family, case, reason):
         outcome, why = await _run_production_slot(sched, world, symbol)
         if reason:
             assert why == reason, outcome
+            assert outcome.detail["no_idea_reasons"] == {reason: 1}, outcome
             world.assert_no_orders()
             assert not world.openai.prompts
             return
@@ -306,12 +307,15 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, timi
     try:
         outcome, why = await _run_production_slot(sched, world, symbol)
         if macro_release or macro_reason:
-            assert why == (macro_reason or "macro_release_buffer"), outcome
+            reason = macro_reason or "macro_release_buffer"
+            assert why == reason, outcome
+            assert outcome.detail["no_idea_reasons"] == {reason: 1}, outcome
             world.assert_no_orders()
             assert not world.openai.prompts
             return
         if earliest is not None and cutoff is None:
             assert why == "earnings_overlap", outcome
+            assert outcome.detail["no_idea_reasons"] == {"earnings_overlap": 1}, outcome
             world.assert_no_orders()
             assert not world.openai.prompts
             return
