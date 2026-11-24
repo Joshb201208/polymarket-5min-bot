@@ -12,7 +12,7 @@ import math
 import os
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -1037,7 +1037,7 @@ def _is_adopted_row(row: Mapping[str, Any]) -> bool:
     src = str(row.get("idea_source") or row.get("source") or "").strip().lower()
     stage = str(row.get("stage_at_entry") or "").strip().lower()
     fam = str(row.get("family") or "").strip().lower()
-    return src in {"adopted", "legacy", "rollback_import"} or stage == "adopted" or fam == "custom"
+    return src in {"adopted", "legacy", "legacy_adopted", "rollback_import"} or stage == "adopted" or fam == "custom"
 
 
 @dataclass(frozen=True)
@@ -1068,6 +1068,10 @@ class FamilyScorecardRow:
     plain_reason: str
     # closed trades with no live-equivalent score (R6): never counted toward a verdict
     unscorable_structure_ids: tuple[str, ...] = ()
+    # R6 fill provenance buckets of the scored trades: only "activity" ones count toward
+    # PROMOTE; CUT/PAUSE count both
+    activity_trades: int = 0
+    order_record_trades: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1096,6 +1100,8 @@ class FamilyScorecardRow:
             "effective_stage_recommendation": self.effective_stage_recommendation,
             "plain_reason": self.plain_reason,
             "unscorable_structure_ids": list(self.unscorable_structure_ids),
+            "activity_trades": self.activity_trades,
+            "order_record_trades": self.order_record_trades,
         }
 
 
@@ -1134,6 +1140,28 @@ def compute_weekly_cluster_lower_bound(
 def evaluate_family_verdict_r6(
     family: str,
     closed_rows: Sequence[Mapping[str, Any]],
+    **kw: Any,
+) -> FamilyScorecardRow:
+    """R6 verdict for one family (see ``_evaluate_family_verdict_r6``) with the card's
+    provenance bucket counts: scored trades proved by FILL activities vs by the
+    broker's terminal order record (lead's R6 terminal-order ruling)."""
+    row = _evaluate_family_verdict_r6(family, closed_rows, **kw)
+    fam = canonical_family(family)
+    act = rec = 0
+    for r in closed_rows:
+        if canonical_family(r.get("family") or r.get("strategy")) != fam or _is_adopted_row(r):
+            continue
+        if r.get("pnl_live_equiv_usd", r.get("pnl_live_equiv")) is None:
+            continue
+        prov = r.get("fill_provenance")
+        act += prov == "activity"
+        rec += prov == "order_record"
+    return replace(row, activity_trades=act, order_record_trades=rec)
+
+
+def _evaluate_family_verdict_r6(
+    family: str,
+    closed_rows: Sequence[Mapping[str, Any]],
     *,
     current_stage: str = "probation",
     quote_grade: str = "indicative",
@@ -1144,6 +1172,9 @@ def evaluate_family_verdict_r6(
     """Evaluate a single family against authoritative R6 rules on pnl_live_equiv_usd.
 
     Priority order: PAUSE > CUT > PROMOTE > HOLD.
+    PAUSE / CUT count every scored trade; PROMOTE counts only trades whose fills are
+    all proved by broker FILL activities (``fill_provenance == "activity"``) -- one
+    order-record fallback slice makes the trade non-promotable.
     Hedge families (protective_put, index_put_hedge) are judged on book stress reduction
     and premium budget, NOT standalone expectancy (except >1.05x max-loss bug PAUSE).
     """
@@ -1211,7 +1242,7 @@ def evaluate_family_verdict_r6(
             r_val = float(r_mult_col) if r_mult_col is not None and live_eq is not None else (live_val / ml)
             entry_wk = _ny_iso_week(r.get("opened_at") or r.get("created_at") or r.get("closed_at"))
             close_dt = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
-            scorable.append((r_val, entry_wk, close_dt))
+            scorable.append((r_val, entry_wk, close_dt, r.get("fill_provenance")))
 
     n_closed = len(fam_rows)
     n_scorable = len(scorable)
@@ -1237,6 +1268,24 @@ def evaluate_family_verdict_r6(
 
     win_mean_r, lb_r, g_weeks = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in scorable])
     has_breach = len(breach_ids) > 0
+
+    # PROMOTE evidence: activity-proved trades only, judged on their own sample
+    promo = [x for x in scorable if x[3] == "activity"]
+    n_promo = len(promo)
+    promo_span = 0
+    promo_dates = [x[2].astimezone(ET).date() for x in promo if x[2] is not None]
+    if promo_dates:
+        first_p = min(promo_dates)
+        if isinstance(as_of, datetime):
+            ref_p = max(max(promo_dates), as_of.astimezone(ET).date())
+        elif isinstance(as_of, date):
+            ref_p = max(max(promo_dates), as_of)
+        else:
+            ref_p = max(promo_dates)
+        promo_span = max(0, (ref_p - first_p).days)
+    promo_mean_r, promo_lb_r, _ = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in promo])
+    n_activity_closed = sum(1 for r in fam_rows if r.get("fill_provenance") == "activity"
+                            and r.get("pnl_live_equiv_usd", r.get("pnl_live_equiv")) is not None)
 
     # Priority 1 (applies to ALL families including hedges): >1.05x max-loss breach = bug -> PAUSE + owner alert
     if has_breach:
@@ -1318,6 +1367,7 @@ def evaluate_family_verdict_r6(
             reason_txt = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
         elif (
             n_closed >= R6_PROMOTE_MIN_TRADES
+            and n_activity_closed >= R6_PROMOTE_MIN_TRADES
             and span_days >= R6_PROMOTE_MIN_DAYS
             and len(stress_benefits) >= R6_PROMOTE_MIN_TRADES
             and _median(stress_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
@@ -1442,22 +1492,22 @@ def evaluate_family_verdict_r6(
             )
 
     if (
-        n_scorable >= R6_PROMOTE_MIN_TRADES
-        and span_days >= R6_PROMOTE_MIN_DAYS
-        and win_mean_r is not None
-        and win_mean_r >= R6_PROMOTE_MIN_MEAN_R
-        and lb_r is not None
-        and lb_r > 0.0
+        n_promo >= R6_PROMOTE_MIN_TRADES
+        and promo_span >= R6_PROMOTE_MIN_DAYS
+        and promo_mean_r is not None
+        and promo_mean_r >= R6_PROMOTE_MIN_MEAN_R
+        and promo_lb_r is not None
+        and promo_lb_r > 0.0
     ):
         realtime_ok = q_grade == "realtime"
         rec_stage = "active" if realtime_ok else "probation"
         reason_txt = (
-            f"Passed R6 promotion ({n_scorable} trades over {span_days}d, {win_mean_r:+.2f}R mean, "
-            f"{lb_r:+.2f}R cluster lower bound > 0) — eligible for active 1%–2% sizing."
+            f"Passed R6 promotion ({n_promo} broker-proved trades over {promo_span}d, {promo_mean_r:+.2f}R mean, "
+            f"{promo_lb_r:+.2f}R cluster lower bound > 0) — eligible for active 1%–2% sizing."
             if realtime_ok
             else (
-                f"Passed R6 statistical edge ({n_scorable} trades over {span_days}d, {win_mean_r:+.2f}R mean, "
-                f"{lb_r:+.2f}R lower bound > 0). Ready to size up on real-time quotes; still one contract on delayed quotes."
+                f"Passed R6 statistical edge ({n_promo} broker-proved trades over {promo_span}d, "
+                f"{promo_mean_r:+.2f}R mean, {promo_lb_r:+.2f}R lower bound > 0). Ready to size up on real-time quotes; still one contract on delayed quotes."
             )
         )
         return FamilyScorecardRow(
@@ -2354,6 +2404,10 @@ def render_weekly_options_scorecard(
                 f"(paper {_fmt_usd(fc.pnl_paper_raw_usd, signed=True, decimals=0)})"
             )
         entry_line = f"**{fc.label}** — {v_badge}\n  {stats_str}\n  ↳ {fc.plain_reason}"
+        if fc.closed_trades:
+            entry_line += (f"\n  Fill proof: {fc.activity_trades} broker activity (count toward promotion), "
+                           f"{fc.order_record_trades} order record (cut/pause only), "
+                           f"{len(fc.unscorable_structure_ids)} unscorable")
         if fc.unscorable_structure_ids:
             entry_line += (f"\n  Unscorable, not counted: {len(fc.unscorable_structure_ids)} "
                            f"({', '.join(fc.unscorable_structure_ids)})")

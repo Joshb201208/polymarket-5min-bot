@@ -664,6 +664,7 @@ def _make_closed_trade(
     idea_source: str = "equity_research",
     quote_grade: str = "realtime",
     stress_benefit_pct: float | None = None,
+    fill_provenance: str | None = "activity",
 ) -> dict[str, Any]:
     raw = realised_usd if realised_usd is not None else pnl_live_equiv_usd
     notes = json.dumps({"stress_benefit_pct": stress_benefit_pct}) if stress_benefit_pct is not None else None
@@ -682,6 +683,7 @@ def _make_closed_trade(
         "opened_at": opened_at.isoformat(),
         "closed_at": closed_at.isoformat(),
         "notes_json": notes,
+        "fill_provenance": fill_provenance,
     }
 
 

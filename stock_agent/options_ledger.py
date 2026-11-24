@@ -1041,9 +1041,81 @@ class OptionsLedger:
             sql += " AND family = ?"
             args.append(family)
         with self._txn() as c:
-            return self._q(c, sql + " ORDER BY closed_at, structure_id", args)
+            rows = self._q(c, sql + " ORDER BY closed_at, structure_id", args)
+            for r in rows:
+                r["fill_provenance"] = self._provenance(c, r["structure_id"])
+            return rows
 
     scorecard = closed
+
+    def _provenance(self, c, sid: str) -> str | None:
+        """How the trade's fills are proved (lead's R6 terminal-order ruling):
+        ``activity`` when every executed attempt is covered by broker fill events or FILL
+        activities only; ``order_record`` when any slice falls back to the broker's
+        terminal order record; None when any executed attempt has no fills or an
+        unproved one (book sync / poller guess, or a missing broker time).  Raw broker
+        times are kept as given."""
+        label = "activity"
+        orders = self._q(c, "SELECT client_order_id FROM opt_orders WHERE structure_id=? AND filled_qty > 0", (sid,))
+        if not orders:
+            return None
+        for o in orders:
+            srcs = self._q(c, "SELECT source, at FROM opt_fills WHERE client_order_id=?", (o["client_order_id"],))
+            if not srcs:
+                return None
+            for f in srcs:
+                if f["source"] not in PROVED_FILL_SOURCES or f["at"] in (None, "", "None"):
+                    return None
+                if f["source"] == "book_order_complete":
+                    label = "order_record"
+        return label
+
+    def rescore_unscorable(self) -> list[str]:
+        """Re-run R6 scoring for closed trades not yet activity-proved: unscorable ones
+        (pnl NULL) and ``order_record`` ones, after a later FILL-activities fetch synced
+        new evidence.  Scoring is a pure function of the stored evidence, so a retry
+        with unchanged evidence changes nothing and an ``activity`` trade is never
+        touched.  Returns the structure ids whose score or provenance changed."""
+        changed: list[str] = []
+        with self._txn() as c:
+            for r in self._q(c, "SELECT structure_id, pnl_live_equiv_usd, pnl_live_equiv_stress_usd,"
+                                " live_equiv_reason FROM opt_structures WHERE state='closed'"
+                                " ORDER BY closed_at, structure_id"):
+                sid = r["structure_id"]
+                before = self._provenance(c, sid)
+                if before == "activity" and r["pnl_live_equiv_usd"] is not None:
+                    continue
+                self._score(c, sid)
+                after = self._struct(c, sid)
+                if (after["pnl_live_equiv_usd"], after["live_equiv_reason"]) != \
+                        (r["pnl_live_equiv_usd"], r["live_equiv_reason"]) or self._provenance(c, sid) != before:
+                    changed.append(sid)
+        return changed
+
+    def certified_loss_breaches(self, since: datetime | str | None = None, mult: float = 1.05) -> list[dict[str, Any]]:
+        """Closed, broker-proved trades whose raw realised loss exceeds ``mult`` x the
+        certified max loss pinned at open (G's telemetry).  Excludes adopted / legacy /
+        rollback-import / custom rows and any trade without fill provenance (unverified
+        exits are reported separately).  ``certified_max_loss_usd`` is the immutable
+        ``max_loss_usd``."""
+        sql = ("SELECT structure_id, family, max_loss_usd, realised_usd, closed_at FROM v_opt_closed"
+               " WHERE max_loss_usd > 0 AND realised_usd < -? * max_loss_usd"
+               " AND COALESCE(idea_source, '') NOT IN ('adopted', 'legacy', 'legacy_adopted', 'rollback_import')"
+               " AND COALESCE(stage_at_entry, '') != 'adopted' AND family != 'custom'")
+        args: list[Any] = [float(mult)]
+        if since is not None:
+            sql += " AND closed_at >= ?"
+            args.append(_iso(since))
+        out = []
+        with self._txn() as c:
+            for r in self._q(c, sql + " ORDER BY closed_at, structure_id", args):
+                prov = self._provenance(c, r["structure_id"])
+                if prov is None:
+                    continue
+                out.append({"family": r["family"], "structure_id": r["structure_id"],
+                            "certified_max_loss_usd": r["max_loss_usd"], "realised_usd": r["realised_usd"],
+                            "fill_provenance": prov, "closed_at": r["closed_at"]})
+        return out
 
     def family_stages(self) -> dict[str, str]:
         with self._txn() as c:
@@ -1243,6 +1315,10 @@ class OptionsLedger:
             else:
                 status = "filled" if st == "closed" else "canceled"
             filled = q_init if (purpose == "open" and status == "filled") else 0
+            if purpose == "open" and status == "filled" and self._cid_units(d, cid):
+                filled = self._cid_units(d, cid)  # this attempt's own reconciled units, not the total
+            if purpose == "close" and status == "canceled":
+                filled = self._cid_units(d, cid)  # a cancelled close keeps its executed partial
             avg = entry
             if purpose == "close" and status == "filled":
                 # the close fill counts for scoring only with its per-leg evidence
@@ -1269,6 +1345,36 @@ class OptionsLedger:
                           " terminal_at=CASE WHEN ? IN ('prepared','submitted') THEN NULL ELSE ? END"
                           " WHERE client_order_id=?",
                           (status, oid, filled, avg if filled else None, status, self._now(), cid))
+        self._sync_superseded(c, sid, d, q_init)
+
+    def _sync_superseded(self, c, sid: str, d: Mapping[str, Any], q_init: int) -> None:
+        """Attempts the book no longer names (a cancelled/replaced open rung or close)
+        keep the units they executed: filled_qty is raised to the carried per-leg fills
+        under that client id, durably (MAX) and whether or not those fills are proved."""
+        current = {d.get("open_client_id"), d.get("close_client_id")}
+        purposes = {str(f.get("cid")): str(f.get("purpose") or "") for f in d.get("leg_fills") or []}
+        for cid, purpose in purposes.items():
+            if cid in current:
+                continue
+            units = self._cid_units(d, cid)
+            row = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
+            if row is None:
+                if purpose not in ("open", "close") or not units:
+                    continue
+                n = self._one(c, "SELECT COALESCE(MAX(attempt), 0) AS n FROM opt_orders WHERE structure_id=? AND"
+                                 " purpose=?", (sid, purpose))["n"] + 1
+                c.execute("INSERT INTO opt_orders(client_order_id, structure_id, purpose, attempt, qty, status,"
+                          " quote_grade, filled_qty, prepared_at, terminal_at, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                          (cid, sid, purpose, n, max(units, 1), "canceled",
+                           (d.get("order_grades") or {}).get(cid) or "indicative", units, self._now(), self._now(),
+                           "superseded"))
+                continue
+            if row["structure_id"] != sid:
+                continue
+            status = row["status"] if row["status"] in TERMINAL_ORDER else "canceled"
+            c.execute("UPDATE opt_orders SET filled_qty=MAX(filled_qty, ?), status=?,"
+                      " terminal_at=COALESCE(terminal_at, ?) WHERE client_order_id=?",
+                      (units, status, self._now(), cid))
 
     def _sync_events(self, c, sid: str, old: Mapping[str, Any] | None, d: Mapping[str, Any], st: str,
                      q_closed: int, realised: Any) -> None:
