@@ -22,55 +22,15 @@ Synthetic round numbers only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date
-
 import httpx
 import pytest
 
 from stock_agent.options_backtest.engine import payoff_bounds
 from stock_agent.options_backtest.fills import Leg
 from tests.fakes import FakeAlpaca, FakeInternet, SimClock, occ_symbol
+from tests.options_desk_shapes import CALLS, EXP, GATE_SHAPES, PUTS, STRIKES, Shape
 
 BASE = "https://paper-api.alpaca.markets"
-EXP = date(2026, 12, 18)
-STRIKES = (90, 95, 100, 105, 110)
-CALLS = {90: (10.9, 11.1), 95: (6.9, 7.1), 100: (3.9, 4.1), 105: (1.9, 2.1), 110: (0.9, 1.1)}
-PUTS = {90: (0.9, 1.1), 95: (1.9, 2.1), 100: (3.9, 4.1), 105: (6.9, 7.1), 110: (10.9, 11.1)}
-
-
-@dataclass(frozen=True)
-class Shape:
-    family: str
-    underlying: str
-    legs: tuple[tuple[str, int, str], ...]  # (right, strike, opening side)
-    natural: float  # signed net per share at the natural, +debit / -credit
-    max_loss: float  # dollars per unit, hand-computed
-    shares: int = 0  # stock held alongside (protective put)
-
-    @property
-    def multi(self) -> bool:
-        return len(self.legs) > 1
-
-    @property
-    def has_short(self) -> bool:
-        return any(s == "sell" for _r, _k, s in self.legs)
-
-
-GATE_SHAPES = [
-    Shape("long_call", "AAA", (("call", 100, "buy"),), 4.10, 410.0),
-    Shape("long_put", "AAA", (("put", 100, "buy"),), 4.10, 410.0),
-    Shape("call_debit_spread", "AAA", (("call", 100, "buy"), ("call", 105, "sell")), 2.20, 220.0),
-    Shape("put_debit_spread", "AAA", (("put", 100, "buy"), ("put", 95, "sell")), 2.20, 220.0),
-    Shape("put_credit_spread", "AAA", (("put", 95, "sell"), ("put", 90, "buy")), -0.80, 420.0),
-    Shape("call_credit_spread", "AAA", (("call", 105, "sell"), ("call", 110, "buy")), -0.80, 420.0),
-    Shape("iron_condor", "AAA", (("put", 90, "buy"), ("put", 95, "sell"), ("call", 105, "sell"),
-                                 ("call", 110, "buy")), -1.60, 340.0),
-    Shape("long_straddle", "AAA", (("call", 100, "buy"), ("put", 100, "buy")), 8.20, 820.0),
-    Shape("long_strangle", "AAA", (("call", 105, "buy"), ("put", 95, "buy")), 4.20, 420.0),
-    Shape("protective_put", "AAA", (("put", 95, "buy"),), 2.10, 210.0, shares=100),
-    Shape("index_put_hedge", "SPY", (("put", 100, "buy"), ("put", 90, "sell")), 3.20, 320.0),
-]
 IDS = [s.family for s in GATE_SHAPES]
 MULTI = [s for s in GATE_SHAPES if s.multi]
 SHORTS = [s for s in GATE_SHAPES if s.has_short]
