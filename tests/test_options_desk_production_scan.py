@@ -121,6 +121,7 @@ def _seed_long_vol_chain(world, symbol, expiry, family):
 @pytest.mark.parametrize(("family", "case", "reason"), [
     ("long_straddle", "clear", None),
     ("long_strangle", "clear", None),
+    ("long_straddle", "benchmark-with-no-issuer-earnings", None),
     ("long_straddle", "earnings-session-12", "cheap_vol_earnings_overlap"),
     ("long_straddle", "calendar-missing", "event_unconfirmed"),
     ("long_strangle", "unmatched-forecast", "orats_surface_unavailable"),
@@ -131,7 +132,8 @@ def test_scheduled_cheap_vol_uses_matched_forecast_and_clear_12_sessions(world, 
 
 
 async def _scheduled_cheap(world, family, case, reason):
-    symbol, expiry, earnings = "ZZZ", date(2026, 12, 24), date(2027, 1, 14)
+    benchmark = case == "benchmark-with-no-issuer-earnings"
+    symbol, expiry, earnings = "SPY" if benchmark else "ZZZ", date(2026, 12, 24), date(2027, 1, 14)
     world.clock.advance(minutes=45)
     config = Config(
         MODE="PAPER", PRIORITY_SYMBOLS=[symbol],
@@ -146,6 +148,8 @@ async def _scheduled_cheap(world, family, case, reason):
     # 20-session 0.40 forecast, not the 0.05 alternate values.
     core.update(nextErn=earnings.isoformat(), nextErnTod=3, orIvXern20d=30, orFcst20d=40,
                 orFcst30d=5, orFcstInf=5)
+    if benchmark:
+        core.pop("nextErn")
     world.orats.ivrank_rows[symbol]["ivPct1y"] = 35
     if case == "unmatched-forecast":
         del core["orFcst20d"]
@@ -153,7 +157,7 @@ async def _scheduled_cheap(world, family, case, reason):
         world.orats.summary_rows[symbol]["quoteDate"] = (world.clock.now() - timedelta(minutes=3)).isoformat()
     listed = date(2026, 12, 10) if case == "earnings-session-12" else earnings
     world.finnhub.on("GET", "/api/v1/calendar/earnings", {
-        "earningsCalendar": [] if case == "calendar-missing" else [
+        "earningsCalendar": [] if benchmark or case == "calendar-missing" else [
             {"symbol": symbol, "date": listed.isoformat(), "hour": "amc"},
         ],
     })
@@ -210,18 +214,36 @@ def test_scheduled_rich_vol_credit_lanes(world, family, macro_release):
     asyncio.run(_scheduled_credit(world, family, macro_release))
 
 
-@pytest.mark.parametrize(("earliest", "blocked"), [
-    (date(2026, 12, 3), True),   # seventh exchange session after Monday Nov 23
-    (date(2026, 12, 4), False),  # eighth, and still before the contract expiry
-])
-def test_scheduled_credit_r10_uses_earlier_source_session_boundary(world, earliest, blocked):
-    asyncio.run(_scheduled_credit(world, "put_credit_spread", False, earliest=earliest, blocked=blocked))
+@pytest.mark.parametrize(("day", "reason"), [
+    (date(2026, 11, 23), None),
+    (date(2026, 11, 24), "macro_release_buffer"),
+    (date(2027, 12, 29), "macro_calendar_unavailable"),
+], ids=["official-clear", "official-jobs-buffer", "official-horizon-uncovered"])
+def test_scheduled_condor_falls_back_to_official_calendar_when_wham_absent(world, day, reason):
+    world.clock.set_et(day.year, day.month, day.day, 9, 30)
+    asyncio.run(_scheduled_credit(world, "iron_condor", False, use_wham=False, macro_reason=reason))
 
 
-async def _scheduled_credit(world, family, macro_release, *, earliest=None, blocked=False):
+@pytest.mark.parametrize(("scan_day", "earliest", "timing", "cutoff"), [
+    (23, date(2026, 12, 3), "", None),
+    (23, date(2026, 12, 4), "", "2026-12-03T21:00:00+00:00"),
+    (23, date(2026, 12, 4), "amc", "2026-12-03T21:00:00+00:00"),
+    (23, date(2026, 12, 4), "bmo", "2026-12-03T21:00:00+00:00"),
+    (17, date(2026, 11, 30), "amc", "2026-11-27T18:00:00+00:00"),
+], ids=["session-seven-blocked", "session-eight-unknown", "session-eight-after-close",
+        "session-eight-before-open", "early-close-cutoff"])
+def test_scheduled_credit_r10_uses_earlier_source_session_boundary(world, scan_day, earliest, timing, cutoff):
+    world.clock.set_et(2026, 11, scan_day, 9, 30)
+    asyncio.run(_scheduled_credit(world, "put_credit_spread", False, earliest=earliest, timing=timing, cutoff=cutoff))
+
+
+async def _scheduled_credit(world, family, macro_release, *, earliest=None, timing="amc", cutoff=None,
+                            use_wham=True, macro_reason=None):
     etf = family == "iron_condor"
     symbol = "SPY" if etf else "ZZZ"
-    expiry, earnings = date(2026, 12, 24), date(2027, 1, 14)
+    expiration_offset = 37 if world.clock.now_et().date() == date(2026, 11, 17) else 31
+    expiry = world.clock.now_et().date() + timedelta(days=expiration_offset)
+    earnings = expiry + timedelta(days=21)
     world.clock.advance(minutes=45)
     config = Config(
         MODE="PAPER", PRIORITY_SYMBOLS=[symbol],
@@ -239,12 +261,11 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, bloc
         nextErn=earnings.isoformat(), nextErnTod=3, orIvXern20d=28, orFcst20d=19,
     )
     world.finnhub.on("GET", "/api/v1/calendar/earnings", {
-        # R10 exercises a timing-unknown, earlier independent date. ORATS
-        # still lists the later date: the nomination must never extend to it.
-        "earningsCalendar": [{"symbol": symbol, "date": (earliest or earnings).isoformat(),
-                              "hour": "" if earliest else "amc"}],
+        # Independently earlier; ORATS still lists the later date. The cutoff
+        # must not advance, even when Finnhub says after close on release day.
+        "earningsCalendar": [{"symbol": symbol, "date": (earliest or earnings).isoformat(), "hour": timing}],
     })
-    if etf:
+    if etf and use_wham:
         today = world.clock.now_et().date()
         event_day = today + timedelta(days=2)
         dates = [today + timedelta(days=i) for i in range(16)]
@@ -284,12 +305,12 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, bloc
     sched = StockAgentScheduler(config)
     try:
         outcome, why = await _run_production_slot(sched, world, symbol)
-        if macro_release:
-            assert why == "macro_release_buffer", outcome
+        if macro_release or macro_reason:
+            assert why == (macro_reason or "macro_release_buffer"), outcome
             world.assert_no_orders()
             assert not world.openai.prompts
             return
-        if blocked:
+        if earliest is not None and cutoff is None:
             assert why == "earnings_overlap", outcome
             world.assert_no_orders()
             assert not world.openai.prompts
