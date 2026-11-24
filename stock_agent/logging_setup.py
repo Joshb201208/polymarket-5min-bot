@@ -43,10 +43,17 @@ _IBKR_ACCOUNT_ID_RE = re.compile(r"\b(?:DU|DF|FA|U)\d{6,10}\b")
 _HEADER_SCHEME_KV_RE = re.compile(
     r"(?i)(\bauthorization\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
 )
-# A credential after "Bearer"/"Bot" carries a digit or one of ._~+/= (Discord bot tokens and
-# JWTs are dotted); plain English such as "the bot finishes" or "Bot Activity" never matches.
+# A credential after "Bearer"/"Bot" carries a digit, one of _~+/=, an internal dot
+# (Discord bot tokens and JWTs), a sk-/rk-/pk- prefix, or >=24 letters, and never swallows
+# trailing sentence periods; plain English ("the bot finishes.", "Bot Activity.") never matches.
 _BEARER_TOKEN_RE = re.compile(
-    r"(?i)(\b(?:bearer|bot)\s+)(?=[A-Za-z0-9._~+/=-]{8,})([A-Za-z-]*[0-9._~+/=][A-Za-z0-9._~+/=-]*)"
+    r"(?i)(\b(?:bearer|bot)\s+)"
+    r"(?=[A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
+    r"("
+    r"(?:sk|rk|pk)-[A-Za-z0-9_~+/=-](?:[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])?"
+    r"|[A-Za-z]{24,}"
+    r"|[A-Za-z-]*(?:[0-9_~+/=]|\.[A-Za-z0-9_~+/=-])(?:[A-Za-z0-9._~+/=-]*[A-Za-z0-9_~+/=-])?"
+    r")"
 )
 _TELEGRAM_BOT_KEEP_ID_RE = re.compile(r"(/bot\d+:)[A-Za-z0-9_-]+", re.IGNORECASE)
 _TELEGRAM_BOT_MASK_ID_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)

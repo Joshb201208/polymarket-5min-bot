@@ -129,15 +129,37 @@ def test_legacy_secrets_surfaces_are_absent() -> None:
 def test_bot_and_bearer_words_in_plain_english_are_not_redacted():
     from stock_agent.logging_setup import redact_text
 
-    for text in ("clears when the bot finishes corrective orders", "Yesterday's Actual Bot Activity",
-                 "the bot re-checks quotes", "a bearer instrument"):
+    for text in (
+        "clears when the bot finishes corrective orders",
+        "The alert clears when the bot finishes.",
+        "Yesterday's Actual Bot Activity",
+        "Yesterday's Actual Bot Activity.",
+        "Check whether the bot reconnects...",
+        "the bot re-checks quotes",
+        "a bearer instrument.",
+    ):
         assert redact_text(text) == text
 
 
 def test_bot_and_bearer_credentials_still_redacted():
     from stock_agent.logging_setup import redact_text
 
-    for text in ("Bot AAAA0000.BBBB.CCCC0000dddd", "Bearer abcdefgh.ijklmnop.qrstuvwx",
-                 "bearer tok0000000000", "Bot Tok_en/0000+==", "Bot tokenwithnodigits.x"):
-        out = redact_text(text)
-        assert "[REDACTED]" in out and text.split()[1] not in out
+    sk_synth = "sk-" + ("A1" * 12)
+    rk_synth = "rk-" + ("B2" * 12)
+    pk_synth = "pk-" + ("C3" * 12)
+    alpha_synth = "Z" * 24
+    for text, expected in (
+        ("Bot AAAA0000.BBBB.CCCC0000dddd", "Bot [REDACTED]"),
+        ("Bearer abcdefgh.ijklmnop.qrstuvwx", "Bearer [REDACTED]"),
+        ("Bearer abcdefgh.ijklmnop.qrstuvwx.", "Bearer [REDACTED]."),
+        ("bearer tok0000000000", "bearer [REDACTED]"),
+        ("Sent bearer tok0000000000.", "Sent bearer [REDACTED]."),
+        ("Bot Tok_en/0000+==", "Bot [REDACTED]"),
+        ("Bot tokenwithnodigits.x", "Bot [REDACTED]"),
+        ("Bot tokenwithnodigits.x.", "Bot [REDACTED]."),
+        (f"Bearer {sk_synth}", "Bearer [REDACTED]"),
+        (f"Bearer {rk_synth}", "Bearer [REDACTED]"),
+        (f"Bearer {pk_synth}", "Bearer [REDACTED]"),
+        (f"Bearer {alpha_synth}", "Bearer [REDACTED]"),
+    ):
+        assert redact_text(text) == expected
