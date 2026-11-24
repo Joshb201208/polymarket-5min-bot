@@ -353,3 +353,57 @@ def test_existing_debit_spread_path_unchanged(env):
     assert o["status"] == "filled" and float(o["filled_avg_price"]) == pytest.approx(2.20)
     assert alpaca.cash == pytest.approx(100_000 - 440.0)
 
+
+
+# ------------------------------------------------------------ R6 evidence: activities are the executions
+def _fills(c, order_id):
+    acts = c.get(f"{BASE}/v2/account/activities/FILL").json()
+    return [a for a in acts if a["order_id"] == order_id]
+
+
+def test_single_leg_slices_post_one_fill_activity_each_at_their_own_price_and_time(env):
+    """Same order, 1 x $4 then 1 x $6: the endpoint reports what executed, slice by slice."""
+    clock, alpaca, c = env
+    sym = C(100)
+    alpaca.set_option_quote(sym, 3.90, 4.00)
+    alpaca.script_partial_fills(sym, [1, 1])
+    body = {"symbol": sym, "qty": "2", "side": "buy", "type": "limit", "limit_price": "6.00",
+            "time_in_force": "day", "position_intent": "buy_to_open", "client_order_id": "r6-slices"}
+    o = c.post(f"{BASE}/v2/orders", json=body).json()
+    alpaca.set_option_quote(sym, 5.90, 6.00)
+    clock.advance(minutes=1)
+    j = c.get(f"{BASE}/v2/orders/{o['id']}").json()
+    assert j["status"] == "filled" and float(j["filled_avg_price"]) == pytest.approx(5.00)
+    fills = sorted(_fills(c, o["id"]), key=lambda a: a["transaction_time"])
+    assert [(float(a["qty"]), float(a["price"]), float(a["cum_qty"])) for a in fills] == [(1, 4.0, 1), (1, 6.0, 2)]
+    assert fills[0]["transaction_time"] < fills[1]["transaction_time"]
+    assert [a["type"] for a in fills] == ["partial_fill", "fill"]
+
+
+def test_canceled_partial_keeps_filled_qty_in_order_and_activities(env):
+    clock, alpaca, c = env
+    sym = C(100)
+    alpaca.script_partial_fills(sym, [1, 1, 1])
+    body = {"symbol": sym, "qty": "3", "side": "buy", "type": "limit", "limit_price": "4.10",
+            "time_in_force": "day", "position_intent": "buy_to_open", "client_order_id": "r6-cancel"}
+    o = c.post(f"{BASE}/v2/orders", json=body).json()
+    assert c.delete(f"{BASE}/v2/orders/{o['id']}").status_code == 204
+    clock.advance(minutes=5)
+    j = c.get(f"{BASE}/v2/orders/{o['id']}").json()
+    assert j["status"] == "canceled" and j["filled_qty"] == "1"
+    fills = _fills(c, o["id"])
+    assert len(fills) == 1 and float(fills[0]["qty"]) == 1 and float(fills[0]["leaves_qty"]) == 2
+    assert alpaca.position(sym).qty == 1
+
+
+def test_mleg_unit_slices_post_per_leg_fill_activities_per_unit(env):
+    clock, alpaca, c = env
+    alpaca.script_mleg_partial_units([1, 1])
+    o = mleg(c, put_credit_spread(), -0.80, qty=2).json()
+    clock.advance(minutes=1)
+    legs = c.get(f"{BASE}/v2/orders/{o['id']}", params={"nested": "true"}).json()["legs"]
+    per_leg = {lg["symbol"]: _fills(c, lg["id"]) for lg in legs}
+    assert set(per_leg) == {P(95), P(90)}
+    for sym, fills in per_leg.items():
+        assert [float(a["qty"]) for a in fills] == [1, 1], sym
+        assert len({a["transaction_time"] for a in fills}) == 2, sym
