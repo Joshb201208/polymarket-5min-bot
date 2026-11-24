@@ -259,9 +259,34 @@ def test_disabled_desk_or_wrong_nomination_never_calls_providers():
     async def load(*args, **kwargs):
         pytest.fail("provider called")
 
-    for enabled, nomination in [(False, ORDINARY), (True, replace(ORDINARY, symbol="../bad"))]:
+    for enabled, nomination in [
+        (False, ORDINARY), (True, replace(ORDINARY, symbol="../bad")),
+        (True, replace(ORDINARY, symbol=None)), (True, replace(ORDINARY, source="unapproved")),
+    ]:
         f = OptionsFunnel(enabled=enabled, load=load, clock=lambda: NOW)
         assert asyncio.run(f.ideas(nomination, deadline=FUTURE)) == ()
+
+
+@pytest.mark.parametrize(("queued", "canonical"), [
+    ("scan", "orats_scan"), ("market_move", "rescan"), ("research", "equity_research"), ("news", "news"),
+])
+def test_persisted_nomination_sources_reach_snapshot_loader_as_canonical(queued, canonical):
+    nominations = []
+
+    async def load(nomination, *, deadline):
+        assert deadline == FUTURE
+        nominations.append(nomination)
+        return None
+
+    original = replace(ORDINARY, source=queued, direction="bearish", story_id="story-1")
+    funnel = OptionsFunnel(enabled=True, load=load, clock=lambda: NOW)
+    assert asyncio.run(funnel.ideas(original, deadline=FUTURE)) == ()
+    (normalized,) = nominations
+    assert normalized.source == canonical
+    assert (normalized.key, normalized.symbol, normalized.story_id, normalized.direction) == (
+        original.key, original.symbol, original.story_id, original.direction,
+    )
+    assert original.source == queued
 
 
 def test_ranked_handoff_matches_A_contract_after_integration(tmp_path):

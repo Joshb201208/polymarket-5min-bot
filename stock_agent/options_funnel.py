@@ -26,6 +26,7 @@ _ET = ZoneInfo("America/New_York")
 _BENCHMARKS = frozenset({"SPY", "QQQ", "IWM"})
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,9}", re.ASCII)
 _SOURCES = frozenset({"equity_research", "news", "orats_scan", "uw_flow", "hedge", "overlay", "rescan"})
+_PERSISTED_SOURCE_ALIASES = {"scan": "orats_scan", "market_move": "rescan", "research": "equity_research"}
 _TEMPLATE = {
     "long_call": ("directional", "bullish"),
     "long_put": ("directional", "bearish"),
@@ -49,9 +50,20 @@ class NominationLike(Protocol):
     @property
     def source(self) -> str: ...
     @property
-    def symbol(self) -> str: ...
+    def symbol(self) -> str | None: ...
     @property
     def story_id(self) -> str | None: ...
+    @property
+    def direction(self) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class _NormalizedNomination:
+    key: str
+    source: str
+    symbol: str
+    story_id: str | None
+    direction: str | None
 
 
 @dataclass(frozen=True)
@@ -522,8 +534,18 @@ class OptionsFunnel:
         self._bypass = frozenset(deterministic) & {"equity_thesis", "protect_lot", "hedge_beta"}
 
     async def ideas(self, nomination: NominationLike, *, deadline: datetime) -> tuple[DeskIdea, ...]:
-        if not self._enabled or nomination.source not in _SOURCES or not _SYMBOL.fullmatch(nomination.symbol):
+        if not self._enabled:
             return ()
+        symbol = nomination.symbol
+        source = _PERSISTED_SOURCE_ALIASES.get(nomination.source, nomination.source)
+        if source not in _SOURCES or not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
+            return ()
+        if source != nomination.source:
+            # G now emits canonical values, but claimed durable events can
+            # still predate the change. Preserve their IDs and metadata.
+            nomination = _NormalizedNomination(
+                nomination.key, source, symbol, nomination.story_id, nomination.direction,
+            )
         remaining = (deadline - self._clock()).total_seconds()
         if remaining <= 0:
             return ()
