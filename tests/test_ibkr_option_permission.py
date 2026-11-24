@@ -95,15 +95,18 @@ def make(world, gw, monkeypatch, *, level: int | None = 3, account: str = ACCOUN
         pytest.skip("option_open_permission seam is not on this branch yet (broker_execution_engineer)")
     alerts: list = []
     client.on_option_permission_dark = lambda family, title, body: alerts.append((family, title, body))
-    client.book_epoch_id = EPOCH
+    run(client.get_account())                          # connect: the account fingerprint comes from the session
+    client.book_epoch_id = EPOCH                        # the scheduler sets this after a bound preflight
+    if hasattr(client.options, "what_if_timeout_s"):
+        client.options.what_if_timeout_s = 0.05         # keep the ambiguous-timeout case fast
     return client, alerts
 
 
-def _legs_body(kind: str, cid: str):
+def _legs_body(kind: str, cid: str, credit: float = 1.05):
     from stock_agent.options_exec import open_legs, order_body
 
     if kind == CREDIT:   # sell 50P / buy 45P
-        return order_body(open_legs([(SYM[(50, "P")], "sell", 1), (SYM[(45, "P")], "buy", 1)]), 1, -1.05, cid,
+        return order_body(open_legs([(SYM[(50, "P")], "sell", 1), (SYM[(45, "P")], "buy", 1)]), 1, -credit, cid,
                           expect="credit")
     return order_body(open_legs([(SYM[(45, "C")], "buy", 1), (SYM[(50, "C")], "sell", 1)]), 1, 2.00, cid,
                       expect="debit")
@@ -173,6 +176,7 @@ def test_dark_latch_survives_a_restart(world, gw, monkeypatch):
     gw.behaviour.options_level = 2
     run(_ok(b, CREDIT, 3, _legs_body(CREDIT, "sa-pp-7")))
     gw.behaviour.options_level = 3                      # even if the account later looks fine
+    b.ib.disconnect()                                   # the restarted process reuses the client id
     b2, alerts2 = make(world, gw, monkeypatch, level=3)
     assert run(_ok(b2, CREDIT, 3)) == "denied"
     assert CREDIT in b2.option_permission_state(epoch_id=EPOCH)
@@ -228,9 +232,10 @@ def test_late_async_permission_rejection_on_a_working_order_is_caught(world, gw,
     b, alerts = make(world, gw, monkeypatch, level=3)
 
     async def go():
-        body = _legs_body(CREDIT, "sa-pp-11")
+        body = _legs_body(CREDIT, "sa-pp-11", credit=1.90)   # not marketable: it rests
         assert await _ok(b, CREDIT, 3, body) == "permitted"
         await b.submit_raw_order(body)                  # acknowledged, resting
+        assert any(not r.done for r in gw.orders.values())
         gw.reject_late()                                # 201 permission arrives on errorEvent later
         await asyncio.sleep(0)
     run(go())
