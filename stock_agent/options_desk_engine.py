@@ -266,8 +266,9 @@ class DeskEngineMixin:
         return select(self._request(f, v, chain, pricing_at, **kw))
 
     async def _selection_inputs(self, idea: DeskIdea | None, f: Family, sym: str, snap: Any, *,
-                                now: datetime, policy: Any = None) -> dict[str, Any]:
+                                now: datetime | None = None, policy: Any = None) -> dict[str, Any]:
         """The idea-dependent selection inputs, shared by preview and the open path."""
+        now = now if now is not None else self._now()  # type: ignore[attr-defined]
         kw: dict[str, Any] = {}
         if self._capability("real_commissions"):
             fee = await self._broker_fee(sym, now)
