@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from stock_agent.config import Config
-from stock_agent.ledger import BookSnapshot, OpenOrder
+from stock_agent.ledger import BookSnapshot, Holding, OpenOrder, PositionMeta
 from stock_agent.options_desk_risk import (
     SMALL_PROFILE,
     STANDARD_PROFILE,
@@ -226,7 +226,8 @@ TODAY = date(2026, 11, 24)
 
 def stress_leg(right="call", strike="100", *, contracts=1, **override):
     default = dict(contract="SYNTH", underlying="SYN", issuer="SYN", expiry=EXPIRY, right=right, spot=D(100),
-                   strike=D(strike), contracts=contracts, bid=D(2), ask=D("2.10"), iv=D(".3"))
+                   strike=D(strike), contracts=contracts, bid=D(2), ask=D("2.10"), iv=D(".3"),
+                   quote_at=NOW, spot_at=NOW, quote_grade="realtime")
     return StressLeg(**(default | override))
 
 
@@ -381,7 +382,8 @@ def test_final_v2_uses_real_registry_payoff_for_signed_credit_and_separate_buyin
 
 def test_final_v2_low_grade_is_paper_one_lot_only_and_drawdown_at_equality_wins():
     intent, controls = desk_fixture(credit=False)
-    weak = replace(intent, option_quote_grade="indicative")
+    weak = replace(intent, option_quote_grade="indicative",
+                   option_stress_legs=(replace(intent.option_stress_legs[0], quote_grade="indicative"),))
     assert manager().evaluate_trade(account(), weak, controls=controls).ok
     two = replace(weak, qty=D(2), option_net_premium=D(410), option_cash_debit=D(410),
                   option_stress_legs=(replace(weak.option_stress_legs[0], contracts=2),))
@@ -396,3 +398,105 @@ def test_final_v2_uw_flow_stays_at_one_lot_even_with_active_family_and_realtime_
     pr = tuple(replace(leg, contracts=leg.contracts * 2) for leg in intent.option_stress_legs)
     two = replace(intent, qty=D(2), option_net_premium=D(-240), option_stress_legs=pr, option_idea_source="uw_flow")
     assert "desk_probation_lots" in manager().evaluate_trade(account(), two, controls=controls).reasons
+
+
+def test_normalized_stress_inputs_keep_original_timestamp_and_reject_stale_or_future_spot():
+    good = stress_leg(quote_grade="delayed", quote_delay_s=900, quote_at=NOW - timedelta(seconds=920))
+    assert good.fresh(NOW)
+    assert not good.fresh(NOW + timedelta(seconds=121))
+    assert not replace(good, spot_at=NOW + timedelta(seconds=1)).fresh(NOW)
+    assert not replace(good, quote_at=NOW - timedelta(seconds=999), quote_delay_s=0).fresh(NOW)
+    assert not replace(good, quote_at=None).fresh(NOW)
+
+
+def test_final_v2_rejects_stale_stress_marks_or_mismatched_quote_grade():
+    at, controls = desk_fixture(credit=False)
+    stress = at.option_stress_legs[0]
+    for stale in (replace(stress, quote_at=NOW - timedelta(seconds=121)),
+                  replace(stress, spot_at=NOW - timedelta(seconds=121)), replace(stress, spot_at=None)):
+        rejected = manager().evaluate_trade(account(), replace(at, option_stress_legs=(stale,)), controls=controls)
+        assert rejected.reasons == ("desk_option_stress_stale",)
+    mismatched = replace(at, option_stress_legs=(replace(stress, quote_grade="indicative"),))
+    assert manager().evaluate_trade(account(), mismatched, controls=controls).reasons == (
+        "desk_option_quote_grade_mismatch",
+    )
+
+
+def test_final_v2_prices_worst_credit_rung_and_checks_margin_against_written_reservation():
+    at, controls = desk_fixture()
+    risk = manager()
+    first = risk.evaluate_trade(account(), replace(at, option_worst_net_premium=D(-90)), controls=controls)
+    assert first.ok, first.reasons
+    reservation = first.option_order_risk
+    assert reservation.max_loss == D(420)
+    assert reservation.broker_bp_required == D(410)
+    assert reservation.options_bp_reserved == D(510)
+    assert reservation.maintenance_reserved == D(500)
+    assert risk.evaluate_trade(account(), replace(at, option_worst_net_premium=D(-90),
+                                                  option_risk_reservation=reservation), controls=controls).ok
+    for bad in (replace(reservation, maintenance_reserved=D("499.99")),
+                replace(reservation, options_bp_reserved=D("509.99")),
+                replace(reservation, max_loss=D("419.99"))):
+        order = replace(at, option_worst_net_premium=D(-90), option_risk_reservation=bad)
+        assert risk.evaluate_trade(account(), order, controls=controls).reasons == (
+            "desk_option_reservation_insufficient",
+        )
+    assert risk.evaluate_trade(account(), replace(at, option_worst_net_premium=D(-121)),
+                               controls=controls).reasons == ("desk_option_worst_limit",)
+
+
+def test_final_v2_recomputes_greeks_instead_of_trusting_caller_aggregate():
+    model = pytest.importorskip("stock_agent.options_structs")
+    at, controls = desk_fixture(credit=False)
+    fictional = dict(delta=D(0), gamma=D(0), vega=D(0), theta=D(0))
+    contract = "SYN261218C00500000"
+    at = replace(at, option_legs=(model.LegSpec(contract, "buy", "call", 500.0, EXPIRY),),
+                 option_stress_legs=(stress_leg(strike="500", spot=D(500), contract=contract),),
+                 option_greeks=fictional)
+    assert "desk_issuer_delta" in manager().evaluate_trade(account(), at, controls=controls).reasons
+
+
+def stock_fill_books():
+    sectors = ("Energy", "Financials", "Industrials", "Information Technology", "Health Care",
+               "Real Estate", "Materials", "Utilities", "Communication Services")
+    holdings = tuple(Holding(
+        f"VX{tag}", D(100), D(100), D(100), D(100), True, D(10000), None,
+        meta=PositionMeta(f"lot-{tag}", f"VX{tag}", sector=sector),
+    ) for tag, sector in zip("ABCDEFGHI", sectors, strict=True))
+    base = replace(account(), equity=D(100_000), long_mv=D(80_000), holdings=holdings[:-1])
+    after = replace(base, long_mv=D(90_000), holdings=holdings, cash=D(60_000))
+    betas = {holding.symbol: D(2) for holding in holdings}
+    betas["SYN"] = D(2)
+    brake = observe_brake(BrakeState(), session=1, pnl=D(0), equity=base.equity)
+    ctx = DeskRiskContext(TODAY, TODAY + timedelta(days=1), (), D(0), 0, False, brake, D(60000),
+                          stock_betas=betas, session_index=1)
+    buy = TradeIntent(TradeKind.BUY, holdings[-1].symbol, D(100), D(100), D(100), sectors[-1],
+                      raw_conviction=10, effective_conviction=10, analysis_price=D(100),
+                      signal_at=NOW, quote_at=NOW, stop_distance=D(".07"))
+    return base, buy, after, RiskControls(options_desk=ctx)
+
+
+def test_stock_fill_admission_stays_unchanged_and_creates_visible_desk_stress_status():
+    risk = manager()
+    before, buy, after, controls = stock_fill_books()
+    assert "account_stress_index" not in risk.desk_stress_status(before, controls=controls)
+    typed = risk.evaluate_trade(before, buy, controls=controls)
+    assert typed.ok, typed.reasons
+    assert typed == manager(desk=False).evaluate_trade(before, buy, controls=controls)
+    assert set(risk.desk_stress_status(after, controls=controls)) == {"account_stress_index", "account_beta_delta"}
+
+
+def test_stock_fill_then_blocks_new_stress_but_not_a_stress_reducing_option():
+    model = pytest.importorskip("stock_agent.options_structs")
+    intent, _ = desk_fixture(credit=False)
+    risk = manager()
+    _, _, after, controls = stock_fill_books()
+    call = replace(intent, option_stress_legs=(replace(intent.option_stress_legs[0], beta=D(2)),))
+    assert {"account_beta_delta", "account_stress_index"} <= set(
+        risk.evaluate_trade(after, call, controls=controls).reasons,
+    )
+    contract = "SYN261218P00100000"
+    put = replace(intent, option_family="long_put", option_legs=(model.LegSpec(contract, "buy", "put", 100.0, EXPIRY),),
+                  option_stress_legs=(stress_leg("put", contract=contract, beta=D(2)),))
+    result = risk.evaluate_trade(after, put, controls=controls)
+    assert result.ok, result.reasons

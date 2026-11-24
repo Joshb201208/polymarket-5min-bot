@@ -310,6 +310,11 @@ class OptionOrderRisk:
     assignment_notional: Decimal
     notes: tuple[str, ...] = ()
 
+    def covers(self, other: "OptionOrderRisk") -> bool:
+        limits = ("max_loss", "cash_reserved", "options_bp_reserved", "broker_bp_required",
+                  "maintenance_reserved", "assignment_notional")
+        return all(getattr(self, key) >= getattr(other, key) >= ZERO for key in limits)
+
 
 def option_order_costs(
     economics: object, *, net: Decimal, lots: int, ratios: Sequence[int], fee: Decimal,
@@ -353,6 +358,7 @@ class DeskRiskContext:
 def stress_legs_from(
     selection: "Selection", chain: "ChainView", *, lots: int = 1, issuer: str | None = None,
     dividends: tuple[Dividend, ...] | None = None, beta: Decimal = D(1), rate: Decimal = D(".04"),
+    quote_delay_s: int = 0,
 ) -> tuple[StressLeg, ...]:
     """Link each exact selected leg to its own quote; do not trust aggregate IV/Greeks."""
     if type(lots) is not int or lots < 1:
@@ -365,10 +371,13 @@ def stress_legs_from(
         if (q.symbol != leg.symbol or q.underlying != chain.underlying
                 or q.expiry != leg.expiry or q.type != leg.type or decimal(q.strike) != decimal(leg.strike)):
             raise ValueError("option stress quote does not match selected leg")
+        grade = str(getattr(q, "grade", "indicative"))
         result.append(with_risk_iv(StressLeg(
             leg.symbol, chain.underlying, issuer or chain.underlying, leg.expiry, leg.type,
             decimal(leg.strike), decimal(chain.spot), lots * leg.ratio * (1 if leg.side == "buy" else -1),
             decimal(q.bid), decimal(q.ask), None if q.iv is None else decimal(q.iv), dividends, beta, 100, rate,
+            quote_at=q.quote_at, spot_at=chain.spot_at, quote_grade=grade,
+            quote_delay_s=quote_delay_s if grade == "delayed" else 0,
         ), chain.today))
     return tuple(result)
 

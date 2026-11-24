@@ -1,7 +1,7 @@
 """Scenario repricing inputs are independent of strategy selection and broker I/O."""
 
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from math import exp, isfinite, sqrt
@@ -41,6 +41,10 @@ class StressLeg:
     beta: Decimal = D(1)
     multiplier: int = 100
     rate: Decimal = D(".04")
+    quote_at: datetime | None = None
+    spot_at: datetime | None = None
+    quote_grade: str | None = None
+    quote_delay_s: int = 0
 
     def __post_init__(self) -> None:
         numbers = (self.strike, self.spot, self.bid, self.ask, self.beta, self.rate)
@@ -48,8 +52,18 @@ class StressLeg:
                 or any(not x.is_finite() for x in numbers) or min(self.strike, self.spot) <= ZERO
                 or not ZERO <= self.bid <= self.ask or self.ask <= ZERO
                 or type(self.contracts) is not int or self.contracts == 0 or self.multiplier != 100
+                or type(self.quote_delay_s) is not int or self.quote_delay_s not in {0, 900}
+                or (self.quote_delay_s != 0 and self.quote_grade != "delayed")
+                or (self.quote_grade is not None and self.quote_grade not in {"realtime", "delayed", "indicative"})
                 or (self.iv is not None and (not self.iv.is_finite() or not ZERO < self.iv <= 5))):
             raise ValueError("invalid or unsupported stress option leg")
+
+    def fresh(self, now: datetime, *, max_age: int = 120) -> bool:
+        if (now.tzinfo is None or self.quote_at is None or self.spot_at is None
+                or self.quote_at.tzinfo is None or self.spot_at.tzinfo is None or self.quote_grade is None):
+            return False
+        quote_age = (now - self.quote_at).total_seconds() - self.quote_delay_s
+        return 0 <= quote_age <= max_age and 0 <= (now - self.spot_at).total_seconds() <= max_age
 
     @property
     def shares(self) -> int:
@@ -241,11 +255,12 @@ def _leg_stress(
 def stress_reasons(
     *, existing: tuple[StressLeg, ...], candidate: tuple[StressLeg, ...], stocks: tuple[StressStock, ...],
     equity: Decimal, maintenance: Decimal, as_of: date, next_session: date, friction: Decimal,
+    report_existing: bool = False, baseline_maintenance: Decimal | None = None,
 ) -> tuple[str, ...]:
     if not all(x.is_finite() for x in (equity, maintenance, friction)) or min(equity, maintenance, friction) < ZERO:
         raise ValueError("invalid account stress inputs")
     all_legs = (*existing, *candidate)
-    if not candidate or equity <= ZERO:
+    if (not candidate and not report_existing) or equity <= ZERO:
         raise ValueError("option order missing its stress legs")
     issuers = {s.issuer for s in stocks} | {leg.issuer for leg in all_legs}
     reasons: set[str] = set()
@@ -261,10 +276,27 @@ def stress_reasons(
             reasons.add(f"desk_stress_{scenario.kind}")
         account_loss = -(options_pnl + stock_pnl)
         if (scenario.account_cap is not None and account_loss > equity * scenario.account_cap
-                and account_loss >= -(existing_pnl + stock_pnl)):
+                and (report_existing or account_loss >= -(existing_pnl + stock_pnl))):
             reasons.add(f"account_stress_{scenario.kind}")
         equity_after = equity - account_loss
         delivery_maintenance = sum((i[1] for i in (*existing_shocks, *new_shocks)), ZERO)
-        if equity_after <= ZERO or equity_after - maintenance - delivery_maintenance < equity_after * D(".15"):
+        if equity_after <= ZERO:
             reasons.add("account_stress_maintenance")
+        else:
+            excess = (equity_after - maintenance - delivery_maintenance) / equity_after
+            if excess < D(".15"):
+                # A hedge can improve a pre-existing scenario breach, but a new
+                # package can never create a breach or worsen one. The actual
+                # account's 25% floor is enforced separately before any stress.
+                before_equity = equity + stock_pnl + existing_pnl
+                if report_existing or baseline_maintenance is None:
+                    reasons.add("account_stress_maintenance")
+                elif before_equity <= ZERO:
+                    # A solvent projected account is an improvement.
+                    continue
+                else:
+                    before_delivery = sum((i[1] for i in existing_shocks), ZERO)
+                    before_excess = (before_equity - baseline_maintenance - before_delivery) / before_equity
+                    if before_excess >= D(".15") or excess <= before_excess:
+                        reasons.add("account_stress_maintenance")
     return tuple(sorted(reasons))
