@@ -1,0 +1,187 @@
+"""The IBKR fill journal: the durable record of every execution and commission report
+(INTERFACES §7, §8, §10 g). IB Gateway re-serves executions only since midnight, so the
+journal is written as each callback arrives (write-ahead, committed before return),
+and `get_activities` is served from it in Alpaca's FILL activity shape.
+
+Sources:
+- Execution / permId / orderRef, current day only:
+  https://www.interactivebrokers.com/docs/tws-api/doc/order-management/execution-details
+- Commission reports; corrections share an execId prefix:
+  https://interactivebrokers.github.io/tws-api/executions_commissions.html
+- Unset numeric values are the max-double sentinel (never zero).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from stock_agent.ibkr.contracts import occ_from_local_symbol
+
+UNSET_DOUBLE = sys.float_info.max
+OUR_PREFIX = "sa-"
+LIQUIDATION_SOURCE = "ibkr::auto_liquidate"  # BrokerOrder.source when any execution has liquidation != 0
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS execs (
+  exec_id TEXT PRIMARY KEY,
+  correction_key TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  perm_id INTEGER NOT NULL,
+  api_order_id INTEGER NOT NULL,
+  client_id INTEGER NOT NULL,
+  order_ref TEXT NOT NULL,
+  con_id INTEGER NOT NULL,
+  sec_type TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  shares REAL NOT NULL,
+  price REAL NOT NULL,
+  cum_qty REAL,
+  exec_time TEXT NOT NULL,
+  liquidation INTEGER NOT NULL DEFAULT 0,
+  commission REAL,
+  commission_currency TEXT,
+  received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS execs_perm ON execs(perm_id);
+CREATE INDEX IF NOT EXISTS execs_ref ON execs(order_ref);
+CREATE INDEX IF NOT EXISTS execs_key ON execs(correction_key);
+"""
+
+
+def correction_key(exec_id: str) -> str:
+    return exec_id.rsplit(".", 1)[0] if "." in exec_id else exec_id
+
+
+def _rank(exec_id: str) -> int:
+    tail = exec_id.rsplit(".", 1)[-1] if "." in exec_id else ""
+    return int(tail) if tail.isdigit() else 0
+
+
+def _num(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or abs(f) >= UNSET_DOUBLE / 2:
+        return None
+    return f
+
+
+def _aware(t: Any) -> datetime:
+    if isinstance(t, datetime):
+        return t if t.tzinfo else t.replace(tzinfo=UTC)
+    d = datetime.fromisoformat(str(t).replace("Z", "+00:00"))
+    return d if d.tzinfo else d.replace(tzinfo=UTC)
+
+
+def _symbol(contract: Any) -> str:
+    if getattr(contract, "secType", "") == "OPT":
+        return occ_from_local_symbol(getattr(contract, "localSymbol", ""))
+    return str(getattr(contract, "symbol", ""))
+
+
+class FillJournal:
+    def __init__(self, path: str | Path = ":memory:", *, clock: Any = None) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.executescript(_SCHEMA)
+        self._lock = threading.Lock()
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    def close(self) -> None:
+        self._db.close()
+
+    # ---------------------------------------------------------------- write side
+    def record_execution(self, contract: Any, execution: Any) -> bool:
+        """Journal one execDetails callback. BAG parent executions are not fills of a
+        contract and are skipped; legs are kept. Returns True when a row was written."""
+        if getattr(contract, "secType", "") == "BAG":
+            return False
+        eid = str(execution.execId)
+        sym = _symbol(contract)
+        if not eid or not sym:
+            raise ValueError("execution without execId or symbol")
+        side = {"BOT": "buy", "SLD": "sell"}.get(str(execution.side))
+        if side is None:
+            raise ValueError(f"unknown execution side {execution.side!r}")
+        row = (eid, correction_key(eid), _rank(eid), int(execution.permId or 0), int(execution.orderId or 0),
+               int(getattr(execution, "clientId", 0) or 0), str(getattr(execution, "orderRef", "") or ""),
+               int(getattr(contract, "conId", 0) or 0), str(contract.secType), sym, side, float(execution.shares),
+               float(execution.price), _num(getattr(execution, "cumQty", None)), _aware(execution.time).isoformat(),
+               1 if int(getattr(execution, "liquidation", 0) or 0) else 0, self._clock().isoformat())
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO execs (exec_id, correction_key, rank, perm_id, api_order_id, client_id, order_ref,"
+                " con_id, sec_type, symbol, side, shares, price, cum_qty, exec_time, liquidation, received_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exec_id) DO UPDATE SET"
+                " perm_id=excluded.perm_id, shares=excluded.shares, price=excluded.price,"
+                " cum_qty=excluded.cum_qty, exec_time=excluded.exec_time, liquidation=excluded.liquidation",
+                row)
+        return True
+
+    def record_commission(self, report: Any) -> None:
+        """Journal a commissionReport. The sentinel / missing value stays NULL (never 0)."""
+        eid = str(report.execId)
+        fee = _num(getattr(report, "commission", None))
+        ccy = str(getattr(report, "currency", "") or "") or None
+        with self._lock:
+            self._db.execute("UPDATE execs SET commission=?, commission_currency=? WHERE exec_id=?", (fee, ccy, eid))
+
+    # ----------------------------------------------------------------- read side
+    def activities(self, *, after: datetime | None = None, order_id: str | None = None) -> list[dict]:
+        q = "SELECT * FROM execs"
+        args: list[Any] = []
+        if order_id is not None:
+            if not str(order_id).isdigit():
+                return []
+            q += " WHERE perm_id=?"
+            args.append(int(order_id))
+        self._db.row_factory = sqlite3.Row
+        try:
+            rows = list(self._db.execute(q, args))
+        finally:
+            self._db.row_factory = None
+        newest: dict[str, sqlite3.Row] = {}
+        for r in rows:
+            k = r["correction_key"]
+            if k not in newest or r["rank"] > newest[k]["rank"]:
+                newest[k] = r
+        out = []
+        for r in sorted(newest.values(), key=lambda r: (r["exec_time"], r["exec_id"])):
+            t = datetime.fromisoformat(r["exec_time"])
+            if after is not None and t <= _aware(after):
+                continue
+            ours = r["order_ref"].startswith(OUR_PREFIX)
+            if r["perm_id"] == 0 and ours:
+                continue  # our order without a permId yet: hold, never a pending: id
+            out.append({
+                "activity_type": "FILL", "id": r["exec_id"], "order_id": str(r["perm_id"]),
+                "client_order_id": r["order_ref"], "symbol": r["symbol"], "side": r["side"],
+                "qty": f"{r['shares']:g}", "price": f"{r['price']:g}", "cum_qty": None if r["cum_qty"] is None
+                else f"{r['cum_qty']:g}", "transaction_time": t.isoformat(), "type": "fill",
+                "commission": r["commission"], "commission_currency": r["commission_currency"],
+                "correction_key": r["correction_key"], "source": "ibkr_execution",
+                "foreign": r["perm_id"] == 0 or not ours, "liquidation": bool(r["liquidation"]),
+                "asset_class": "us_option" if r["sec_type"] == "OPT" else "us_equity",
+            })
+        return out
+
+    def liquidated_perm_ids(self) -> set[int]:
+        return {int(r[0]) for r in self._db.execute("SELECT DISTINCT perm_id FROM execs WHERE liquidation=1")}
+
+    def exec_ids(self) -> set[str]:
+        return {r[0] for r in self._db.execute("SELECT exec_id FROM execs")}
+
+
+__all__ = ["LIQUIDATION_SOURCE", "OUR_PREFIX", "UNSET_DOUBLE", "FillJournal", "correction_key"]

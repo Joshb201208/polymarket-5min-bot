@@ -162,3 +162,24 @@ def test_exercise_and_lapse_args_and_never_for_cash_settled():
 def test_bad_symbol():
     with pytest.raises(ContractError):
         parse_occ("AAA")
+
+
+def test_index_settlement_proof():
+    from types import SimpleNamespace as NS
+
+    from stock_agent.ibkr.contracts import index_settlement_proof
+
+    def det(**kw):
+        c = NS(localSymbol="XSP   261218P00500000", tradingClass="XSP", multiplier="100")
+        for k in ("localSymbol", "tradingClass", "multiplier"):
+            if k in kw:
+                setattr(c, k, kw.pop(k))
+        return NS(contract=c, **{"underSecType": "IND", "realExpirationDate": "20261218",
+                                 "lastTradeTime": "16:15:00", **kw})
+
+    assert index_settlement_proof(X_P500, det())[0]
+    assert not index_settlement_proof(X_P500, det(tradingClass="XSPAM"))[0]
+    assert not index_settlement_proof(X_P500, det(realExpirationDate="20261217"))[0]
+    assert not index_settlement_proof(X_P500, det(lastTradeTime="09:30:00"))[0]
+    assert not index_settlement_proof(X_P500, det(localSymbol="XSP   261218P00495000"))[0]
+    assert not index_settlement_proof(P95, det())[0]

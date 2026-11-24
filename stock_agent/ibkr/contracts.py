@@ -148,3 +148,43 @@ class ConIdCache:
         if unresolved:
             raise ContractError(f"no IBKR contract for {', '.join(unresolved)}")
         return out
+
+
+def index_settlement_proof(symbol: str, details: Any) -> tuple[bool, str]:
+    """(proved, reason) that an index option leg is the PM-settled, European, cash-settled
+    series (I20). `details` is an ib_async ContractDetails for exactly this OCC symbol.
+
+    Evidence used (all must hold): known root in INDEX_OPTIONS; qualified localSymbol
+    equals `symbol`; tradingClass equals the spec's PM class; underSecType IND;
+    multiplier 100; realExpirationDate equals the OCC expiry; lastTradeTime, when given,
+    is in the afternoon (AM-settled series stop trading the day before). European style
+    and cash settlement are the Cboe product spec for that trading class:
+    https://www.cboe.com/tradable-products/sp-500/xsp-options/ . The PM/AM reading of
+    lastTradeTime is a first-contact check (ASSUMPTIONS.md); a ticker alone never proves.
+    """
+    try:
+        p = parse_occ(symbol)
+    except ContractError as e:
+        return False, str(e)
+    spec = INDEX_OPTIONS.get(p.root)
+    if spec is None:
+        return False, f"{p.root} is not a known cash-settled index option"
+    c = getattr(details, "contract", None)
+    if c is None:
+        return False, "no contract details"
+    if occ_from_local_symbol(getattr(c, "localSymbol", "")) != symbol:
+        return False, "details are for a different series"
+    if getattr(c, "tradingClass", "") != spec.trading_class:
+        return False, f"trading class {getattr(c, 'tradingClass', '')!r} is not {spec.trading_class}"
+    if getattr(details, "underSecType", "") != spec.underlying_sec_type:
+        return False, "underlying is not an index"
+    if str(getattr(c, "multiplier", "")) != str(spec.multiplier):
+        return False, "multiplier differs"
+    real = str(getattr(details, "realExpirationDate", "") or "")
+    if real != p.ymd:
+        return False, f"real expiration {real or 'missing'} differs from {p.ymd}"
+    ltt = str(getattr(details, "lastTradeTime", "") or "")
+    hhmm = ltt.split(" ")[-1].replace(":", "")[:4]
+    if hhmm and hhmm.isdigit() and int(hhmm) < 1200:
+        return False, f"last trade time {ltt} looks AM-settled"
+    return True, "pm/european/cash proved"

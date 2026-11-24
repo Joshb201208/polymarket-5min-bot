@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 MULTIPLIER = 100
 MAX_LEGS = 4
 MAX_CONTRACTS_PER_ORDER = 1000  # Alpaca expiration FAQ: 1,000 contracts or $50M notional per order
-BROKER_LIQUIDATION_SOURCES = frozenset({"alpaca::auto_liquidate", "admin"})
+BROKER_LIQUIDATION_SOURCES = frozenset({"alpaca::auto_liquidate", "ibkr::auto_liquidate", "admin"})
 
 Side = Literal["buy", "sell"]
 Intent = Literal["buy_to_open", "sell_to_open", "buy_to_close", "sell_to_close"]
