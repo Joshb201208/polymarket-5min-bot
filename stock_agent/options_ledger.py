@@ -816,15 +816,20 @@ class OptionsLedger:
                         return f"quote for {k} on {cid} is after its own fill"
                     if gap > age:
                         return f"stale quote for {k} on {cid} ({gap:.0f}s before its fill)"
-                    lq = _hc.LegQuote(qt[0], qt[1], ts)
-                legs.append(_hc.LegFill(symbol=k, side="buy" if int(f["qty"]) > 0 else "sell", ratio=r_,
-                                        price=float(f["price"]), quote=lq))
+                    lq = (qt[0], qt[1], ts)
+                legs.append((k, "buy" if int(f["qty"]) > 0 else "sell", r_, float(f["price"]), lq))
             if len(units) != 1:
                 return f"leg fills of slice {i + 1} on {cid} break the lot ratio"
-            # each quote is checked above against its own leg's fill; the model re-checks
-            # against the slice's earliest leg, which can only reject more, never accept more
-            # (its after-fill test is stricter; its staleness test is covered by ours)
-            slices.append((min(times), units.pop(), legs))
+            # J's Execution has one time.  Each quote was validated above against its own
+            # leg's fill time; the model's re-check runs at the slice's earliest leg, so a
+            # timely quote for a later leg (stamped between the two fills) is handed over
+            # at min(quote time, slice time): bid/ask unchanged, and the model's age test
+            # (slice time - quote time) is never longer than the validated own-leg age.
+            at = min(times)
+            slices.append((at, units.pop(), [
+                _hc.LegFill(symbol=k, side=sd, ratio=r_, price=px,
+                            quote=None if lq is None else _hc.LegQuote(lq[0], lq[1], min(lq[2], at)))
+                for k, sd, r_, px, lq in legs]))
         total = sum(u for _, u, _ in slices)
         if total != int(o["filled_qty"]):
             return f"leg fills on {cid} prove {total} of {o['filled_qty']} filled units"

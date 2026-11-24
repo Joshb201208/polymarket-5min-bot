@@ -202,6 +202,16 @@ def test_legs_paired_within_window_with_own_valid_quotes_score(led):
     assert s3["pnl_live_equiv_usd"] is None and "not proved to pair" in s3["live_equiv_reason"]
 
 
+def test_later_leg_quote_between_the_two_fills_is_timely_and_scores(led):
+    """Analyst pin: A fills at T0, B at T0+2s; B's quote at T0+1s is before B's own fill,
+    so it is valid even though it is after A's.  Must score, and equal the same trade
+    with both quotes before T0 (the quote's bid/ask, not its stamp, sets the price)."""
+    s = _spread_open(led, (T0, T0 + timedelta(seconds=2)), (T0 - timedelta(seconds=1), T0 + timedelta(seconds=1)))
+    assert s["live_equiv_reason"] is None, s["live_equiv_reason"]
+    ref = _spread_open(led, (T0, T0 + timedelta(seconds=2)), (T0 - timedelta(seconds=1),) * 2)
+    assert s["pnl_live_equiv_usd"] == pytest.approx(ref["pnl_live_equiv_usd"])
+
+
 def test_each_leg_quote_is_aged_against_its_own_fill(led):
     # B fills 2s after A; B's quote is 119s before A (121s before B's own fill): stale for B
     s = _spread_open(led, (T0, T0 + timedelta(seconds=2)), (T0 - timedelta(seconds=5), T0 - timedelta(seconds=119)))
