@@ -1,0 +1,285 @@
+"""Production evidence loader for the flagged options scheduler.
+
+No model or broker order calls. F assembles evidence from the managed data
+clients and A's no-order preview. Unknown inputs stay missing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from stock_agent.fundamentals_service import release_time
+from stock_agent.http_safety import SafeHttpError
+from stock_agent.options_families import Family, Role, View
+from stock_agent.options_funnel import (
+    CandidateSnapshot, EventFacts, EvidenceRef, FlowNomination, NominationLike, TemplateFacts, ThesisFacts,
+    event_facts_from_orats, nominate_flow,
+)
+from stock_agent.options_ideas import BASE_PREDICATES, DeskIdea, EntryProof, IdeaSource, ProofKind
+from stock_agent.options_registry import REGISTRY
+from stock_agent.options_select import Selection
+from stock_agent.options_tables import FEE_PER_CONTRACT
+from stock_agent.orats_client import OratsTier
+from stock_agent.uw_client import FlowAlert, UWError
+
+_ET = ZoneInfo("America/New_York")
+_FINNHUB = "https://finnhub.io/api/v1/calendar/earnings"
+_EVENT_FAMILIES = (Family.LONG_STRADDLE,)
+_OBSERVATION_LIMIT = timedelta(seconds=120)
+_CALENDAR_TTL = timedelta(minutes=3)
+
+
+@dataclass(frozen=True)
+class _Earnings:
+    day: date
+    timing: str
+
+
+class OptionsSnapshotService:
+    def __init__(self, *, config, orats, uw, options, ledger, prices, research_store,
+                 clock: Callable[[], datetime], http):
+        self.config, self.orats, self.uw, self.options, self.ledger = config, orats, uw, options, ledger
+        self.http, self.clock = http, clock
+        self._calendar: dict[str, _Earnings | None] = {}
+        self._calendar_at: datetime | None = None
+        self._calendar_lock = asyncio.Lock()
+        self._flows: dict[str, FlowAlert] = {}
+        self._reasons: dict[str, str] = {}
+
+    def reason(self, nomination: NominationLike) -> str:
+        return self._reasons.get(nomination.symbol, "no_verified_setup")
+
+    async def poll(self, *, symbols: Iterable[str], now: datetime, deadline: datetime) -> tuple[FlowNomination, ...]:
+        """Budgeted positioning nominations, never permission to trade."""
+        universe = tuple(dict.fromkeys(symbols))[:96]
+        if not universe or not getattr(self.config, "UNUSUAL_WHALES_ENABLED", False) or now >= deadline:
+            return ()
+        try:
+            async with asyncio.timeout((deadline - now).total_seconds()):
+                rows = await self.uw.flow_alerts(universe, since=now - timedelta(minutes=5))
+        except (UWError, TimeoutError, ValueError):
+            return ()
+        now = self.clock()
+        self._flows = {k: row for k, row in self._flows.items() if now - row.observed_at < timedelta(minutes=5)}
+        nominations = nominate_flow(rows, universe, now)
+        keys = {n.key for n in nominations}
+        self._flows.update({f"uw_flow:{row.event_id}": row for row in rows if f"uw_flow:{row.event_id}" in keys})
+        self._flows = dict(tuple(self._flows.items())[-300:])
+        return nominations
+
+    async def _update_calendar(self) -> bool:
+        if not self.config.FINNHUB_API_KEY:
+            return False
+        async with self._calendar_lock:
+            now = self.clock()
+            if self._calendar_at is not None and timedelta(0) <= now - self._calendar_at < _CALENDAR_TTL:
+                return True
+            today = now.astimezone(_ET).date()
+            try:
+                response = await self.http.get(_FINNHUB, params={
+                    "from": today.isoformat(), "to": (today + timedelta(days=65)).isoformat(),
+                }, timeout=4.0)
+                if response.status_code != 200 or len(response.content) > 2 * 1024 * 1024:
+                    return False
+                body = response.json()
+            except (httpx.HTTPError, ValueError):
+                return False
+            rows = body.get("earningsCalendar") if isinstance(body, dict) else None
+            if not isinstance(rows, list) or len(rows) > 12_000:
+                return False
+            events: dict[str, _Earnings | None] = {}
+            ambiguous = set()
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+                    continue
+                try:
+                    day = date.fromisoformat(row.get("date", ""))
+                except (TypeError, ValueError):
+                    continue
+                if day < today or day > today + timedelta(days=65):
+                    continue
+                sym, timing = row["symbol"], row.get("hour")
+                if timing not in ("amc", "bmo", "dmh"):
+                    ambiguous.add(sym)
+                    continue
+                event = _Earnings(day, timing)
+                if (prior := events.get(sym)) is not None and prior != event:
+                    ambiguous.add(sym)
+                events[sym] = event
+            for sym in ambiguous:
+                events[sym] = None
+            self._calendar, self._calendar_at = events, self.clock()
+            return True
+
+    async def earnings(self, symbol: str) -> tuple[bool, date | None]:
+        if not await self._update_calendar() or symbol not in self._calendar:
+            return False, None
+        event = self._calendar[symbol]
+        return (True, event.day) if event is not None else (False, None)
+
+    async def options_vol(self, symbol, quotes, now):
+        listed = self._calendar.get(symbol) if await self._update_calendar() else None
+        return await self.orats.desk_vol_hook(
+            symbol, quotes, now, confirmed_next_earn=listed.day if listed else None,
+            confirmed_next_earn_tod=listed.timing if listed else None,
+        )
+
+    async def _event(self, symbol: str, now: datetime) -> tuple[EventFacts | None, str]:
+        if not self.orats.enabled:
+            return None, "orats_missing_key" if getattr(self.config, "ORATS_ENABLED", False) else "orats_disabled"
+        if not self.config.FINNHUB_API_KEY:
+            return None, "finnhub_missing_key"
+        if not await self._update_calendar():
+            return None, "earnings_calendar_unavailable"
+        listed = self._calendar.get(symbol)
+        if listed is None or self._calendar_at is None:
+            return None, "event_unconfirmed"
+        days = self.options.calendar.trading_days_between(now.astimezone(_ET).date(), listed.day)
+        if days not in (1, 2, 3):
+            return None, "event_outside_entry_window"
+        try:
+            cores, quotes = await asyncio.gather(self.orats.get_cores([symbol]), self.orats.get_summaries([symbol]))
+        except SafeHttpError:
+            return None, "orats_earnings_unavailable"
+        if (cores.truncated or quotes.truncated or cores.fetched_at is None or quotes.fetched_at is None
+                or symbol not in cores.data or symbol not in quotes.data):
+            return None, "orats_earnings_unavailable"
+        core, summary = cores.data[symbol], quotes.data[symbol]
+        confirmed = release_time(listed.day, listed.timing)
+        ref = EvidenceRef(f"finnhub:{symbol}:{listed.day}:{listed.timing}", self._calendar_at,
+                          self._calendar_at, self._calendar_at + _CALENDAR_TTL)
+        facts = event_facts_from_orats(
+            symbol=symbol, core=core, summary=summary, core_fetched_at=cores.fetched_at,
+            summary_fetched_at=quotes.fetched_at, calendar_evidence=ref, event_id=ref.key,
+            confirmed_at=confirmed, confirmed_tod=listed.timing, sessions_until=days, now=self.clock(),
+            verified_delay_seconds=900 if self.orats.latched_tier is OratsTier.DELAYED else 0,
+        )
+        return (facts, "event_ready") if facts else (None, "orats_event_stale_or_unmatched")
+
+    def _thesis(self, symbol: str, now: datetime, expiry: datetime) -> ThesisFacts | None:
+        verdict = self.options.gate.is_entry_eligible(symbol, now)
+        direction = getattr(verdict.direction, "value", verdict.direction)
+        if (not verdict.ok or not verdict.thesis_id or verdict.generated_at is None
+                or direction not in ("buy", "bearish") or (verdict.raw_conviction or 0) < 7):
+            return None
+        return ThesisFacts(
+            EvidenceRef(verdict.thesis_id, verdict.generated_at, now, expiry), verdict.thesis_id,
+            True, True, "bullish" if direction == "buy" else "bearish", verdict.effective_conviction,
+        )
+
+    async def load(self, nomination: NominationLike, *, deadline: datetime) -> CandidateSnapshot | None:
+        symbol = nomination.symbol
+        settings = self.options.settings
+        if not settings.desk_enabled or not settings.engine_v2 or not symbol:
+            return None
+        now = self.clock()
+        session = now.astimezone(_ET).date()
+        expiry = min(deadline, now + _OBSERVATION_LIMIT)
+        self._reasons[symbol] = "no_verified_setup"
+        families = settings.families
+        event, reason = None, "no_verified_setup"
+        if any(f.value in families for f in _EVENT_FAMILIES) and nomination.source not in {"news", "uw_flow"}:
+            event, reason = await self._event(symbol, now)
+        self._reasons[symbol] = reason
+        probes: list[tuple[Family, View, DeskIdea]] = []
+        if event and event.implied_evidence and event.history_evidence:
+            expiry = min(expiry, event.evidence.expires_at,
+                         event.implied_evidence.expires_at, event.history_evidence.expires_at)
+            for family in _EVENT_FAMILIES:
+                if family.value in families:
+                    probes.append((family, View.LONG_VOL, self._event_preview(symbol, family, event, now, expiry)))
+        # News is not reclassified as research, and UW always requires F's
+        # independent active thesis plus a current exact alert ID.
+        thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
+        if thesis and nomination.source != "uw_flow" and nomination.direction is not None:
+            if nomination.direction not in {thesis.view, "buy" if thesis.view == "bullish" else "bearish"}:
+                thesis = None
+        if thesis and (nomination.source != "uw_flow" or nomination.key in self._flows):
+            view = View(thesis.view)
+            paths = (Family.CALL_DEBIT_SPREAD, Family.LONG_CALL) if view == View.BULLISH else (
+                Family.PUT_DEBIT_SPREAD, Family.LONG_PUT,
+            )
+            for family in paths:
+                minimum = 9 if family in (Family.LONG_CALL, Family.LONG_PUT) else 8
+                if family.value not in families or (thesis.effective_conviction or 0) < minimum:
+                    continue
+                proof = EntryProof(ProofKind.EQUITY_THESIS, 1, symbol, view, (family,),
+                                   dict.fromkeys(BASE_PREDICATES, True), (thesis.thesis_id,), thesis.evidence.observed_at,
+                                   expiry, thesis_id=thesis.thesis_id, effective_conviction=thesis.effective_conviction)
+                probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
+                                                      Role.DIRECTIONAL, proof, 0, now, expiry, family_hint=family)))
+        templates = []
+        for family, view, probe in probes:
+            if self.clock() >= expiry:
+                break
+            result = await self.options.preview(symbol, family, view, idea=probe)
+            if isinstance(result, Selection):
+                template = self._template(nomination, result, event, expiry)
+                if template:
+                    templates.append(template)
+            else:
+                self._reasons[symbol] = "preview_" + result.reason
+        if not templates:
+            return None
+        self._reasons[symbol] = "snapshot_ready"
+        return CandidateSnapshot(symbol, session, now, expiry, tuple(templates), thesis=thesis, event=event,
+                                 flow=self._flows.get(nomination.key))
+
+    @staticmethod
+    def _event_preview(symbol: str, family: Family, ev: EventFacts, now: datetime, expiry: datetime) -> DeskIdea:
+        # Preview-only input, never queued or used as the submitted proof. The
+        # final F predicates are constructed only after this preview succeeds.
+        assert ev.implied_evidence is not None and ev.history_evidence is not None
+        refs = (ev.evidence, ev.implied_evidence, ev.history_evidence)
+        proof = EntryProof(ProofKind.EVENT_VOL, 1, symbol, View.LONG_VOL, (family,), {}, tuple(r.key for r in refs),
+                           max(r.observed_at for r in refs), expiry, event_at=ev.event_at)
+        return DeskIdea(ev.event_id, IdeaSource.ORATS_SCAN, symbol, Role.VOLATILITY, proof, 0, now, expiry,
+                        family_hint=family, meta={
+                            "event_move": str(ev.median_abs_move),
+                            "event_move_asof": ev.history_evidence.observed_at.isoformat(),
+                            "event_implied_asof": ev.implied_evidence.observed_at.isoformat(),
+                            "event_move_expires_at": expiry.isoformat(),
+                        })
+
+    def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None,
+                  expiry: datetime) -> TemplateFacts | None:
+        now, snapshot = self.clock(), self.ledger.last_snapshot()
+        if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
+                or snapshot.quality != "live" or sel.underlying in snapshot.blocked_symbols):
+            return None
+        symbol = sel.underlying
+        intents = tuple(i for i in self.ledger.list_intents(symbol=symbol) if not i.terminal)
+        open_stock_buy = (any(i.side == "buy" for i in intents)
+                          or any(o.symbol == symbol and o.side == "buy" for o in snapshot.open_orders))
+        open_stock_exit = (any(i.side == "sell" for i in intents)
+                           or any(o.symbol == symbol and o.side == "sell" and o.type != "stop"
+                                  for o in snapshot.open_orders))
+        existing = any(s.underlying == symbol for s in self.options.live())
+        delta = sel.greeks.get("delta")
+        is_event = sel.family in _EVENT_FAMILIES
+        buffer = (self.options.calendar.trading_days_between(event.event_at.astimezone(_ET).date(), sel.expiry)
+                  if event and is_event else 0)
+        debit_fraction = ((sel.ladder_ps[-1] + FEE_PER_CONTRACT * sum(l.ratio for l in sel.legs) / 100) / sel.spot
+                          if is_event else None)
+        return TemplateFacts(
+            family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
+            standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
+            orats_greeks=REGISTRY[sel.family].needs_greeks, economics_after_cost_passed=True,
+            delta_agrees_with_research=delta is not None and (
+                abs(delta) <= .15 if is_event else delta > 0
+                if sel.family in (Family.CALL_DEBIT_SPREAD, Family.LONG_CALL) else delta < 0
+            ),
+            group_conflict=existing, qualified_pending_stock_buy=open_stock_buy, stock_exit_working=open_stock_exit,
+            edge_band=max(0.0, min(1.0, 1 - event.implied_move / event.median_abs_move))
+            if is_event and event and event.median_abs_move > 0 else .5,
+            execution_quality=max(0.0, min(1.0, 1 - sel.expected_friction_usd / max(1, sel.payoff.max_loss))),
+            portfolio_fit=.5, evidence_quality=.5,
+            event_expiry_buffer=buffer or 0, abs_net_delta=abs(delta) if delta is not None else None,
+            worst_debit_fraction_of_spot=debit_fraction,
+        )
