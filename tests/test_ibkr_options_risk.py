@@ -134,7 +134,7 @@ def test_exact_settlement_removes_delivery_simulation_but_not_stress_and_is_not_
     }
 
 
-def test_final_risk_gate_requires_session_anchor_stop_and_friction_and_keeps_physical_shorts_dark():
+def test_final_risk_gate_requires_session_anchor_and_stop_and_keeps_physical_shorts_dark():
     mgr = manager(mode="LIVE")
     object.__setattr__(mgr.config, "BROKER", "ibkr")
     cap = MarginCapacity(
@@ -153,8 +153,8 @@ def test_final_risk_gate_requires_session_anchor_stop_and_friction_and_keeps_phy
     controls = replace(controls, options_desk=replace(context, tier_anchor=anchor))
     assert mgr.evaluate_trade(book, long, controls=controls).reasons == ("ibkr_planned_stop_loss",)
     long = replace(long, option_planned_stop_loss=D(175))
-    assert mgr.evaluate_trade(book, long, controls=controls).reasons == ("ibkr_option_friction",)
-    result = mgr.evaluate_trade(book, replace(long, option_friction_ratio=D(".22")), controls=controls)
-    assert result.option_order_risk is not None
+    baseline = mgr.evaluate_trade(book, long, controls=controls)
+    assert baseline.option_order_risk is not None
+    assert mgr.evaluate_trade(book, replace(long, option_friction_ratio=D(".75")), controls=controls) == baseline
     credit, _ = desk_fixture()
     assert mgr.evaluate_trade(book, credit, controls=controls).reasons == ("ibkr_physical_delivery_unproved",)

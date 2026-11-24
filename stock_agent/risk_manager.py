@@ -1775,7 +1775,8 @@ class RiskManager:
             friction = intent.option_friction_ratio
             ceiling = (tier.condor_friction_max if verified_xsp and family.family == "iron_condor"
                        else tier.friction_max)
-            if friction is None or not _ZERO < _decimal(friction) <= ceiling:
+            legacy_directional = family.family in {"long_call", "long_put", "call_debit_spread", "put_debit_spread"}
+            if not legacy_directional and (friction is None or not _ZERO < _decimal(friction) <= ceiling):
                 return reject("ibkr_option_friction")
         else:
             admission_equity = book.equity
