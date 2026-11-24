@@ -79,7 +79,7 @@ regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeh
 [[rules]]
 id = "ibkr-ibc-credentials"
 description = "IBC / IB Gateway login username or password assignment (belongs only in server /etc/ibkr-gateway/config.ini)"
-regex = '''(?i)\b(?:IbLoginId|IbPassword|IBKR_PASSWORD|IBKR_USERNAME|IB_LOGIN_ID|IB_PASSWORD)\s*[:=]\s*['\"]?([^\s'\"#;]{4,})'''
+regex = '''(?i)\b(?:IbLoginId|IbPassword|IBKR_PASSWORD|IBKR_USERNAME|IB_LOGIN_ID|IB_PASSWORD)[ \t]*[:=][ \t]*['\"]?([^\s'\"#;]{4,})'''
 keywords = ["IbLoginId", "IbPassword", "IBKR_PASSWORD", "IBKR_USERNAME", "IB_LOGIN_ID", "IB_PASSWORD"]
 [rules.allowlist]
 regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted)''']
@@ -90,6 +90,5 @@ description = "IBKR live/paper/advisor account identifier in IBKR_ACCOUNT or lit
 regex = '''\b(?:IBKR_ACCOUNT[ \t]*[:=][ \t]*['\"]?)?(?:DU|DF|FA|U)\d{6,10}\b'''
 keywords = ["IBKR_ACCOUNT", "U", "DU", "FA", "DF"]
 [rules.allowlist]
-paths = ['''^tests/''']
-regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted|(?:DU|DF|FA|U)0000\d+|U1234567|DU1234567)''']
+regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted|(?:DU|DF|FA|U)(?:0000\d+|1111111|2222222|9999999|1234567|7654321))''']
 
