@@ -227,19 +227,33 @@ def test_stale_on_a_new_generation_without_latch_blocks_exits(world, gw, monkeyp
     run(go())
 
 
-@pytest.mark.parametrize("marker", [{"mode": "read_only\n"}, {"settings": "unverified\n"}],
-                         ids=["fresh-read-only", "fresh-unverified"])
-def test_fresh_explicit_stop_marker_blocks_exits_too(world, gw, monkeypatch, marker_dir, marker):
+def test_fresh_read_only_marker_blocks_exits_too(world, gw, monkeypatch, marker_dir):
     async def go():
         b = make(world, gw, monkeypatch)
         alerts = _alerts(b)
         await _own_aaa(b, world, gw, 2, 4)
-        write_gateway_marker(marker_dir, **marker)
+        write_gateway_marker(marker_dir, mode="read_only\n")
         n = len(gw.orders)
         with pytest.raises(BrokerError):
             await b.submit_order(sell("sa-exit-ro", 2))
         assert len(gw.orders) == n
         assert alerts and "exits cannot submit" in alerts[0][1]
+    run(go())
+
+
+def test_fresh_unverified_after_latch_blocks_opens_but_allows_exits(world, gw, monkeypatch, marker_dir):
+    """Lead ruling (38913aa): settings=unverified after a valid latch is degraded, not a stop;
+    only a fresh mode=read_only stops everything."""
+    async def go():
+        b = make(world, gw, monkeypatch)
+        await _own_aaa(b, world, gw, 2, 6)
+        write_gateway_marker(marker_dir, settings="unverified\n")
+        n = len(gw.orders)
+        with pytest.raises(BrokerError):
+            await b.submit_order(buy("sa-open-unv"))
+        assert len(gw.orders) == n
+        ex = await b.submit_order(sell("sa-exit-unv", 2))
+        assert ex.client_order_id == "sa-exit-unv" and len(gw.orders) == n + 1
     run(go())
 
 

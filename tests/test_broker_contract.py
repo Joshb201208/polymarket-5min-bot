@@ -186,14 +186,7 @@ async def _maybe_close(broker) -> None:
 
 # IBKR-leg adapter gaps found by this suite, reported to the owners; non-strict so the
 # suite turns green on its own when the fix lands (then delete the entry).
-IBKR_GAPS = {
-    "test_credit_spread_opens_with_negative_limit_and_closes_with_positive":
-        "terminal mleg BrokerOrder has legs=[], so options_exec.read_fill sees 0 units "
-        "(IbkrClient._view / IbkrOptions)",
-    "test_restart_across_midnight_keeps_fills_from_the_journal":
-        "after a restart past midnight get_order_by_client_id rebuilds the order with qty=None "
-        "and status partially_filled although the journal holds the full fill",
-}
+IBKR_GAPS: dict[str, str] = {}  # B1 (mleg legs) and B2 (midnight qty/status) fixed in feat/ibkr-equity 38913aa
 
 
 @pytest.fixture(params=["alpaca", "ibkr"])
