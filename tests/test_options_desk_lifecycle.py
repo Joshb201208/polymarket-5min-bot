@@ -5,15 +5,18 @@ Synthetic shapes only; reuses the desk engine fixture.
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from stock_agent.margin_capacity import MarginCapacity, MarginRegime
 from stock_agent.options_book import Leg, Structure
 from stock_agent.options_families import Family
+from stock_agent.options_policy import ExitReason
 from stock_agent.options_select import Selection
 from tests.test_options_desk_engine import desk_manager, idea, run
 
@@ -44,8 +47,60 @@ def _st(family: str, event_at: datetime | None) -> Structure:
 
 
 def _hooks(m, known, nxt):
-    from dataclasses import replace
     m._desk = replace(m._desk, earnings=lambda s: (known, nxt))
+
+
+def test_ibkr_only_same_day_profit_targets_reserve_pdt_and_never_delay_risk_exit(world, tmp_path):
+    m, _ = desk_manager(world, tmp_path)
+    m._config = SimpleNamespace(BROKER="ibkr")
+    now = world.clock.now()
+    st = _st("put_credit_spread", None)
+    st.opened_at = now.isoformat()
+    cap = MarginCapacity(now, "USD", MarginRegime.REG_T, Decimal(10000), day_trades_remaining=1, ready=True)
+    result = ExitReason.PROFIT_TARGET
+    reads = 0
+
+    async def exit_due(_st, _now):
+        return result
+
+    async def snapshot():
+        nonlocal reads
+        reads += 1
+        return SimpleNamespace(margin_capacity=cap)
+
+    m._exit_due = m._exit_due_v2 = exit_due
+    m._snapshot = snapshot
+    assert run(m._managed_exit_reason(st, now, v2=True)) is None and reads == 1
+    result = ExitReason.LOSS_LIMIT
+    assert run(m._managed_exit_reason(st, now, v2=True)) is result and reads == 1
+    result = ExitReason.PROFIT_TARGET
+    st.opened_at = (now - timedelta(days=1)).isoformat()
+    assert run(m._managed_exit_reason(st, now, v2=True)) is result and reads == 1
+    st.opened_at = now.isoformat()
+    cap = replace(cap, day_trades_remaining=-1)
+    assert run(m._managed_exit_reason(st, now, v2=False)) is result and reads == 2
+    cap = replace(cap, at=now - timedelta(minutes=4))
+    assert run(m._managed_exit_reason(st, now, v2=False)) is None and reads == 3
+    m._config = SimpleNamespace(BROKER="alpaca")
+    assert run(m._managed_exit_reason(st, now, v2=True)) is result and reads == 3
+
+
+def test_ibkr_xsp_seven_calendar_day_deadline_preempts_quotes_and_profit_brake(world, tmp_path):
+    m, _ = desk_manager(world, tmp_path)
+    m._config = SimpleNamespace(BROKER="ibkr")
+    st = _st("put_credit_spread", None)
+    st.underlying = "XSP"
+    expiry = st.expiry_date
+    now = datetime.combine(expiry - timedelta(days=7), datetime.min.time(), ET)
+
+    async def normal_exit(_st, _now):
+        return ExitReason.LOSS_LIMIT
+
+    m._exit_due_v2 = normal_exit
+    assert run(m._managed_exit_reason(st, now - timedelta(days=1), v2=True)) is ExitReason.LOSS_LIMIT
+    assert run(m._managed_exit_reason(st, now, v2=True)) is ExitReason.DTE_EXIT
+    m._config = SimpleNamespace(BROKER="alpaca")
+    assert run(m._managed_exit_reason(st, now, v2=True)) is ExitReason.LOSS_LIMIT
 
 
 def test_event_long_vol_exits_from_the_first_session_after_release(world, tmp_path):

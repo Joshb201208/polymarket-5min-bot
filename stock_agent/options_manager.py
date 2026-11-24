@@ -34,6 +34,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from stock_agent.broker import BrokerError, BrokerOrder, BrokerPosition
+from stock_agent.broker_factory import broker_name
+from stock_agent.margin_capacity import ACCOUNT_MAX_AGE, MarginCapacity, MarginRegime
 from stock_agent.options_book import (
     Leg,
     OptionsStateError,
@@ -1201,7 +1203,7 @@ class OptionsManager(DeskEngineMixin):
                     continue
                 try:
                     v2 = self.is_v2(st)  # new-family structures exit on their own tables and signs
-                    reason = await (self._exit_due_v2(st, now) if v2 else self._exit_due(st, now))
+                    reason = await self._managed_exit_reason(st, now, v2=v2)
                     if reason is None:
                         continue
                     res = await (self._close_v2(st, reason, now) if v2 else self._close(st, reason, now))
@@ -1214,6 +1216,40 @@ class OptionsManager(DeskEngineMixin):
                         break
             self._save()
         return out
+
+    async def _managed_exit_reason(self, st: Structure, now: datetime, *, v2: bool) -> ExitReason | None:
+        ibkr = broker_name(self._config) == "ibkr"
+        if ibkr and st.underlying == "XSP" and (st.expiry_date - self._today(now)).days <= 7:
+            # The deadline is a reduction, not discretionary profit-taking, and
+            # never depends on the quote, carrying entity or day-trade count.
+            return ExitReason.DTE_EXIT
+        reason = await (self._exit_due_v2(st, now) if v2 else self._exit_due(st, now))
+        if ibkr and reason is ExitReason.PROFIT_TARGET and await self._reserve_day_trade(st, now):
+            return None
+        return reason
+
+    async def _reserve_day_trade(self, st: Structure, now: datetime) -> bool:
+        """Only called for discretionary profit exits; uncertain open provenance is treated as same-day."""
+        try:
+            opened = datetime.fromisoformat(st.opened_at or "")
+            if opened.utcoffset() is not None and self._today(opened) < self._today(now):
+                return False
+        except ValueError:
+            pass
+        try:
+            async with asyncio.timeout(3):
+                snapshot = await _maybe(self._snapshot())
+        except Exception:
+            return True  # no risk exit ever reaches this read
+        cap = getattr(snapshot, "margin_capacity", None)
+        decision_at = max(now, self._now())
+        if (not isinstance(cap, MarginCapacity) or not cap.ready or cap.currency != "USD"
+                or cap.at.utcoffset() is None or not timedelta(0) <= decision_at - cap.at <= ACCOUNT_MAX_AGE):
+            return True
+        if cap.regime is MarginRegime.CASH:
+            return False
+        remaining = cap.day_trades_remaining
+        return type(remaining) is not int or remaining < -1 or 0 <= remaining <= 1
 
     async def _repair(self, now: datetime, out: MonitorOutcome) -> None:
         rep = out.reconcile
