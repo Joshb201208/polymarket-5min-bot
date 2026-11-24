@@ -100,6 +100,26 @@ def test_grade_is_per_execution_not_inherited_from_entry():
     assert optimistic.pnl == pytest.approx(105.0 - 38.75 - 2.60) and optimistic.pnl > r.pnl
 
 
+def test_quote_after_fill_or_older_than_window_is_unscorable():
+    later = Execution("open", T0, 1, "delayed", [
+        LegFill(SP, "sell", 1, 2.10, q(2.00, 2.20, T0 + timedelta(seconds=1))),
+        LegFill(LP, "buy", 1, 1.00, q(0.90, 1.10, T0)),
+    ])
+    r = pnl_live_equiv([later, credit_close()], max_loss=400.0)
+    assert not r.scorable and "after fill" in r.reason
+    old = Execution("open", T0, 1, "delayed", [
+        LegFill(SP, "sell", 1, 2.10, q(2.00, 2.20, T0 - timedelta(seconds=121))),
+        LegFill(LP, "buy", 1, 1.00, q(0.90, 1.10, T0)),
+    ])
+    r = pnl_live_equiv([old, credit_close()], max_loss=400.0)
+    assert not r.scorable and "stale" in r.reason
+    edge = Execution("open", T0, 1, "delayed", [
+        LegFill(SP, "sell", 1, 2.10, q(2.00, 2.20, T0 - timedelta(seconds=120))),
+        LegFill(LP, "buy", 1, 1.00, q(0.90, 1.10, T0)),
+    ])
+    assert pnl_live_equiv([edge, credit_close()], max_loss=400.0).scorable
+
+
 def test_paper_fill_worse_than_model_is_kept():
     # paper sold the short at 1.95, below the bid: A = 0.95 < model 1.00
     cash, paper, _ = execution_cash(credit_open(sell_px=1.95))

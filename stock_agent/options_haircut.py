@@ -106,7 +106,10 @@ def _check_quote(leg: LegFill, at: datetime, max_age_s: float) -> tuple[float, f
         raise Unscorable(f"invalid quote for {leg.symbol}")
     if q.bid > q.ask:
         raise Unscorable(f"crossed quote for {leg.symbol}")
-    if abs((at - q.ts).total_seconds()) > max_age_s:
+    age = (at - q.ts).total_seconds()
+    if age < 0:  # a quote stamped after the fill is not evidence of the market at the fill
+        raise Unscorable(f"quote after fill for {leg.symbol}")
+    if age > max_age_s:  # no delay allowance: a delayed snapshot is not an executable market
         raise Unscorable(f"stale quote for {leg.symbol}")
     return q.bid, q.ask
 
