@@ -1307,7 +1307,7 @@ class DeskEngineMixin:
         acts: dict[str, dict] = {}
         try:
             for oid in ids:
-                for a in await self.broker.get_activities(("FILL",), order_id=oid):  # type: ignore[attr-defined]
+                for a in await self._order_fill_activities(oid):
                     if a.get("activity_type", "FILL") == "FILL" and a.get("order_id") in ids and a.get("id"):
                         acts[str(a["id"])] = a
         except Exception as e:
@@ -1373,6 +1373,19 @@ class DeskEngineMixin:
                     res.get("unknown_currencies") or (),
                 )
                 await self._alert("warning", ccy_title, ccy_body, key=f"opt-fee-ccy-{cid}")  # type: ignore[attr-defined]
+
+    async def _order_fill_activities(self, oid: str) -> list[dict]:
+        """FILL activities for one order id. FILL is a documented server-side filter, but a
+        broker that rejects a filter (Alpaca answered OPXRC with "422 invalid activity type")
+        must not leave fill proofs and fees pending forever: on a 422 the read repeats
+        unfiltered for the same order and FILL rows are kept locally."""
+        try:
+            return list(await self.broker.get_activities(("FILL",), order_id=oid) or [])  # type: ignore[attr-defined]
+        except BrokerError as e:
+            if e.status != 422:
+                raise
+        raw = await self.broker.get_activities(None, order_id=oid)  # type: ignore[attr-defined]
+        return [a for a in raw or [] if str(a.get("activity_type") or "").upper() == "FILL"]
 
     async def retry_fill_proofs(self, *, max_attempts: int = 3) -> int:
         """Report-time retry (lead ruling): re-fetch FILL activities for recorded orders
@@ -1444,7 +1457,7 @@ class DeskEngineMixin:
             acts: dict[str, dict] = {}
             try:
                 for oid in ids:
-                    for a in await self.broker.get_activities(("FILL",), order_id=oid):  # type: ignore[attr-defined]
+                    for a in await self._order_fill_activities(oid):
                         if a.get("order_id") in ids and a.get("id"):
                             acts[str(a["id"])] = a
             except Exception:
