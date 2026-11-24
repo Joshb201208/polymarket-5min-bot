@@ -1546,3 +1546,27 @@ def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None 
         p.chmod(0o644)
         os.utime(p, (t, t))
     return str(d / "mode")
+
+
+_IBKR_KEYS = {"IBKR_HOST": str, "IBKR_PORT": int, "IBKR_CLIENT_ID": int, "IBKR_ACCOUNT": str,
+              "IBKR_ALLOW_LIVE": bool, "IBKR_READ_ONLY": bool, "IBKR_MARKET_DATA_TYPE": str,
+              "IBKR_GATEWAY_MODE_FILE": str}
+
+
+def sync_ibkr_config(monkeypatch: object, config_cls: object) -> None:
+    """Mirror the test's IBKR_* environment onto the Config class. Config is loaded once at
+    boot and wins over the environment (security_config), so a test that sets env vars after
+    import must set the same values on Config too."""
+    import os
+
+    from stock_agent.config import Settings
+
+    for key, typ in _IBKR_KEYS.items():
+        raw = os.environ.get(key)
+        if raw is None or raw == "":
+            val = Settings.model_fields[key].default
+        elif typ is bool:
+            val = raw.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            val = typ(raw)
+        monkeypatch.setattr(config_cls, key, val, raising=False)

@@ -59,7 +59,9 @@ def make(world, gw, monkeypatch, **env):
         else:
             monkeypatch.setenv(k, v)
     from stock_agent.config import Config  # the class; the world fixture patches it
+    from tests.fakes.ibkr import sync_ibkr_config
 
+    sync_ibkr_config(monkeypatch, Config)
     client = cls(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
     try:  # broker_execution's options desk, as the factory attaches it
         from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
