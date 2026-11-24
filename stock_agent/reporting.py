@@ -990,7 +990,6 @@ class ReportBuilder:
 
         # 1. Account & Benchmark Embed
         header_fields = [
-            {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
             {"name": "Account Value", "value": f"**{_fmt_money(snap.equity, decimals=2)}**", "inline": True},
             {"name": "Cash Reserve" if snap.cash >= ZERO else "Cash (Debit Balance)",
              "value": f"{_fmt_money(snap.cash)} ({cash_pct:.1f}%)", "inline": True},
@@ -1283,9 +1282,7 @@ class ReportBuilder:
         if today_mark is None and snap is None:
             locks_empty = self._compile_entry_locks(None, entry_locks)
             funnel_empty = self._compile_entry_funnel(session_date, week=False, explicit_funnel=entry_funnel)
-            empty_fields: list[dict[str, Any]] = [
-                {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
-            ]
+            empty_fields: list[dict[str, Any]] = []
             if locks_empty:
                 empty_fields.append({"name": "Entry Lock Status", "value": "\n".join(locks_empty["lines"]), "inline": False})
             empty_fields.append(
@@ -1520,7 +1517,6 @@ class ReportBuilder:
         )
 
         summary_fields = [
-            {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
             {"name": "Closing Account Value", "value": f"**{_fmt_money(equity, decimals=2)}** ({mark_quality})", "inline": True},
             {
                 "name": "Today's Change",
@@ -2490,12 +2486,12 @@ class ReportBuilder:
         cut_iso = acc.get("cutover_date")
         cut_dt = date.fromisoformat(cut_iso) if isinstance(cut_iso, str) and cut_iso else None
         wk_kind = "Paper-Test" if acc.get("is_paper", True) else "Live"
-        broker_badge = acc.get("broker_badge") or f"{acc.get('broker_display', 'Alpaca')} ({acc.get('mode', 'PAPER')})"
+        broker_badge = acc.get("broker_badge") or f"{acc.get('broker_display', 'Alpaca')} • {acc.get('mode', 'PAPER')}"
         desc_parts_wk: list[str] = []
         if acc.get("read_only_banner"):
             desc_parts_wk.append(str(acc["read_only_banner"]))
         desc_parts_wk.append(
-            f"Broker: **{broker_badge}** | Mode: **{acc['mode']}** (`{acc['build_id']}`) | "
+            f"Broker: **{broker_badge}** (`{acc['build_id']}`) | "
             f"Sessions recorded: **{acc['sessions_recorded']}**. "
             "All returns adjust for cash deposits/withdrawals and use verified close marks."
         )

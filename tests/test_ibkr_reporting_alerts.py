@@ -126,6 +126,9 @@ class _FakeLedger:
     def last_snapshot(self):
         return self._snap
 
+    def latest_snapshot(self):
+        return self._snap
+
     def equity_marks(self, *_args, **_kw):
         return list(self._marks)
 
@@ -709,3 +712,87 @@ def test_account_id_redaction_preserves_fingerprints_and_occ_symbols_and_respect
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_broker_stated_exactly_once_per_message_on_both_alpaca_and_ibkr():
+    snap = _make_snapshot(with_holding=True)
+    marks = [
+        EquityMark(
+            session_date=SESSION_DATE,
+            quality="close",
+            equity=Decimal("10300.00"),
+            cash=Decimal("9360.00"),
+            long_mv=Decimal("1050.00"),
+            short_mv=Decimal("0.00"),
+            options_mv=Decimal("-110.00"),
+            taken_at=NOW_UTC,
+        ),
+    ]
+
+    alpaca_cfg = _ibkr_config(
+        BROKER="alpaca",
+        MODE="PAPER",
+        IBKR_ALLOW_LIVE=False,
+        IBKR_ACCOUNT_ID="",
+    )
+    alpaca_broker = NS(
+        capabilities=NS(name="alpaca", real_commissions=False, native_multileg=True),
+        is_paper=True,
+        writable=True,
+        write_reason=None,
+    )
+    ibkr_cfg = _ibkr_config()
+    ibkr_broker = _FakeIbkrBroker(is_paper=False, writable=True)
+
+    cases = [
+        ("alpaca", alpaca_cfg, alpaca_broker, "Alpaca • PAPER"),
+        ("ibkr", ibkr_cfg, ibkr_broker, "Interactive Brokers (IBKR) • LIVE"),
+    ]
+
+    for label, cfg, brk, badge in cases:
+        ledger_ok = _FakeLedger(snap, marks, kv={})
+        rb_ok = ReportBuilder(
+            cfg,
+            ledger=ledger_ok,
+            broker=brk,
+            benchmark_tracker=None,
+            clock=lambda: NOW_UTC,
+        )
+        ledger_empty = _FakeLedger(None, [], kv={})
+        rb_empty = ReportBuilder(
+            cfg,
+            ledger=ledger_empty,
+            broker=brk,
+            benchmark_tracker=None,
+            clock=lambda: NOW_UTC,
+        )
+
+        mb_ok = _embed_blob(asyncio.run(rb_ok.build_morning_brief(as_of=NOW_UTC)))
+        mb_fb = _embed_blob(asyncio.run(rb_empty.build_morning_brief(as_of=NOW_UTC)))
+        ds_ok = _embed_blob(asyncio.run(rb_ok.build_daily_summary(as_of=NOW_UTC)))
+        ds_fb = _embed_blob(asyncio.run(rb_empty.build_daily_summary(as_of=NOW_UTC)))
+        wk_embeds, _ = asyncio.run(rb_ok.build_weekly_scorecard(as_of=NOW_UTC))
+        wk_blob = _embed_blob(wk_embeds)
+        opt_panel_embeds, _ = asyncio.run(rb_ok.build_options_live_risk_panel(session_date=SESSION_DATE))
+        opt_panel_blob = _embed_blob(opt_panel_embeds)
+        opt_brief_embeds, _ = asyncio.run(rb_ok.build_daily_options_brief(session_date=SESSION_DATE))
+        opt_brief_blob = _embed_blob(opt_brief_embeds)
+        opt_wk_embeds, _ = asyncio.run(rb_ok.build_weekly_options_scorecard(as_of_date=SESSION_DATE))
+        opt_wk_blob = _embed_blob(opt_wk_embeds)
+
+        for msg_name, blob in (
+            ("morning_brief", mb_ok),
+            ("morning_brief_fallback", mb_fb),
+            ("daily_summary", ds_ok),
+            ("daily_summary_fallback", ds_fb),
+            ("weekly_scorecard", wk_blob),
+            ("options_risk_panel", opt_panel_blob),
+            ("daily_options_brief", opt_brief_blob),
+            ("weekly_options_scorecard", opt_wk_blob),
+        ):
+            assert blob.count(badge) == 1, f"{label} {msg_name} must state '{badge}' once, got {blob.count(badge)}:\n{blob}"
+            assert "Broker & Mode" not in blob, f"{label} {msg_name} still carries duplicate Broker & Mode field"
+
+        assert f"Broker: **{badge}** (`revamp`) |" in wk_blob
+        assert "Mode: **" not in wk_blob
+
