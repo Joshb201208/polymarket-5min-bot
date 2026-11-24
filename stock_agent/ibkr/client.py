@@ -345,6 +345,22 @@ class IbkrClient:
             kw["unsettled_usd_debits"] = None  # no documented tag carries it: unknown, never 0
         return mapper(rows, **kw)
 
+    def accrued_usd(self) -> dict[str, Decimal | None]:
+        """AccruedCash (month-to-date interest) and AccruedDividend (declared, unpaid), USD
+        rows from the last account download. Interest/dividend postings move these into
+        TotalCashValue with no API activity row (I27), so a cash-jump check should treat
+        cash + accrued as conserved across a posting:
+        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        self.session.require_read("accrued")
+        out: dict[str, Decimal | None] = {"AccruedCash": None, "AccruedDividend": None}
+        for v in self.ib.accountValues(self.account):
+            if v.account == self.account and v.tag in out and v.currency == "USD" and not unset(v.value):
+                try:
+                    out[v.tag] = Decimal(str(v.value))
+                except ArithmeticError:
+                    out[v.tag] = None
+        return out
+
     def cash_by_currency(self) -> dict[str, Decimal]:
         """Per-currency CashBalance from the last account download (I16/I21)."""
         self.session.require_read("cash")

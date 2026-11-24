@@ -654,3 +654,16 @@ def test_lookup_after_midnight_uses_the_recorded_qty():
         assert o.status == "filled" and o.qty == 3 and o.filled_qty == 3
         await c.aclose()
     run(go())
+
+
+def test_accrued_cash_and_dividend_are_exposed():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        ib.values += [AccountValue(LIVE, "AccruedCash", "-1.25", "USD"),
+                      AccountValue(LIVE, "AccruedDividend", "3.50", "USD"),
+                      AccountValue(LIVE, "AccruedCash", "9", "SGD")]
+        got = c.accrued_usd()
+        assert str(got["AccruedCash"]) == "-1.25" and str(got["AccruedDividend"]) == "3.50"
+        await c.aclose()
+    run(go())
