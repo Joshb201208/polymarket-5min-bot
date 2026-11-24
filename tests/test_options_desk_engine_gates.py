@@ -68,7 +68,7 @@ def manager(world, tmp_path, case: DeskCase, *, risk=None, hooks=None, mode=Opti
                      desk_enabled=True, families=(case.family,))
     m._desk = hooks or hooks_for(case)
     if case.shares:
-        lot = SimpleNamespace(qty=case.shares, qty_available=case.shares)
+        lot = SimpleNamespace(qty=case.shares, qty_available=case.shares, meta=SimpleNamespace(position_id="lot-1"))
         m._snapshot = lambda: SimpleNamespace(holding=lambda s: lot if s == case.underlying else None)
     return m, risk
 
@@ -76,7 +76,7 @@ def manager(world, tmp_path, case: DeskCase, *, risk=None, hooks=None, mode=Opti
 def idea(case: DeskCase, now, idea_id: str = "i1") -> DeskIdea:
     kind, fam = ProofKind(case.proof), Family(case.family)
     extra = {"position_id": "lot-1"} if kind is ProofKind.PROTECT_LOT else {}
-    proof = EntryProof(kind, 1, case.underlying, View(case.view), (fam,), {"synthetic_predicate": True},
+    proof = EntryProof(kind, 1, case.underlying, View(case.view), (fam,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
                        ("synthetic",), now - timedelta(minutes=1), now + timedelta(minutes=30), **extra)
     return DeskIdea(idea_id, IdeaSource.ORATS_SCAN, case.underlying, Role(case.role), proof, 1.0, now,
                     now + timedelta(minutes=20), family_hint=fam)
@@ -285,8 +285,6 @@ def test_s12_unknown_broker_option_blocks_opens_until_handled(world, tmp_path, c
     assert out.opened, out.reason
 
 
-@pytest.mark.xfail(strict=True, reason="J finding: evaluate_idea trusts the last reconcile; a broker option "
-                   "position that appears between reconciles is not seen before the open")
 def test_s12_unknown_position_since_last_reconcile_blocks_the_next_open(world, tmp_path):
     case = DESK_CASES[0]
     seed(world, case)
