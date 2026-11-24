@@ -37,6 +37,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from stock_agent.config import Config
+from stock_agent.margin_capacity import MarginCapacity, MarginRegime
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +230,7 @@ class Account(_Model):
     pattern_day_trader: bool = False
     daytrade_count: int | None = None
     options_trading_level: int | None = None
+    margin_capacity: MarginCapacity | None = None
 
     _n = field_validator(
         "equity", "cash", "buying_power", "last_equity", "long_market_value",
@@ -242,6 +244,8 @@ class Account(_Model):
 
     @property
     def margin_enabled_at_broker(self) -> bool:
+        if self.margin_capacity is not None:
+            return self.margin_capacity.regime in {MarginRegime.REG_T, MarginRegime.PORTFOLIO}
         return self.multiplier is not None and self.multiplier > 1
 
     @property
@@ -251,6 +255,8 @@ class Account(_Model):
         Multiplier 1 (cash): cash-backed `buying_power`. Margin accounts: Reg T
         overnight figure only; never the 4x intraday `buying_power` or
         `daytrading_buying_power`. None when the broker did not send it."""
+        if self.margin_capacity is not None:
+            return None  # margin dollars aren't an equivalent broker overnight BP figure
         if self.multiplier is not None and self.multiplier <= 1:
             return Decimal(str(self.buying_power))
         return self.regt_buying_power
@@ -258,6 +264,8 @@ class Account(_Model):
     @property
     def margin_excess(self) -> Decimal | None:
         """equity - maintenance_margin, or None if the broker figure is missing."""
+        if self.margin_capacity is not None:
+            return self.margin_capacity.excess
         if self.maintenance_margin is None:
             return None
         return Decimal(str(self.equity)) - self.maintenance_margin

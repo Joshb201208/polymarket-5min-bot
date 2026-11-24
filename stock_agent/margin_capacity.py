@@ -1,0 +1,122 @@
+"""Broker-neutral capital evidence. All money is in the account's proved currency."""
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+
+ZERO = Decimal(0)
+ENTRY_BUFFER = Decimal(".25")
+TRIM_BUFFER = Decimal(".15")
+PORTFOLIO_MARGIN_MIN = Decimal(100_000)
+BORROWING_MIN_EQUITY = Decimal(2_000)
+ACCOUNT_MAX_AGE = timedelta(seconds=210)
+
+
+class MarginRegime(StrEnum):
+    CASH = "cash"
+    REG_T = "reg_t"
+    PORTFOLIO = "portfolio"
+
+
+@dataclass(frozen=True)
+class MarginCapacity:
+    at: datetime
+    currency: str
+    regime: MarginRegime | None
+    equity: Decimal
+    buying_power: Decimal | None = None
+    settled_cash: Decimal | None = None
+    equity_with_loan: Decimal | None = None
+    initial_margin: Decimal | None = None
+    maintenance_margin: Decimal | None = None
+    available: Decimal | None = None
+    excess: Decimal | None = None
+    full_initial_margin: Decimal | None = None
+    full_maintenance_margin: Decimal | None = None
+    full_available: Decimal | None = None
+    full_excess: Decimal | None = None
+    lookahead_initial_margin: Decimal | None = None
+    lookahead_maintenance_margin: Decimal | None = None
+    lookahead_available: Decimal | None = None
+    lookahead_excess: Decimal | None = None
+    lookahead_next_change: datetime | None = None
+    sma: Decimal | None = None
+    cushion: Decimal | None = None
+    securities_excess: Decimal | None = None
+    day_trades_remaining: int | None = None
+    foreign_cash_present: bool = False
+    ready: bool = False
+
+    def project(self, now: datetime, *, borrowing: bool) -> "MarginProjection | None":
+        if (not self.ready or self.currency != "USD" or self.regime is None
+                or now.utcoffset() is None or self.at.utcoffset() is None
+                or not timedelta() <= now - self.at <= ACCOUNT_MAX_AGE
+                or self.lookahead_next_change is None or self.lookahead_next_change.utcoffset() is None
+                or self.lookahead_next_change <= now):
+            return None
+        required = (
+            self.equity, self.buying_power, self.equity_with_loan, self.initial_margin, self.maintenance_margin,
+            self.available, self.excess, self.full_initial_margin, self.full_maintenance_margin, self.full_available,
+            self.full_excess, self.lookahead_initial_margin, self.lookahead_maintenance_margin,
+            self.lookahead_available, self.lookahead_excess, self.cushion,
+        )
+        if (any(not isinstance(value, Decimal) or not value.is_finite() for value in required)
+                or self.equity <= ZERO
+                or any(v < ZERO for v in (self.initial_margin, self.maintenance_margin, self.full_initial_margin,
+                                           self.full_maintenance_margin, self.lookahead_initial_margin,
+                                           self.lookahead_maintenance_margin))
+                or abs(self.cushion - self.excess / self.equity) > Decimal(".005")):
+            return None
+        cash_funded = (not borrowing or self.regime == MarginRegime.CASH or self.foreign_cash_present
+                       or self.equity < BORROWING_MIN_EQUITY)
+        initial = min(self.available, self.full_available, self.lookahead_available)
+        if cash_funded:
+            if not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite():
+                return None
+            initial = min(initial, self.settled_cash)
+        if self.regime == MarginRegime.REG_T and (not isinstance(self.sma, Decimal) or not self.sma.is_finite()):
+            return None
+        excess = min(self.excess, self.full_excess, self.lookahead_excess)
+        if self.securities_excess is not None:
+            if not isinstance(self.securities_excess, Decimal) or not self.securities_excess.is_finite():
+                return None
+            excess = min(excess, self.securities_excess)
+        return MarginProjection(
+            self.regime, max(ZERO, initial), max(ZERO, min(initial, self.buying_power)),
+            excess, self.sma, self.day_trades_remaining, self.foreign_cash_present,
+        )
+
+
+@dataclass(frozen=True)
+class MarginProjection:
+    regime: MarginRegime
+    option_funds: Decimal
+    stock_funds: Decimal
+    excess: Decimal
+    sma: Decimal | None
+    day_trades_remaining: int | None = None
+    foreign_cash_present: bool = False
+
+    def reserve(self, *, funding: Decimal, maintenance: Decimal, equity_drag: Decimal = ZERO) -> "MarginProjection":
+        if any(not value.is_finite() or value < ZERO for value in (funding, maintenance, equity_drag)):
+            raise ValueError("invalid capital reservation")
+        return replace(
+            self, option_funds=self.option_funds - funding, stock_funds=self.stock_funds - funding,
+            excess=self.excess - maintenance - equity_drag,
+            sma=None if self.sma is None else self.sma - funding,
+        )
+
+    def deficiency(self, equity: Decimal) -> bool:
+        return (
+            self.excess <= ZERO
+            or self.regime == MarginRegime.REG_T and (self.sma is None or self.sma <= ZERO)
+            or self.regime == MarginRegime.PORTFOLIO and equity < PORTFOLIO_MARGIN_MIN
+        )
+
+    def day_trade_brake(self) -> bool:
+        """Reserve the final known round trip for a protective exit; -1 is broker-unlimited."""
+        if self.regime is MarginRegime.CASH:
+            return False
+        count = self.day_trades_remaining
+        return type(count) is not int or count < -1 or 0 <= count <= 1
