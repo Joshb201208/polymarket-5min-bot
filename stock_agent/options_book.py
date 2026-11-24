@@ -121,6 +121,7 @@ class Structure:
     roll_of: str | None = None
     rolled_to: str | None = None
     policy_version: str | None = None
+    reservation: dict[str, float] | None = None  # V2 write-ahead: cash / options_bp / maintenance
 
     @property
     def st(self) -> StructState:

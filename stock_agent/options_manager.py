@@ -67,6 +67,7 @@ from stock_agent.options_policy import (
     pick_expiry,
     size_structure,
 )
+from stock_agent.options_desk_engine import DeskEngineMixin, DeskHooks, DeskStressReadout
 from stock_agent.options_settings import OptionsSettings, load_options_settings
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
@@ -165,7 +166,7 @@ def _cid(kind: str, structure_id: str, attempt: int = 0) -> str:
     return f"sa-opt-{kind}-{structure_id[-12:]}-{attempt}-{h}"
 
 
-class OptionsManager:
+class OptionsManager(DeskEngineMixin):
     def __init__(
         self,
         *,
@@ -188,6 +189,7 @@ class OptionsManager:
         config: Any = None,
         settings: OptionsSettings | None = None,
         now: Callable[[], datetime] | None = None,
+        desk: DeskHooks | None = None,
     ) -> None:
         self.broker = broker
         self.store = store
@@ -216,6 +218,8 @@ class OptionsManager:
         self.meta: dict[str, Any] = {}
         self.load_error: str | None = None
         self._loaded = False
+        self._desk = desk  # V2 desk seams; inert unless OPTIONS_ENGINE_V2 and OPTIONS_DESK_ENABLED
+        self.last_desk_stress: DeskStressReadout | None = None
         if not defer_load:
             self.load_state()
 
@@ -283,6 +287,10 @@ class OptionsManager:
             kw: dict[str, Any] = {}
             if ids:
                 kw["order_ids"] = ids
+            if s.reservation is not None and s.st is StructState.PENDING:  # V2: B's reserved dimensions
+                cash = Decimal(str(round(s.reservation.get("cash", 0.0), 2)))
+                kw["options_bp_reserved"] = Decimal(str(round(s.reservation.get("options_bp", 0.0), 2)))
+                kw["maintenance_reserved"] = Decimal(str(round(s.reservation.get("maintenance", 0.0), 2)))
             try:
                 out.append(OptionCommitment(s.id, Decimal(str(round(ml, 2))), cash, **kw))
             except TypeError:  # older risk interface without order_ids
@@ -1059,10 +1067,11 @@ class OptionsManager:
                 if st.st is not StructState.OPEN:
                     continue
                 try:
-                    reason = await self._exit_due(st, now)
+                    v2 = self.is_v2(st)  # new-family structures exit on their own tables and signs
+                    reason = await (self._exit_due_v2(st, now) if v2 else self._exit_due(st, now))
                     if reason is None:
                         continue
-                    res = await self._close(st, reason, now)
+                    res = await (self._close_v2(st, reason, now) if v2 else self._close(st, reason, now))
                     out.exits.append((st.id, reason.value, res))
                 except BrokerError as e:
                     out.exits.append((st.id, "error", str(e)))
@@ -1380,6 +1389,8 @@ class OptionsManager:
         blocker = self.open_blocker()
         if blocker and self.mode.may_open:
             lines.append(f"Options entries blocked: {blocker}")
+        if self.last_desk_stress is not None and self._desk_on():
+            lines.append(self.last_desk_stress.line())
         for st in self.live():
             lines.append(f"- {st.underlying} {st.strategy} x{st.qty} exp {st.expiry} [{st.state}]"
                          + (f" debit {st.entry_debit:.2f}" if st.entry_debit is not None else ""))

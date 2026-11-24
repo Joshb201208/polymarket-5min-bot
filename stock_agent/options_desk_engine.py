@@ -1,0 +1,686 @@
+"""Options desk engine V2 (INTERFACES.md §9): evaluate a DeskIdea, preview a family,
+manage V2 exits and refresh desk stress. Mixed into OptionsManager.
+
+Everything here is reachable only when ``OPTIONS_ENGINE_V2`` and ``OPTIONS_DESK_ENABLED``
+are both on and the manager was given ``desk=DeskHooks(...)``. The legacy scan, exit and
+close paths are untouched; legacy families named by an idea run through the legacy
+``_try_open`` so they keep exact parity.
+
+Locks: pricing, chain reads and selection happen outside every lock. The final risk
+check and the write-ahead reservation happen under the shared capital lock, after
+re-reading the snapshot and the desk risk context; if the capital lock's generation moved
+while pricing, the idea is retried later rather than trusting a stale budget. Order
+submission and fill waits run outside the capital lock with the structure PENDING
+(the write-ahead commitment is visible to every lane).
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+
+from stock_agent.broker import BrokerError
+from stock_agent.options_book import Leg, StructState, Structure, new_structure_id
+from stock_agent.options_exits import ExitState, exit_reason_v2
+from stock_agent.options_families import LEGACY_FAMILIES, Family, Role, Stage, View, family_of
+from stock_agent.options_ideas import DeskIdea, IdeaSource, ProofKind, validate_idea
+from stock_agent.options_payoff import payoff
+from stock_agent.options_policy import MULTIPLIER, ExitReason, breaks_thesis, mark_problem
+from stock_agent.options_registry import REGISTRY, FamilySpec, openable
+from stock_agent.options_select import (
+    ChainView, Selection, SelectionRequest, SelectReject, VolInputs, select, selection_max_loss_cap,
+)
+from stock_agent.options_structs import QuoteGrade
+from stock_agent.options_tables import FEE_PER_CONTRACT, HARD_CAP_BPS, PROBATION_BPS, PROMOTED_BPS
+from stock_agent.risk_manager import RiskControls, TradeIntent, TradeKind
+
+if TYPE_CHECKING:  # pragma: no cover
+    from stock_agent.options_manager import ScanOutcome
+
+logger = logging.getLogger(__name__)
+
+_OVERLAY_ROLES = frozenset({Role.HEDGE, Role.OVERLAY})
+_DIRECTION_OF_VIEW = {View.BULLISH: "bullish", View.BEARISH: "bearish"}
+_LEGACY_SOURCE = {IdeaSource.NEWS: "news", IdeaSource.EQUITY_RESEARCH: "research"}
+
+
+@dataclass
+class DeskHooks:
+    """Production seams for the desk. Every hook may be sync or async.
+
+    context(now) -> DeskRiskContext | None   (B's context; None fails closed)
+    vol(underlying, quotes, now) -> (quotes with ORATS greeks/IV, VolInputs | None)
+    stage_of(family) -> Stage                 (I's override, R6 stages; default PROBATION)
+    dividends(underlying) -> tuple[Dividend, ...] | None   (None = unknown, () = trusted none)
+    earnings(underlying) -> (known: bool, next_date: date | None)
+    condor_universe() -> frozenset[str]       (F's dated top-10 list)
+    beta(underlying) -> Decimal
+    mandate_active(structure) -> bool         (hedges; default True)
+    """
+
+    context: Callable[[datetime], Any]
+    vol: Callable[..., Any] | None = None
+    stage_of: Callable[[Family], Stage] | None = None
+    dividends: Callable[[str], Any] | None = None
+    earnings: Callable[[str], Any] | None = None
+    condor_universe: Callable[[], Any] | None = None
+    beta: Callable[[str], Any] | None = None
+    mandate_active: Callable[[Structure], Any] | None = None
+    option_feed_grade: str = QuoteGrade.INDICATIVE.value  # Alpaca feed grade unless the account proves realtime
+    quote_delay_s: int = 0  # only for a verified delayed feed
+
+
+async def _maybe(x: Any) -> Any:
+    return await x if inspect.isawaitable(x) else x
+
+
+def _d(x: float) -> Decimal:
+    return Decimal(str(round(x, 2)))
+
+
+@dataclass(frozen=True)
+class DeskStressReadout:
+    at: datetime
+    reason: str
+    reasons: tuple[str, ...]
+
+    @property
+    def breached(self) -> bool:
+        return bool(self.reasons)
+
+    def line(self) -> str:
+        if not self.reasons:
+            return "Options desk stress: within limits"
+        return "Options desk stress: over limit or unavailable (" + ", ".join(self.reasons) + "); only stress-reducing hedges may open"
+
+
+class DeskEngineMixin:
+    """Requires the OptionsManager attributes it is mixed into."""
+
+    _desk: DeskHooks | None
+    last_desk_stress: DeskStressReadout | None
+
+    # ------------------------------------------------------------ gates
+    def _desk_on(self) -> bool:
+        s = self.settings  # type: ignore[attr-defined]
+        return bool(s.engine_v2 and s.desk_enabled and self._desk is not None)
+
+    def _stage(self, f: Family) -> Stage:
+        hook = self._desk.stage_of if self._desk else None
+        if hook is None:
+            return Stage.PROBATION  # R6: every new family starts on probation
+        try:
+            return Stage(hook(f))
+        except Exception:
+            return Stage.PAUSED
+
+    # ------------------------------------------------------------ chain
+    async def _desk_chain(self, sym: str, spec: FamilySpec, spot: float, spot_at: datetime,
+                          now: datetime) -> ChainView | None:
+        rule = spec.selection
+        today = self._today(now)  # type: ignore[attr-defined]
+        lo = rule.event_min_dte if rule and rule.event_min_dte is not None else (rule.min_dte if rule else 0)
+        hi = rule.max_dte if rule else 60
+        contracts = await self.broker.get_option_contracts(  # type: ignore[attr-defined]
+            sym, expiration_gte=today + timedelta(days=lo), expiration_lte=today + timedelta(days=hi),
+            strike_gte=round(spot * 0.80, 2), strike_lte=round(spot * 1.20, 2))
+        contracts = [x for x in contracts if x.get("tradable", True) and x.get("symbol")]
+        if not contracts:
+            return None
+        chosen = {x["symbol"]: x for x in contracts}
+        quotes = await self._quotes(sorted(chosen), chosen)  # type: ignore[attr-defined]
+        grade = self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value
+        quotes = {k: replace(q, grade=grade, source="alpaca", greeks_source="alpaca" if q.delta is not None else None)
+                  for k, q in quotes.items()}
+        vol: VolInputs | None = None
+        if self._desk and self._desk.vol is not None:
+            try:
+                quotes, vol = await _maybe(self._desk.vol(sym, quotes, now))
+            except Exception as e:  # ORATS unavailable: credit families reject on needs_greeks
+                logger.info("desk vol overlay unavailable for %s: %s", sym, e)
+        return ChainView(sym, spot, spot_at, today, dict(quotes), vol)
+
+    def _held_shares(self, snap: Any, sym: str) -> int:
+        try:
+            h = snap.holding(sym)
+        except Exception:
+            return 0
+        if h is None:
+            return 0
+        try:
+            return int(Decimal(str(getattr(h, "qty_available", None) or h.qty)))
+        except Exception:
+            return 0
+
+    # ------------------------------------------------------------ preview
+    async def preview(self, underlying: str, family: Family | str, view: View | str, *,
+                      now: datetime | None = None) -> Selection | SelectReject:
+        """Price a family on the live chain. No locks, no orders, no reservation."""
+        now = now or self._now()  # type: ignore[attr-defined]
+        f, v = Family(family), View(view)
+        sym = underlying.upper()
+        spot, why = await self._spot_now(sym, now)  # type: ignore[attr-defined]
+        if spot is None:
+            return SelectReject(f, sym, "no_spot", why)
+        chain = await self._desk_chain(sym, REGISTRY[f], spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
+        if chain is None:
+            return SelectReject(f, sym, "no_expiry", "no listed contracts")
+        return select(self._request(f, v, chain, now))
+
+    def _request(self, f: Family, v: View, chain: ChainView, now: datetime, **kw: Any) -> SelectionRequest:
+        return SelectionRequest(f, v, chain, now, self.settings,  # type: ignore[attr-defined]
+                                self._calendar_days, **kw)  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------------ evaluate
+    async def evaluate_idea(self, idea: DeskIdea, *, deadline: datetime) -> ScanOutcome:
+        from stock_agent.options_manager import OptionCandidate, ScanOutcome
+
+        sym = idea.underlying.upper()
+        if not self._desk_on():
+            return ScanOutcome(sym, None, "options desk disabled", final=False)
+        now = self._now()  # type: ignore[attr-defined]
+        if now >= deadline:
+            return ScanOutcome(sym, None, "idea deadline passed", final=False)
+        why = validate_idea(idea, now)
+        if why:
+            return ScanOutcome(sym, None, f"idea: {why}")
+        if idea.source == IdeaSource.UW_FLOW and idea.proof.kind != ProofKind.FLOW_PLUS_NEWS:
+            return ScanOutcome(sym, None, "flow alone never opens")  # R4
+        allowed = openable(self.settings, stage_of=self._stage)  # type: ignore[attr-defined]
+        wanted = [f for f in dict.fromkeys(((idea.family_hint,) if idea.family_hint else ()) + idea.proof.families)
+                  if f in allowed]
+        if not wanted:
+            return ScanOutcome(sym, None, "no openable family for this idea")
+        async with self._lock:  # type: ignore[attr-defined]
+            self._ensure_loaded()  # type: ignore[attr-defined]
+            blocker = self.open_blocker()  # type: ignore[attr-defined]
+            if blocker:
+                return ScanOutcome(sym, None, blocker, final=False)
+            ok, gate_why = await self._gate("entry")  # type: ignore[attr-defined]
+            if not ok:
+                return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
+            last: ScanOutcome | None = None
+            for f in wanted:
+                if self._now() >= deadline:  # type: ignore[attr-defined]
+                    return ScanOutcome(sym, None, "idea deadline passed", final=False)
+                if f in LEGACY_FAMILIES:
+                    if idea.proof.kind != ProofKind.EQUITY_THESIS:
+                        last = ScanOutcome(sym, None, "directional families need the equity thesis")
+                        continue
+                    direction = _DIRECTION_OF_VIEW.get(idea.proof.view)
+                    c = OptionCandidate(sym, _LEGACY_SOURCE.get(idea.source, "scan"), idea.story_id, direction)
+                    last = await self._try_open(c, now)  # type: ignore[attr-defined]
+                else:
+                    last = await self._desk_open(idea, f, deadline)
+                if last.opened:
+                    return last
+            assert last is not None
+            return last
+
+    def _role_conflict(self, sym: str, role: Role) -> str | None:
+        """R4: per underlying at most one overlay plus one directional/vol/income structure."""
+        overlay = role in _OVERLAY_ROLES
+        for st in self.live():  # type: ignore[attr-defined]
+            if st.underlying != sym:
+                continue
+            f = family_of(st.strategy, st.family)
+            r = REGISTRY[f].role if f is not None else Role.DIRECTIONAL
+            if (r in _OVERLAY_ROLES) == overlay:
+                return f"already holds a {'overlay' if overlay else 'directional/vol'} structure on {sym}"
+        return None
+
+    def _lots(self, spec: FamilySpec, sel: Selection, stage: Stage, equity: float, idea: DeskIdea) -> int:
+        if (stage is not Stage.ACTIVE or sel.grade is not QuoteGrade.REALTIME
+                or idea.source in (IdeaSource.UW_FLOW,)):
+            return 1  # R2/R3 probation: one lot
+        per = sel.payoff.max_loss
+        if per <= 0:
+            return 0
+        bps = min(PROMOTED_BPS.get(spec.family, PROBATION_BPS), HARD_CAP_BPS)
+        return max(int(equity * bps / 10_000 // per), 1) if per <= equity * HARD_CAP_BPS / 10_000 else 0
+
+    async def _desk_open(self, idea: DeskIdea, f: Family, deadline: datetime) -> ScanOutcome:
+        from stock_agent.options_desk_risk import stress_legs_from
+        from stock_agent.options_manager import ScanOutcome, _cid
+
+        hooks = self._desk
+        assert hooks is not None
+        spec = REGISTRY[f]
+        sym = idea.underlying.upper()
+        now = self._now()  # type: ignore[attr-defined]
+        conflict = self._role_conflict(sym, spec.role)
+        if conflict:
+            return ScanOutcome(sym, None, conflict)
+        if len(self.live()) >= self.settings.max_open_structures:  # type: ignore[attr-defined]
+            return ScanOutcome(sym, None, "structure count limit")
+        lock = self._capital_lock  # type: ignore[attr-defined]
+        generation = getattr(lock, "generation", None)
+        spot, why = await self._spot_now(sym, now)  # type: ignore[attr-defined]
+        if spot is None:
+            return ScanOutcome(sym, None, f"underlying {why}", final=False)
+        account = await self.broker.get_account()  # type: ignore[attr-defined]
+        level = account.options_trading_level
+        if level is None or level < spec.min_options_level:
+            return ScanOutcome(sym, None, f"options level {level} below {spec.min_options_level}", final=False)
+        equity = float(account.equity)
+        stage = self._stage(f)
+        probation = stage is not Stage.ACTIVE
+        bps = PROBATION_BPS if probation else min(PROMOTED_BPS.get(f, PROBATION_BPS), HARD_CAP_BPS)
+        snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
+        shares = self._held_shares(snap, sym) if f is Family.PROTECTIVE_PUT else 0
+        chain = await self._desk_chain(sym, spec, spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
+        if chain is None:
+            return ScanOutcome(sym, None, "no listed contracts in the window")
+        event_date = idea.proof.event_at.date() if idea.proof.event_at else None
+        track = None
+        if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
+            track = "event" if idea.proof.kind == ProofKind.EVENT_VOL else "cheap"
+        universe = None
+        if hooks.condor_universe is not None:
+            try:
+                universe = frozenset(await _maybe(hooks.condor_universe()))
+            except Exception:
+                universe = None
+        ratios = (1,) * spec.legs
+        cap = selection_max_loss_cap(equity * bps / 10_000, ratios)
+        sel = select(self._request(
+            f, idea.proof.view, chain, now, conviction=idea.proof.effective_conviction, max_loss_cap=cap,
+            track=track, event_date=event_date, protected_shares=shares, condor_universe=universe))
+        if isinstance(sel, SelectReject):
+            return ScanOutcome(sym, None, f"select: {sel.reason}")
+        if self._now() >= deadline:  # type: ignore[attr-defined]
+            return ScanOutcome(sym, None, "idea deadline passed", final=False)
+        lots = self._lots(spec, sel, stage, equity, idea)
+        if lots < 1:
+            return ScanOutcome(sym, None, "max loss per lot above the hard cap")
+        dividends = None
+        if hooks.dividends is not None:
+            try:
+                dividends = await _maybe(hooks.dividends(sym))
+            except Exception:
+                dividends = None
+        earnings_known, spanning = False, False
+        if hooks.earnings is not None:
+            try:
+                earnings_known, nxt = await _maybe(hooks.earnings(sym))
+                spanning = bool(earnings_known and nxt is not None and nxt <= sel.expiry)
+            except Exception:
+                earnings_known, spanning = False, False
+        beta = Decimal(1)
+        if hooks.beta is not None:
+            try:
+                beta = Decimal(str(await _maybe(hooks.beta(sym))))
+            except Exception:
+                beta = Decimal(1)
+        try:
+            stress = stress_legs_from(sel, chain, lots=lots, dividends=dividends, beta=beta,
+                                      quote_delay_s=hooks.quote_delay_s)
+        except ValueError as e:
+            return ScanOutcome(sym, None, f"stress legs: {e}", final=False)
+        sid = new_structure_id()
+        contracts = sum(lg.ratio for lg in sel.legs) * lots
+
+        def intent_for(rung: float, reservation: Any = None) -> TradeIntent:
+            return TradeIntent(
+                kind=TradeKind.OPTION_OPEN, symbol=sym, qty=Decimal(lots), fee=_d(FEE_PER_CONTRACT * contracts),
+                raw_conviction=idea.proof.effective_conviction, effective_conviction=idea.proof.effective_conviction,
+                option_max_loss=_d(sel.payoff.max_loss * lots),
+                option_cash_debit=_d(max(rung, 0.0) * MULTIPLIER * lots),
+                option_net_premium=_d(rung * MULTIPLIER * lots),
+                option_worst_net_premium=_d(sel.ladder_ps[-1] * MULTIPLIER * lots),
+                option_risk_reservation=reservation,
+                option_family=f.value, option_stage=stage.value if stage in (Stage.PROBATION, Stage.ACTIVE) else None,
+                option_quote_grade=sel.grade.value, option_first_expiry=sel.expiry,
+                option_earnings_spanning=spanning, option_underlying=sym, option_legs=tuple(sel.legs),
+                option_stress_legs=stress, option_earnings_known=earnings_known, option_entry_proof=idea.proof,
+                option_dividend_event_known=bool(dividends), option_idea_source=idea.source.value,
+                structure_id=sid, signal_at=idea.proof.asof, quote_at=self._spot_at[sym],  # type: ignore[attr-defined]
+                analysis_price=Decimal(str(spot)),
+            )
+
+        intent = intent_for(sel.ladder_ps[0])
+        async with self._capital_lock_cm():  # type: ignore[attr-defined]
+            if generation is not None and getattr(lock, "generation", None) != generation:
+                return ScanOutcome(sym, None, "capital changed while pricing", final=False)
+            # every option open is judged against the whole current book, stocks included
+            if idea.source == IdeaSource.UW_FLOW and (lots != 1 or bps > PROBATION_BPS and probation):
+                return ScanOutcome(sym, None, "flow-sourced ideas open one probation lot only")
+            verdict, err = await self._desk_verdict(intent, exclude=None)
+            if err:
+                return ScanOutcome(sym, None, err, final=False)
+            if not verdict.ok:
+                return ScanOutcome(sym, None, "risk: " + "; ".join(verdict.reasons))
+            stress_now = self.last_desk_stress
+            if stress_now is not None and stress_now.breached and spec.role not in _OVERLAY_ROLES:
+                return ScanOutcome(sym, None, "desk stress over limit: only stress-reducing hedges open")
+            risk = verdict.option_order_risk
+            if risk is None:
+                return ScanOutcome(sym, None, "risk verdict carried no reservation", final=False)
+            ok, gate_why = await self._gate("entry")  # type: ignore[attr-defined]
+            if not ok:
+                return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
+            st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now)
+            st.open_client_id = _cid("open", st.id)
+            self.structures.append(st)  # type: ignore[attr-defined]
+            self._save()  # type: ignore[attr-defined]
+        return await self._v2_submit(st, sel, intent_for, risk)
+
+    async def _desk_verdict(self, intent: TradeIntent, exclude: str | None) -> tuple[Any, str | None]:
+        hooks = self._desk
+        assert hooks is not None
+        try:
+            controls = await _maybe(self._risk_controls())  # type: ignore[attr-defined]
+            risk_now = self._now()  # type: ignore[attr-defined]
+            context = await _maybe(hooks.context(risk_now))
+            commitments = tuple(c for c in self.commitments() if c.structure_id != exclude)  # type: ignore[attr-defined]
+            full = RiskControls(
+                pause_new_buys=getattr(controls, "pause_new_buys", False),
+                drawdown=getattr(controls, "drawdown", RiskControls().drawdown),
+                option_commitments=commitments, options_desk=context,
+            )
+            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
+            risk_now = self._now()  # type: ignore[attr-defined]
+            return self.risk.evaluate_trade(snap, intent, now=risk_now, controls=full), None  # type: ignore[attr-defined]
+        except BrokerError:
+            raise
+        except Exception as e:
+            return None, f"risk check unavailable: {e}"
+
+    def _v2_structure(self, sid: str, idea: DeskIdea, spec: FamilySpec, sel: Selection, lots: int,
+                      stage: Stage, risk: Any, now: datetime) -> Structure:
+        po = sel.payoff
+        source = {IdeaSource.NEWS: "news", IdeaSource.EQUITY_RESEARCH: "research"}.get(idea.source, "scan")
+        greeks: dict[str, Any] = {"spot": sel.spot, "mid_net": sel.mid_ps, "natural_net": sel.natural_ps}
+        greeks.update(sel.greeks)
+        if idea.proof.event_at is not None:
+            greeks["event_at"] = idea.proof.event_at.isoformat()
+        return Structure(
+            id=sid, underlying=sel.underlying, strategy=spec.family.value,
+            direction=_DIRECTION_OF_VIEW.get(idea.proof.view), qty=lots, expiry=sel.expiry.isoformat(),
+            legs=[Leg(lg.symbol, lg.side, lg.type, lg.strike, lg.expiry.isoformat(), lg.ratio) for lg in sel.legs],
+            state=StructState.PENDING.value, source=source, thesis_id=idea.proof.thesis_id,
+            conviction=idea.proof.effective_conviction, story_id=idea.story_id, opened_at=now.isoformat(),
+            width=None, max_loss=float(risk.max_loss), limit_debit=sel.ladder_ps[0], entry_greeks=greeks,
+            family=spec.family.value, view=idea.proof.view.value, role=spec.role.value,
+            max_profit=None if po.max_profit is None else round(po.max_profit * lots, 2),
+            breakevens=list(po.breakevens), bp_reserved=float(risk.options_bp_reserved),
+            quote_grade=sel.grade.value, stage_at_entry=stage.value, idea_id=idea.idea_id,
+            idea_source=idea.source.value, policy_version=spec.policy_version,
+            reservation={"cash": float(risk.cash_reserved), "options_bp": float(risk.options_bp_reserved),
+                         "maintenance": float(risk.maintenance_reserved)},
+        )
+
+    async def _v2_submit(self, st: Structure, sel: Selection, intent_for: Callable[..., TradeIntent],
+                         risk: Any) -> ScanOutcome:
+        from stock_agent.options_manager import ScanOutcome, _cid
+
+        self._j("options.open_submitted", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
+                strategy=st.strategy, family=st.family, qty=st.qty, expiry=st.expiry,
+                legs=[lg.symbol for lg in st.legs], ladder=list(sel.ladder_ps), max_loss=st.max_loss,
+                idea_id=st.idea_id, idea_source=st.idea_source, quote_grade=st.quote_grade)
+        order = None
+        for attempt, limit in enumerate(sel.ladder_ps):
+            if attempt:
+                ok, _ = await self._gate("entry")  # type: ignore[attr-defined]
+                if not ok:
+                    break
+                # every reprice is re-judged against the original authoritative reservation,
+                # with this package excluded from the projection (its old order is terminal)
+                async with self._capital_lock_cm():  # type: ignore[attr-defined]
+                    verdict, err = await self._desk_verdict(intent_for(limit, risk), exclude=st.id)
+                    if err or not verdict.ok:
+                        st.state = StructState.VOID.value
+                        st.note("reprice refused: " + (err or "; ".join(verdict.reasons)))
+                        self._save()  # type: ignore[attr-defined]
+                        break
+                    st.open_client_id = _cid("open", st.id, attempt)
+                    st.state = StructState.PENDING.value
+                    self._save()  # type: ignore[attr-defined]
+            st.limit_debit = limit
+            try:
+                order = await self.broker.submit_raw_order(self._open_body(st, limit))  # type: ignore[attr-defined]
+            except BrokerError as e:
+                if e.uncertain:
+                    st.note(f"open submit uncertain: {e.kind}")
+                    self._save()  # type: ignore[attr-defined]
+                    raise
+                st.state = StructState.VOID.value
+                st.note(f"open rejected: {e.message}")
+                self._save()  # type: ignore[attr-defined]
+                return ScanOutcome(st.underlying, None, f"order rejected: {e.message}")
+            st.open_order_id = order.id
+            self._save()  # type: ignore[attr-defined]
+            order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
+            self._apply_open_order(st, order)  # type: ignore[attr-defined]
+            if st.st is StructState.OPEN:
+                self._v2_after_fill(st)
+            self._save()  # type: ignore[attr-defined]
+            if st.st is not StructState.VOID:
+                break
+        if st.st is StructState.OPEN:
+            self._j("options.opened", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
+                    family=st.family, qty=st.qty, net_open_ps=st.net_open_ps, max_loss=st.max_loss)
+            return ScanOutcome(st.underlying, st.id, "opened")
+        if st.st is StructState.PENDING:
+            return ScanOutcome(st.underlying, None, "open order still working", final=False)
+        return ScanOutcome(st.underlying, None, f"not filled ({order.status if order else 'not sent'})")
+
+    @staticmethod
+    def _v2_after_fill(st: Structure) -> None:
+        """Legacy fill handling sets max loss = debit x 100; V2 recomputes from the payoff."""
+        net = st.entry_debit
+        if net is None:
+            return
+        st.net_open_ps = net
+        from stock_agent.options_structs import LegSpec
+
+        legs = [LegSpec(lg.symbol, lg.side, lg.type, lg.strike, date.fromisoformat(lg.expiry), lg.ratio)
+                for lg in st.legs]
+        po = payoff(legs, net)
+        if po.bounded:
+            st.max_loss = round(po.max_loss * st.qty, 2)
+            st.max_profit = None if po.max_profit is None else round(po.max_profit * st.qty, 2)
+            st.breakevens = list(po.breakevens)
+
+    # ------------------------------------------------------------ exits
+    @staticmethod
+    def is_v2(st: Structure) -> bool:
+        f = family_of(st.strategy, st.family)
+        return f is not None and f not in LEGACY_FAMILIES
+
+    async def _exit_due_v2(self, st: Structure, now: datetime) -> ExitReason | None:
+        s = self.settings  # type: ignore[attr-defined]
+        today = self._today(now)  # type: ignore[attr-defined]
+        days_left = self._trading_days(today, st.expiry_date)  # type: ignore[attr-defined]
+        if days_left is None and st.expiry_date <= today:
+            days_left = 0
+        f = family_of(st.strategy, st.family)
+        assert f is not None
+        try:
+            quotes = await self._quotes([lg.symbol for lg in st.legs])  # type: ignore[attr-defined]
+        except BrokerError as e:
+            if e.uncertain or e.kind in ("auth",):
+                raise
+            quotes = {}
+        bad = any(mark_problem(quotes.get(lg.symbol), now, s) for lg in st.legs)
+        value = None if bad else self._value(st, quotes, "mid")  # type: ignore[attr-defined]
+        spot = None
+        shorts = [lg for lg in st.legs if lg.side == "sell"]
+        if shorts:
+            spot, _ = await self._spot_now(st.underlying, now)  # type: ignore[attr-defined]
+        short_deltas = tuple(abs(q.delta) for lg in shorts if (q := quotes.get(lg.symbol)) is not None
+                             and q.delta is not None)
+        breached = False
+        exdiv = False
+        if spot is not None:
+            for lg in shorts:
+                q = quotes.get(lg.symbol)
+                itm = spot > lg.strike if lg.type == "call" else spot < lg.strike
+                if q is None or q.mid is None or not itm:
+                    continue
+                extrinsic = q.mid - abs(spot - lg.strike)
+                if extrinsic <= 0.10:
+                    breached = True
+            if self._ex_dividend is not None and any(lg.type == "call" for lg in shorts):  # type: ignore[attr-defined]
+                try:
+                    ex = await _maybe(self._ex_dividend(st.underlying))  # type: ignore[attr-defined]
+                    nxt = self._next_session_date(today)  # type: ignore[attr-defined]
+                    exdiv = ex is not None and nxt is not None and ex <= nxt and any(
+                        lg.type == "call" and spot > lg.strike for lg in shorts)
+                except Exception:
+                    exdiv = False
+        broken = False
+        if st.dir is not None:
+            try:
+                el = await _maybe(self.gate.is_entry_eligible(st.underlying, max(now, self._now())))  # type: ignore[attr-defined]
+                reasons = " ".join(str(r) for r in (getattr(el, "reasons", ()) or ())).lower()
+                trusted = getattr(el, "generated_at", None) is not None and not any(
+                    w in reasons for w in ("stale", "health", "unavailable", "missing", "invalid", "insufficient"))
+                broken = trusted and breaks_thesis(st.dir, getattr(el, "direction", None))
+            except Exception:
+                broken = False
+        event_passed = None
+        ev = (st.entry_greeks or {}).get("event_at")
+        if ev:
+            try:
+                event_passed = today > datetime.fromisoformat(ev).date()
+            except ValueError:
+                event_passed = None
+        mandate = True
+        if self._desk is not None and self._desk.mandate_active is not None:
+            try:
+                mandate = bool(await _maybe(self._desk.mandate_active(st)))
+            except Exception:
+                mandate = True  # an unreadable mandate never drops a hedge
+        coverage = True
+        if f is Family.PROTECTIVE_PUT:
+            try:
+                coverage = self._held_shares(await _maybe(self._snapshot()), st.underlying) >= 100 * st.qty  # type: ignore[attr-defined]
+            except Exception:
+                coverage = True
+        opened = st.opened_at
+        held = 0
+        if opened:
+            try:
+                held = self._trading_days(datetime.fromisoformat(opened).date(), today) or 0  # type: ignore[attr-defined]
+            except ValueError:
+                held = 0
+        x = ExitState(
+            family=f, net_open_ps=st.net_open_ps if st.net_open_ps is not None else (st.entry_debit or 0.0),
+            value_ps=value, max_profit=None if st.max_profit is None else st.max_profit / max(st.qty, 1),
+            max_loss=(st.max_loss or 0.0) / max(st.qty, 1), trading_days_to_expiry=days_left,
+            calendar_dte=(st.expiry_date - today).days, sessions_held=held, short_deltas=short_deltas,
+            event_passed=event_passed, thesis_broken=broken, mandate_active=mandate, coverage_ok=coverage,
+            ex_div_risk=exdiv, short_extrinsic_breached=breached,
+        )
+        return exit_reason_v2(x, s)
+
+    async def _close_v2(self, st: Structure, reason: ExitReason, now: datetime) -> str:
+        """Signed close: value_ps is + when we receive. Rungs walk from mid to natural;
+        expiry/assignment-driven exits fall back to market without a usable quote."""
+        from stock_agent.options_manager import _cid
+
+        urgent = reason in (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC,
+                            ExitReason.DTE_EXIT, ExitReason.REPAIR) and st.close_attempts >= 1
+        fracs: list[float | None] = [None] if urgent or st.close_attempts >= 3 else (
+            [self.settings.limit_slippage_frac, 0.6, 1.0] if st.close_attempts == 0 else [1.0])  # type: ignore[attr-defined]
+        status = "not sent"
+        for i, frac in enumerate(fracs):
+            if i:
+                ok, _ = await self._gate("exit")  # type: ignore[attr-defined]
+                if not ok:
+                    break
+            limit: float | None = None
+            if frac is not None:
+                try:
+                    quotes = await self._quotes([lg.symbol for lg in st.legs])  # type: ignore[attr-defined]
+                except BrokerError as e:
+                    if e.uncertain or e.kind == "auth":
+                        raise
+                    quotes = {}
+                mid = self._value(st, quotes, "mid")  # type: ignore[attr-defined]
+                natural = self._value(st, quotes, "natural")  # type: ignore[attr-defined]
+                if mid is not None and natural is not None:
+                    import math
+                    limit = math.floor((mid - max(mid - natural, 0.0) * frac) * 100 + 1e-6) / 100
+                if limit is None:
+                    if reason in (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC,
+                                  ExitReason.DTE_EXIT):
+                        st.note("no usable quote for a deadline exit; closing at market")
+                    else:
+                        st.note("close skipped: no usable quote")
+                        self._save()  # type: ignore[attr-defined]
+                        return "no usable quote"
+            st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
+            st.exit_reason = reason.value
+            st.state = StructState.CLOSING.value
+            self._save()  # type: ignore[attr-defined]
+            self._j("options.exit_submitted", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
+                    reason=reason.value, attempt=st.close_attempts, rung=i, limit_value=limit)
+            try:
+                order = await self.broker.submit_raw_order(self._close_body_v2(st, limit))  # type: ignore[attr-defined]
+            except BrokerError as e:
+                if e.uncertain:
+                    self._save()  # type: ignore[attr-defined]
+                    raise
+                st.state = StructState.OPEN.value
+                st.close_attempts += 1
+                st.note(f"close rejected: {e.message}")
+                self._save()  # type: ignore[attr-defined]
+                return f"rejected: {e.message}"
+            st.close_order_id = order.id
+            self._save()  # type: ignore[attr-defined]
+            order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
+            self._apply_close_order(st, order, now, fallback_state=StructState.OPEN,  # type: ignore[attr-defined]
+                                    count_attempt=False)
+            self._save()  # type: ignore[attr-defined]
+            await self._flush_closed(now)  # type: ignore[attr-defined]
+            status = order.status
+            if st.st is StructState.CLOSED:
+                return status
+        st.close_attempts += 1
+        self._save()  # type: ignore[attr-defined]
+        return status
+
+    def _close_body_v2(self, st: Structure, value: float | None) -> dict:
+        """Single leg: a positive price (we are long; wave 1 has no single shorts).
+        mleg: positive limit = debit, negative = credit, so the close sends -value."""
+        if len(st.legs) == 1:
+            return self._close_body(st, value)  # type: ignore[attr-defined]
+        body = self._close_body(st, None)  # type: ignore[attr-defined]
+        if value is not None:
+            body.update(type="limit", limit_price=f"{-value:.2f}")
+        return body
+
+    # ------------------------------------------------------------ stress
+    async def refresh_desk_stress(self, *, reason: str, now: datetime | None = None) -> DeskStressReadout | None:
+        """Read-only: recompute combined stress for the reconciled book after a stock fill
+        (or any caller). Takes no capital lock and never blocks equity admission. While the
+        readout is breached or unavailable, stress-adding option opens are refused and only
+        hedges may open (B re-proves the hedge reduces stress)."""
+        if not self._desk_on():
+            return None
+        hooks = self._desk
+        assert hooks is not None
+        now = now or self._now()  # type: ignore[attr-defined]
+        try:
+            controls = await _maybe(self._risk_controls())  # type: ignore[attr-defined]
+            context = await _maybe(hooks.context(now))
+            full = RiskControls(
+                pause_new_buys=getattr(controls, "pause_new_buys", False),
+                drawdown=getattr(controls, "drawdown", RiskControls().drawdown),
+                option_commitments=self.commitments(), options_desk=context,  # type: ignore[attr-defined]
+            )
+            snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
+            reasons = tuple(self.risk.desk_stress_status(snap, controls=full, now=self._now()))  # type: ignore[attr-defined]
+        except Exception as e:
+            reasons = (f"desk_stress_unavailable:{type(e).__name__}",)
+        self.last_desk_stress = DeskStressReadout(now, reason, reasons)
+        self._j("options.desk_stress", reason=reason, reasons=list(reasons))  # type: ignore[attr-defined]
+        return self.last_desk_stress
+
