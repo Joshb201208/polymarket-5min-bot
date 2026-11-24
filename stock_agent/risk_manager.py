@@ -1568,8 +1568,25 @@ class RiskManager:
             return reject("desk_option_premium_sign")
         if family.credit and sector != "Broad Index ETF" and not intent.option_earnings_known:
             return reject("desk_earnings_calendar_unknown")
-        if intent.option_earnings_spanning and family.credit:
-            return reject("desk_earnings_ineligible")
+        event = intent.option_earnings_date
+        if event is not None and type(event) is not date:
+            return reject("desk_earnings_calendar_unknown")
+        spanning = intent.option_earnings_spanning or event is not None and event <= legs[0].expiry
+        earnings_eligible = net > _ZERO
+        if spanning and family.credit:
+            # R10: expiry overlap uses the earnings budget; it never permits
+            # short-vol exposure through the print or excuses missing authority.
+            cutoff, distance = intent.option_event_exit_at, intent.option_earnings_session_distance
+            proof = intent.option_entry_proof
+            if (family.family not in {"put_credit_spread", "call_credit_spread"} or sector == "Broad Index ETF"
+                    or not paper or intent.option_stage != "probation" or qty != 1 or not intent.option_earnings_known
+                    or event is None or not context.as_of < event <= legs[0].expiry
+                    or type(distance) is not int or distance <= 7
+                    or not isinstance(cutoff, datetime) or cutoff.utcoffset() is None or cutoff <= now
+                    or not context.as_of < cutoff.astimezone(_ET).date() < event
+                    or proof is None or proof.kind != "vol_rich" or proof.predicates.get("ex_earnings_iv_pair") is not True):
+                return reject("desk_earnings_ineligible")
+            earnings_eligible = True
         lots = int(qty)
         worst_net = net if intent.option_worst_net_premium is None else _decimal(intent.option_worst_net_premium)
         if worst_net < net or worst_net == _ZERO or (worst_net < _ZERO) != family.credit:
@@ -1639,7 +1656,7 @@ class RiskManager:
             return reject("desk_option_reservation_insufficient")
         candidate = PackageRisk(
             intent.structure_id, classified.issuer, sector, tuple({leg.expiry for leg in legs}),
-            costs.max_loss, greeks, assignment, intent.option_earnings_spanning, net > _ZERO, candidate_legs,
+            costs.max_loss, greeks, assignment, spanning, earnings_eligible, candidate_legs,
         )
         before = self._breaches(book)
         equity_before = book.equity

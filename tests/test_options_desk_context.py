@@ -16,7 +16,7 @@ from stock_agent.market_calendar import ET, Session
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService, DeskContextUnavailable
 from stock_agent.options_desk_schedule import CapitalLock
-from stock_agent.options_policy import ContractQuote
+from stock_agent.options_policy import ContractQuote, parse_occ
 from tests.options_ledger_support import EXP, T0, make_store, open_filled
 
 
@@ -70,8 +70,9 @@ def desk(tmp_path):
         async def _quotes(self, contracts):
             assert not lock.locked()
             w.quotes_called += 1
-            return {occ: ContractQuote(occ, "AAA", EXP, "call", 100.0, 3.99, 4.01, w.now - w.age,
-                                       iv=0.3) for occ in contracts}
+            return {occ: ContractQuote(occ, spec.underlying, spec.expiry, spec.type, spec.strike,
+                                       3.99, 4.01, w.now - w.age, iv=0.3)
+                    for occ in contracts if (spec := parse_occ(occ)) is not None}
 
     async def spot(sym):
         assert not lock.locked()
@@ -148,6 +149,37 @@ def test_closed_risk_is_preserved_and_overnight_change_not_double_counted(desk):
     desk.ledger.order_terminal(cid2, "filled", 1, -4.0, ["synthetic-close-fill-2"])
     assert read(desk).session_risk == D(400)
     assert read(desk, exclude=sid2).session_risk == D(0)
+
+
+def test_r10_held_credit_budget_survives_restart_and_honors_revised_half_day(desk):
+    sid = open_filled(desk.ledger, "put_credit_spread")
+    store = KvOptionsStore(desk.store)
+
+    def persist(event, cutoff):
+        rows, cooldowns, meta = store.load()
+        row = next(x for x in rows if x.id == sid)
+        row.earnings_date = event
+        row.earnings_cutoff_at = cutoff
+        row.earnings_session_distance = 9
+        row.certified_max_loss = 380.0  # worst certified rung, even after a better execution
+        store.save(rows, cooldowns, meta)
+
+    def package():
+        prepared = asyncio.run(desk.service.prepare(desk.now))
+        row, = prepared.packages
+        assert row.earnings_spanning and row.earnings_loss == D(380) and row.max_loss == D(350)
+        return row
+
+    persist("2026-12-07", "2026-12-04T21:00:00+00:00")
+    assert package().earnings_eligible
+    desk.service.earnings = lambda _: (True, date(2026, 11, 30))
+    assert not package().earnings_eligible  # earlier evidence supersedes the saved authority
+    persist("2026-11-30", "2026-11-27T18:00:00+00:00")
+    desk.restart()
+    desk.service.earnings = lambda _: (True, date(2027, 1, 5))  # later feed cannot free the budget
+    assert package().earnings_eligible
+    desk.now = datetime(2026, 11, 27, 10, 0, tzinfo=ET)
+    assert not package().earnings_eligible  # mandatory exit is due this half-day
 
 
 def test_inventory_change_between_prepare_and_context_fails_closed(desk):

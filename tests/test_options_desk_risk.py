@@ -122,6 +122,15 @@ def test_earnings_does_not_count_different_issuers_against_candidate_issuer():
     assert evaluate(p, [replace(p, structure_id="other")]) == ("desk_earnings_issuer",)
 
 
+def test_r10_held_spanning_spread_charges_certified_loss_even_if_open_risk_decreased():
+    held = package("held", "800", earnings_spanning=True, earnings_eligible=True, earnings_loss=D(1000))
+    extra = package("candidate", "220", earnings_spanning=True, earnings_eligible=True)
+    assert evaluate(extra, (held,)) == ()
+    assert evaluate(replace(extra, max_loss=D("220.01")), (held,)) == ("desk_earnings_issuer",)
+    others = tuple(replace(held, structure_id=str(i), issuer=str(i), earnings_loss=D(1220)) for i in range(3))
+    assert evaluate(replace(extra, issuer="unrelated"), others) == ("desk_earnings_total",)
+
+
 def test_assignment_limits_use_gross_stock_notional_and_equity():
     p = package(1, assignment=D(30500))
     assert evaluate(p) == ()
@@ -444,6 +453,71 @@ def test_paper_122k_one_lot_credit_uses_broker_buying_power_waterfall_not_settle
     assert risk.evaluate_trade(replace(snap, options_buying_power=D(0)), intent, controls=controls).reasons == (
         "options_buying_power",
     )
+
+
+def r10_credit_intent():
+    intent, controls = desk_fixture()
+    proof = intent.option_entry_proof
+    return replace(
+        intent, option_stage="probation", option_earnings_spanning=True, option_earnings_date=date(2026, 12, 7),
+        option_earnings_session_distance=8, option_event_exit_at=datetime(2026, 12, 4, 21, tzinfo=timezone.utc),
+        option_entry_proof=replace(proof, predicates={**proof.predicates, "ex_earnings_iv_pair": True}),
+    ), controls
+
+
+def test_r10_session_eight_passes_but_session_seven_and_missing_authority_do_not():
+    intent, controls = r10_credit_intent()
+    risk = manager()
+    snap = account()
+    passed = risk.evaluate_trade(snap, intent, controls=controls)
+    assert passed.ok, passed.reasons
+    for overrides in (
+        {"option_earnings_session_distance": 7},
+        {"option_event_exit_at": None},
+        {"option_event_exit_at": datetime(2026, 12, 7, 21, tzinfo=timezone.utc)},  # print can happen first
+        {"option_event_exit_at": datetime(2026, 12, 4, 21)},
+        {"option_stage": "active"},  # no above-probation approval for R10
+        {"option_entry_proof": desk_fixture()[0].option_entry_proof},
+    ):
+        check = risk.evaluate_trade(snap, replace(intent, **overrides), controls=controls)
+        assert check.reasons == ("desk_earnings_ineligible",), (overrides, check.reasons)
+    assert manager(mode="LIVE").evaluate_trade(snap, intent, controls=controls).reasons == (
+        "desk_earnings_ineligible",
+    )
+    check = risk.evaluate_trade(snap, replace(intent, option_earnings_spanning=False,
+                                            option_earnings_session_distance=7), controls=controls)
+    assert check.reasons == ("desk_earnings_ineligible",)  # caller cannot hide expiry overlap
+    assert not risk.evaluate_trade(snap, replace(intent, option_earnings_known=False), controls=controls).ok
+    stale = replace(intent.option_entry_proof, expires_at=NOW)
+    assert risk.evaluate_trade(snap, replace(intent, option_entry_proof=stale), controls=controls).reasons == (
+        "desk_proof",
+    )
+
+
+def test_r10_waiver_extends_to_stock_call_verticals_not_condors():
+    registry = pytest.importorskip("stock_agent.options_registry")
+    model = pytest.importorskip("stock_agent.options_structs")
+    intent, controls = r10_credit_intent()
+    call_legs = (
+        model.LegSpec("SYN261218C00105000", "sell", "call", 105.0, EXPIRY),
+        model.LegSpec("SYN261218C00110000", "buy", "call", 110.0, EXPIRY),
+    )
+    marks = (
+        stress_leg("call", "105", contracts=-1, contract=call_legs[0].symbol),
+        stress_leg("call", "110", contract=call_legs[1].symbol, bid=D(".8"), ask=D(".90")),
+    )
+    call = replace(intent, option_family="call_credit_spread", option_legs=call_legs, option_stress_legs=marks,
+                   option_entry_proof=replace(intent.option_entry_proof, families=("call_credit_spread",),
+                                              view=next(iter(registry.spec("call_credit_spread").views))))
+    verdict = manager().evaluate_trade(account(), call, controls=controls)
+    assert verdict.ok, verdict.reasons
+    condor = replace(
+        intent, option_family="iron_condor", option_legs=intent.option_legs + call_legs,
+        option_stress_legs=intent.option_stress_legs + marks,
+        option_entry_proof=replace(intent.option_entry_proof, families=("iron_condor",),
+                                   view=next(iter(registry.spec("iron_condor").views))),
+    )
+    assert manager().evaluate_trade(account(), condor, controls=controls).reasons == ("desk_earnings_ineligible",)
 
 
 def test_final_v2_low_grade_is_paper_one_lot_only_and_drawdown_at_equality_wins():

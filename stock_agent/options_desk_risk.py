@@ -290,11 +290,14 @@ class PackageRisk:
     earnings_spanning: bool = False
     earnings_eligible: bool = False
     stress_legs: tuple[StressLeg, ...] = ()
+    earnings_loss: Decimal | None = None  # certified admission loss for a held R10 structure
 
     def __post_init__(self) -> None:
         if (not self.structure_id or not self.issuer or not self.sector or not self.expirations
                 or not self.max_loss.is_finite() or not self.assignment.is_finite()
-                or min(self.max_loss, self.assignment) < ZERO):
+                or min(self.max_loss, self.assignment) < ZERO
+                or (self.earnings_loss is not None
+                    and (not self.earnings_loss.is_finite() or self.earnings_loss < self.max_loss))):
             raise ValueError("invalid option package risk")
 
 
@@ -463,7 +466,7 @@ def package_reasons(
         for week in {(x.isocalendar().year, x.isocalendar().week) for x in p.expirations}:
             expiry[week] += p.max_loss
         if p.earnings_spanning:
-            earnings[p.issuer] += p.max_loss
+            earnings[p.issuer] += p.max_loss if p.earnings_loss is None else p.earnings_loss
             if not p.earnings_eligible:
                 reasons.append("desk_earnings_ineligible")
         assignment[p.issuer] += p.assignment

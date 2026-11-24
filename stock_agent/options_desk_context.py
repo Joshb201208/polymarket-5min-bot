@@ -52,6 +52,10 @@ class _Position:
     max_loss: Decimal
     strategy: str
     family: str | None
+    earnings_date: str | None
+    earnings_cutoff_at: str | None
+    earnings_session_distance: int | None
+    certified_max_loss: float | None
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,8 @@ class DeskContextService:
                 row.id, row.underlying, row.st, row.qty,
                 tuple(LegSpec(leg.symbol, leg.side, leg.type, leg.strike, date.fromisoformat(leg.expiry),
                               leg.ratio) for leg in row.legs),
-                losses[row.id], row.strategy, row.family,
+                losses[row.id], row.strategy, row.family, row.earnings_date,
+                row.earnings_cutoff_at, row.earnings_session_distance, row.certified_max_loss,
             )
             for row in manager.live()
         )
@@ -143,9 +148,33 @@ class DeskContextService:
             )
             # An unknown event schedule cannot free up the earnings budget.
             spanning = not known or event is not None and day <= event <= max(exps)
+            earnings_eligible, earnings_loss = not credit, None
+            if (f in {"put_credit_spread", "call_credit_spread"}
+                    and (row.earnings_date is not None or row.earnings_cutoff_at is not None)):
+                # Durable entry/revision contract; never clear expiry overlap merely
+                # because a later feed moved the date or the release has passed.
+                spanning = True
+                certified = _money(row.certified_max_loss) if row.certified_max_loss is not None else ZERO
+                if certified > ZERO:
+                    earnings_loss = max(certified, row.max_loss)
+                try:
+                    booked_event = date.fromisoformat(row.earnings_date)
+                    cutoff = datetime.fromisoformat(row.earnings_cutoff_at)
+                except (TypeError, ValueError):
+                    pass  # malformed or incomplete handoff stays ineligible
+                else:
+                    prior = self.calendar.previous_session(booked_event)
+                    earnings_eligible = (
+                        sym not in {"SPY", "QQQ", "IWM"} and row.quantity == 1 and certified > ZERO
+                        and type(row.earnings_session_distance) is int and row.earnings_session_distance > 7
+                        and day <= booked_event <= max(exps)
+                        and (event is None or booked_event <= event)
+                        and cutoff.utcoffset() is not None and day < cutoff.astimezone(ET).date()
+                        and prior is not None and cutoff == prior.closes_at
+                    )
             packages.append(PackageRisk(
                 row.sid, classified.issuer, sector, exps, row.max_loss, greeks_from_stress_legs(risk_legs, day),
-                assignment, spanning, not credit, risk_legs,
+                assignment, spanning, earnings_eligible, risk_legs, earnings_loss,
             ))
         return PreparedDeskRisk(positions, tuple(packages))
 

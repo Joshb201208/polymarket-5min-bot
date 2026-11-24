@@ -117,6 +117,8 @@ def validate_proof(p: EntryProof, now: datetime) -> str | None:
         return "proof_predicate_missing"
     if not p.predicates.keys() <= BASE_PREDICATES | CORROBORATION_PREDICATES | EVIDENCE_PREDICATES:
         return "proof_predicate_unknown"
+    if "ex_earnings_iv_pair" in p.predicates and p.kind != ProofKind.VOL_RICH:
+        return "proof_predicate_scope"
     if not p.evidence_ids:
         return "proof_no_evidence"
     if p.kind == ProofKind.EQUITY_THESIS:
