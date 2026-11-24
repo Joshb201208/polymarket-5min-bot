@@ -3072,7 +3072,7 @@ def format_unknown_fee_currency_alert(
     sym = str(underlying or "").strip().upper() or "OPTIONS"
     ccy_list = sorted({redact_secrets_in_text(str(c).strip().upper()) for c in (currencies or ()) if str(c).strip()})
     ccy_txt = ", ".join(ccy_list) if ccy_list else "non-USD"
-    title = f"Option commission currency rate missing — {sym} ({ccy_txt})"
+    title = f"Options fee currency unknown: {sym} ({ccy_txt})"  # keeps the pre-IBKR title stem
     body = (
         f"Interactive Brokers reported an option commission on **{sym}** in **{ccy_txt}** without a live `{ccy_txt}/USD` conversion rate. "
         "Today's commission total is marked **provisional** until the FX rate is recorded.\n\n"
