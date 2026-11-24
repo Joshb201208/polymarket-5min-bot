@@ -70,6 +70,12 @@ class IbkrOptions:
             raise BrokerError("rejected", "IBKR options data is not installed", path="ibkr:get_option_snapshots")
         return await self.data.get_option_snapshots(symbols, feed=feed)
 
+    def option_fee_bound(self, symbol: str, *, now: datetime) -> Decimal:
+        """Per-contract fee bound for one leg (seam used by the desk's _broker_fee)."""
+        from stock_agent.ibkr.fees import option_fee_bound
+
+        return option_fee_bound(1, side="sell", now=now)
+
     @property
     def account(self) -> str:
         a = self._account() if callable(self._account) else self._account

@@ -900,6 +900,9 @@ class IbkrClient:
         self.session.require_write("do_not_exercise")
         await fn(symbol)
 
+    async def option_fee_bound(self, symbol: str, *, now: datetime) -> Any:
+        return self._need_options("option_fee_bound")(symbol, now=now)
+
     async def what_if(self, body: dict[str, Any]):
         return await self._need_options("what_if")(body)
 
