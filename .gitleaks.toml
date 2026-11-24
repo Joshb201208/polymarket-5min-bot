@@ -75,3 +75,21 @@ regex = '''(?i)[?&](?:X-Amz-Signature=[0-9a-f]{32,}|X-Amz-Security-Token=[A-Za-z
 keywords = ["X-Amz-Signature", "X-Amz-Security-Token"]
 [rules.allowlist]
 regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted)''']
+
+[[rules]]
+id = "ibkr-ibc-credentials"
+description = "IBC / IB Gateway login username or password assignment (belongs only in server /etc/ibkr-gateway/config.ini)"
+regex = '''(?i)\b(?:IbLoginId|IbPassword|IBKR_PASSWORD|IBKR_USERNAME|IB_LOGIN_ID|IB_PASSWORD)\s*[:=]\s*['\"]?([^\s'\"#;]{4,})'''
+keywords = ["IbLoginId", "IbPassword", "IBKR_PASSWORD", "IBKR_USERNAME", "IB_LOGIN_ID", "IB_PASSWORD"]
+[rules.allowlist]
+regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted)''']
+
+[[rules]]
+id = "ibkr-account-pin"
+description = "IBKR live/paper/advisor account identifier in IBKR_ACCOUNT or literal U/DU/FA/DF id"
+regex = '''\b(?:IBKR_ACCOUNT\s*[:=]\s*['\"]?(?:DU|DF|FA|U)\d{6,10}|(?:DU|DF|FA|U)(?!0{4,}\d+\b)\d{6,10})\b'''
+keywords = ["IBKR_ACCOUNT", "U", "DU", "FA", "DF"]
+[rules.allowlist]
+paths = ['''^tests/''']
+regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted|U00000\d+|DU00000\d+|U1234567|DU1234567)''']
+

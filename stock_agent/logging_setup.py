@@ -32,10 +32,14 @@ _AUTH_HEADER_RE = re.compile(
 _BARE_KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:(?:[a-z0-9_]*_)?(?:apikey|api_key|access_token|secret_key|token)|"
     r"orats_api_token|unusual_whales_api_key|uw_api_token|"
+    r"ibloginid|ibpassword|ib_login_id|ib_password|ibkr_username|ibkr_password|ibkr_login|ibkr_account|"
     r"x-finnhub-token|x-api-key|x-apikey|x-apitoken|apca-api-secret-key|apca-api-key-id|"
     r"discord_bot_token|telegram_bot_token|bot_token|password|secret)"
     r"\s*[:=]\s*['\"]?)([^&\s,'\"<>};]+)"
 )
+# Case-sensitive uppercase prefix so lowercase hex digests (e.g. fa0123456789) and
+# 21-char OCC symbols (e.g. U261218C00025000, no word boundary after date) never match.
+_IBKR_ACCOUNT_ID_RE = re.compile(r"\b(?:DU|DF|FA|U)\d{6,10}\b")
 _HEADER_SCHEME_KV_RE = re.compile(
     r"(?i)(\bauthorization\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
 )
@@ -88,6 +92,7 @@ def redact_text(
     cleaned = _URLENC_QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BARE_KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _IBKR_ACCOUNT_ID_RE.sub("[REDACTED]", cleaned)
 
     combined_secrets: Iterable[str] = secrets
     if include_config_secrets or config is not None:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -35,10 +36,21 @@ _LOCAL_DATA_DIR = _REPO_ROOT / "data" / "stock_agent"
 _VPS_DATA_DIR = Path("/root/polymarket-bot/data/stock_agent")
 
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
-_SECRET_EXTRA_NAMES = frozenset({"HEARTBEAT_PING_URL", "HEARTBEAT_URL"})
+_SECRET_EXTRA_NAMES = frozenset({"HEARTBEAT_PING_URL", "HEARTBEAT_URL", "IBKR_ACCOUNT"})
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
 _VALID_RESEARCH_PROVIDERS = frozenset({"perplexity", "openai", "anthropic"})
+_IBKR_LOCALHOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_IBKR_HEALTH_CLIENT_ID = 90
+DEFAULT_IBKR_GATEWAY_MODE_FILE = "/run/ibkr-gateway-health/mode"
+FORBIDDEN_IBKR_ENV_CREDENTIALS: tuple[str, ...] = (
+    "IBKR_PASSWORD",
+    "IBKR_USERNAME",
+    "IB_PASSWORD",
+    "IB_LOGIN_ID",
+    "IbPassword",
+    "IbLoginId",
+)
 
 # Retired v0 OPTIONS_* fields removed per OPTIONS_DESK_PLAN.md R3 / Slice I.
 RETIRED_OPTIONS_V0_NAMES: tuple[str, ...] = (
@@ -413,10 +425,13 @@ class Settings(BaseModel):
         "OPTIONS_DESK_LEDGER",
         "OPTIONS_EXEC_V2",
         "OPTIONS_PAUSED",
+        "IBKR_ALLOW_LIVE",
+        "IBKR_READ_ONLY",
         "RESEARCH_SHARE_NOTES",
     })
 
     # ── Broker, mode & safety locks (owned by security_config / broker_execution) ──
+    BROKER: Literal["alpaca", "ibkr"] = "alpaca"
     ALPACA_API_KEY: str = ""
     ALPACA_SECRET_KEY: str = ""
     ALPACA_BASE_URL: str = PAPER_ALPACA_BASE_URL
@@ -426,6 +441,14 @@ class Settings(BaseModel):
     STOCK_AGENT_LIVE_CONFIRMED: bool = False
     STOCK_TRADING_PAUSED: bool = False
     STOCK_AGENT_CREDENTIAL_PROXY: bool = False
+    IBKR_HOST: str = "127.0.0.1"
+    IBKR_PORT: int = Field(default=4001, ge=1, le=65535)
+    IBKR_CLIENT_ID: int = Field(default=17, ge=1)
+    IBKR_ACCOUNT: str = ""
+    IBKR_ALLOW_LIVE: bool = False
+    IBKR_READ_ONLY: bool = False
+    IBKR_MARKET_DATA_TYPE: Literal["auto", "realtime"] = "realtime"
+    IBKR_GATEWAY_MODE_FILE: str = DEFAULT_IBKR_GATEWAY_MODE_FILE
 
     # ── Research pipeline & LLM routes (owned by research_pipeline) ────────────────
     PERPLEXITY_API_KEY: str = ""
@@ -573,6 +596,42 @@ class Settings(BaseModel):
     OPTIONS_DESK_GROSS_ASSIGNMENT_ISSUER_PCT: float = Field(default=0.25, gt=0.0, le=0.25)
     OPTIONS_DESK_GROSS_ASSIGNMENT_TOTAL_PCT: float = Field(default=0.40, gt=0.0, le=0.40)
 
+    # I30 IBKR equity-tiered options exposure & brake limits (validated against outer ceilings).
+    IBKR_OPTIONS_RISK_PROFILE: Literal["EQUITY_TIERED"] = "EQUITY_TIERED"
+    IBKR_OPTIONS_SMALL_MAX_XSP_LOSS_PCT: float = Field(default=0.05, gt=0.0, le=0.05)
+    IBKR_OPTIONS_SMALL_MAX_OTHER_LOSS_PCT: float = Field(default=0.03, gt=0.0, le=0.03)
+    IBKR_OPTIONS_SMALL_MAX_OPEN_LOSS_PCT: float = Field(default=0.40, gt=0.0, le=0.40)
+    IBKR_OPTIONS_SMALL_MAX_NEW_SESSION_LOSS_PCT: float = Field(default=0.10, gt=0.0, le=0.10)
+    IBKR_OPTIONS_SMALL_MAX_SLOTS: int = Field(default=12, ge=1, le=12)
+    IBKR_OPTIONS_SMALL_MAX_OPENS_PER_SESSION: int = Field(default=4, ge=1, le=4)
+    IBKR_OPTIONS_SMALL_SESSION_LOSS_LATCH_PCT: float = Field(default=0.04, gt=0.0, le=0.04)
+    IBKR_OPTIONS_SMALL_ROLLING_PROBATION_PCT: float = Field(default=0.08, gt=0.0, le=0.08)
+    IBKR_OPTIONS_SMALL_ROLLING_PAUSE_PCT: float = Field(default=0.12, gt=0.0, le=0.12)
+
+    IBKR_OPTIONS_MID_MAX_XSP_LOSS_PCT: float = Field(default=0.03, gt=0.0, le=0.03)
+    IBKR_OPTIONS_MID_MAX_OTHER_LOSS_PCT: float = Field(default=0.02, gt=0.0, le=0.02)
+    IBKR_OPTIONS_MID_MAX_OPEN_LOSS_PCT: float = Field(default=0.30, gt=0.0, le=0.30)
+    IBKR_OPTIONS_MID_MAX_NEW_SESSION_LOSS_PCT: float = Field(default=0.06, gt=0.0, le=0.06)
+    IBKR_OPTIONS_MID_MAX_SLOTS: int = Field(default=10, ge=1, le=10)
+    IBKR_OPTIONS_MID_MAX_OPENS_PER_SESSION: int = Field(default=3, ge=1, le=3)
+    IBKR_OPTIONS_MID_SESSION_LOSS_LATCH_PCT: float = Field(default=0.03, gt=0.0, le=0.03)
+    IBKR_OPTIONS_MID_ROLLING_PROBATION_PCT: float = Field(default=0.06, gt=0.0, le=0.06)
+    IBKR_OPTIONS_MID_ROLLING_PAUSE_PCT: float = Field(default=0.10, gt=0.0, le=0.10)
+
+    IBKR_OPTIONS_FRICTION_MAX_PCT: float = Field(default=0.22, gt=0.0, le=0.22)
+    IBKR_OPTIONS_XSP_CONDOR_FRICTION_MAX_PCT: float = Field(default=0.25, gt=0.0, le=0.25)
+    IBKR_OPTIONS_PLANNED_STOP_MAX_PCT: float = Field(default=0.0175, gt=0.0, le=0.0175)
+    IBKR_OPTIONS_SHORT_PREMIUM_MAX_OPEN_LOSS_PCT: float = Field(default=0.20, gt=0.0, le=0.20)
+    IBKR_OPTIONS_XSP_MAX_OPEN_LOSS_PCT: float = Field(default=0.15, gt=0.0, le=0.15)
+    IBKR_OPTIONS_XSP_MAX_EXPIRY_WEEK_LOSS_PCT: float = Field(default=0.10, gt=0.0, le=0.10)
+    IBKR_OPTIONS_XSP_MAX_STRUCTURES: int = Field(default=3, ge=1, le=3)
+    IBKR_OPTIONS_XSP_MAX_SAME_BIAS: int = Field(default=2, ge=1, le=2)
+    IBKR_OPTIONS_XSP_MAX_NET_DELTA_NOTIONAL_PCT: float = Field(default=1.0, gt=0.0, le=1.0)
+    IBKR_OPTIONS_XSP_MAX_VOL_SHOCK_LOSS_PCT: float = Field(default=0.05, gt=0.0, le=0.05)
+    IBKR_OPTIONS_CORRELATED_DIRECTIONAL_CLUSTER_MAX_OPEN_LOSS_PCT: float = Field(
+        default=0.12, gt=0.0, le=0.12
+    )
+
     # ── Schedule, paths & logging (owned by scheduler_deploy / security_config) ────
     WEEKLY_ANALYSIS_DAY: int = Field(default=6, ge=0, le=6)
     MIDWEEK_ANALYSIS_DAY: int = Field(default=2, ge=0, le=6)
@@ -582,7 +641,7 @@ class Settings(BaseModel):
     DATA_DIR: Path = Field(default_factory=_default_data_dir)
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
-    @field_validator("MODE", mode="before")
+    @field_validator("MODE", "IBKR_OPTIONS_RISK_PROFILE", mode="before")
     @classmethod
     def _normalize_mode(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -596,11 +655,24 @@ class Settings(BaseModel):
             return value.strip().rstrip("/")
         return value
 
-    @field_validator("OPTIONS_MODE", "OPTIONS_RISK_PROFILE", mode="before")
+    @field_validator(
+        "BROKER",
+        "IBKR_MARKET_DATA_TYPE",
+        "OPTIONS_MODE",
+        "OPTIONS_RISK_PROFILE",
+        mode="before",
+    )
     @classmethod
     def _normalize_lower_enum(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip().lower()
+        return value
+
+    @field_validator("IBKR_HOST", "IBKR_ACCOUNT", "IBKR_GATEWAY_MODE_FILE", mode="before")
+    @classmethod
+    def _strip_ibkr_strings(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
         return value
 
     @field_validator("LOG_LEVEL", mode="before")
@@ -684,6 +756,14 @@ class Settings(BaseModel):
         "OPTIONS_DESK_SESSION_MAX_NEW_STRUCTURES",
         "OPTIONS_DESK_SESSION_PROBATION_MAX_NEW_STRUCTURES",
         "OPTIONS_DESK_ROLLING20_PAUSE_SESSIONS",
+        "IBKR_PORT",
+        "IBKR_CLIENT_ID",
+        "IBKR_OPTIONS_SMALL_MAX_SLOTS",
+        "IBKR_OPTIONS_SMALL_MAX_OPENS_PER_SESSION",
+        "IBKR_OPTIONS_MID_MAX_SLOTS",
+        "IBKR_OPTIONS_MID_MAX_OPENS_PER_SESSION",
+        "IBKR_OPTIONS_XSP_MAX_STRUCTURES",
+        "IBKR_OPTIONS_XSP_MAX_SAME_BIAS",
         mode="before",
     )
     @classmethod
@@ -703,31 +783,104 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> Settings:
-        if self.MODE == "PAPER":
-            if self.ALPACA_BASE_URL != PAPER_ALPACA_BASE_URL:
+        if self.IBKR_HOST not in _IBKR_LOCALHOSTS:
+            raise ValueError(
+                f"IBKR_HOST must be localhost (127.0.0.1, ::1, or localhost); got {self.IBKR_HOST!r}."
+            )
+        if self.IBKR_CLIENT_ID == 0:
+            raise ValueError("IBKR_CLIENT_ID=0 is reserved for TWS GUI master id and is not allowed.")
+        if self.IBKR_CLIENT_ID == _IBKR_HEALTH_CLIENT_ID:
+            raise ValueError(
+                f"IBKR_CLIENT_ID={_IBKR_HEALTH_CLIENT_ID} is reserved for ibkr-gateway-health."
+            )
+        if not self.IBKR_GATEWAY_MODE_FILE:
+            raise ValueError("IBKR_GATEWAY_MODE_FILE must be a non-empty path.")
+
+        if self.BROKER == "alpaca":
+            if self.MODE == "PAPER":
+                if self.ALPACA_BASE_URL != PAPER_ALPACA_BASE_URL:
+                    raise ValueError(
+                        "STOCK_AGENT_MODE is PAPER, so ALPACA_BASE_URL must be "
+                        f"{PAPER_ALPACA_BASE_URL} (got {self.ALPACA_BASE_URL!r})."
+                    )
+                if self.STOCK_AGENT_LIVE_CONFIRMED:
+                    raise ValueError(
+                        "STOCK_AGENT_LIVE_CONFIRMED=true cannot be set while STOCK_AGENT_MODE is PAPER."
+                    )
+            elif self.MODE == "LIVE":
+                if self.ALPACA_BASE_URL != LIVE_ALPACA_BASE_URL:
+                    raise ValueError(
+                        "STOCK_AGENT_MODE is LIVE, so ALPACA_BASE_URL must be explicitly set to "
+                        f"{LIVE_ALPACA_BASE_URL} (got {self.ALPACA_BASE_URL!r})."
+                    )
+                if not self.STOCK_AGENT_LIVE_CONFIRMED:
+                    raise ValueError(
+                        "STOCK_AGENT_MODE is LIVE, which requires explicit second confirmation "
+                        "STOCK_AGENT_LIVE_CONFIRMED=true."
+                    )
+                if self.STOCK_AGENT_CREDENTIAL_PROXY:
+                    raise ValueError(
+                        "STOCK_AGENT_CREDENTIAL_PROXY cannot be enabled when STOCK_AGENT_MODE is LIVE."
+                    )
+        else:
+            if (self.MODE == "LIVE" or self.IBKR_ALLOW_LIVE) and self.STOCK_AGENT_CREDENTIAL_PROXY:
                 raise ValueError(
-                    "STOCK_AGENT_MODE is PAPER, so ALPACA_BASE_URL must be "
-                    f"{PAPER_ALPACA_BASE_URL} (got {self.ALPACA_BASE_URL!r})."
+                    "STOCK_AGENT_CREDENTIAL_PROXY cannot be enabled when IBKR live mode is active."
                 )
-            if self.STOCK_AGENT_LIVE_CONFIRMED:
+            if (
+                self.MODE == "LIVE"
+                and self.IBKR_GATEWAY_MODE_FILE != DEFAULT_IBKR_GATEWAY_MODE_FILE
+            ):
                 raise ValueError(
-                    "STOCK_AGENT_LIVE_CONFIRMED=true cannot be set while STOCK_AGENT_MODE is PAPER."
+                    "IBKR_GATEWAY_MODE_FILE cannot be overridden in production/live deployment; "
+                    f"must remain {DEFAULT_IBKR_GATEWAY_MODE_FILE!r}."
                 )
-        elif self.MODE == "LIVE":
-            if self.ALPACA_BASE_URL != LIVE_ALPACA_BASE_URL:
+
+        # I30 IBKR options coherence invariants across SMALL, MID, and shared caps.
+        for tier_name, xsp_t, other_t, new_r, tot_r, slots, opens, latch, prob, pause in (
+            (
+                "SMALL",
+                self.IBKR_OPTIONS_SMALL_MAX_XSP_LOSS_PCT,
+                self.IBKR_OPTIONS_SMALL_MAX_OTHER_LOSS_PCT,
+                self.IBKR_OPTIONS_SMALL_MAX_NEW_SESSION_LOSS_PCT,
+                self.IBKR_OPTIONS_SMALL_MAX_OPEN_LOSS_PCT,
+                self.IBKR_OPTIONS_SMALL_MAX_SLOTS,
+                self.IBKR_OPTIONS_SMALL_MAX_OPENS_PER_SESSION,
+                self.IBKR_OPTIONS_SMALL_SESSION_LOSS_LATCH_PCT,
+                self.IBKR_OPTIONS_SMALL_ROLLING_PROBATION_PCT,
+                self.IBKR_OPTIONS_SMALL_ROLLING_PAUSE_PCT,
+            ),
+            (
+                "MID",
+                self.IBKR_OPTIONS_MID_MAX_XSP_LOSS_PCT,
+                self.IBKR_OPTIONS_MID_MAX_OTHER_LOSS_PCT,
+                self.IBKR_OPTIONS_MID_MAX_NEW_SESSION_LOSS_PCT,
+                self.IBKR_OPTIONS_MID_MAX_OPEN_LOSS_PCT,
+                self.IBKR_OPTIONS_MID_MAX_SLOTS,
+                self.IBKR_OPTIONS_MID_MAX_OPENS_PER_SESSION,
+                self.IBKR_OPTIONS_MID_SESSION_LOSS_LATCH_PCT,
+                self.IBKR_OPTIONS_MID_ROLLING_PROBATION_PCT,
+                self.IBKR_OPTIONS_MID_ROLLING_PAUSE_PCT,
+            ),
+        ):
+            if not (max(xsp_t, other_t) <= new_r <= tot_r):
                 raise ValueError(
-                    "STOCK_AGENT_MODE is LIVE, so ALPACA_BASE_URL must be explicitly set to "
-                    f"{LIVE_ALPACA_BASE_URL} (got {self.ALPACA_BASE_URL!r})."
+                    f"IBKR_OPTIONS_{tier_name}_* must satisfy "
+                    "max(MAX_XSP_LOSS_PCT, MAX_OTHER_LOSS_PCT) <= MAX_NEW_SESSION_LOSS_PCT <= MAX_OPEN_LOSS_PCT."
                 )
-            if not self.STOCK_AGENT_LIVE_CONFIRMED:
+            if not (latch < prob < pause):
                 raise ValueError(
-                    "STOCK_AGENT_MODE is LIVE, which requires explicit second confirmation "
-                    "STOCK_AGENT_LIVE_CONFIRMED=true."
+                    f"IBKR_OPTIONS_{tier_name}_* brakes must satisfy "
+                    "SESSION_LOSS_LATCH_PCT < ROLLING_PROBATION_PCT < ROLLING_PAUSE_PCT."
                 )
-            if self.STOCK_AGENT_CREDENTIAL_PROXY:
+            if opens > slots:
                 raise ValueError(
-                    "STOCK_AGENT_CREDENTIAL_PROXY cannot be enabled when STOCK_AGENT_MODE is LIVE."
+                    f"IBKR_OPTIONS_{tier_name}_MAX_OPENS_PER_SESSION must not exceed MAX_SLOTS."
                 )
+        if self.IBKR_OPTIONS_XSP_MAX_SAME_BIAS > self.IBKR_OPTIONS_XSP_MAX_STRUCTURES:
+            raise ValueError(
+                "IBKR_OPTIONS_XSP_MAX_SAME_BIAS must not exceed IBKR_OPTIONS_XSP_MAX_STRUCTURES."
+            )
 
         if "OPTIONS_ENABLED" in self.model_fields_set and "OPTIONS_MODE" not in self.model_fields_set:
             object.__setattr__(
@@ -799,6 +952,44 @@ class Settings(BaseModel):
     def LIVE_TRADING_CONFIRMED(self) -> bool:
         return self.STOCK_AGENT_LIVE_CONFIRMED
 
+    @property
+    def ibkr_host(self) -> str:
+        return self.IBKR_HOST
+
+    @property
+    def ibkr_port(self) -> int:
+        return self.IBKR_PORT
+
+    @property
+    def ibkr_client_id(self) -> int:
+        return self.IBKR_CLIENT_ID
+
+    @property
+    def ibkr_account(self) -> str:
+        return self.IBKR_ACCOUNT
+
+    @property
+    def ibkr_allow_live(self) -> bool:
+        return self.IBKR_ALLOW_LIVE
+
+    @property
+    def ibkr_read_only(self) -> bool:
+        return self.IBKR_READ_ONLY
+
+    @property
+    def ibkr_market_data_type(self) -> str:
+        return self.IBKR_MARKET_DATA_TYPE
+
+    @property
+    def ibkr_gateway_mode_file(self) -> str:
+        return self.IBKR_GATEWAY_MODE_FILE
+
+    @property
+    def ibkr_account_fingerprint(self) -> str:
+        if not self.IBKR_ACCOUNT:
+            return ""
+        return hashlib.sha256(self.IBKR_ACCOUNT.encode("utf-8")).hexdigest()[:12]
+
     def is_trading_paused(self, data_dir: Path | None = None) -> bool:
         """True when new entries are paused by env switch or local PAUSED file."""
         if self.STOCK_TRADING_PAUSED or self.RISK_PAUSE_NEW_BUYS:
@@ -867,6 +1058,7 @@ class Settings(BaseModel):
     def redacted_summary(self) -> dict[str, Any]:
         """Safe startup summary with zero secret values."""
         return {
+            "broker": self.BROKER,
             "mode": self.MODE,
             "trading_base_url": self.trading_base_url,
             "market_data_url": self.market_data_url,
@@ -878,6 +1070,18 @@ class Settings(BaseModel):
             "trading_paused": self.is_trading_paused(),
             "log_level": self.LOG_LEVEL,
             "data_dir": str(self.DATA_DIR),
+            "ibkr": {
+                "host": self.IBKR_HOST,
+                "port": self.IBKR_PORT,
+                "client_id": self.IBKR_CLIENT_ID,
+                "account_pinned": bool(self.IBKR_ACCOUNT),
+                "account_fingerprint": self.ibkr_account_fingerprint,
+                "allow_live": self.IBKR_ALLOW_LIVE,
+                "read_only": self.IBKR_READ_ONLY,
+                "market_data_type": self.IBKR_MARKET_DATA_TYPE,
+                "gateway_mode_file": self.IBKR_GATEWAY_MODE_FILE,
+                "options_risk_profile": self.IBKR_OPTIONS_RISK_PROFILE,
+            },
             "providers_configured": {
                 "alpaca": bool(self.ALPACA_API_KEY and self.ALPACA_SECRET_KEY),
                 "perplexity": bool(self.PERPLEXITY_API_KEY),
@@ -966,6 +1170,24 @@ def load_settings(
     raw_env = os.environ if environ is None else environ
     merged.update({str(k): str(v) for k, v in raw_env.items()})
 
+    forbidden_present = [
+        name for name in FORBIDDEN_IBKR_ENV_CREDENTIALS if str(merged.get(name, "")).strip()
+    ]
+    if forbidden_present:
+        raise SettingsError(
+            f"Forbidden IBKR login credential(s) found in environment or .env ({', '.join(forbidden_present)}). "
+            "IBKR credentials must live exclusively in /etc/ibkr-gateway/config.ini on the server, never in .env."
+        )
+
+    # Support shorthand alias if IBKR_OPTIONS_CORRELATED_DIRECTIONAL_CLUSTER_MAX_OPEN_LOSS_PCT is unset.
+    if (
+        "IBKR_OPTIONS_CORRELATED_DIRECTIONAL_CLUSTER_MAX_OPEN_LOSS_PCT" not in merged
+        and merged.get("IBKR_OPTIONS_CORRELATED_DIRECTIONAL_MAX_OPEN_LOSS_PCT", "").strip()
+    ):
+        merged["IBKR_OPTIONS_CORRELATED_DIRECTIONAL_CLUSTER_MAX_OPEN_LOSS_PCT"] = merged[
+            "IBKR_OPTIONS_CORRELATED_DIRECTIONAL_MAX_OPEN_LOSS_PCT"
+        ]
+
     raw_values: dict[str, Any] = {}
 
     channels: dict[str, str] = {}
@@ -1048,15 +1270,21 @@ def load_settings(
         raise SettingsError(_format_validation_error(exc)) from exc
 
     if require_runtime_secrets:
-        missing: list[str] = []
-        if not settings.ALPACA_API_KEY.strip():
-            missing.append("ALPACA_API_KEY")
-        if not settings.ALPACA_SECRET_KEY.strip():
-            missing.append("ALPACA_SECRET_KEY")
-        if missing:
+        if settings.BROKER == "alpaca":
+            missing: list[str] = []
+            if not settings.ALPACA_API_KEY.strip():
+                missing.append("ALPACA_API_KEY")
+            if not settings.ALPACA_SECRET_KEY.strip():
+                missing.append("ALPACA_SECRET_KEY")
+            if missing:
+                raise SettingsError(
+                    f"Missing required broker setting(s): {', '.join(missing)}. "
+                    "Set them in the environment or .env before starting stock_agent."
+                )
+        elif settings.IBKR_GATEWAY_MODE_FILE != DEFAULT_IBKR_GATEWAY_MODE_FILE:
             raise SettingsError(
-                f"Missing required broker setting(s): {', '.join(missing)}. "
-                "Set them in the environment or .env before starting stock_agent."
+                "IBKR_GATEWAY_MODE_FILE cannot be overridden in production/live deployment; "
+                f"must remain {DEFAULT_IBKR_GATEWAY_MODE_FILE!r}."
             )
 
     if warn_retired:
@@ -1443,6 +1671,38 @@ class _ConfigMeta(type):
     def effective_max_gross_exposure_pct(cls) -> float:
         return cls.MAX_GROSS_EXPOSURE_PCT if cls.MARGIN_ENABLED else 1.0
 
+    @property
+    def ibkr_host(cls) -> str:
+        return str(getattr(cls, "IBKR_HOST", "127.0.0.1"))
+
+    @property
+    def ibkr_port(cls) -> int:
+        return int(getattr(cls, "IBKR_PORT", 4001))
+
+    @property
+    def ibkr_client_id(cls) -> int:
+        return int(getattr(cls, "IBKR_CLIENT_ID", 17))
+
+    @property
+    def ibkr_account(cls) -> str:
+        return str(getattr(cls, "IBKR_ACCOUNT", ""))
+
+    @property
+    def ibkr_allow_live(cls) -> bool:
+        return bool(getattr(cls, "IBKR_ALLOW_LIVE", False))
+
+    @property
+    def ibkr_read_only(cls) -> bool:
+        return bool(getattr(cls, "IBKR_READ_ONLY", False))
+
+    @property
+    def ibkr_market_data_type(cls) -> str:
+        return str(getattr(cls, "IBKR_MARKET_DATA_TYPE", "realtime"))
+
+    @property
+    def ibkr_gateway_mode_file(cls) -> str:
+        return str(getattr(cls, "IBKR_GATEWAY_MODE_FILE", DEFAULT_IBKR_GATEWAY_MODE_FILE))
+
 
 class Config(metaclass=_ConfigMeta):
     """Backward-compatible wrapper around ``Settings``.
@@ -1510,6 +1770,44 @@ class Config(metaclass=_ConfigMeta):
     @property
     def effective_max_gross_exposure_pct(self) -> float:
         return self.MAX_GROSS_EXPOSURE_PCT if self.MARGIN_ENABLED else 1.0
+
+    @property
+    def ibkr_host(self) -> str:
+        return str(self.IBKR_HOST)
+
+    @property
+    def ibkr_port(self) -> int:
+        return int(self.IBKR_PORT)
+
+    @property
+    def ibkr_client_id(self) -> int:
+        return int(self.IBKR_CLIENT_ID)
+
+    @property
+    def ibkr_account(self) -> str:
+        return str(self.IBKR_ACCOUNT)
+
+    @property
+    def ibkr_allow_live(self) -> bool:
+        return bool(self.IBKR_ALLOW_LIVE)
+
+    @property
+    def ibkr_read_only(self) -> bool:
+        return bool(self.IBKR_READ_ONLY)
+
+    @property
+    def ibkr_market_data_type(self) -> str:
+        return str(self.IBKR_MARKET_DATA_TYPE)
+
+    @property
+    def ibkr_gateway_mode_file(self) -> str:
+        return str(self.IBKR_GATEWAY_MODE_FILE)
+
+    @property
+    def ibkr_account_fingerprint(self) -> str:
+        if not self.IBKR_ACCOUNT:
+            return ""
+        return hashlib.sha256(str(self.IBKR_ACCOUNT).encode("utf-8")).hexdigest()[:12]
 
     is_trading_paused = _ClassOrInstanceMethod(
         lambda target, data_dir=None: (
@@ -1604,7 +1902,9 @@ __all__ = [
     "ALL_KNOWN_FAMILIES",
     "Config",
     "DEFAULT_ALPACA_DATA_URL",
+    "DEFAULT_IBKR_GATEWAY_MODE_FILE",
     "DEFAULT_OPTIONS_FAMILIES",
+    "FORBIDDEN_IBKR_ENV_CREDENTIALS",
     "LIVE_ALPACA_BASE_URL",
     "NON_WAVE1_FAMILIES",
     "OPTIONS_HARD_MAX_LOSS_TOTAL_PCT",
