@@ -26,7 +26,7 @@ from typing import Any
 
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, MarkerState, marker_state
-from stock_agent.ibkr.mapping import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
+from stock_agent.ibkr.errors import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
 
 logger = logging.getLogger(__name__)
 

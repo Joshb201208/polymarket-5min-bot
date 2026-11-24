@@ -32,12 +32,12 @@ from stock_agent.ibkr import IBKR_CAPABILITIES
 from stock_agent.ibkr.fills import LIQUIDATION_SOURCE
 from stock_agent.ibkr import calendar as cal
 from stock_agent.ibkr.ib_types import Contract, Order
+from stock_agent.ibkr.errors import error_kind
 from stock_agent.ibkr.mapping import (
     OWN,
     StopExpectation,
     StopProof,
     bot_symbol,
-    error_kind,
     fill_activity,
     ib_symbol,
     last_error,
