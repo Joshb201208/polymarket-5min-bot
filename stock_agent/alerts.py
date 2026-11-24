@@ -45,12 +45,19 @@ def redact_secrets_in_text(
     secrets: Iterable[str] = (),
     config: Any = None,
 ) -> str:
-    """Mask URL query/S3 keys, auth headers, configured secrets, and Telegram bot paths."""
+    """Mask URL query/S3 keys, auth headers, configured secrets, IBKR account IDs, and Telegram bot paths."""
     if not text:
         return ""
+    extra_secrets: list[str] = list(secrets)
+    for raw_acct in (
+        getattr(config, "IBKR_ACCOUNT_ID", None) if config is not None else None,
+        os.environ.get("IBKR_ACCOUNT_ID"),
+    ):
+        if isinstance(raw_acct, str) and len(raw_acct.strip()) >= 4:
+            extra_secrets.append(raw_acct.strip())
     return redact_text(
         str(text),
-        secrets=secrets,
+        secrets=extra_secrets,
         mask_bot_id=True,
         include_config_secrets=True,
         config=config,
@@ -1263,11 +1270,30 @@ class AlertService:
         notes: Sequence[str] | None = None,
         earnings_date: str | date | None = None,
         earnings_cutoff_at: str | None = None,
+        broker_name: str | None = None,
+        is_paper: bool | None = None,
+        read_only: bool = False,
+        commission_usd: float | None = None,
+        commission_currency: str = "USD",
+        commissions_provisional: bool = False,
         coalesce: bool = False,
         session_date: date | str | None = None,
     ) -> bool:
         """Plain-English message when an options trade opens, highlighting exact max loss."""
-        from stock_agent.options_reporting import build_option_open_embed, options_v2_enabled
+        from stock_agent.options_reporting import (
+            build_option_open_embed,
+            options_v2_enabled,
+            resolve_broker_and_mode,
+        )
+
+        bm = resolve_broker_and_mode(
+            broker_name=broker_name,
+            is_paper=is_paper,
+            read_only=read_only,
+            config=self.config,
+        )
+        eff_broker = broker_name if broker_name is not None else ("ibkr" if bm["broker"] == "ibkr" else None)
+        eff_paper = is_paper if is_paper is not None else (bm["is_paper"] if eff_broker is not None else None)
 
         has_v2_args = (
             any(
@@ -1282,10 +1308,13 @@ class AlertService:
                     notes,
                     earnings_date,
                     earnings_cutoff_at,
+                    eff_broker,
+                    commission_usd,
                 )
             )
             or bool(breakevens)
             or bool(legs)
+            or bool(commissions_provisional)
         )
         if options_v2_enabled(self.config) or has_v2_args:
             embed = build_option_open_embed(
@@ -1314,6 +1343,13 @@ class AlertService:
                 notes=notes,
                 earnings_date=earnings_date,
                 earnings_cutoff_at=earnings_cutoff_at,
+                broker_name=eff_broker,
+                is_paper=eff_paper,
+                read_only=bm["read_only"],
+                commission_usd=commission_usd,
+                commission_currency=commission_currency,
+                commissions_provisional=commissions_provisional,
+                config=self.config,
             )
             card_key = f"opt_open:{structure_id}" if structure_id else None
             return self.queue_option_card(
@@ -1385,6 +1421,12 @@ class AlertService:
         quote_grade: str | None = None,
         earnings_date: str | date | None = None,
         earnings_cutoff_at: str | None = None,
+        broker_name: str | None = None,
+        is_paper: bool | None = None,
+        read_only: bool = False,
+        commission_usd: float | None = None,
+        commission_currency: str = "USD",
+        commissions_provisional: bool = False,
         emit_breach_alert: bool = True,
         coalesce: bool = False,
         session_date: date | str | None = None,
@@ -1394,21 +1436,36 @@ class AlertService:
             R6_MAX_LOSS_BREACH_MULT,
             build_option_close_embed,
             options_v2_enabled,
+            resolve_broker_and_mode,
         )
 
-        has_v2_args = any(
-            x is not None
-            for x in (
-                family,
-                pnl_live_equiv,
-                unscorable_reason,
-                max_loss,
-                entry_net_ps,
-                exit_net_ps,
-                quote_grade,
-                earnings_date,
-                earnings_cutoff_at,
+        bm = resolve_broker_and_mode(
+            broker_name=broker_name,
+            is_paper=is_paper,
+            read_only=read_only,
+            config=self.config,
+        )
+        eff_broker = broker_name if broker_name is not None else ("ibkr" if bm["broker"] == "ibkr" else None)
+        eff_paper = is_paper if is_paper is not None else (bm["is_paper"] if eff_broker is not None else None)
+
+        has_v2_args = (
+            any(
+                x is not None
+                for x in (
+                    family,
+                    pnl_live_equiv,
+                    unscorable_reason,
+                    max_loss,
+                    entry_net_ps,
+                    exit_net_ps,
+                    quote_grade,
+                    earnings_date,
+                    earnings_cutoff_at,
+                    eff_broker,
+                    commission_usd,
+                )
             )
+            or bool(commissions_provisional)
         )
         if options_v2_enabled(self.config) or has_v2_args:
             embed = build_option_close_embed(
@@ -1428,6 +1485,12 @@ class AlertService:
                 quote_grade=quote_grade,
                 earnings_date=earnings_date,
                 earnings_cutoff_at=earnings_cutoff_at,
+                broker_name=eff_broker,
+                is_paper=eff_paper,
+                read_only=bm["read_only"],
+                commission_usd=commission_usd,
+                commission_currency=commission_currency,
+                commissions_provisional=commissions_provisional,
             )
             # R6 mandatory owner bug alert if loss exceeds 1.05x stated max loss
             # (skipped when emit_breach_alert=False so certified_loss_breaches telemetry owns it)
@@ -1518,12 +1581,27 @@ class AlertService:
         leg_abandoned: bool = False,
         reason: str = "",
         notes: Sequence[str] | None = None,
+        broker_name: str | None = None,
+        is_paper: bool | None = None,
+        read_only: bool = False,
+        commission_usd: float | None = None,
+        commission_currency: str = "USD",
+        commissions_provisional: bool = False,
         roll_id: str | None = None,
         coalesce: bool = False,
         session_date: date | str | None = None,
     ) -> bool:
         """Plain-English card for an atomic or 2-step options roll (or clean Step-2 skip)."""
-        from stock_agent.options_reporting import build_option_roll_embed
+        from stock_agent.options_reporting import build_option_roll_embed, resolve_broker_and_mode
+
+        bm = resolve_broker_and_mode(
+            broker_name=broker_name,
+            is_paper=is_paper,
+            read_only=read_only,
+            config=self.config,
+        )
+        eff_broker = broker_name if broker_name is not None else ("ibkr" if bm["broker"] == "ibkr" else None)
+        eff_paper = is_paper if is_paper is not None else (bm["is_paper"] if eff_broker is not None else None)
 
         embed = build_option_roll_embed(
             underlying=underlying,
@@ -1543,6 +1621,12 @@ class AlertService:
             leg_abandoned=leg_abandoned,
             reason=reason,
             notes=notes,
+            broker_name=eff_broker,
+            is_paper=eff_paper,
+            read_only=bm["read_only"],
+            commission_usd=commission_usd,
+            commission_currency=commission_currency,
+            commissions_provisional=commissions_provisional,
         )
         card_key = f"opt_roll:{roll_id}" if roll_id else None
         return self.queue_option_card(
@@ -1569,10 +1653,28 @@ class AlertService:
         stop_price: float | None = None,
         max_loss_after_usd: float | None = None,
         quote_grade: str | None = None,
+        broker_name: str | None = None,
+        is_paper: bool | None = None,
+        read_only: bool = False,
+        commission_usd: float | None = None,
+        commission_currency: str = "USD",
+        commissions_provisional: bool = False,
         event_id: str | None = None,
     ) -> bool:
         """Critical immediate owner alert for option assignment (OPASN) or exercise (OPEXC) — bypasses routine caps."""
-        from stock_agent.options_reporting import build_option_assignment_embed
+        from stock_agent.options_reporting import (
+            build_option_assignment_embed,
+            resolve_broker_and_mode,
+        )
+
+        bm = resolve_broker_and_mode(
+            broker_name=broker_name,
+            is_paper=is_paper,
+            read_only=read_only,
+            config=self.config,
+        )
+        eff_broker = broker_name if broker_name is not None else ("ibkr" if bm["broker"] == "ibkr" else None)
+        eff_paper = is_paper if is_paper is not None else (bm["is_paper"] if eff_broker is not None else None)
 
         embed = build_option_assignment_embed(
             underlying=underlying,
@@ -1586,6 +1688,12 @@ class AlertService:
             stop_price=stop_price,
             max_loss_after_usd=max_loss_after_usd,
             quote_grade=quote_grade,
+            broker_name=eff_broker,
+            is_paper=eff_paper,
+            read_only=bm["read_only"],
+            commission_usd=commission_usd,
+            commission_currency=commission_currency,
+            commissions_provisional=commissions_provisional,
         )
         sym = str(underlying).upper()
         kind_lbl = "Exercise" if str(event_kind).lower().startswith("exerc") else "Assignment"
@@ -1613,13 +1721,17 @@ class AlertService:
         pnl_live_equiv: float | None = None,
     ) -> bool:
         """Critical R6 bug alert when any closed option trade loses >1.05x stated max loss."""
+        from stock_agent.options_reporting import resolve_broker_and_mode
+
+        bm = resolve_broker_and_mode(config=self.config)
+        raw_lbl = "paper" if bm["is_paper"] else "broker"
         sym = str(underlying).upper()
         worst = min(float(realized_pnl), float(pnl_live_equiv)) if pnl_live_equiv is not None else float(realized_pnl)
         live_str = f"`${float(pnl_live_equiv):+,.2f}`" if pnl_live_equiv is not None else "`unscorable`"
         mult = abs(worst) / float(stated_max_loss) if stated_max_loss > 0 else 0.0
         body = (
             f"Closed **{family}** (`{structure_id}`) on **{sym}** lost **${abs(worst):,.2f}** "
-            f"(paper `${realized_pnl:+,.2f}`, live-equiv {live_str}), which is **{mult:.2f}x** "
+            f"({raw_lbl} `${realized_pnl:+,.2f}`, live-equiv {live_str}), which is **{mult:.2f}x** "
             f"our stated worst-case max loss of **${stated_max_loss:,.2f}** (> 1.05x R6 bug threshold).\n\n"
             f"**Action taken:** Strategy family `{family}` is immediately **PAUSED** pending payoff/execution investigation."
         )
@@ -1632,6 +1744,217 @@ class AlertService:
             category=AlertCategory.RISK_BLOCK,
             channel_key="risk",
             mirror_telegram=True,
+        )
+
+    # --- IBKR live-operation plain-English alerts (I9..I30) ---
+
+    def alert_ibkr_gateway_down(
+        self,
+        *,
+        reason: str = "",
+        error_code: int | str | None = None,
+        has_open_positions: bool = False,
+    ) -> bool:
+        """Critical plain-English alert when IB Gateway / TWS API socket or IBKR upstream connectivity is down."""
+        clean_reason = redact_secrets_in_text(str(reason or "").strip(), config=self.config)
+        code_note = f" (IBKR code `{error_code}`)" if error_code is not None and str(error_code).strip() else ""
+        detail_suffix = f": {clean_reason}" if clean_reason else ""
+        pos_line = (
+            "Open positions are temporarily unmonitored until the connection recovers.\n\n"
+            if has_open_positions
+            else "New orders and live stop adjustments are paused until the connection recovers.\n\n"
+        )
+        body = (
+            f"Lost live API connection to IB Gateway{code_note}{detail_suffix}. "
+            f"{pos_line}"
+            "**What to do:** Check that IB Gateway is running on the trading host and confirm any "
+            "pending IB Key login prompt on your phone."
+        )
+        return self.alert(
+            Severity.CRITICAL,
+            "Interactive Brokers Gateway disconnected",
+            body,
+            key="ibkr:gateway_down",
+            dedupe_window_sec=1800,
+            category=AlertCategory.INPUT_HEALTH,
+            channel_key="health",
+            mirror_telegram=True,
+        )
+
+    def resolve_ibkr_gateway_down(self, *, note: str = "") -> bool:
+        clean_note = redact_secrets_in_text(str(note or "").strip(), config=self.config)
+        msg = (
+            f"IB Gateway API connection is back online and reconciled ({clean_note})."
+            if clean_note
+            else "IB Gateway API connection is back online and reconciled."
+        )
+        return self.resolve("ibkr:gateway_down", title="Interactive Brokers Gateway reconnected", body=msg)
+
+    def alert_ibkr_weekly_relogin_needed(self, *, detail: str = "") -> bool:
+        """Critical plain-English alert when IBKR's weekly Sunday re-authentication requires IB Key mobile approval."""
+        clean_detail = redact_secrets_in_text(str(detail or "").strip(), config=self.config)
+        extra = f" ({clean_detail})" if clean_detail else ""
+        body = (
+            f"Interactive Brokers requires your weekly security re-login{extra}; the bot cannot submit or "
+            "manage orders until IB Gateway is authenticated.\n\n"
+            "**What to do:** Open the IBKR Mobile app on your phone and tap Approve on the IB Key "
+            "push notification (or sign back in to IB Gateway on the server)."
+        )
+        return self.alert(
+            Severity.CRITICAL,
+            "Action needed: approve weekly IBKR login on IB Key",
+            body,
+            key="ibkr:login_needed",
+            dedupe_window_sec=3600,
+            category=AlertCategory.INPUT_HEALTH,
+            channel_key="health",
+            mirror_telegram=True,
+        )
+
+    def resolve_ibkr_weekly_relogin(self, *, note: str = "") -> bool:
+        clean_note = redact_secrets_in_text(str(note or "").strip(), config=self.config)
+        msg = (
+            f"Interactive Brokers session authenticated and ready ({clean_note})."
+            if clean_note
+            else "Interactive Brokers session authenticated and ready."
+        )
+        return self.resolve("ibkr:login_needed", title="Interactive Brokers login confirmed", body=msg)
+
+    def alert_ibkr_market_data_not_live(
+        self,
+        *,
+        quote_grade: str = "delayed",
+        error_code: int | str | None = None,
+        detail: str = "",
+    ) -> bool:
+        """Warning when IBKR option/index quotes are not realtime (blocks new option opens per I10/I24)."""
+        grade_clean = str(quote_grade or "delayed").strip().lower() or "delayed"
+        code_str = str(error_code).strip() if error_code is not None else ""
+        clean_detail = redact_secrets_in_text(str(detail or "").strip(), config=self.config)
+        if code_str == "10197" or "competing" in clean_detail.lower():
+            action = (
+                "**What to do:** Close any other open IBKR Mobile, Client Portal, or TWS session "
+                "using the same login so IB Gateway regains live streaming quotes."
+            )
+        else:
+            action = (
+                "**What to do:** Enable US Equity & Options Add-On Streaming Bundle (OPRA) and Cboe One / "
+                "US Index quotes in IBKR Client Portal -> Market Data Subscriptions, and close any competing IBKR login."
+            )
+        extra = f" ({clean_detail})" if clean_detail else ""
+        code_lbl = f" [code `{code_str}`]" if code_str else ""
+        body = (
+            f"Interactive Brokers is returning **{grade_clean}** market data instead of live streaming quotes{code_lbl}{extra}. "
+            "New live option entries are paused until realtime quotes return (existing protective exits still run).\n\n"
+            f"{action}"
+        )
+        return self.alert(
+            Severity.WARNING,
+            f"Market data not live ({grade_clean}) — new option opens paused",
+            body,
+            key="ibkr:quote_grade_not_live",
+            dedupe_window_sec=7200,
+            category=AlertCategory.INPUT_HEALTH,
+            channel_key="health",
+            mirror_telegram=False,
+        )
+
+    def alert_ibkr_day_trade_brake(
+        self,
+        day_trades_remaining: int | None,
+        *,
+        symbol: str = "",
+    ) -> bool:
+        """Warning when PDT day-trades-remaining is <= 1. Silent on -1 / None (unlimited on IBKR SG or >=$25k per I17/I18)."""
+        if day_trades_remaining is None:
+            return False
+        try:
+            rem = int(day_trades_remaining)
+        except (TypeError, ValueError):
+            return False
+        if rem < 0 or rem > 1:
+            return False
+        sym_note = f" (held back `{str(symbol).upper()}`)" if symbol else ""
+        body = (
+            f"Interactive Brokers reports **{rem}** day trade{'s' if rem != 1 else ''} remaining in the rolling 5-day window{sym_note}. "
+            "Same-day round-trip entries are paused so our remaining day trade stays reserved for emergency exits.\n\n"
+            "**What to do:** No action required; normal entries resume automatically as the 5-day day-trade window rolls forward."
+        )
+        return self.alert(
+            Severity.WARNING,
+            f"Day-trade brake active ({rem} remaining)",
+            body,
+            key="ibkr:day_trade_brake",
+            dedupe_window_sec=14400,
+            category=AlertCategory.RISK_BLOCK,
+            channel_key="risk",
+            mirror_telegram=False,
+        )
+
+    def alert_ibkr_usd_cash_guard(
+        self,
+        *,
+        symbol: str = "",
+        required_usd: float | None = None,
+        settled_usd: float | None = None,
+    ) -> bool:
+        """Warning when an IBKR debit order is refused because settled USD cash is insufficient (I16/I21)."""
+        sym_txt = f" for **{str(symbol).upper()}**" if symbol else ""
+        nums = []
+        if required_usd is not None:
+            nums.append(f"needed `${float(required_usd):,.2f}`")
+        if settled_usd is not None:
+            nums.append(f"settled USD `${float(settled_usd):,.2f}`")
+        num_txt = f" ({', '.join(nums)})" if nums else ""
+        body = (
+            f"Paused new USD debit order{sym_txt}{num_txt} because settled USD cash is below our safety floor; "
+            "the bot never borrows USD silently against non-USD cash.\n\n"
+            "**What to do:** Convert SGD or other non-USD cash to USD in IBKR Client Portal (or deposit USD) "
+            "before the next entry window."
+        )
+        return self.alert(
+            Severity.WARNING,
+            "USD cash guard — convert cash to USD for new entries",
+            body,
+            key="ibkr:usd_cash_guard",
+            dedupe_window_sec=14400,
+            category=AlertCategory.RISK_BLOCK,
+            channel_key="risk",
+            mirror_telegram=False,
+        )
+
+    def alert_ibkr_read_only_mode(
+        self,
+        *,
+        reason: str = "",
+        has_open_positions: bool = False,
+        account_fingerprint: str | None = None,
+    ) -> bool:
+        """Alert when IBKR boots or falls into read-only mode (I9/I19). Never includes raw account numbers."""
+        clean_reason = redact_secrets_in_text(str(reason or "write gate disabled").strip(), config=self.config)
+        fp_clean = redact_secrets_in_text(str(account_fingerprint or "").strip(), config=self.config)
+        fp_note = f" (account fingerprint `{fp_clean}`)" if fp_clean else ""
+        sev = Severity.CRITICAL if has_open_positions else Severity.WARNING
+        pos_warn = (
+            "**Open positions are NOT being actively exited while in READ-ONLY mode.**\n\n"
+            if has_open_positions
+            else "Account reads and reconciliation are working, and all order writes are refused.\n\n"
+        )
+        body = (
+            f"Interactive Brokers is running in **READ-ONLY** mode{fp_note}: {clean_reason}. "
+            f"{pos_warn}"
+            "**What to do:** Verify `IBKR_ALLOW_LIVE=true`, your pinned `IBKR_ACCOUNT_ID`, and contract/entity "
+            "handshake settings when you are ready to enable live order writes."
+        )
+        return self.alert(
+            sev,
+            "Interactive Brokers in READ-ONLY mode" + (" (positions open)" if has_open_positions else ""),
+            body,
+            key="ibkr:read_only_mode",
+            dedupe_window_sec=14400,
+            category=AlertCategory.RISK_BLOCK if has_open_positions else AlertCategory.STARTUP,
+            channel_key="risk" if has_open_positions else "health",
+            mirror_telegram=bool(has_open_positions),
         )
 
     def queue_option_card(
@@ -2170,6 +2493,8 @@ _RISK_REASON_TOKEN_RE = re.compile(
     r"|position_count|max_positions"
     r"|price_drift|price_ran_away|gap_drift"
     r"|margin_buffer|margin_call|buying_power_floor|cash_floor|gross_cap|insufficient_buying_power"
+    r"|broker_read_only|convert_cash_to_usd|broker_margin_evidence_unavailable|broker_margin_deficit"
+    r"|day_trade_reserve|watch_only_position|ibkr_options_desk_only"
     r"|drawdown_pause|drawdown_paused|drawdown_no_new_borrowing|drawdown_throttle"
     r"|sizing_limit|stop_risk_budget|entries_paused"
     r"|conviction_floor|conviction_adjustment|stale_signal"
@@ -2367,6 +2692,71 @@ def _classify_risk_token(
             f"Could not buy {sym} because overnight buying power is below our safety floor.",
         )
 
+    if norm in {"broker_read_only", "ibkr_read_only"}:
+        low_det = detail.lower()
+        if "gateway health" in low_det and "stale" in low_det:
+            return (
+                "gateway_marker_stale",
+                f"Could not buy {sym} because the IB Gateway health marker is stale, pausing new live order writes until the gateway heartbeat updates.",
+            )
+        return (
+            "broker_read_only",
+            f"Could not buy {sym} because the broker connection is in read-only mode (live order submission disabled).",
+        )
+
+    if norm in {
+        "gateway_marker_stale",
+        "gateway_marker_missing",
+        "gateway_marker_invalid",
+        "gateway_marker_stop",
+        "gateway_marker_unverified",
+    }:
+        if norm == "gateway_marker_stop":
+            return (
+                "gateway_marker_stop",
+                f"Could not buy {sym} because the IB Gateway operator mode file is set to read-only stop.",
+            )
+        return (
+            "gateway_marker_stale",
+            f"Could not buy {sym} because the IB Gateway health verification marker is stale or unverified, pausing new live order writes.",
+        )
+
+    if norm in {"convert_cash_to_usd", "usd_cash_guard"}:
+        return (
+            "usd_cash_guard",
+            f"Could not buy {sym} because settled USD cash is insufficient; convert non-USD cash to USD first (the bot never borrows USD silently).",
+        )
+
+    if norm in {"broker_margin_evidence_unavailable", "margin_evidence_unavailable"}:
+        return (
+            "margin",
+            f"Could not buy {sym} because settled USD cash and broker margin figures have not been verified yet on this connection.",
+        )
+
+    if norm == "broker_margin_deficit":
+        return (
+            "margin",
+            f"Could not buy {sym} because settled USD cash or projected broker margin excess is below our safety floor.",
+        )
+
+    if norm == "day_trade_reserve":
+        return (
+            "day_trade_brake",
+            f"Could not buy {sym} because one or zero day trades remain in the 5-day window, keeping our last day trade reserved for exits.",
+        )
+
+    if norm == "watch_only_position":
+        return (
+            "watch_only",
+            f"Skipped buying {sym} because our existing {sym} position was opened outside the bot and is marked watch-only.",
+        )
+
+    if norm == "ibkr_options_desk_only":
+        return (
+            "options_desk_only",
+            f"Skipped {sym} because Interactive Brokers option orders must run through the V2 options desk.",
+        )
+
     if norm in {"drawdown_pause", "drawdown_paused"}:
         return (
             "drawdown_pause",
@@ -2414,6 +2804,13 @@ def _classify_blocked_buy(
     throttled: bool = False,
 ) -> tuple[str, str] | None:
     norm_code = str(code or "").strip().lower()
+    if norm_code == "symbol_blocked" and (
+        "watch-only" in str(reason or "").lower() or "watch_only" in str(reason or "").lower()
+    ):
+        return (
+            "watch_only",
+            f"Skipped buying {sym} because our existing {sym} position was opened outside the bot and is marked watch-only.",
+        )
     if not norm_code or norm_code in _IGNORED_BLOCKED_BUY_CODES:
         return None
 
@@ -2443,7 +2840,11 @@ def _classify_blocked_buy(
             f"Could not buy {sym} because portfolio risk limits held back the order.",
         )
 
-    direct = _classify_risk_token(sym, norm_code, throttled=throttled)
+    direct = _classify_risk_token(
+        sym,
+        f"{norm_code}:{reason}" if reason and norm_code in {"broker_read_only", "ibkr_read_only"} else norm_code,
+        throttled=throttled,
+    )
     if direct is not None:
         return direct
 
@@ -2519,6 +2920,11 @@ def _classify_blocked_buy(
     if norm_code in {"handoff_expired", "intent_expired"}:
         raw_ctx = {str(r or "").partition(":")[0].strip().lower() for r in (risk_reasons or ())}
         reason_lc = str(reason or "").lower()
+        if "broker_read_only" in raw_ctx or "read-only" in reason_lc or "read_only" in reason_lc:
+            return (
+                "broker_read_only",
+                f"Skipped buying {sym} because the broker stayed in read-only mode until the session close, so the queued buy expired.",
+            )
         if norm_code == "handoff_expired":
             if "llm_unavailable" in raw_ctx:
                 return (
@@ -2577,6 +2983,105 @@ def format_entry_lock_line(item: Any) -> str:
     return redact_secrets_in_text(f"Entries locked: {lock_txt} — clears when {clears}")
 
 
+def format_cash_jump_alert(
+    residual: Any,
+    *,
+    threshold: Any = None,
+) -> tuple[str, str]:
+    """Plain-English title and body for ``state:cash_jump`` (I27 unexplained cash movement hold)."""
+    try:
+        res_val = float(residual)
+        direction = "increased" if res_val >= 0 else "decreased"
+        amt_str = f"USD {abs(res_val):,.2f}"
+    except (TypeError, ValueError):
+        direction = "moved"
+        amt_str = f"USD {residual}"
+    thresh_note = ""
+    if threshold is not None:
+        try:
+            thresh_note = f" (above our USD {float(threshold):,.2f} check threshold)"
+        except (TypeError, ValueError):
+            thresh_note = ""
+    title = "Performance numbers on hold — record deposit or withdrawal"
+    body = (
+        f"Account cash {direction} by about **{amt_str}** more than today's fills, commissions, and recorded cash flows explain{thresh_note}. "
+        "Return and benchmark attribution numbers are on hold so a deposit, withdrawal, or FX conversion is never miscounted as trading P&L; "
+        "live trading and protective stops continue normally.\n\n"
+        "**What to do:** Run `python -m stock_agent.cash_flows record-cash-flow` to log the deposit, withdrawal, or currency conversion."
+    )
+    return title, body
+
+
+def format_manual_stock_close_alert(
+    symbol: str,
+    sold_qty: Any,
+    managed_after: Any,
+    *,
+    price: Any = None,
+) -> tuple[str, str]:
+    """Plain-English title and body for ``state:manual_close:<pid>:<n>`` when shares are sold outside the bot."""
+    sym = str(symbol or "").strip().upper() or "STOCK"
+    try:
+        sold_f = float(sold_qty)
+        sold_txt = f"{int(sold_f)}" if sold_f.is_integer() else f"{sold_f:g}"
+    except (TypeError, ValueError):
+        sold_txt = str(sold_qty)
+    try:
+        rem_f = float(managed_after)
+        rem_txt = f"{int(rem_f)}" if rem_f.is_integer() else f"{rem_f:g}"
+    except (TypeError, ValueError):
+        rem_txt = str(managed_after)
+    px_note = ""
+    if price is not None:
+        try:
+            px_f = float(price)
+            if px_f > 0:
+                px_note = f" (marked near `${px_f:,.2f}`)"
+        except (TypeError, ValueError):
+            px_note = ""
+    title = f"Manual share sale synced — {sym} ({sold_txt} sold)"
+    body = (
+        f"Detected **{sold_txt}** bot-managed share{'s' if sold_txt != '1' else ''} of **{sym}** sold outside the bot{px_note}. "
+        f"Updated our ledger to **{rem_txt}** managed share{'s' if rem_txt != '1' else ''} remaining and resized protective stops to match (never selling more than is held)."
+    )
+    return title, body
+
+
+def format_manual_option_close_alert(
+    occ_symbol: str,
+    book_qty: Any,
+    broker_qty: Any,
+) -> tuple[str, str]:
+    """Plain-English title and body for ``state:manual_option_close:<sym>:<qty>`` when an option leg changes outside the bot."""
+    sym = str(occ_symbol or "").strip().upper() or "OPTION"
+    title = f"Manual option position change — {sym}"
+    body = (
+        f"Broker holds **{broker_qty}** contract(s) of `{sym}` versus **{book_qty}** in the bot's options book "
+        "(an option leg was closed or adjusted outside the bot). "
+        "New entries on this underlying are paused until the options book is reconciled.\n\n"
+        "**What to do:** Confirm the manual option trade in IBKR and run options reconciliation before opening new structures on this ticker."
+    )
+    return title, body
+
+
+def format_unknown_fee_currency_alert(
+    underlying: str,
+    currencies: Sequence[str],
+) -> tuple[str, str]:
+    """Plain-English title and body for ``opt-fee-ccy-<cid>`` when an option commission arrives in a non-USD currency with no FX rate."""
+    sym = str(underlying or "").strip().upper() or "OPTIONS"
+    ccy_list = sorted({redact_secrets_in_text(str(c).strip().upper()) for c in (currencies or ()) if str(c).strip()})
+    ccy_txt = ", ".join(ccy_list) if ccy_list else "non-USD"
+    title = f"Option commission currency rate missing — {sym} ({ccy_txt})"
+    body = (
+        f"Interactive Brokers reported an option commission on **{sym}** in **{ccy_txt}** without a live `{ccy_txt}/USD` conversion rate. "
+        "Today's commission total is marked **provisional** until the FX rate is recorded.\n\n"
+        "**What to do:** Check the fill's commission currency in IBKR Client Portal; once a USD FX rate is available on the next sync, "
+        "commission totals will finalize automatically."
+    )
+    return title, body
+
+
 _DEFAULT_SERVICE: AlertService | None = None
 
 
@@ -2613,7 +3118,11 @@ __all__ = [
     "Severity",
     "alert",
     "coerce_severity",
+    "format_cash_jump_alert",
     "format_entry_lock_line",
+    "format_manual_option_close_alert",
+    "format_manual_stock_close_alert",
+    "format_unknown_fee_currency_alert",
     "get_default_alert_service",
     "redact_secrets_in_text",
     "set_default_alert_service",

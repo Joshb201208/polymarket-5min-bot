@@ -18,14 +18,16 @@ from stock_agent.models import DailySummary, Position, Signal, Thesis, Trade
 logger = logging.getLogger(__name__)
 
 _DISCORD_SECRET_RE = re.compile(
-    r"(?i)((?:[?&]|\b)(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|orats[_-]?token|uw[_-]?api[_-]?key|apikey|api_key|token|secret)\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};&]+)"
+    r"(?i)((?:[?&]|\b)(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|orats[_-]?token|uw[_-]?api[_-]?key|ibkr[_-]?account(?:[_-]?id)?|ibc[_-]?password|tws[_-]?password|apikey|api_key|token|secret)\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};&]+)"
 )
+_DISCORD_IBKR_ACCT_RE = re.compile(r"\b(?:DU|DF|FA|U)\d{6,10}\b")
 
 
 def _scrub_discord_error(text: str) -> str:
     if not text:
         return ""
-    return _DISCORD_SECRET_RE.sub(r"\1[REDACTED]", str(text))
+    scrubbed = _DISCORD_SECRET_RE.sub(r"\1[REDACTED]", str(text))
+    return _DISCORD_IBKR_ACCT_RE.sub("[REDACTED-ACCT]", scrubbed)
 
 DISCORD_API = "https://discord.com/api/v10"
 SUPPRESS_NOTIFICATIONS_FLAG = 1 << 12  # 4096 — silent post/panel without push buzz
@@ -209,7 +211,27 @@ class DiscordReporter:
         return getattr(self.config, "DISCORD_BOT_TOKEN", "") or os.environ.get("DISCORD_BOT_TOKEN", "")
 
     @property
+    def broker_key(self) -> str:
+        raw = str(getattr(self.config, "BROKER", "") or os.environ.get("BROKER", "alpaca")).strip().lower()
+        return "ibkr" if raw in {"ibkr", "interactive_brokers"} else "alpaca"
+
+    @property
+    def broker_display(self) -> str:
+        return "Interactive Brokers" if self.broker_key == "ibkr" else "Alpaca"
+
+    @property
     def mode(self) -> str:
+        if self.broker_key == "ibkr":
+            allow_live = getattr(self.config, "IBKR_ALLOW_LIVE", None)
+            if allow_live is None:
+                allow_live = os.environ.get("IBKR_ALLOW_LIVE", "").strip().lower() in {"1", "true", "yes", "on"}
+            tr_mode = str(
+                getattr(self.config, "IBKR_TRADING_MODE", "")
+                or os.environ.get("IBKR_TRADING_MODE", "")
+            ).strip().lower()
+            raw_m = str(getattr(self.config, "MODE", "") or os.environ.get("STOCK_AGENT_MODE", "")).strip().upper()
+            is_live = bool(allow_live) or tr_mode == "live" or raw_m == "LIVE"
+            return f"Interactive Brokers • {'LIVE' if is_live else 'PAPER'}"
         return str(getattr(self.config, "MODE", "") or os.environ.get("STOCK_AGENT_MODE", "PAPER"))
 
     @property
@@ -554,11 +576,22 @@ class DiscordReporter:
 
     # ── ANNOUNCEMENTS ─────────────────────────────────────────────────
 
-    async def send_startup(self, mode: str, cash: float, *, equity: float | None = None) -> bool:
+    async def send_startup(
+        self,
+        mode: str,
+        cash: float,
+        *,
+        equity: float | None = None,
+        read_only: bool = False,
+        account_fingerprint: str | None = None,
+    ) -> bool:
         stop_desc = "ATR 7–12% (broker GTC)"
         min_conv = getattr(self.config, "MIN_CONVICTION", 7)
+        clean_mode = _scrub_discord_error(str(mode or self.mode))
+        if read_only and "READ-ONLY" not in clean_mode.upper():
+            clean_mode = f"{clean_mode} (READ-ONLY)"
         fields = [
-            {"name": "Mode", "value": f"`{mode}`", "inline": True},
+            {"name": "Mode", "value": f"`{clean_mode}`", "inline": True},
             {"name": "Available Cash", "value": f"${cash:,.0f}", "inline": True},
             {"name": "Max Position", "value": f"{self.config.MAX_POSITION_PCT:.0%}", "inline": True},
             {"name": "Max Gross Exposure", "value": f"{self.config.effective_max_gross_exposure_pct:.0%}",
@@ -566,14 +599,27 @@ class DiscordReporter:
             {"name": "Stop Protection", "value": stop_desc, "inline": True},
             {"name": "Min Conviction", "value": f"{min_conv}/10", "inline": True},
         ]
+        if self.broker_key == "ibkr":
+            broker_val = self.broker_display
+            if account_fingerprint:
+                broker_val += f" (`{_scrub_discord_error(account_fingerprint)}`)"
+            fields.insert(0, {"name": "Broker", "value": broker_val, "inline": True})
         if equity is not None:
-            fields.insert(1, {"name": "Account Equity", "value": f"${equity:,.0f}", "inline": True})
-        embed = {
+            ins_idx = 2 if self.broker_key == "ibkr" else 1
+            fields.insert(ins_idx, {"name": "Account Equity", "value": f"${equity:,.0f}", "inline": True})
+        desc = (
+            "⚠️ **READ-ONLY MODE** — live order submission is disabled until live gates are enabled."
+            if read_only
+            else None
+        )
+        embed: dict[str, Any] = {
             "title": "\U0001f680 Stock Agent Online",
-            "color": 0x10B981,
+            "color": 0xF59E0B if read_only else 0x10B981,
             "fields": fields,
-            "footer": {"text": f"Stock Agent • {mode} Mode"},
+            "footer": {"text": f"Stock Agent • {clean_mode} Mode"},
         }
+        if desc:
+            embed["description"] = desc
         return await self.send_embed(self.channels["announcements"], embed)
 
     async def send_shutdown(self, reason: str) -> bool:
@@ -593,6 +639,9 @@ class DiscordReporter:
         *,
         stop_verified: bool | None = None,
         stop_order_id: str | None = None,
+        commission_usd: float | None = None,
+        commission_currency: str = "USD",
+        commissions_provisional: bool = False,
     ) -> bool:
         is_buy = trade.action == "BUY"
         color = 0x22C55E if is_buy else 0xEF4444
@@ -610,6 +659,26 @@ class DiscordReporter:
             {"name": "Shares", "value": str(trade.shares), "inline": True},
             {"name": "Trade Value", "value": f"${cost:,.0f}", "inline": True},
         ]
+        eff_comm = commission_usd
+        if eff_comm is None:
+            for attr in ("commission_usd", "commission", "fees"):
+                raw_fee = getattr(trade, attr, None)
+                if raw_fee is not None:
+                    try:
+                        eff_comm = float(raw_fee)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if (eff_comm is not None and (eff_comm > 0 or self.broker_key == "ibkr")) or commissions_provisional:
+            ccy_u = str(commission_currency or "USD").strip().upper() or "USD"
+            if eff_comm is None and commissions_provisional:
+                comm_txt = "`provisional (awaiting broker report)`"
+            else:
+                amt = abs(float(eff_comm or 0.0))
+                comm_txt = f"`${amt:,.2f}`" if ccy_u == "USD" else f"`{ccy_u} {amt:,.2f}`"
+                if commissions_provisional:
+                    comm_txt += " *(provisional)*"
+            fields.append({"name": "Commission", "value": comm_txt, "inline": True})
 
         if is_buy:
             if stop_verified is False:

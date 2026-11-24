@@ -17,6 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from stock_agent.logging_setup import _IBKR_ACCOUNT_ID_RE
+
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
@@ -104,6 +106,301 @@ def options_v2_enabled(config: Any | None = None, environ: Mapping[str, str] | N
         if _truthy(env.get(flag)):
             return True
     return False
+
+
+def format_broker_display_name(broker_name: str | None) -> str:
+    """Human-friendly broker label without importing any broker adapter."""
+    raw = str(broker_name or "").strip().lower()
+    if raw == "ibkr":
+        return "Interactive Brokers (IBKR)"
+    if raw == "alpaca" or not raw:
+        return "Alpaca"
+    return raw.upper()
+
+
+def resolve_broker_and_mode(
+    *,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    write_reason: str | None = None,
+    config: Any | None = None,
+    store: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve active broker, live/paper mode, read-only state, and cut-over epoch without importing IBKR code."""
+    epoch_obj = None
+    if store is not None:
+        try:
+            from stock_agent import broker_epoch
+
+            epoch_obj = broker_epoch.read(store)
+        except Exception:
+            epoch_obj = None
+
+    resolved_broker = str(broker_name or "").strip().lower()
+    if not resolved_broker:
+        if epoch_obj is not None and not epoch_obj.implicit and epoch_obj.broker:
+            resolved_broker = str(epoch_obj.broker).strip().lower()
+        elif config is not None:
+            try:
+                from stock_agent.broker_factory import broker_name as _cfg_broker_name
+
+                resolved_broker = _cfg_broker_name(config)
+            except Exception:
+                resolved_broker = str(getattr(config, "BROKER", "alpaca") or "alpaca").strip().lower()
+        else:
+            resolved_broker = (os.getenv("BROKER") or "alpaca").strip().lower() or "alpaca"
+
+    if is_paper is None:
+        if epoch_obj is not None and not epoch_obj.implicit:
+            is_paper = not epoch_obj.real_money
+        elif config is not None:
+            if resolved_broker == "ibkr":
+                is_paper = False
+            else:
+                mode_str = str(getattr(config, "MODE", "PAPER") or "PAPER").strip().upper()
+                is_paper = mode_str != "LIVE"
+        else:
+            is_paper = resolved_broker != "ibkr"
+
+    mode_word = "PAPER" if is_paper else "LIVE"
+    badge = f"{format_broker_display_name(resolved_broker)} • {mode_word}"
+    if read_only:
+        badge += " (READ-ONLY)"
+    clean_reason = ""
+    if read_only and write_reason:
+        try:
+            from stock_agent.alerts import redact_secrets_in_text
+
+            clean_reason = redact_secrets_in_text(str(write_reason), config=config).strip()
+        except Exception:
+            clean_reason = str(write_reason).strip()
+
+    return {
+        "broker": resolved_broker,
+        "broker_display": format_broker_display_name(resolved_broker),
+        "is_paper": bool(is_paper),
+        "mode": mode_word,
+        "read_only": bool(read_only),
+        "write_reason": clean_reason or None,
+        "badge": badge,
+        "epoch": epoch_obj,
+    }
+
+
+def format_broker_epoch_line(
+    store_or_epoch: Any | None = None,
+    *,
+    cutover_date: date | str | None = None,
+) -> str | None:
+    """Render the I8 cut-over epoch line ('History before <date> was on Alpaca paper...').
+
+    Returns ``None`` on unstamped Alpaca databases so pre-cutover output is unchanged.
+    """
+    ep = None
+    raw_dict: Mapping[str, Any] | None = None
+    if store_or_epoch is not None:
+        if hasattr(store_or_epoch, "implicit") and hasattr(store_or_epoch, "broker"):
+            ep = store_or_epoch
+        elif isinstance(store_or_epoch, Mapping):
+            raw_dict = store_or_epoch
+        else:
+            try:
+                from stock_agent import broker_epoch
+
+                ep = broker_epoch.read(store_or_epoch)
+            except Exception:
+                ep = None
+                if hasattr(store_or_epoch, "kv_get"):
+                    try:
+                        got = store_or_epoch.kv_get("broker_epoch")
+                        if isinstance(got, str) and got.strip():
+                            got = json.loads(got)
+                        if isinstance(got, Mapping):
+                            raw_dict = got
+                    except Exception:
+                        raw_dict = None
+
+    if ep is not None and getattr(ep, "implicit", True):
+        ep = None
+
+    if raw_dict is not None:
+        prev = raw_dict.get("previous")
+        if prev is None and raw_dict.get("prior_broker"):
+            prev = {
+                "broker": raw_dict.get("prior_broker"),
+                "until": raw_dict.get("until") or raw_dict.get("started_at"),
+            }
+        started_raw = raw_dict.get("started_at")
+        cur_broker = str(raw_dict.get("broker") or "ibkr").strip().lower()
+        acct_kind = str(raw_dict.get("account_kind") or raw_dict.get("mode") or "live").strip().lower()
+    else:
+        prev = getattr(ep, "previous", None) if ep is not None else None
+        started_raw = getattr(ep, "started_at", None) if ep is not None else None
+        cur_broker = str(getattr(ep, "broker", "ibkr") or "ibkr").strip().lower()
+        acct_kind = str(getattr(ep, "account_kind", None) or "live").strip().lower()
+
+    if prev is None and cutover_date is None:
+        return None
+
+    prev_broker = str((prev or {}).get("broker") or "alpaca").strip().lower()
+    until_raw = (prev or {}).get("until") if isinstance(prev, Mapping) else None
+
+    date_str = ""
+    for candidate in (until_raw, cutover_date, started_raw):
+        if candidate is None or candidate == "":
+            continue
+        if isinstance(candidate, datetime):
+            date_str = candidate.date().isoformat()
+            break
+        if isinstance(candidate, date):
+            date_str = candidate.isoformat()
+            break
+        txt = str(candidate).strip()[:10]
+        if len(txt) == 10 and txt[4] == "-" and txt[7] == "-":
+            date_str = txt
+            break
+
+    if not date_str:
+        return None
+    if ep is None and raw_dict is None and cutover_date is None:
+        return None
+
+    if ep is None and raw_dict is None and cutover_date is not None:
+        cur_broker = "ibkr"
+    if cur_broker == "alpaca" and prev is None:
+        return None
+
+    prev_label = "Alpaca paper" if prev_broker == "alpaca" else f"{format_broker_display_name(prev_broker)}"
+    cur_mode = "paper" if acct_kind == "paper" else "live"
+    cur_label = f"{format_broker_display_name(cur_broker)} {cur_mode}"
+    start_str = str(started_raw).strip()[:10] if started_raw else date_str
+    return (
+        f"History before {date_str} was on {prev_label} — "
+        f"current {cur_label} book starts on {start_str}."
+    )
+
+
+def format_broker_commission_line(
+    commission_usd: float | None,
+    *,
+    currency: str | None = None,
+    provisional: bool = False,
+) -> str | None:
+    """Format real broker commission (incl. GST/exchange fees or provisional floor per I12/I17)."""
+    ccy = str(currency or "USD").strip().upper() or "USD"
+    if commission_usd is None and not provisional:
+        return None
+    if commission_usd is None:
+        return "Provisional minimum applied — awaiting IBKR CommissionReport"
+    amt = abs(float(commission_usd))
+    if ccy == "USD":
+        base = f"${amt:,.2f} USD"
+    else:
+        base = f"{amt:,.2f} {ccy}"
+    if provisional:
+        return f"{base} (provisional floor — awaiting final broker commission report)"
+    return f"{base} (real broker commission & regulatory/GST fees)"
+
+
+def _fmt_pct_cap(val: float) -> str:
+    """Format a config percentage cap cleanly without trailing .0 when whole (e.g. 40 -> '40', 1.5 -> '1.5')."""
+    f = float(val)
+    if abs(f - round(f)) < 1e-6:
+        return f"{round(f):.0f}"
+    return f"{f:.2f}".rstrip("0").rstrip(".")
+
+
+def format_read_only_banner(
+    *,
+    read_only: bool,
+    has_open_positions: bool,
+    write_reason: str | None = None,
+) -> str | None:
+    """Render the I19 READ-ONLY banner: critical warning when open positions exist, None otherwise."""
+    if not read_only or not has_open_positions:
+        return None
+    why = f" ({write_reason})" if write_reason else ""
+    return (
+        f"🚨 **READ-ONLY MODE WITH OPEN POSITIONS{why}:** "
+        "Account reads are active, but live order submission and automated protective exits are disabled — "
+        "check `IBKR_ALLOW_LIVE=true` and your pinned `IBKR_ACCOUNT_ID`."
+    )
+
+
+def resolve_options_risk_display_caps(
+    config: Any | None = None,
+    *,
+    equity_usd: float | None = None,
+    tier: str | None = None,
+    all_probation: bool = True,
+) -> dict[str, Any]:
+    """Read active options risk caps from config / I30 equity-tiered policy (never hard-code 1.5%/20%)."""
+    if config is None:
+        return {
+            "profile_label": "R3",
+            "tier": None,
+            "max_total_loss_pct": R3_MAX_TOTAL_LOSS_PCT,
+            "max_open_structures": R3_MAX_OPEN_STRUCTURES,
+            "session_new_risk_pct": R3_SESSION_NEW_RISK_PCT,
+            "session_max_opens": R3_SESSION_MAX_NEW_PROBATION_ONLY if all_probation else R3_SESSION_MAX_NEW_STRUCTURES,
+            "earnings_total_cap_pct": R3_EARNINGS_TOTAL_CAP_PCT,
+            "session_brake_pct": R3_DESK_SESSION_BRAKE_PCT,
+            "rolling20_throttle_pct": R3_DESK_ROLLING20_THROTTLE_PCT,
+            "rolling20_pause_pct": R3_DESK_ROLLING20_PAUSE_PCT,
+        }
+    try:
+        from decimal import Decimal
+
+        from stock_agent import ibkr_options_risk
+        from stock_agent.options_desk_risk import risk_profile_from_config
+
+        if ibkr_options_risk.enabled(config):
+            if tier:
+                resolved_tier = ibkr_options_risk.IbkrTier(str(tier).strip().upper())
+            elif equity_usd is not None and float(equity_usd) >= 100_000:
+                resolved_tier = ibkr_options_risk.IbkrTier.STANDARD
+            elif equity_usd is not None and float(equity_usd) >= 25_000:
+                resolved_tier = ibkr_options_risk.IbkrTier.MID
+            else:
+                resolved_tier = ibkr_options_risk.IbkrTier.SMALL
+            tp = ibkr_options_risk.tier_policy(config, resolved_tier)
+            base_rp = risk_profile_from_config(config)
+            return {
+                "profile_label": f"I30 {resolved_tier.value}",
+                "tier": resolved_tier.value,
+                "max_total_loss_pct": float(tp.total * Decimal(100)),
+                "max_open_structures": int(tp.slots),
+                "session_new_risk_pct": float(tp.new_risk * Decimal(100)),
+                "session_max_opens": int(tp.opens),
+                "earnings_total_cap_pct": float(base_rp.earnings_total * Decimal(100)),
+                "session_brake_pct": float(tp.daily_latch * Decimal(100)),
+                "rolling20_throttle_pct": float(tp.rolling_probation * Decimal(100)),
+                "rolling20_pause_pct": float(tp.rolling_pause * Decimal(100)),
+                "xsp_trade_pct": float(tp.xsp_trade * Decimal(100)),
+                "other_trade_pct": float(tp.other_trade * Decimal(100)),
+            }
+
+        rp = risk_profile_from_config(config)
+        prof_name = str(getattr(config, "OPTIONS_RISK_PROFILE", "standard") or "standard").strip().lower()
+        opens_cap = min(rp.session_count, rp.probation_session_count) if all_probation else rp.session_count
+        return {
+            "profile_label": f"R3 ({prof_name})" if prof_name != "standard" else "R3",
+            "tier": None,
+            "max_total_loss_pct": float(rp.total_loss * Decimal(100)),
+            "max_open_structures": int(rp.structures),
+            "session_new_risk_pct": float(rp.session_risk * Decimal(100)),
+            "session_max_opens": int(opens_cap),
+            "earnings_total_cap_pct": float(rp.earnings_total * Decimal(100)),
+            "session_brake_pct": float(rp.session_loss * Decimal(100)),
+            "rolling20_throttle_pct": float(rp.rolling_probation * Decimal(100)),
+            "rolling20_pause_pct": float(rp.rolling_pause * Decimal(100)),
+            "probation_trade_pct": float(rp.probation_trade * Decimal(100)),
+            "promoted_trade_pct": float(rp.promoted_trade * Decimal(100)),
+        }
+    except Exception as exc:
+        logger.warning("Falling back to default options display caps (%s)", type(exc).__name__)
+        return resolve_options_risk_display_caps(None, all_probation=all_probation)
 
 
 # Canonical family mappings (INTERFACES.md §2)
@@ -315,7 +612,7 @@ FAMILY_META: dict[str, FamilyMeta] = {
         label="Protective Collar",
         is_credit=False,
         is_hedge=True,
-        concept_blurb="pairs a protective put floor with a covered call cap on 100 owned shares (opened sequentially per Alpaca rules)",
+        concept_blurb="pairs a protective put floor with a covered call cap on 100 owned shares (opened sequentially across the two legs)",
         default_exit_triggers=(
             "Unwind both option legs if underlying stock position is closed",
             "Close or roll both legs together by T-2 trading days before expiry",
@@ -382,19 +679,31 @@ def get_family_meta(family_or_strategy: str | None) -> FamilyMeta:
 
 def normalize_quote_grade(grade: Any) -> str:
     raw = str(grade or "").strip().lower()
-    if raw in {"realtime", "delayed", "indicative"}:
+    if raw in {"realtime", "delayed", "indicative", "unavailable"}:
         return raw
     return "indicative"
 
 
-def format_quote_grade_badge(grade: Any, *, quote_age_s: float | None = None) -> str:
-    """Format quote grade per R2 ('delayed quotes' label whenever below realtime)."""
+def format_quote_grade_badge(
+    grade: Any,
+    *,
+    quote_age_s: float | None = None,
+    broker_name: str | None = None,
+) -> str:
+    """Format quote grade per R2 & I10/I24 ('delayed quotes' / non-realtime label whenever below realtime)."""
     g = normalize_quote_grade(grade)
     age_note = f" ({quote_age_s:.0f}s old)" if quote_age_s is not None and quote_age_s >= 0 else ""
+    brk = resolve_broker_and_mode(broker_name=broker_name)["broker"]
     if g == "realtime":
         return f"🟢 `realtime` — live OPRA quotes{age_note}"
+    if g == "unavailable":
+        return f"🔴 `unavailable` — option quotes unavailable{age_note} (new option opens paused; check OPRA/index entitlement)"
     if g == "delayed":
+        if brk == "ibkr":
+            return f"🟡 `delayed` — delayed quotes (IBKR delayed feed{age_note}; new live option opens paused)"
         return f"🟡 `delayed` — delayed quotes (15m ORATS feed{age_note}; 1-lot probation cap)"
+    if brk == "ibkr":
+        return f"🟡 `indicative` — delayed quotes (IBKR non-realtime feed{age_note}; new live option opens paused)"
     return f"🟡 `indicative` — delayed quotes (Alpaca indicative feed{age_note}; 1-lot probation cap)"
 
 
@@ -512,9 +821,126 @@ OPTION_BLOCK_REASON_LABELS: dict[str, str] = {
     "orats_earnings_unavailable": "ORATS implied earnings move unavailable",
     "orats_event_stale_or_unmatched": "ORATS catalyst/earnings date unmatched or stale",
     "finnhub_missing_key": "Finnhub earnings calendar key not configured",
+    # IBKR live-safety, permissions, selection & I30 concentration gates (no hard-coded cap %s)
+    "broker_read_only": "broker connection is in read-only mode (live order writes disabled)",
+    "broker is read-only": "broker connection is in read-only mode (live order writes disabled)",
+    "ibkr is read-only": "broker connection is in read-only mode (live order writes disabled)",
+    "ibkr read-only": "broker connection is in read-only mode (live order writes disabled)",
+    "ibkr_read_only": "broker connection is in read-only mode (live order writes disabled)",
+    "gateway_marker_stale": "IB Gateway health marker is stale (live order writes paused)",
+    "gateway_marker_missing": "IB Gateway health marker file is missing (live order writes paused)",
+    "gateway_marker_invalid": "IB Gateway health marker failed integrity check (live order writes paused)",
+    "gateway_marker_stop": "IB Gateway operator mode file is set to read-only stop",
+    "gateway_marker_unverified": "IB Gateway settings verification marker is unverified (live order writes paused)",
+    "ibkr_options_desk_only": "IBKR option orders must route through the V2 options desk",
+    "watch_only_position": "existing position was opened outside the bot and is watch-only",
+    "convert_cash_to_usd": "settled USD cash insufficient (bot never borrows USD silently against non-USD cash)",
+    "broker_margin_evidence_unavailable": "verified settled-USD or broker margin snapshot not yet available",
+    "margin_evidence_unavailable": "verified settled-USD or broker margin snapshot not yet available",
+    "broker_margin_deficit": "settled USD cash or projected broker margin excess below safety floor",
+    "quote_not_realtime": "live OPRA/index option quotes required to open on real money",
+    "desk_realtime_required": "live OPRA realtime option quotes required to open",
+    "realtime_quotes_required": "live OPRA realtime option quotes required to open",
+    "sell_ask_not_fresh": "short-leg option ask was not a fresh (<30s) live OPRA quote at send time",
+    "sell_ask_stale": "short-leg option ask was not a fresh (<30s) live OPRA quote at send time",
+    "open_ask_missing": "short-leg option ask was not a fresh (<30s) live OPRA quote at send time",
+    "a sell leg has no current ask": "short-leg option ask was not a fresh (<30s) live OPRA quote at send time",
+    "realtime_leg_expired": "live OPRA option leg quotes aged past the freshness window before send",
+    "realtime option leg evidence expired": "live OPRA option leg quotes aged past the freshness window before send",
+    "sell_proceeds_exceed_reserve": "short-leg option premium exceeded the certified SEC fee reserve ceiling",
+    "sell-leg proceeds exceed the fee reserve horizon": "short-leg option premium exceeded the certified SEC fee reserve ceiling",
+    "opra_missing": "missing OPRA / Cboe index streaming market-data subscription",
+    "day_trade_reserve": "day-trade brake active (one or zero day trades remaining in 5-day window)",
+    "usd_cash_guard": "USD cash guard blocked debit while non-USD cash sits unconverted",
+    "friction_gate": "all-in broker commission and bid-ask friction exceeded family cap",
+    "ibkr_option_friction": "all-in broker commission and bid-ask friction exceeded family cap",
+    "entry_friction": "all-in commission and bid-ask spread friction exceeded cap",
+    "fees_unavailable": "dated broker option commission bound unavailable",
+    "fee_unknown": "dated broker option commission bound unavailable",
+    "broker_fee_unknown": "dated broker option commission bound unavailable",
+    "fee_certification_missing": "send-time IBKR option fee certification missing or expired (re-certifies next scan)",
+    "fee_certification_stale": "send-time IBKR option fee certification is from an earlier day or route",
+    "fee_schedule_unavailable": "dated IBKR option fee schedule not in force for today",
+    "fee_bound_changed": "verified IBKR option fee ceiling changed before order send",
+    "broker option fee bound unavailable or increased": "verified IBKR option fee ceiling unavailable or increased before send",
+    "route_dark": "option exchange route paused after real fill commission exceeded certified ceiling",
+    "route_cboe": "CBOE option route paused after real fill commission exceeded certified ceiling",
+    "route_smart": "SMART option route paused after real fill commission exceeded certified ceiling",
+    "ibkr_route_dark": "option exchange route paused after real fill commission exceeded certified ceiling",
+    "fee_overrun": "option exchange route paused after real fill commission exceeded certified ceiling",
+    "fee_overrun_latch": "option exchange route paused after real fill commission exceeded certified ceiling",
+    "ibkr_fee_overrun_latch": "option exchange route paused after real fill commission exceeded certified ceiling",
+    "ibkr_planned_stop_loss": "planned stop-loss (including round-trip commissions) exceeded per-trade stop cap",
+    "ibkr_session_tier_unproved": "session equity-tier risk anchor not yet verified",
+    "risk_tier_unavailable": "session equity-tier risk anchor unavailable",
+    "ibkr_xsp_settlement_or_expiry_unproved": "XSP PM cash-settlement proof or >7 DTE floor not met",
+    "xsp_settlement_unverified": "XSP PM cash-settlement contract verification incomplete",
+    "ibkr_native_credit_proof_unavailable": "verified IBKR native volatility proof unavailable for index credit",
+    "native_authority_required": "verified IBKR native volatility and Greeks authority required",
+    "ibkr_physical_delivery_unproved": "short physical-delivery option leg gated until delivery path is proved",
+    "ibkr_certified_book_unproved": "open option structure missing certified max-loss proof",
+    "ibkr_short_premium_concentration": "short-premium total open risk cap reached",
+    "ibkr_xsp_concentration": "XSP total open risk cap reached",
+    "ibkr_xsp_slots": "XSP concurrent structure slot limit reached",
+    "ibkr_underlying_slots": "already holding an open option structure on this underlying",
+    "ibkr_xsp_expiry_week": "XSP single-expiration-week risk cap reached",
+    "ibkr_xsp_same_bias": "XSP same-direction short-leg limit reached",
+    "ibkr_xsp_delta": "XSP net directional delta notional cap reached",
+    "ibkr_xsp_vol_shock": "XSP +10 vol-point shock loss cap reached",
+    "ibkr_directional_cluster": "correlated directional cluster loss cap reached",
+    "option_permission_waiting": "waiting for IBKR options trading-permission verification",
+    "option_permission_pending": "waiting for IBKR options trading-permission verification",
+    "permission_pending": "waiting for IBKR options trading-permission verification",
+    "waiting for ibkr permission check": "waiting for IBKR options trading-permission verification",
+    "option_permission_denied": "IBKR account options trading level does not permit this strategy",
+    "option_permission_dark": "IBKR account options trading level does not permit this strategy",
+    "ibkr option permission not available for this family": "IBKR account options trading level does not permit this strategy",
+    "perm_level_missing": "verified broker options trading permission level below structure requirement",
+    # Desk package & selection gates
+    "desk_probation_lots": "probation stage caps order size at 1 contract",
+    "desk_trade_loss": "per-structure max-loss cap reached",
+    "desk_total_loss": "total open options max-loss budget reached",
+    "desk_structure_count": "open option structure slot limit reached",
+    "max_loss_cap": "per-lot max loss above hard family cap",
+    "underlying_role_conflict": "conflicting option role already open on this underlying",
+    "family_paused_or_cut": "strategy family paused or cut by weekly R6 scorecard",
+    "desk_earnings_window": "upcoming earnings release inside option hold window",
+    "desk_earnings_calendar_unknown": "upcoming earnings date unverified for credit structure",
+    "desk_issuer_concentration": "single-issuer options risk concentration cap reached",
+    "desk_sector_concentration": "sector options risk concentration cap reached",
+    "desk_expiry_concentration": "single-expiration-week options risk cap reached",
+    "desk_underlying_already_open": "already holding an open option structure on this underlying",
+    "desk_quote_grade": "option quote grade below required threshold",
+    "desk_option_stress_stale": "option leg quote older than freshness window",
+    "desk_option_quote_grade_mismatch": "option quote grade did not match leg quotes",
+    "desk_option_quotes_unsynchronized": "multi-leg option quotes unsynchronized across gateway session",
+    "desk_dividend_schedule_required": "dividend schedule required before short-call admission",
+    "desk_option_book_mismatch": "options desk book out of sync with reconciled broker legs",
+    "desk_option_reservation_insufficient": "option cash/margin reservation below required floor",
+    "desk_pending_stock_buy_priority": "queued stock buy has capital priority over non-reducing hedge",
+    "desk_hedge_stress_benefit": "candidate hedge did not reduce portfolio crash-stress loss",
+    "account_beta_delta": "portfolio beta-weighted delta limit reached",
+    "nonpositive_projected_equity": "projected post-fee account equity non-positive",
+    "condor_universe": "iron condor restricted to approved index/ETF universe",
+    "index_only": "strategy restricted to verified cash-settled index",
+    "quote_skew": "multi-leg bid/ask quote timestamps skewed",
+    "vol_unavailable": "volatility surface inputs unavailable",
+    "event_move_unavailable": "historical event-move estimate unavailable",
+    "vol_forecast_unavailable": "realized-volatility forecast unavailable",
+    "credit_floor": "net credit below minimum family floor",
+    "max_debit": "net debit above maximum family cap",
+    "net_delta": "structure net delta outside target band",
+    "breakeven_beyond_move": "straddle/strangle breakeven wider than expected move",
+    "strangle_not_cheaper": "strangle not meaningfully cheaper than straddle",
+    "no_shares": "no uncovered 100-share stock lot available",
+    "debit_vs_notional": "protective put debit too expensive relative to stock value",
+    "view_mismatch": "directional stock thesis conflicted with option setup",
 }
 
 _OPTION_BLOCK_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
+    ("ibkr_xsp_", "XSP index options risk rule"),
+    ("ibkr_", "Interactive Brokers live-safety gate"),
+    ("option_permission_", "Interactive Brokers options permission check"),
     ("desk_earnings_", "earnings-window options risk rule"),
     ("desk_session_new_", "daily new-options opening budget"),
     ("desk_stress_", "options desk stress-test limit"),
@@ -522,15 +948,78 @@ _OPTION_BLOCK_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
     ("desk_net_", "options desk net Greek exposure cap"),
     ("desk_gross_", "options desk gross Greek exposure cap"),
     ("desk_assignment_", "gross share-assignment funding cap"),
+    ("desk_", "options desk risk gate"),
 )
+
+
+def _match_ibkr_option_phrase(text: str) -> str | None:
+    """Map compound IBKR option guard/marker/fee/ask phrases into plain English."""
+    low = text.lower().strip()
+    if "option route is dark after a fee overrun" in low or "fee overrun" in low:
+        if "cboe" in low:
+            return "CBOE option route paused after real fill commission exceeded certified ceiling"
+        if "smart" in low:
+            return "SMART option route paused after real fill commission exceeded certified ceiling"
+        return "option exchange route paused after real fill commission exceeded certified ceiling"
+    if "a sell leg has no current ask" in low:
+        return "short-leg option ask was not a fresh (<30s) live OPRA quote at send time"
+    if "sell-leg proceeds exceed the fee reserve horizon" in low:
+        return "short-leg option premium exceeded the certified SEC fee reserve ceiling"
+    if "realtime option leg evidence expired" in low:
+        return "live OPRA option leg quotes aged past the freshness window before send"
+    if "no fee certification" in low or "fee certification for " in low:
+        return "send-time IBKR option fee certification missing or expired (re-certifies next scan)"
+    if "fee bound for " in low and "changed" in low:
+        return "verified IBKR option fee ceiling changed before order send"
+    if (
+        "fee schedule is not in force" in low
+        or "no ibkr option fee schedule in force" in low
+        or "fee inputs unconfirmed" in low
+    ):
+        return "dated IBKR option fee schedule not in force for today"
+    if (
+        "fee route or product is unlisted" in low
+        or "not proven routable" in low
+        or "not proven a us stock/etf option routable" in low
+    ):
+        return "option exchange route or underlying class not covered by verified IBKR fee schedule"
+    if "broker option fee bound unavailable or increased" in low:
+        return "verified IBKR option fee ceiling unavailable or increased before send"
+    if "waiting for ibkr permission check" in low:
+        return "waiting for IBKR options trading-permission verification"
+    if "ibkr option permission not available" in low or "ibkr options permission changed" in low:
+        return "IBKR account options trading level does not permit this strategy"
+    if "ibkr account is not known yet" in low:
+        return "waiting for verified IBKR account handshake before option open"
+    if "gateway health" in low or "gateway settings no longer verified" in low:
+        if "stale" in low:
+            return "IB Gateway health marker is stale (live order writes paused)"
+        if "missing" in low:
+            return "IB Gateway health marker file is missing (live order writes paused)"
+        if "operator stop" in low or "'read_only'" in low:
+            return "IB Gateway operator mode file is set to read-only stop"
+        if "no longer verified" in low or "unverified" in low:
+            return "IB Gateway settings verification marker is unverified (live order writes paused)"
+        return "IB Gateway health marker failed integrity check (live order writes paused)"
+    return None
 
 
 def humanize_option_block_reason(code: str) -> str:
     raw = str(code or "").strip()
     if not raw:
         return "risk or liquidity filter"
+    full_low = raw.lower()
+    if full_low in OPTION_BLOCK_REASON_LABELS:
+        return OPTION_BLOCK_REASON_LABELS[full_low]
+    phrase_lbl = _match_ibkr_option_phrase(raw)
+    if phrase_lbl is not None:
+        return phrase_lbl
     head, _, sub = raw.partition(":")
     key = head.lower().strip()
+    if sub.strip():
+        sub_phrase = _match_ibkr_option_phrase(sub.strip())
+        if sub_phrase is not None and key in {"open rejected", "reprice refused", "ibkr read-only", "broker_read_only", "ibkr_option_permission"}:
+            return sub_phrase
     base = OPTION_BLOCK_REASON_LABELS.get(key)
     if base is None:
         for pref, lbl in _OPTION_BLOCK_PREFIX_LABELS:
@@ -539,8 +1028,11 @@ def humanize_option_block_reason(code: str) -> str:
                 base = f"{lbl} ({tail})" if tail else lbl
                 break
     if base:
-        return f"{base} ({sub.strip()})" if sub.strip() else base
-    return raw.replace("_", " ")
+        if sub.strip():
+            clean_sub = _IBKR_ACCOUNT_ID_RE.sub("[IBKR_ACCOUNT_REDACTED]", sub.strip()).replace("_", " ")
+            return f"{base} ({clean_sub})"
+        return base
+    return _IBKR_ACCOUNT_ID_RE.sub("[IBKR_ACCOUNT_REDACTED]", raw.replace("_", " "))
 
 
 def humanize_option_order_notes(notes: Sequence[str] | None) -> list[str]:
@@ -693,11 +1185,21 @@ def build_option_open_embed(
     notes: Sequence[str] | None = None,
     earnings_date: str | date | None = None,
     earnings_cutoff_at: str | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    commission_usd: float | None = None,
+    commission_currency: str = "USD",
+    commissions_provisional: bool = False,
+    config: Any = None,
 ) -> dict[str, Any]:
     """Build a plain-English Discord embed for an options open (debit or credit)."""
     sym = str(underlying or "?").upper()
     meta = get_family_meta(family or strategy)
     legs_txt = legs_summary.strip() or format_legs_plain(legs, qty=qty)
+    live_mode = (is_paper is False) or (
+        str(broker_name or "").strip().lower() == "ibkr" and is_paper is not True
+    )
 
     # Signed net cash flow: + = debit paid, - = credit collected
     if net_premium_usd is not None:
@@ -717,14 +1219,22 @@ def build_option_open_embed(
     )
 
     stage_norm = str(stage or "probation").strip().lower()
-    stage_badge = (
-        "Probation (1-lot learning size)"
-        if stage_norm == "probation"
-        else f"{stage_norm.title()} stage"
-    )
+    if stage_norm == "probation":
+        stage_badge = (
+            "Probation (live 1-lot proof size)"
+            if live_mode
+            else "Probation (1-lot learning size)"
+        )
+    else:
+        stage_badge = f"{stage_norm.title()} stage"
     grade_norm = normalize_quote_grade(quote_grade)
-    grade_badge = format_quote_grade_badge(grade_norm, quote_age_s=quote_age_s)
-    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+    grade_badge = format_quote_grade_badge(grade_norm, quote_age_s=quote_age_s, broker_name=broker_name)
+    if grade_norm == "unavailable":
+        delayed_tag = " [quotes unavailable]"
+    elif grade_norm in {"delayed", "indicative"}:
+        delayed_tag = " [delayed quotes]"
+    else:
+        delayed_tag = ""
 
     if max_loss is not None:
         pct_eq = (
@@ -771,13 +1281,24 @@ def build_option_open_embed(
         f"**Worst-case max loss if completely wrong:** {max_loss_line}{r10_desc}"
     )
 
-    fields: list[dict[str, Any]] = [
-        {"name": "Contracts", "value": legs_txt, "inline": False},
-        {"name": cash_field_name, "value": _fmt_usd(cash_abs, decimals=0), "inline": True},
-        {"name": "Max Possible Loss", "value": max_loss_field, "inline": True},
-        {"name": "Target & Breakeven", "value": target_str, "inline": True},
-        {"name": "Stage", "value": stage_badge, "inline": True},
-    ]
+    fields: list[dict[str, Any]] = []
+    if broker_name is not None or is_paper is not None or read_only:
+        bm = resolve_broker_and_mode(broker_name=broker_name, is_paper=is_paper, read_only=read_only)
+        fields.append({"name": "Broker & Mode", "value": bm["badge"], "inline": True})
+    fields.extend(
+        [
+            {"name": "Contracts", "value": legs_txt, "inline": False},
+            {"name": cash_field_name, "value": _fmt_usd(cash_abs, decimals=0), "inline": True},
+            {"name": "Max Possible Loss", "value": max_loss_field, "inline": True},
+            {"name": "Target & Breakeven", "value": target_str, "inline": True},
+            {"name": "Stage", "value": stage_badge, "inline": True},
+        ]
+    )
+    comm_line = format_broker_commission_line(
+        commission_usd, currency=commission_currency, provisional=commissions_provisional
+    )
+    if comm_line:
+        fields.append({"name": "Broker Commissions", "value": comm_line, "inline": True})
     if expiry:
         fields.append({"name": "Expiration", "value": str(expiry), "inline": True})
     if conviction is not None:
@@ -816,14 +1337,24 @@ def build_option_close_embed(
     quote_grade: str | None = None,
     earnings_date: str | date | None = None,
     earnings_cutoff_at: str | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    commission_usd: float | None = None,
+    commission_currency: str = "USD",
+    commissions_provisional: bool = False,
 ) -> dict[str, Any]:
     """Build a plain-English Discord embed for an options close, highlighting pnl_live_equiv and R.
 
     Per R2/R6 (H-01): when ``pnl_live_equiv`` is ``None``, never fall back to raw paper P&L;
     explicitly render ``unscorable: <reason>`` while still running the >1.05x max-loss check.
+    On live money (I10/I17), ``pnl_live_equiv`` is actual net realized P&L after real broker commissions.
     """
     sym = str(underlying or "?").upper()
     meta = get_family_meta(family or strategy)
+    live_mode = (is_paper is False) or (
+        str(broker_name or "").strip().lower() == "ibkr" and is_paper is not True
+    )
     is_scored = pnl_live_equiv is not None
     scored_val = float(pnl_live_equiv) if is_scored else None
     raw_val = float(realized_pnl) if realized_pnl is not None else None
@@ -847,8 +1378,13 @@ def build_option_close_embed(
     )
     plain_exit = humanize_option_exit_reason(exit_reason)
     grade_norm = normalize_quote_grade(quote_grade)
-    grade_badge = format_quote_grade_badge(grade_norm)
-    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+    grade_badge = format_quote_grade_badge(grade_norm, broker_name=broker_name)
+    if grade_norm == "unavailable":
+        delayed_tag = " [quotes unavailable]"
+    elif grade_norm in {"delayed", "indicative"}:
+        delayed_tag = " [delayed quotes]"
+    else:
+        delayed_tag = ""
     r10_line = format_r10_earnings_cutoff_line(earnings_date, earnings_cutoff_at)
 
     breach_line = (
@@ -858,42 +1394,57 @@ def build_option_close_embed(
         else ""
     )
 
+    fill_kind_lbl = "broker fill" if live_mode else "paper fill"
     if scored_val is not None:
         word = "profit" if scored_val >= 0.0 else "loss"
+        pnl_qualifier = "net realized" if live_mode else "live-equivalent"
         desc = (
             f"Closed our **{meta.label}** on **{sym}** for a **{_fmt_usd(abs(scored_val), decimals=2)} "
-            f"live-equivalent {word}**{r_note}.{delayed_tag}\n\n"
+            f"{pnl_qualifier} {word}**{r_note}.{delayed_tag}\n\n"
             f"**Why we closed it:** {plain_exit}{breach_line}"
         )
         scored_field_val = f"{'✅' if won else '❌'} {_fmt_usd(scored_val, signed=True, decimals=2)}{r_note}"
     else:
         reason_lbl = humanize_unscorable_reason(unscorable_reason)
-        paper_clause = (
-            f"{_fmt_usd(raw_val, signed=True, decimals=2)} paper fill"
+        raw_clause = (
+            f"{_fmt_usd(raw_val, signed=True, decimals=2)} {fill_kind_lbl}"
             if raw_val is not None
-            else "paper fill pending stock-book settlement"
+            else f"{fill_kind_lbl} pending stock-book settlement"
         )
         desc = (
             f"Closed our **{meta.label}** on **{sym}** (**unscorable: {reason_lbl}**; "
-            f"{paper_clause} — excluded from R6 promotion).{delayed_tag}\n\n"
+            f"{raw_clause} — excluded from R6 promotion).{delayed_tag}\n\n"
             f"**Why we closed it:** {plain_exit}{breach_line}"
         )
         scored_field_val = f"⚪ unscorable: {reason_lbl}"
 
-    fields: list[dict[str, Any]] = [
-        {"name": "Contracts", "value": legs_summary or meta.label, "inline": False},
-        {
-            "name": "Live-Equiv Result (Scored)",
-            "value": scored_field_val,
-            "inline": True,
-        },
-        {
-            "name": "Paper Fill Result",
-            "value": _fmt_usd(raw_val, signed=True, decimals=2) if raw_val is not None else "n/a (pending)",
-            "inline": True,
-        },
-        {"name": "Exit Trigger", "value": plain_exit, "inline": False},
-    ]
+    scored_field_name = "Net Realized P&L (Scored)" if live_mode else "Live-Equiv Result (Scored)"
+    raw_field_name = "Gross Broker Fill P&L" if live_mode else "Paper Fill Result"
+    fields: list[dict[str, Any]] = []
+    if broker_name is not None or is_paper is not None or read_only:
+        bm = resolve_broker_and_mode(broker_name=broker_name, is_paper=is_paper, read_only=read_only)
+        fields.append({"name": "Broker & Mode", "value": bm["badge"], "inline": True})
+    fields.extend(
+        [
+            {"name": "Contracts", "value": legs_summary or meta.label, "inline": False},
+            {
+                "name": scored_field_name,
+                "value": scored_field_val,
+                "inline": True,
+            },
+            {
+                "name": raw_field_name,
+                "value": _fmt_usd(raw_val, signed=True, decimals=2) if raw_val is not None else "n/a (pending)",
+                "inline": True,
+            },
+            {"name": "Exit Trigger", "value": plain_exit, "inline": False},
+        ]
+    )
+    comm_line = format_broker_commission_line(
+        commission_usd, currency=commission_currency, provisional=commissions_provisional
+    )
+    if comm_line:
+        fields.append({"name": "Broker Commissions", "value": comm_line, "inline": False})
     if r10_line:
         fields.append({"name": "Earnings Cutoff (R10)", "value": r10_line, "inline": False})
     if entry_net_ps is not None and exit_net_ps is not None:
@@ -937,38 +1488,68 @@ def build_option_roll_embed(
     leg_abandoned: bool = False,
     reason: str = "",
     notes: Sequence[str] | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    commission_usd: float | None = None,
+    commission_currency: str = "USD",
+    commissions_provisional: bool = False,
 ) -> dict[str, Any]:
     """Build a plain-English Discord embed for a 1-order atomic roll or 2-step close-then-open roll."""
     sym = str(underlying or "?").upper()
     meta = get_family_meta(family)
+    live_mode = (is_paper is False) or (
+        str(broker_name or "").strip().lower() == "ibkr" and is_paper is not True
+    )
+    fill_lbl = "broker fill" if live_mode else "paper fill"
+    fill_short = "fill" if live_mode else "paper"
     grade_norm = normalize_quote_grade(quote_grade)
-    grade_badge = format_quote_grade_badge(grade_norm)
-    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+    grade_badge = format_quote_grade_badge(grade_norm, broker_name=broker_name)
+    if grade_norm == "unavailable":
+        delayed_tag = " [quotes unavailable]"
+    elif grade_norm in {"delayed", "indicative"}:
+        delayed_tag = " [delayed quotes]"
+    else:
+        delayed_tag = ""
     if closed_pnl_live_equiv is not None:
-        closed_scored_str = f"{_fmt_usd(float(closed_pnl_live_equiv), signed=True, decimals=2)} live-equiv"
+        qual = "net realized" if live_mode else "live-equiv"
+        closed_scored_str = f"{_fmt_usd(float(closed_pnl_live_equiv), signed=True, decimals=2)} {qual}"
         closed_field_str = _fmt_usd(float(closed_pnl_live_equiv), signed=True, decimals=2)
     else:
         reason_lbl = humanize_unscorable_reason(closed_unscorable_reason)
         closed_scored_str = f"unscorable: {reason_lbl}"
-        closed_field_str = f"⚪ unscorable: {reason_lbl} (paper {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)})"
+        closed_field_str = f"⚪ unscorable: {reason_lbl} ({fill_short} {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)})"
+
+    comm_line = format_broker_commission_line(
+        commission_usd, currency=commission_currency, provisional=commissions_provisional
+    )
 
     if leg_abandoned:
         desc = (
             f"Closed the outgoing **{meta.label}** on **{sym}** ({closed_scored_str}; "
-            f"paper {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)}) "
+            f"{fill_short} {_fmt_usd(float(closed_realized_pnl), signed=True, decimals=2)}) "
             f"and **stayed flat** because the replacement leg did not clear liquidity/risk checks.{delayed_tag}\n\n"
             f"**Why:** {reason or 'Step 2 replacement did not meet entry filters, so we kept capital safe in cash.'}"
         )
+        abandoned_fields: list[dict[str, Any]] = []
+        if broker_name is not None or is_paper is not None or read_only:
+            bm = resolve_broker_and_mode(broker_name=broker_name, is_paper=is_paper, read_only=read_only)
+            abandoned_fields.append({"name": "Broker & Mode", "value": bm["badge"], "inline": True})
+        abandoned_fields.extend(
+            [
+                {"name": "Step 1 Closed", "value": old_legs_summary, "inline": False},
+                {"name": "Locked Result", "value": closed_field_str, "inline": True},
+                {"name": "Step 2 Status", "value": "Skipped — flat & safe in cash", "inline": True},
+            ]
+        )
+        if comm_line:
+            abandoned_fields.append({"name": "Broker Commissions", "value": comm_line, "inline": False})
+        abandoned_fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
         return {
             "title": f"🔄 Options Roll Stopped Cleanly After Close — {sym}",
             "description": desc,
             "color": COLOR_ROLL,
-            "fields": [
-                {"name": "Step 1 Closed", "value": old_legs_summary, "inline": False},
-                {"name": "Locked Result", "value": closed_field_str, "inline": True},
-                {"name": "Step 2 Status", "value": "Skipped — flat & safe in cash", "inline": True},
-                {"name": "Quote Grade", "value": grade_badge, "inline": False},
-            ],
+            "fields": abandoned_fields,
         }
 
     mode_lbl = "Atomic 1-Order Roll" if atomic else "2-Step Roll (Close Then Re-Open)"
@@ -986,17 +1567,25 @@ def build_option_roll_embed(
         f"Rolled our **{meta.label}** on **{sym}** ({mode_lbl}).{delayed_tag}\n\n"
         f"**Why:** {reason or 'Extended time / adjusted strikes while keeping worst-case loss strictly capped.'}\n"
         f"**Outgoing leg locked:** **{closed_scored_str}** "
-        f"({_fmt_usd(closed_realized_pnl, signed=True, decimals=2)} paper fill)\n"
+        f"({_fmt_usd(closed_realized_pnl, signed=True, decimals=2)} {fill_lbl})\n"
         f"**New worst-case max loss:** **{max_loss_txt}**"
     )
-    fields: list[dict[str, Any]] = [
-        {"name": "Closed Outgoing Leg", "value": old_legs_summary, "inline": False},
-        {"name": "Opened Replacement Leg", "value": new_legs_summary or meta.label, "inline": False},
-        {"name": "Locked P&L (Step 1)", "value": closed_field_str, "inline": True},
-        {"name": "New Cash Flow", "value": net_txt, "inline": True},
-        {"name": "New Max Loss", "value": max_loss_txt, "inline": True},
-        {"name": "New Target", "value": target_txt, "inline": True},
-    ]
+    fields: list[dict[str, Any]] = []
+    if broker_name is not None or is_paper is not None or read_only:
+        bm = resolve_broker_and_mode(broker_name=broker_name, is_paper=is_paper, read_only=read_only)
+        fields.append({"name": "Broker & Mode", "value": bm["badge"], "inline": True})
+    fields.extend(
+        [
+            {"name": "Closed Outgoing Leg", "value": old_legs_summary, "inline": False},
+            {"name": "Opened Replacement Leg", "value": new_legs_summary or meta.label, "inline": False},
+            {"name": "Locked P&L (Step 1)", "value": closed_field_str, "inline": True},
+            {"name": "New Cash Flow", "value": net_txt, "inline": True},
+            {"name": "New Max Loss", "value": max_loss_txt, "inline": True},
+            {"name": "New Target", "value": target_txt, "inline": True},
+        ]
+    )
+    if comm_line:
+        fields.append({"name": "Broker Commissions", "value": comm_line, "inline": False})
     if new_expiry:
         fields.append({"name": "New Expiration", "value": str(new_expiry), "inline": True})
     fields.append({"name": "What Makes Us Exit", "value": triggers_txt, "inline": False})
@@ -1026,6 +1615,12 @@ def build_option_assignment_embed(
     stop_price: float | None = None,
     max_loss_after_usd: float | None = None,
     quote_grade: str | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    commission_usd: float | None = None,
+    commission_currency: str = "USD",
+    commissions_provisional: bool = False,
 ) -> dict[str, Any]:
     """Build a plain-English Critical alert embed for option assignment (OPASN) or exercise (OPEXC)."""
     sym = str(underlying or "?").upper()
@@ -1038,7 +1633,7 @@ def build_option_assignment_embed(
         else -float(shares_delta) * float(strike)
     )
     basis_txt = f"${float(effective_basis_ps):,.2f}/sh" if effective_basis_ps is not None else f"${float(strike):,.2f}/sh"
-    grade_badge = format_quote_grade_badge(quote_grade)
+    grade_badge = format_quote_grade_badge(quote_grade, broker_name=broker_name)
 
     if follow_up_action:
         next_step = follow_up_action
@@ -1067,14 +1662,25 @@ def build_option_assignment_embed(
         f"**Plain English:** Option {kind_lbl.lower()} turns the option contract into real stock shares at the strike price.\n"
         f"**Automated Next Step (Exit Trigger):** {next_step}"
     )
-    fields: list[dict[str, Any]] = [
-        {"name": "Shares Impact", "value": f"{shares_delta:+d} sh {sym} @ ${float(strike):,.2f}", "inline": True},
-        {"name": "Cash Impact", "value": _fmt_usd(cash_val, signed=True, decimals=0), "inline": True},
-        {"name": "Effective Cost Basis", "value": basis_txt, "inline": True},
-        {"name": "Post-Assignment Max Loss / Protection", "value": max_risk_txt, "inline": True},
-        {"name": "Target / Plan", "value": next_step, "inline": False},
-        {"name": "Quote Grade", "value": grade_badge, "inline": False},
-    ]
+    fields: list[dict[str, Any]] = []
+    if broker_name is not None or is_paper is not None or read_only:
+        bm = resolve_broker_and_mode(broker_name=broker_name, is_paper=is_paper, read_only=read_only)
+        fields.append({"name": "Broker & Mode", "value": bm["badge"], "inline": True})
+    fields.extend(
+        [
+            {"name": "Shares Impact", "value": f"{shares_delta:+d} sh {sym} @ ${float(strike):,.2f}", "inline": True},
+            {"name": "Cash Impact", "value": _fmt_usd(cash_val, signed=True, decimals=0), "inline": True},
+            {"name": "Effective Cost Basis", "value": basis_txt, "inline": True},
+            {"name": "Post-Assignment Max Loss / Protection", "value": max_risk_txt, "inline": True},
+            {"name": "Target / Plan", "value": next_step, "inline": False},
+        ]
+    )
+    comm_line = format_broker_commission_line(
+        commission_usd, currency=commission_currency, provisional=commissions_provisional
+    )
+    if comm_line:
+        fields.append({"name": "Broker Commissions", "value": comm_line, "inline": False})
+    fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
     return {
         "title": f"⚠️ Option {kind_lbl} — {sym} ({shares_delta:+d} shares)",
         "description": desc,
@@ -1822,13 +2428,27 @@ def classify_vendor_health_reason(row: Mapping[str, Any] | None) -> str:
     return "degraded"
 
 
+def _detect_options_health_broker(
+    by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    broker_name: str | None = None,
+) -> str:
+    if broker_name and str(broker_name).strip():
+        return str(broker_name).strip().lower()
+    if any(p == "ibkr" for p, _ in by_key):
+        return "ibkr"
+    return "alpaca"
+
+
 def format_options_lane_coverage_summary(
     health_registry: Any | None,
     *,
     blocked_counts: Mapping[str, int] | None = None,
+    broker_name: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Summarize active directional lanes vs ORATS-gated non-directional lanes in plain words."""
+    """Summarize active directional lanes vs volatility/non-directional lanes in plain words."""
     by_key = _read_health_map(health_registry)
+    active_broker = _detect_options_health_broker(by_key, broker_name)
+    ibkr_vol_row = by_key.get(("ibkr", "vol_history")) or by_key.get(("ibkr", "vol_surface"))
     orats_candidates = [
         by_key[k]
         for k in (
@@ -1841,7 +2461,13 @@ def format_options_lane_coverage_summary(
     ]
     b_map = {str(k).lower(): int(v or 0) for k, v in (blocked_counts or {}).items()}
     orats_row: dict[str, Any] | None = None
-    if orats_candidates:
+    ibkr_vol_healthy = (
+        ibkr_vol_row is not None and classify_vendor_health_reason(ibkr_vol_row) == "healthy"
+    )
+
+    if ibkr_vol_healthy:
+        reason_code = "healthy"
+    elif orats_candidates:
         priority = {"rejected": 4, "unexpected_shape": 3, "missing_key": 2, "degraded": 1, "healthy": 0}
         ranked = sorted(
             ((classify_vendor_health_reason(r), r) for r in orats_candidates),
@@ -1858,10 +2484,18 @@ def format_options_lane_coverage_summary(
 
     if reason_code == "healthy":
         nondir_status_short = "active"
-        nondir_plain = "active (ORATS volatility surface & Greeks healthy)"
+        nondir_plain = (
+            "active (IBKR IV/HV volatility feed & OPRA Greeks healthy)"
+            if ibkr_vol_healthy
+            else "active (ORATS volatility surface & Greeks healthy)"
+        )
     elif reason_code == "missing_key":
-        nondir_status_short = "waiting for ORATS key"
-        nondir_plain = "waiting for ORATS key"
+        if active_broker == "ibkr":
+            nondir_status_short = "waiting for IBKR IV/HV snapshot (no ORATS key)"
+            nondir_plain = "waiting for IBKR IV/HV volatility snapshot (ORATS key not configured)"
+        else:
+            nondir_status_short = "waiting for ORATS key"
+            nondir_plain = "waiting for ORATS key"
     elif reason_code == "rejected":
         code = (orats_row or {}).get("last_status_code") or 401
         nondir_status_short = "paused (ORATS key/plan rejected)"
@@ -1901,9 +2535,15 @@ def format_options_data_health_rows(
     health_registry: Any | None,
     *,
     default_quote_grade: str | None = None,
+    broker_name: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Build plain-English health rows for ORATS, Unusual Whales, and Quote Grade (R2 & R7)."""
+    """Build plain-English health rows for Quote Grade, IBKR IV/HV (when on IBKR), ORATS, and Unusual Whales."""
     by_key = _read_health_map(health_registry)
+    active_broker = _detect_options_health_broker(by_key, broker_name)
+    ibkr_vol_row = by_key.get(("ibkr", "vol_history")) or by_key.get(("ibkr", "vol_surface"))
+    ibkr_vol_healthy = (
+        ibkr_vol_row is not None and classify_vendor_health_reason(ibkr_vol_row) == "healthy"
+    )
 
     icon_map = {
         "healthy": "✅",
@@ -1921,8 +2561,26 @@ def format_options_data_health_rows(
     lines: list[str] = []
     structured: list[dict[str, Any]] = []
 
+    specs: list[tuple[str, str, str, str]] = []
     for prov, cap, label, role_desc in OPTIONS_HEALTH_SPECS:
+        if prov == "alpaca" and cap == "options_quotes" and active_broker == "ibkr":
+            specs.append(("ibkr", "options_quotes", "Options Quote Grade (IBKR/OPRA)", role_desc))
+            if ibkr_vol_row is not None:
+                specs.append(
+                    (
+                        "ibkr",
+                        "vol_history",
+                        "IBKR Implied & Historical Volatility",
+                        "1-year IV percentile & HV20/HV60 volatility lanes (I6)",
+                    )
+                )
+        else:
+            specs.append((prov, cap, label, role_desc))
+
+    for prov, cap, label, _role_desc in specs:
         row = by_key.get((prov, cap))
+        if row is None and prov == "ibkr" and cap == "vol_history":
+            row = ibkr_vol_row
         if row is None and prov == "orats":
             parent = by_key.get(("orats", "options_data")) or by_key.get(("orats", "tier"))
             if parent is not None:
@@ -1934,28 +2592,30 @@ def format_options_data_health_rows(
                 row = dict(parent)
                 row["capability"] = cap
 
-        if row is None and prov == "alpaca" and cap == "options_quotes":
+        if row is None and cap == "options_quotes" and prov in {"alpaca", "ibkr"}:
             g = normalize_quote_grade(default_quote_grade)
-            badge = format_quote_grade_badge(g)
+            badge = format_quote_grade_badge(g, broker_name=active_broker)
+            req_live = active_broker == "ibkr"
             lines.append(f"• **{label}**: {badge}")
             structured.append(
                 {
                     "provider": prov,
                     "capability": cap,
                     "label": label,
-                    "state": "healthy" if g == "realtime" else "degraded",
+                    "state": "healthy" if g == "realtime" else ("unhealthy" if g == "unavailable" else "degraded"),
                     "quote_grade": g,
-                    "required_for_trading": False,
+                    "required_for_trading": req_live,
                 }
             )
             continue
 
         if row is None:
-            wait_lbl = (
-                "missing_key — waiting for ORATS key (4 directional lanes active)"
-                if prov == "orats"
-                else "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
-            )
+            if prov == "orats" and active_broker == "ibkr" and ibkr_vol_healthy:
+                wait_lbl = "missing_key — optional on IBKR (IBKR IV/HV volatility feed active per I6)"
+            elif prov == "orats":
+                wait_lbl = "missing_key — waiting for ORATS key (4 directional lanes active)"
+            else:
+                wait_lbl = "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
             lines.append(f"⏸️ **{label}**: {wait_lbl}")
             structured.append(
                 {
@@ -1972,7 +2632,7 @@ def format_options_data_health_rows(
 
         state = str(row.get("state") or "unknown").lower()
         icon = icon_map.get(state, "•")
-        q_grade = row.get("quote_grade") or (default_quote_grade if prov == "alpaca" else None)
+        q_grade = row.get("quote_grade") or (default_quote_grade if prov in {"alpaca", "ibkr"} and cap == "options_quotes" else None)
         tier = row.get("tier")
         q_age = row.get("quote_age_sec")
         q_used = row.get("quota_used")
@@ -1983,11 +2643,12 @@ def format_options_data_health_rows(
         plain_reason_txt: str | None = None
 
         if prov in {"orats", "unusual_whales"} and vendor_reason == "missing_key":
-            plain_reason_txt = (
-                "missing_key — waiting for ORATS key (4 directional lanes active)"
-                if prov == "orats"
-                else "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
-            )
+            if prov == "orats" and active_broker == "ibkr" and ibkr_vol_healthy:
+                plain_reason_txt = "missing_key — optional on IBKR (IBKR IV/HV volatility feed active per I6)"
+            elif prov == "orats":
+                plain_reason_txt = "missing_key — waiting for ORATS key (4 directional lanes active)"
+            else:
+                plain_reason_txt = "missing_key — waiting for Unusual Whales key (context only; trading unaffected)"
             lines.append(f"⏸️ **{label}**: {plain_reason_txt}")
         elif prov in {"orats", "unusual_whales"} and vendor_reason == "rejected":
             code = row.get("last_status_code") or (403 if state == "plan_blocked" else 401)
@@ -2008,7 +2669,7 @@ def format_options_data_health_rows(
             if tier:
                 extras.append(f"tier `{tier}`")
             if q_grade:
-                extras.append(format_quote_grade_badge(q_grade, quote_age_s=q_age))
+                extras.append(format_quote_grade_badge(q_grade, quote_age_s=q_age, broker_name=active_broker))
             elif q_age is not None:
                 extras.append(f"quote age {float(q_age):.0f}s")
             if q_used is not None and q_limit and int(q_limit) > 0:
@@ -2348,6 +3009,12 @@ def render_options_live_risk_panel(
     upcoming_earnings: Mapping[str, date | str] | None = None,
     health_registry: Any | None = None,
     default_quote_grade: str | None = None,
+    config: Any | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    write_reason: str | None = None,
+    epoch_line: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Render the single-embed Live Options Risk Panel (R3 budgets, Greeks, expiries, earnings, health)."""
     norm_structs = [_extract_struct_dict(s) for s in live_structures]
@@ -2358,32 +3025,44 @@ def render_options_live_risk_panel(
     open_count = len(active)
 
     eq = float(equity_usd) if equity_usd is not None and float(equity_usd) > 0 else None
-    budget_limit_usd = (eq * R3_MAX_TOTAL_LOSS_PCT / 100.0) if eq else None
+    caps = resolve_options_risk_display_caps(config, equity_usd=eq, all_probation=all_probation)
+    cap_lbl = str(caps["profile_label"])
+    cap_total_pct = float(caps["max_total_loss_pct"])
+    cap_slots = int(caps["max_open_structures"])
+    cap_brake_pct = float(caps["session_brake_pct"])
+    cap_throttle_pct = float(caps["rolling20_throttle_pct"])
+    cap_pause_pct = float(caps["rolling20_pause_pct"])
+    budget_limit_usd = (eq * cap_total_pct / 100.0) if eq else None
     used_pct_eq = (known_max_loss / eq * 100.0) if eq else None
-    new_limit_usd = (eq * R3_SESSION_NEW_RISK_PCT / 100.0) if eq else None
-    new_count_cap = R3_SESSION_MAX_NEW_PROBATION_ONLY if all_probation else R3_SESSION_MAX_NEW_STRUCTURES
-    earn_limit_usd = (eq * R3_EARNINGS_TOTAL_CAP_PCT / 100.0) if eq else None
+    new_limit_usd = (eq * float(caps["session_new_risk_pct"]) / 100.0) if eq else None
+    new_count_cap = int(caps["session_max_opens"])
+    earn_cap_pct = float(caps["earnings_total_cap_pct"])
+    earn_limit_usd = (eq * earn_cap_pct / 100.0) if eq else None
+    bm = resolve_broker_and_mode(
+        broker_name=broker_name, is_paper=is_paper, read_only=read_only, write_reason=write_reason, config=config
+    )
+    show_broker = broker_name is not None or is_paper is not None or read_only or config is not None
 
     # Desk brake status (R3)
     sess_loss_pct = (min(0.0, float(desk_session_pnl_usd)) / eq * -100.0) if eq else 0.0
     roll20_loss_pct = (min(0.0, float(desk_rolling20_pnl_usd)) / eq * -100.0) if eq else 0.0
-    if unk_count > 0 or sess_loss_pct >= R3_DESK_SESSION_BRAKE_PCT or roll20_loss_pct >= R3_DESK_ROLLING20_PAUSE_PCT:
+    if unk_count > 0 or sess_loss_pct >= cap_brake_pct or roll20_loss_pct >= cap_pause_pct:
         panel_color = COLOR_PANEL_CRIT
         brake_status = (
             "🚨 Desk brake ACTIVE — new option opens paused (exits & stops remain active)"
-            if (sess_loss_pct >= R3_DESK_SESSION_BRAKE_PCT or roll20_loss_pct >= R3_DESK_ROLLING20_PAUSE_PCT)
+            if (sess_loss_pct >= cap_brake_pct or roll20_loss_pct >= cap_pause_pct)
             else f"🚨 {unk_count} structure(s) with unknown max loss — new opens blocked until reconciled"
         )
-    elif roll20_loss_pct >= R3_DESK_ROLLING20_THROTTLE_PCT or (used_pct_eq is not None and used_pct_eq >= R3_MAX_TOTAL_LOSS_PCT * 0.80):
+    elif roll20_loss_pct >= cap_throttle_pct or (used_pct_eq is not None and used_pct_eq >= cap_total_pct * 0.80):
         panel_color = COLOR_PANEL_WARN
         brake_status = (
-            f"⚠️ 20-session loss throttle ({roll20_loss_pct:.1f}% ≥ {R3_DESK_ROLLING20_THROTTLE_PCT:.0f}%) — 1-lot probation only"
-            if roll20_loss_pct >= R3_DESK_ROLLING20_THROTTLE_PCT
+            f"⚠️ 20-session loss throttle ({roll20_loss_pct:.1f}% ≥ {_fmt_pct_cap(cap_throttle_pct)}%) — 1-lot probation only"
+            if roll20_loss_pct >= cap_throttle_pct
             else "⚠️ Options risk budget above 80% full"
         )
     else:
         panel_color = COLOR_PANEL_OK
-        brake_status = "✅ Normal — within all R3 safety caps"
+        brake_status = f"✅ Normal — within all {cap_lbl} safety caps"
 
     # Risk budget lines (never sum unknown max loss as $0!)
     if unk_count > 0 and known_max_loss <= 0:
@@ -2393,7 +3072,7 @@ def render_options_live_risk_panel(
     elif budget_limit_usd is not None and used_pct_eq is not None:
         total_risk_str = (
             f"**{_fmt_usd(known_max_loss)} / {_fmt_usd(budget_limit_usd)}** "
-            f"({used_pct_eq:.1f}% of equity; {R3_MAX_TOTAL_LOSS_PCT:.0f}% R3 cap)"
+            f"({used_pct_eq:.1f}% of equity; {_fmt_pct_cap(cap_total_pct)}% {cap_lbl} cap)"
         )
     else:
         total_risk_str = f"**{_fmt_usd(known_max_loss)}** (equity snapshot pending)"
@@ -2404,17 +3083,17 @@ def render_options_live_risk_panel(
         else f"{_fmt_usd(session_new_risk_usd)} • {session_new_count}/{new_count_cap} opens today"
     )
     earn_str = (
-        f"{_fmt_usd(earnings_risk_usd)} / {_fmt_usd(earn_limit_usd)} ({R3_EARNINGS_TOTAL_CAP_PCT:.0f}% cap)"
+        f"{_fmt_usd(earnings_risk_usd)} / {_fmt_usd(earn_limit_usd)} ({_fmt_pct_cap(earn_cap_pct)}% cap)"
         if earn_limit_usd is not None
         else _fmt_usd(earnings_risk_usd)
     )
     budget_block = (
         f"• **Open + Pending Max Loss:** {total_risk_str}\n"
-        f"• **Open Structures:** {open_count} / {R3_MAX_OPEN_STRUCTURES} slots\n"
+        f"• **Open Structures:** {open_count} / {cap_slots} slots\n"
         f"• **New Risk Today:** {new_risk_str}\n"
         f"• **Earnings-Spanning Risk:** {earn_str}\n"
-        f"• **Desk Loss Brakes:** Today {sess_loss_pct:.2f}%/{R3_DESK_SESSION_BRAKE_PCT:.0f}% • "
-        f"20d {roll20_loss_pct:.2f}%/{R3_DESK_ROLLING20_THROTTLE_PCT:.0f}%–{R3_DESK_ROLLING20_PAUSE_PCT:.0f}%"
+        f"• **Desk Loss Brakes:** Today {sess_loss_pct:.2f}%/{_fmt_pct_cap(cap_brake_pct)}% • "
+        f"20d {roll20_loss_pct:.2f}%/{_fmt_pct_cap(cap_throttle_pct)}%–{_fmt_pct_cap(cap_pause_pct)}%"
     )
 
     # Portfolio Greeks (plain English)
@@ -2425,7 +3104,8 @@ def render_options_live_risk_panel(
         greeks_txt = "Flat (0 open option structures)"
         greeks_dict = {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0, "known": True}
     elif not has_any_greek:
-        greeks_txt = "N/A (awaiting ORATS Greeks snapshot — no local Black-Scholes guessing per R2)"
+        greeks_src = "OPRA/broker" if (show_broker and bm["broker"] == "ibkr") else "ORATS"
+        greeks_txt = f"N/A (awaiting {greeks_src} Greeks snapshot — no local Black-Scholes guessing per R2)"
         greeks_dict = {"delta": None, "gamma": None, "vega": None, "theta": None, "known": False}
     else:
         tot_delta = sum(float(s["net_delta"] or 0.0) for s in active)
@@ -2481,22 +3161,41 @@ def render_options_live_risk_panel(
     # Quote grade & vendor health strip
     grades = [normalize_quote_grade(s["quote_grade"]) for s in active if s["quote_grade"]]
     effective_grade = (
-        "indicative"
-        if "indicative" in grades
-        else ("delayed" if "delayed" in grades else (grades[0] if grades else normalize_quote_grade(default_quote_grade)))
+        "unavailable"
+        if "unavailable" in grades
+        else (
+            "indicative"
+            if "indicative" in grades
+            else ("delayed" if "delayed" in grades else (grades[0] if grades else normalize_quote_grade(default_quote_grade)))
+        )
     )
     health_txt, health_rows = format_options_data_health_rows(
         health_registry,
         default_quote_grade=effective_grade,
+        broker_name=bm["broker"] if show_broker else None,
     )
     compact_health = "\n".join(health_txt.splitlines()[:4])
 
+    desc_lines = [f"**Status:** {brake_status}"]
+    if show_broker:
+        desc_lines.insert(0, f"**Broker:** {bm['badge']}")
+    read_only_banner = format_read_only_banner(
+        read_only=read_only, has_open_positions=bool(active), write_reason=bm["write_reason"]
+    )
+    if read_only_banner:
+        desc_lines.insert(0, read_only_banner)
+        panel_color = COLOR_PANEL_CRIT
+    desc_lines.append(
+        f"**Active Quote Grade:** {format_quote_grade_badge(effective_grade, broker_name=bm['broker'] if show_broker else None)}"
+    )
+    if epoch_line:
+        desc_lines.append(f"ℹ️ {epoch_line}")
     embed: dict[str, Any] = {
         "title": f"🎛️ Live Options Desk Risk Panel — {session_date.isoformat()}",
-        "description": f"**Status:** {brake_status}\n**Active Quote Grade:** {format_quote_grade_badge(effective_grade)}",
+        "description": "\n".join(desc_lines),
         "color": panel_color,
         "fields": [
-            {"name": "R3 Risk Budgets & Headroom", "value": budget_block, "inline": False},
+            {"name": f"{cap_lbl} Risk Budgets & Headroom", "value": budget_block, "inline": False},
             {"name": "Portfolio Greeks (Plain English)", "value": greeks_txt, "inline": False},
             {"name": "Upcoming Expiries & Mandatory T-2 Exits", "value": expiries_txt, "inline": False},
             {"name": "Upcoming Earnings Watch", "value": earnings_txt, "inline": False},
@@ -2512,8 +3211,15 @@ def render_options_live_risk_panel(
         "known_max_loss_usd": round(known_max_loss, 2),
         "unknown_risk_count": unk_count,
         "open_structures": open_count,
-        "max_open_structures": R3_MAX_OPEN_STRUCTURES,
-        "max_loss_budget_pct": R3_MAX_TOTAL_LOSS_PCT,
+        "max_open_structures": cap_slots,
+        "max_loss_budget_pct": cap_total_pct,
+        "risk_profile": cap_lbl,
+        "risk_caps": caps,
+        "broker": bm["broker"],
+        "is_paper": bm["is_paper"],
+        "read_only": bm["read_only"],
+        "read_only_with_positions": bool(read_only_banner),
+        "epoch_line": epoch_line,
         "used_pct_of_equity": round(used_pct_eq, 3) if used_pct_eq is not None else None,
         "quote_grade": effective_grade,
         "greeks": greeks_dict,
@@ -2540,9 +3246,25 @@ def render_daily_options_brief(
     upcoming_earnings: Mapping[str, date | str] | None = None,
     health_registry: Any | None = None,
     default_quote_grade: str | None = None,
+    config: Any | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    write_reason: str | None = None,
+    epoch_line: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Render the end-of-day Daily Options Desk Brief (single compact Discord message)."""
     norm_live = [_extract_struct_dict(s) for s in live_structures if _extract_struct_dict(s)["state"] in {"pending", "open", "closing", "unknown", "repair"}]
+    caps = resolve_options_risk_display_caps(config, equity_usd=equity_usd)
+    cap_total_pct = float(caps["max_total_loss_pct"])
+    cap_slots = int(caps["max_open_structures"])
+    bm = resolve_broker_and_mode(
+        broker_name=broker_name, is_paper=is_paper, read_only=read_only, write_reason=write_reason, config=config
+    )
+    show_broker = broker_name is not None or is_paper is not None or read_only or config is not None
+    live_money = show_broker and not bm["is_paper"]
+    eq_lbl = "net realized" if live_money else "live-equiv"
+    fill_lbl = "broker fill" if live_money else "paper"
 
     realized_live_equiv = 0.0
     realized_paper_raw = 0.0
@@ -2573,7 +3295,7 @@ def render_daily_options_brief(
     elif unk_risk > 0:
         risk_str = f"{_fmt_usd(known_max_loss)} known + {unk_risk} structure(s) with unknown max loss"
     elif equity_usd and equity_usd > 0:
-        risk_str = f"{_fmt_usd(known_max_loss)} ({known_max_loss / float(equity_usd) * 100.0:.1f}% of equity vs {R3_MAX_TOTAL_LOSS_PCT:.0f}% cap)"
+        risk_str = f"{_fmt_usd(known_max_loss)} ({known_max_loss / float(equity_usd) * 100.0:.1f}% of equity vs {_fmt_pct_cap(cap_total_pct)}% cap)"
     else:
         risk_str = _fmt_usd(known_max_loss)
 
@@ -2592,14 +3314,14 @@ def render_daily_options_brief(
         qg = normalize_quote_grade(r.get("quote_grade") or default_quote_grade)
         if eq_raw is not None:
             trade_lines.append(
-                f"• Closed **{sym}** {fam_lbl}: **{_fmt_usd(float(eq_raw), signed=True, decimals=2)}** live-equiv "
+                f"• Closed **{sym}** {fam_lbl}: **{_fmt_usd(float(eq_raw), signed=True, decimals=2)}** {eq_lbl} "
                 f"({humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
             )
         else:
             ur = humanize_unscorable_reason(r.get("live_equiv_reason") or r.get("unscorable_reason"))
             trade_lines.append(
                 f"• Closed **{sym}** {fam_lbl}: **unscorable: {ur}** "
-                f"(paper {_fmt_usd(raw_v, signed=True, decimals=2)}; {humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
+                f"({fill_lbl} {_fmt_usd(raw_v, signed=True, decimals=2)}; {humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
             )
     if not trade_lines:
         trade_lines.append(
@@ -2652,10 +3374,13 @@ def render_daily_options_brief(
             next_watch.append(f"• **{sym}** earnings on `{ed.isoformat()}`")
     watch_txt = "\n".join(next_watch[:5]) if next_watch else "No mandatory T-2 option exits or imminent earnings tomorrow."
 
-    lane_txt, lane_info = format_options_lane_coverage_summary(health_registry, blocked_counts=b_counts)
+    lane_txt, lane_info = format_options_lane_coverage_summary(
+        health_registry, blocked_counts=b_counts, broker_name=bm["broker"] if show_broker else None
+    )
     health_txt, health_rows = format_options_data_health_rows(
         health_registry,
         default_quote_grade=default_quote_grade,
+        broker_name=bm["broker"] if show_broker else None,
     )
 
     if unscorable_closed_count > 0 and scored_closed_count == 0:
@@ -2665,12 +3390,29 @@ def render_daily_options_brief(
     else:
         scored_summary_str = f"**{_fmt_usd(realized_live_equiv, signed=True, decimals=2)}**"
 
-    desc = (
-        f"Plain-English recap of our Options Desk for **{session_date.isoformat()}**.\n"
-        f"**Today's Scored Desk P&L (Live-Equiv):** {scored_summary_str} "
-        f"(paper fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
-        f"**Open Mark-to-Market:** {open_pnl_str}"
+    if live_money:
+        desc = (
+            f"Plain-English recap of our Options Desk for **{session_date.isoformat()}**.\n"
+            f"**Broker:** {bm['badge']}\n"
+            f"**Today's Net Realized Desk P&L (after real broker commissions):** {scored_summary_str} "
+            f"(gross broker fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
+            f"**Open Mark-to-Market:** {open_pnl_str}"
+        )
+    else:
+        desc = (
+            f"Plain-English recap of our Options Desk for **{session_date.isoformat()}**.\n"
+            + (f"**Broker:** {bm['badge']}\n" if show_broker else "")
+            + f"**Today's Scored Desk P&L (Live-Equiv):** {scored_summary_str} "
+            f"(paper fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
+            f"**Open Mark-to-Market:** {open_pnl_str}"
+        )
+    read_only_banner = format_read_only_banner(
+        read_only=read_only, has_open_positions=bool(norm_live), write_reason=bm["write_reason"]
     )
+    if read_only_banner:
+        desc = f"{read_only_banner}\n{desc}"
+    if epoch_line:
+        desc += f"\nℹ️ {epoch_line}"
     clean_recovery: str | None = None
     if isinstance(recovery_line, str):
         stripped_rec = recovery_line.strip()
@@ -2684,7 +3426,7 @@ def render_daily_options_brief(
             "name": "Open Risk & Activity",
             "value": (
                 f"• **Open Max Loss:** {risk_str}\n"
-                f"• **Open Structures:** {len(norm_live)}/{R3_MAX_OPEN_STRUCTURES}\n"
+                f"• **Open Structures:** {len(norm_live)}/{cap_slots}\n"
                 f"• **Today's Counts:** {opens_n} opened • {closes_n} closed • {rolls_n} rolled • {assign_n} assigned"
             ),
             "inline": False,
@@ -2710,9 +3452,13 @@ def render_daily_options_brief(
         "title": f"🧭 Daily Options Desk Brief — {session_date.isoformat()}",
         "description": desc,
         "color": (
-            COLOR_BRIEF
-            if (unscorable_closed_count > 0 and scored_closed_count == 0)
-            else (COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS)
+            COLOR_PANEL_CRIT
+            if read_only_banner
+            else (
+                COLOR_BRIEF
+                if (unscorable_closed_count > 0 and scored_closed_count == 0)
+                else (COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS)
+            )
         ),
         "fields": fields,
     }
@@ -2738,6 +3484,12 @@ def render_daily_options_brief(
         "r10_earnings_spanning_count": len(r10_watch_syms),
         "lane_status": lane_info,
         "health_rows": health_rows,
+        "broker": bm["broker"],
+        "is_paper": bm["is_paper"],
+        "read_only": bm["read_only"],
+        "read_only_with_positions": bool(read_only_banner),
+        "epoch_line": epoch_line,
+        "risk_profile": caps["profile_label"],
     }
     return ([embed], payload)
 
@@ -2761,11 +3513,23 @@ def render_weekly_options_scorecard(
     health_registry: Any | None = None,
     acknowledged_breach_ids: Collection[str] = (),
     since_by_family: Mapping[str, datetime | str] | None = None,
+    config: Any | None = None,
+    broker_name: str | None = None,
+    is_paper: bool | None = None,
+    read_only: bool = False,
+    write_reason: str | None = None,
+    has_open_positions: bool = False,
+    epoch_line: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Render the Weekly Per-Family Options Scorecard with authoritative R6 verdicts on pnl_live_equiv."""
     stages = {canonical_family(k): str(v).lower() for k, v in (family_stages or {}).items()}
     since_map = {canonical_family(k): v for k, v in (since_by_family or {}).items()}
     q_grade = normalize_quote_grade(quote_grade)
+    bm = resolve_broker_and_mode(
+        broker_name=broker_name, is_paper=is_paper, read_only=read_only, write_reason=write_reason, config=config
+    )
+    show_broker = broker_name is not None or is_paper is not None or read_only or config is not None
+    live_money = show_broker and not bm["is_paper"]
 
     # Include all 11 Wave-1 families plus any non-adopted family with closed rows
     seen_fams = list(WAVE_1_FAMILIES)
@@ -2918,7 +3682,9 @@ def render_weekly_options_scorecard(
             }
         )
 
-    health_txt, health_rows = format_options_data_health_rows(health_registry, default_quote_grade=q_grade)
+    health_txt, health_rows = format_options_data_health_rows(
+        health_registry, default_quote_grade=q_grade, broker_name=bm["broker"] if show_broker else None
+    )
     fields.append(
         {
             "name": "Quote Grade & Options Data Feeds",
@@ -2927,17 +3693,39 @@ def render_weekly_options_scorecard(
         }
     )
 
+    if live_money:
+        basis_line = (
+            "**All verdicts use `pnl_live_equiv` = real net realized P&L after actual broker commissions & fees "
+            "(I10/I17)** — gross fills are never scored.\n"
+        )
+    else:
+        basis_line = (
+            "**All verdicts use `pnl_live_equiv` (after spread haircut & regulatory fees per R2/R6)** — never raw paper fills.\n"
+        )
+    ro_banner = format_read_only_banner(
+        read_only=bm["read_only"],
+        has_open_positions=has_open_positions,
+        write_reason=bm["write_reason"],
+    )
+    header_lines = ""
+    if ro_banner:
+        header_lines += f"{ro_banner}\n"
+    if show_broker:
+        header_lines += f"**Broker:** {bm['badge']}\n"
+    if epoch_line:
+        header_lines += f"ℹ️ {epoch_line}\n"
     desc = (
         f"Weekly plain-English review of every options family as of **{as_of_date.isoformat()}**.\n"
-        f"**All verdicts use `pnl_live_equiv` (after spread haircut & regulatory fees per R2/R6)** — never raw paper fills.\n"
-        f"**Closed Trades:** {total_trades} ({total_activity} activity-proved • {total_order_record} order-record • {total_unscorable} unscorable) • "
+        + header_lines
+        + basis_line
+        + f"**Closed Trades:** {total_trades} ({total_activity} activity-proved • {total_order_record} order-record • {total_unscorable} unscorable) • "
         f"**Scored Live-Equiv P&L:** **{_fmt_usd(total_live_eq, signed=True, decimals=2)}** "
-        f"(raw paper: {_fmt_usd(total_paper, signed=True, decimals=2)}) • **Quote Grade:** `{q_grade}`"
+        f"({'gross broker' if live_money else 'raw paper'}: {_fmt_usd(total_paper, signed=True, decimals=2)}) • **Quote Grade:** `{q_grade}`"
     )
     embed: dict[str, Any] = {
         "title": f"🏆 Weekly Options Per-Family Scorecard (R6) — {as_of_date.isoformat()}",
         "description": desc,
-        "color": COLOR_LOSS if breaches else (COLOR_PROFIT if total_live_eq >= 0 else COLOR_BRIEF),
+        "color": COLOR_LOSS if (breaches or ro_banner) else (COLOR_PROFIT if total_live_eq >= 0 else COLOR_BRIEF),
         "fields": fields,
     }
 
@@ -2965,6 +3753,11 @@ def render_weekly_options_scorecard(
         "adopted_paper_pnl_usd": round(adopted_paper_pnl, 2),
         "max_loss_breaches": breaches,
         "health_rows": health_rows,
+        "broker": bm["broker"],
+        "is_paper": bm["is_paper"],
+        "read_only": bm["read_only"],
+        "epoch_line": epoch_line,
+        "pnl_basis": "net_realized_after_broker_commissions" if live_money else "paper_live_equivalent",
     }
     return ([embed], scorecard_dict)
 
@@ -3020,11 +3813,15 @@ __all__ = [
     "classify_vendor_health_reason",
     "compute_weekly_cluster_lower_bound",
     "evaluate_family_verdict_r6",
+    "format_broker_commission_line",
+    "format_broker_display_name",
+    "format_broker_epoch_line",
     "format_legs_plain",
     "format_options_data_health_rows",
     "format_options_lane_coverage_summary",
     "format_quote_grade_badge",
     "format_r10_earnings_cutoff_line",
+    "format_read_only_banner",
     "get_family_meta",
     "humanize_idea_source",
     "humanize_option_block_reason",
@@ -3041,5 +3838,7 @@ __all__ = [
     "render_daily_options_brief",
     "render_options_live_risk_panel",
     "render_weekly_options_scorecard",
+    "resolve_broker_and_mode",
+    "resolve_options_risk_display_caps",
     "summarize_card_batch_for_discord",
 ]

@@ -1366,10 +1366,13 @@ class DeskEngineMixin:
             alerted: list = meta.setdefault("fee_ccy_alerted", [])
             if cid not in alerted:
                 alerted.append(cid)
-                await self._alert("warning", f"Options fee currency unknown: {st.underlying}",  # type: ignore[attr-defined]
-                                  f"Commission in {', '.join(res.get('unknown_currencies') or [])} with no broker "
-                                  "rate; using the provisional USD minimum until a rate arrives.",
-                                  key=f"opt-fee-ccy-{cid}")
+                from stock_agent.alerts import format_unknown_fee_currency_alert
+
+                ccy_title, ccy_body = format_unknown_fee_currency_alert(
+                    st.underlying,
+                    res.get("unknown_currencies") or (),
+                )
+                await self._alert("warning", ccy_title, ccy_body, key=f"opt-fee-ccy-{cid}")  # type: ignore[attr-defined]
 
     async def retry_fill_proofs(self, *, max_attempts: int = 3) -> int:
         """Report-time retry (lead ruling): re-fetch FILL activities for recorded orders

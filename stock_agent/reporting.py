@@ -459,6 +459,7 @@ class ReportBuilder:
         benchmark_tracker: BenchmarkTracker | None = None,
         clock: Any | None = None,
         options_recovery_line: str | None = None,
+        broker: Any | None = None,
     ) -> None:
         self.config = config or Config()
         self.ledger = ledger
@@ -472,6 +473,74 @@ class ReportBuilder:
         self.benchmark = benchmark_tracker or BenchmarkTracker(price_service)
         self._clock = clock or _default_now
         self._options_recovery_line = options_recovery_line
+        self.broker = broker
+
+    def _broker_context(self, snap: BookSnapshot | None = None) -> dict[str, Any]:
+        """Resolve broker name, live/paper mode, read-only status, and cut-over epoch without importing IBKR."""
+        from stock_agent.options_reporting import (
+            format_broker_epoch_line,
+            resolve_broker_and_mode,
+        )
+
+        store = getattr(self.ledger, "store", None) if self.ledger is not None else None
+        explicit_broker: str | None = None
+        explicit_paper: bool | None = None
+        read_only = False
+        write_reason: str | None = None
+
+        if self.broker is not None:
+            caps = getattr(self.broker, "capabilities", None)
+            if caps is not None and getattr(caps, "name", None):
+                explicit_broker = str(caps.name).strip().lower()
+            if hasattr(self.broker, "is_paper"):
+                try:
+                    explicit_paper = bool(self.broker.is_paper)
+                except Exception:
+                    explicit_paper = None
+            if hasattr(self.broker, "writable"):
+                try:
+                    read_only = not bool(self.broker.writable)
+                    write_reason = getattr(self.broker, "write_reason", None)
+                except Exception:
+                    pass
+
+        flags = (getattr(snap, "account_flags", None) or {}) if snap is not None else {}
+        if not read_only and (flags.get("read_only") or flags.get("ibkr_read_only")):
+            read_only = True
+            write_reason = str(flags.get("write_reason") or "broker read-only mode")
+
+        bm = resolve_broker_and_mode(
+            broker_name=explicit_broker,
+            is_paper=explicit_paper,
+            read_only=read_only,
+            write_reason=write_reason,
+            config=self.config,
+            store=store,
+        )
+        if not bm["read_only"] and bm["broker"] == "ibkr" and self.broker is None:
+            allow_live = getattr(self.config, "IBKR_ALLOW_LIVE", None)
+            pinned = str(getattr(self.config, "IBKR_ACCOUNT_ID", "") or "").strip()
+            if allow_live is False or (allow_live is not None and not bool(allow_live)):
+                bm = resolve_broker_and_mode(
+                    broker_name="ibkr",
+                    is_paper=bm["is_paper"],
+                    read_only=True,
+                    write_reason="IBKR_ALLOW_LIVE is false",
+                    config=self.config,
+                    store=store,
+                )
+            elif allow_live is True and not pinned and "IBKR_ACCOUNT_ID" in dir(self.config):
+                bm = resolve_broker_and_mode(
+                    broker_name="ibkr",
+                    is_paper=bm["is_paper"],
+                    read_only=True,
+                    write_reason="IBKR_ACCOUNT_ID is not pinned",
+                    config=self.config,
+                    store=store,
+                )
+
+        bm["epoch_line"] = format_broker_epoch_line(bm.get("epoch") or store)
+        return bm
 
     # ------------------------------------------------------- margin (A13j)
     def _interest_series(self, marks: Sequence[EquityMark]) -> InterestSeries | None:
@@ -649,8 +718,15 @@ class ReportBuilder:
             return f"unknown ({unknown} structure(s); no known maximum)"
         return f"{_fmt_money(total)} known + {unknown} structure(s) with unknown max loss"
 
-    def _option_total_limit_pct(self) -> float:
+    def _option_total_limit_pct(self, equity_usd: float | None = None) -> float:
         try:
+            from stock_agent import ibkr_options_risk
+            from stock_agent.options_reporting import resolve_options_risk_display_caps
+
+            if ibkr_options_risk.enabled(self.config):
+                return float(
+                    resolve_options_risk_display_caps(self.config, equity_usd=equity_usd)["max_total_loss_pct"]
+                )
             from stock_agent.options_settings import load_options_settings
 
             return float(load_options_settings(self.config).max_loss_total_pct) * 100.0
@@ -848,14 +924,17 @@ class ReportBuilder:
         snap = snapshot
         if snap is None and self.ledger is not None:
             snap = self.ledger.last_snapshot()
+        bctx = self._broker_context(snap)
 
         if snap is None:
+            epoch_tail = f"\nℹ️ {bctx['epoch_line']}" if bctx.get("epoch_line") else ""
             return [
                 {
                     "title": f"☕ Morning Brief — {today_label}",
                     "description": (
+                        f"**Broker:** {bctx['badge']}\n"
                         f"Could not read a verified account snapshot yet ({sgt_label}). "
-                        "The bot will hold off on new trades until the broker connection syncs cleanly."
+                        f"The bot will hold off on new trades until the broker connection syncs cleanly.{epoch_tail}"
                     ),
                     "color": 0xEF4444,
                 }
@@ -911,6 +990,7 @@ class ReportBuilder:
 
         # 1. Account & Benchmark Embed
         header_fields = [
+            {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
             {"name": "Account Value", "value": f"**{_fmt_money(snap.equity, decimals=2)}**", "inline": True},
             {"name": "Cash Reserve" if snap.cash >= ZERO else "Cash (Debit Balance)",
              "value": f"{_fmt_money(snap.cash)} ({cash_pct:.1f}%)", "inline": True},
@@ -936,14 +1016,27 @@ class ReportBuilder:
              "inline": False},
         ]
 
+        structs = [s for s in self._load_options_structures() if getattr(s, "st", None) and s.st.live]
+        has_open_pos = bool(long_holdings or short_holdings or structs or snap.legs)
+        from stock_agent.options_reporting import format_read_only_banner
+
+        ro_banner = format_read_only_banner(
+            read_only=bctx["read_only"],
+            has_open_positions=has_open_pos,
+            write_reason=bctx["write_reason"],
+        )
+        mb_prefix = f"{ro_banner}\n" if ro_banner else ""
+        mb_epoch = f"\nℹ️ {bctx['epoch_line']}" if bctx.get("epoch_line") else ""
+
         embeds: list[dict[str, Any]] = [
             {
                 "title": f"☕ Morning Brief — {today_label}",
                 "description": (
+                    f"{mb_prefix}**Broker:** {bctx['badge']}\n"
                     f"Good {'morning' if now_et.hour < 12 else 'day'}. Here is your verified account check-in "
-                    f"({sgt_label}).{quality_note}"
+                    f"({sgt_label}).{mb_epoch}{quality_note}"
                 ),
-                "color": 0x3B82F6 if not short_holdings else 0xDC2626,
+                "color": 0xDC2626 if (short_holdings or ro_banner) else 0x3B82F6,
                 "fields": header_fields,
             }
         ]
@@ -989,7 +1082,6 @@ class ReportBuilder:
             pos_fields.append({"name": "Unexpected Short Positions", "value": "\n".join(short_lines), "inline": False})
 
         # Options Sleeve Summary (separate from stocks!)
-        structs = [s for s in self._load_options_structures() if getattr(s, "st", None) and s.st.live]
         if structs or snap.legs:
             total_max_loss, unknown_risk = self._option_risk(structs, snap)
             max_loss_pct = (total_max_loss / equity_f * 100.0) if equity_f > 0 else 0.0
@@ -1011,7 +1103,7 @@ class ReportBuilder:
                     )
             opt_lines.append(
                 f"**Total Modeled Option Max Loss:** {self._fmt_option_risk(total_max_loss, unknown_risk)} "
-                f"({max_loss_pct:.1f}% of account vs {self._option_total_limit_pct():.1f}% limit"
+                f"({max_loss_pct:.1f}% of account vs {self._option_total_limit_pct(equity_f):.1f}% limit"
                 + (", excluding unknown" if unknown_risk else "") + ")"
             )
             if self._options_recovery_line:
@@ -1180,6 +1272,7 @@ class ReportBuilder:
         date_label = now_et.strftime("%b %d, %Y (%a)")
 
         snap = snapshot or (self.ledger.last_snapshot() if self.ledger else None)
+        bctx = self._broker_context(snap)
         marks = self.ledger.equity_marks("close") if self.ledger else []
         flows = self.ledger.cash_flows() if self.ledger else []
         today_mark: EquityMark | None = next((m for m in marks if m.session_date == session_date), None)
@@ -1190,7 +1283,9 @@ class ReportBuilder:
         if today_mark is None and snap is None:
             locks_empty = self._compile_entry_locks(None, entry_locks)
             funnel_empty = self._compile_entry_funnel(session_date, week=False, explicit_funnel=entry_funnel)
-            empty_fields: list[dict[str, Any]] = []
+            empty_fields: list[dict[str, Any]] = [
+                {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
+            ]
             if locks_empty:
                 empty_fields.append({"name": "Entry Lock Status", "value": "\n".join(locks_empty["lines"]), "inline": False})
             empty_fields.append(
@@ -1200,12 +1295,14 @@ class ReportBuilder:
                     "inline": False,
                 }
             )
+            epoch_tail = f"\nℹ️ {bctx['epoch_line']}" if bctx.get("epoch_line") else ""
             return [
                 {
                     "title": f"📊 Daily Summary — {date_label}",
                     "description": (
+                        f"**Broker:** {bctx['badge']}\n"
                         f"Trusted close was not recorded today ({missed_close_why}), and could not produce "
-                        "end-of-day summary because no verified broker snapshot was available."
+                        f"end-of-day summary because no verified broker snapshot was available.{epoch_tail}"
                     ),
                     "color": 0xEF4444,
                     "fields": empty_fields,
@@ -1331,7 +1428,99 @@ class ReportBuilder:
         else:
             summary_description = "End-of-day results based on reconciled broker holdings and verified close marks."
 
+        from stock_agent.options_reporting import (
+            format_broker_commission_line,
+            format_read_only_banner,
+        )
+
+        has_open_pos_ds = bool(
+            (snap is not None and (snap.holdings or snap.legs))
+            or live_structs
+        )
+        ro_banner_ds = format_read_only_banner(
+            read_only=bctx["read_only"],
+            has_open_positions=has_open_pos_ds,
+            write_reason=bctx["write_reason"],
+        )
+
+        # I27: Performance attribution hold when cash moved without an explanation
+        att_hold = getattr(close_report, "attribution_held", None) if close_report is not None else None
+        if att_hold is None and self.ledger is not None and hasattr(self.ledger, "store"):
+            try:
+                from stock_agent.cash_flows import performance_hold
+
+                att_hold = performance_hold(self.ledger.store)
+            except Exception:
+                att_hold = None
+
+        att_hold_field: dict[str, Any] | None = None
+        att_hold_banner = ""
+        if isinstance(att_hold, Mapping) and att_hold:
+            res_raw = _safe_dec(att_hold.get("residual"))
+            res_txt = f"${abs(float(res_raw)):,.2f} USD" if res_raw is not None else f"{att_hold.get('residual')} USD"
+            dir_txt = "inflow" if (res_raw is not None and res_raw >= ZERO) else "outflow"
+            since_txt = str(att_hold.get("since") or "earlier today")
+            att_hold_banner = (
+                f"\n⚠️ **Performance Attribution On Hold:** Unexplained cash {dir_txt} of about {res_txt} "
+                f"(since `{since_txt}`) — **performance return numbers are held** until recorded. "
+                "Trading and protective stops are not affected."
+            )
+            att_hold_field = {
+                "name": "⚠️ Performance Attribution On Hold",
+                "value": (
+                    f"Cash moved by about **{res_txt}** ({dir_txt}) more than fills, commissions, dividends, "
+                    "interest, and recorded flows explain. **Return attribution is on hold; trading is unaffected.** "
+                    "If you deposited or withdrew funds, record it with:\n"
+                    "`python -m stock_agent.cash_flows record-cash-flow --data-dir <DATA_DIR> --amount <USD> --kind deposit|withdrawal`"
+                ),
+                "inline": False,
+            }
+
+        comm_provisional = bool(getattr(close_report, "commissions_provisional", False)) if close_report is not None else False
+        rep_fees = _safe_dec(getattr(close_report, "fees", None)) if close_report is not None else None
+        comm_field: dict[str, Any] | None = None
+        if comm_provisional or (rep_fees is not None and abs(rep_fees) > ZERO) or bctx["broker"] == "ibkr":
+            if rep_fees is not None and abs(rep_fees) > ZERO:
+                comm_txt = format_broker_commission_line(abs(float(rep_fees)), currency="USD", provisional=comm_provisional)
+            elif comm_provisional:
+                comm_txt = "Provisional per-leg minimum commissions applied on one or more fills (awaiting final broker CommissionReport)"
+            elif bctx["broker"] == "ibkr":
+                comm_txt = "$0.00 USD recorded (real broker commissions tracked per fill)"
+            else:
+                comm_txt = None
+            if comm_txt:
+                comm_field = {
+                    "name": "Broker Commissions & Fees",
+                    "value": comm_txt,
+                    "inline": True,
+                }
+
+        header_lines_ds: list[str] = []
+        if ro_banner_ds:
+            header_lines_ds.append(ro_banner_ds)
+            color = 0xDC2626
+        header_lines_ds.append(f"**Broker:** {bctx['badge']}")
+        header_lines_ds.append(summary_description)
+        if bctx.get("epoch_line"):
+            header_lines_ds.append(f"ℹ️ {bctx['epoch_line']}")
+        if att_hold_banner:
+            header_lines_ds.append(att_hold_banner.lstrip("\n"))
+        if comm_provisional:
+            header_lines_ds.append(
+                "ℹ️ **Commissions Provisional:** One or more fills still carry provisional minimum commissions "
+                "until the broker's final commission report arrives."
+            )
+        summary_description = "\n".join(header_lines_ds)
+
+        flow_ret_value = (
+            "**ON HOLD** (unrecorded cash movement — see hold notice below; "
+            f"provisional TWR {_fmt_pct(twr_pct)} | Net vs Deposits {_fmt_pct(net_ret_val)})"
+            if att_hold_field is not None
+            else f"TWR {_fmt_pct(twr_pct)} | Net vs Deposits {_fmt_pct(net_ret_val)}"
+        )
+
         summary_fields = [
+            {"name": "Broker & Mode", "value": bctx["badge"], "inline": True},
             {"name": "Closing Account Value", "value": f"**{_fmt_money(equity, decimals=2)}** ({mark_quality})", "inline": True},
             {
                 "name": "Today's Change",
@@ -1340,9 +1529,15 @@ class ReportBuilder:
             },
             {
                 "name": "Flow-Adjusted Return",
-                "value": f"TWR {_fmt_pct(twr_pct)} | Net vs Deposits {_fmt_pct(net_ret_val)}",
+                "value": flow_ret_value,
                 "inline": True,
             },
+        ]
+        if comm_field is not None:
+            summary_fields.append(comm_field)
+        if att_hold_field is not None:
+            summary_fields.append(att_hold_field)
+        summary_fields.extend([
             {"name": "Cash & Exposure", "value": f"Cash {_fmt_money(cash)} | Invested {exp_str}", "inline": True},
             {
                 "name": "Stocks Sleeve",
@@ -1380,7 +1575,7 @@ class ReportBuilder:
                 "value": "\n".join(passed_lines),
                 "inline": False,
             },
-        ]
+        ])
 
         if snap is not None and snap.holdings:
             hold_lines: list[str] = []
@@ -1585,9 +1780,11 @@ class ReportBuilder:
         entry_locks: Sequence[Any] | None = None,
         entry_funnel: Mapping[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Build the weekly paper-test scorecard embeds and structured breakdown dict; never raises."""
+        """Build the weekly scorecard embeds and structured breakdown dict; never raises."""
         now_et = as_of.astimezone(ET) if as_of else self._now_et()
-        title = f"📈 Weekly Paper-Test Scorecard — {now_et.strftime('%b %d, %Y')}"
+        bctx0 = self._broker_context(snapshot)
+        title_kind = "Paper-Test" if bctx0["is_paper"] else "Live"
+        title = f"📈 Weekly {title_kind} Scorecard — {now_et.strftime('%b %d, %Y')}"
         try:
             return await self._build_weekly_scorecard_inner(
                 snapshot=snapshot,
@@ -1602,7 +1799,10 @@ class ReportBuilder:
             return embeds, {
                 "error": _safe_report_reason(e, self.config),
                 "account": {
-                    "mode": str(getattr(self.config, "MODE", "PAPER")),
+                    "broker": bctx0["broker"],
+                    "broker_display": bctx0["broker_display"],
+                    "is_paper": bctx0["is_paper"],
+                    "mode": "LIVE" if not bctx0["is_paper"] else str(getattr(self.config, "MODE", "PAPER")),
                     "build_id": build_id,
                     "as_of_date": now_et.date().isoformat(),
                 },
@@ -1697,6 +1897,7 @@ class ReportBuilder:
         news_inputs = self._compile_news_and_inputs(session_date)
         learned = self._compile_what_we_learned(bm)
 
+        bctx = self._broker_context(snap)
         structs = [s for s in self._load_options_structures() if getattr(s, "st", None) and s.st.live]
         open_opt_max_loss, open_opt_unknown_risk = self._option_risk(structs, snap)
         open_opt_max_loss_pct = (open_opt_max_loss / float(live_eq) * 100.0) if live_eq > ZERO else 0.0
@@ -1708,13 +1909,29 @@ class ReportBuilder:
             for h in snap.holdings:
                 if h.is_short or (live_eq > ZERO and (h.market_value / live_eq) > Decimal("0.15")):
                     breaches += 1
-            if open_opt_max_loss_pct > self._option_total_limit_pct():
+            if open_opt_max_loss_pct > self._option_total_limit_pct(float(live_eq)):
                 breaches += 1
         breaches += open_opt_unknown_risk  # a live structure with no known max loss is uncapped risk
 
+        from stock_agent.options_reporting import format_read_only_banner
+
+        has_open_pos_wk = bool((snap is not None and (snap.holdings or snap.legs)) or structs)
+        ro_banner_wk = format_read_only_banner(
+            read_only=bctx["read_only"],
+            has_open_positions=has_open_pos_wk,
+            write_reason=bctx["write_reason"],
+        )
+
         scorecard: dict[str, Any] = {
             "account": {
-                "mode": str(getattr(self.config, "MODE", "PAPER")),
+                "broker": bctx["broker"],
+                "broker_display": bctx["broker_display"],
+                "broker_badge": bctx["badge"],
+                "is_paper": bctx["is_paper"],
+                "read_only": bctx["read_only"],
+                "read_only_banner": ro_banner_wk,
+                "epoch_line": bctx.get("epoch_line"),
+                "mode": "LIVE" if not bctx["is_paper"] else str(getattr(self.config, "MODE", "PAPER")),
                 "build_id": build_id,
                 "as_of_date": session_date.isoformat(),
                 "sessions_recorded": len([m for m in marks if m.quality == "close"]),
@@ -2272,13 +2489,22 @@ class ReportBuilder:
         exp_pct_s = f"{acc['gross_exposure_pct']:.1f}%" if acc.get("gross_exposure_pct") is not None else "N/A"
         cut_iso = acc.get("cutover_date")
         cut_dt = date.fromisoformat(cut_iso) if isinstance(cut_iso, str) and cut_iso else None
+        wk_kind = "Paper-Test" if acc.get("is_paper", True) else "Live"
+        broker_badge = acc.get("broker_badge") or f"{acc.get('broker_display', 'Alpaca')} ({acc.get('mode', 'PAPER')})"
+        desc_parts_wk: list[str] = []
+        if acc.get("read_only_banner"):
+            desc_parts_wk.append(str(acc["read_only_banner"]))
+        desc_parts_wk.append(
+            f"Broker: **{broker_badge}** | Mode: **{acc['mode']}** (`{acc['build_id']}`) | "
+            f"Sessions recorded: **{acc['sessions_recorded']}**. "
+            "All returns adjust for cash deposits/withdrawals and use verified close marks."
+        )
+        if acc.get("epoch_line"):
+            desc_parts_wk.append(f"ℹ️ {acc['epoch_line']}")
         e1 = {
-            "title": f"📈 Weekly Paper-Test Scorecard — {now_et.strftime('%b %d, %Y')}",
-            "description": (
-                f"Mode: **{acc['mode']}** (`{acc['build_id']}`) | Sessions recorded: **{acc['sessions_recorded']}**. "
-                "All returns adjust for cash deposits/withdrawals and use verified close marks."
-            ),
-            "color": 0x2563EB,
+            "title": f"📈 Weekly {wk_kind} Scorecard — {now_et.strftime('%b %d, %Y')}",
+            "description": "\n".join(desc_parts_wk),
+            "color": 0xDC2626 if acc.get("read_only_banner") else 0x2563EB,
             "fields": [
                 {"name": "Account Value & Cash", "value": f"**{_fmt_money(acc['equity'], decimals=2)}** (Cash {cash_pct_s}, Gross Exp {exp_pct_s})", "inline": False},
                 {"name": "Returns vs QQQ & SPY", "value": self._benchmark_lines(bm, include_week=True, include_cutover=True, cutover_date=cut_dt), "inline": False},
@@ -2519,10 +2745,11 @@ class ReportBuilder:
                 if flags.get(k)
             ]
             if active_flags:
+                bctx_lock = self._broker_context(snap)
                 _add(
                     "broker_blocked",
                     f"broker account flag ({', '.join(active_flags)})",
-                    "Alpaca clears the account trading restriction",
+                    f"{bctx_lock['broker_display']} clears the account trading restriction",
                 )
 
         if not collected:
@@ -2846,6 +3073,18 @@ class ReportBuilder:
 
         # Fallback classification from legacy text in last_error / meta['reason']
         raw = str(last_error or meta.get("reason") or status_s).lower()
+        if "gateway health" in raw or "gateway settings no longer verified" in raw:
+            if "stale" in raw:
+                return "gateway_marker_stale"
+            if "missing" in raw:
+                return "gateway_marker_missing"
+            if "operator stop" in raw or "'read_only'" in raw:
+                return "gateway_marker_stop"
+            if "no longer verified" in raw or "unverified" in raw:
+                return "gateway_marker_unverified"
+            return "gateway_marker_invalid"
+        if "read-only" in raw or "read_only" in raw:
+            return "broker_read_only"
         if "clean-up" in raw or "normalis" in raw:
             return "cleanup_pending"
         if "trading blocked" in raw or "reconcil" in raw:
@@ -2902,13 +3141,28 @@ class ReportBuilder:
             # Execution & risk reasons
             "cleanup_pending": "first-run account clean-up pending",
             "books_untrusted": "broker reconciliation lock",
+            "broker_read_only": "broker in read-only mode (live order writes disabled)",
+            "broker_session": "broker session read-only or resynchronizing",
+            "gateway_marker_stale": "IB Gateway health marker is stale (live order writes paused)",
+            "gateway_marker_missing": "IB Gateway health marker file is missing (live order writes paused)",
+            "gateway_marker_invalid": "IB Gateway health marker failed integrity check (live order writes paused)",
+            "gateway_marker_stop": "IB Gateway operator mode file is set to read-only stop",
+            "gateway_marker_unverified": "IB Gateway settings verification marker is unverified (live order writes paused)",
+            "capital_lock_busy": "concurrent order capital lock busy",
+            "research_inputs_pending": "waiting for fresh research inputs",
             "market_closed": "outside regular market entry window",
             "price_ran_away": "price moved past limit from analysis",
             "quote_unavailable": "fresh quote unavailable at order time",
-            "symbol_blocked": "symbol blocked by reconcile mismatch",
+            "symbol_blocked": "symbol blocked by reconcile mismatch or watch-only flag",
+            "watch_only_position": "position opened outside bot (watch-only)",
             "short_open": "existing short must be covered first",
+            "unexpected_short": "unexpected short position open",
             "research_stale": "thesis/inputs went stale before order",
             "position_changed": "position changed before order",
+            "top_up_already_today": "already topped up once today",
+            "top_up_thesis_direction": "thesis no longer rated Buy for add-on",
+            "nothing_to_sell": "no managed shares available to sell",
+            "exit_cap": "exit order cap reached",
             "risk_size_zero": "sized below 1 share under risk caps",
             "risk_refused": "portfolio risk cap",
             "risk_controls_unavailable": "risk controls unavailable",
@@ -2916,11 +3170,19 @@ class ReportBuilder:
             "broker_rejected": "rejected by broker",
             "unfilled_cancelled": "limit order unfilled by close",
             "intent_expired": "expired before entry window opened",
+            "handoff_expired": "open handoff expired at session close",
             "duplicate": "duplicate candidate skipped",
             "awaiting_fill": "open order waiting at broker",
             "queued": "waiting for entry window",
-            # Risk sub-reasons
+            # Risk & IBKR live-safety sub-reasons
             "buying_power_floor": "2% overnight Reg T buying-power floor",
+            "cash_floor": "minimum free-cash floor",
+            "convert_cash_to_usd": "settled USD cash insufficient (non-USD cash never auto-borrowed)",
+            "broker_margin_evidence_unavailable": "verified settled-USD or broker margin snapshot unavailable",
+            "margin_evidence_unavailable": "verified settled-USD or broker margin snapshot unavailable",
+            "broker_margin_deficit": "settled USD cash or projected broker margin cushion below floor",
+            "day_trade_reserve": "day-trade brake active (≤1 day trade remaining in 5-day window)",
+            "ibkr_options_desk_only": "IBKR option orders route through V2 options desk only",
             "margin_buffer": "25% margin safety cushion floor",
             "margin_call": "broker margin call flag",
             "gross_cap": "max gross stock exposure cap",
@@ -2935,7 +3197,44 @@ class ReportBuilder:
         }
         rk_low = str(reason_key or "").strip().lower()
         head_only = rk_low.partition(":")[0]
-        if head_only.startswith(("opt_", "desk_", "account_stress_")) or head_only in {"wide_leg", "illiquid", "no_expiry", "needs_greeks", "reward_risk"}:
+        if (
+            head_only.startswith(("opt_", "desk_", "account_stress_", "ibkr_", "option_permission_", "route_", "fee_"))
+            and head_only not in labels
+        ) or head_only in {
+            "wide_leg",
+            "illiquid",
+            "no_expiry",
+            "needs_greeks",
+            "reward_risk",
+            "fees_unavailable",
+            "broker_fee_unknown",
+            "realtime_quotes_required",
+            "sell_ask_not_fresh",
+            "sell_ask_stale",
+            "open_ask_missing",
+            "realtime_leg_expired",
+            "sell_proceeds_exceed_reserve",
+            "permission_pending",
+            "native_authority_required",
+            "risk_tier_unavailable",
+            "entry_friction",
+        }:
+            from stock_agent.options_reporting import humanize_option_block_reason
+
+            return redact_secrets_in_text(humanize_option_block_reason(reason_key))
+        if any(
+            p in rk_low
+            for p in (
+                "option route is dark",
+                "fee overrun",
+                "a sell leg has no current ask",
+                "realtime option leg evidence expired",
+                "fee certification",
+                "fee schedule",
+                "gateway health",
+                "waiting for ibkr permission",
+            )
+        ):
             from stock_agent.options_reporting import humanize_option_block_reason
 
             return redact_secrets_in_text(humanize_option_block_reason(reason_key))
@@ -3107,6 +3406,7 @@ class ReportBuilder:
         now_et = self._now_et()
         sess_d = session_date or now_et.date()
         snap = snapshot if snapshot is not None else (self.ledger.latest_snapshot() if self.ledger else None)
+        bctx = self._broker_context(snap)
         eq_usd = float(snap.equity) if snap is not None and snap.equity is not None else None
 
         structs, unk_extra, _, _ = self._resolve_options_live_and_risk(snap, live_structures)
@@ -3129,6 +3429,12 @@ class ReportBuilder:
             upcoming_earnings=upcoming_earnings,
             health_registry=self.health_registry,
             default_quote_grade=quote_grade,
+            config=self.config,
+            broker_name=bctx["broker"],
+            is_paper=bctx["is_paper"],
+            read_only=bctx["read_only"],
+            write_reason=bctx["write_reason"],
+            epoch_line=bctx["epoch_line"],
         )
 
     async def build_daily_options_brief(
@@ -3157,6 +3463,7 @@ class ReportBuilder:
         now_et = self._now_et()
         sess_d = session_date or now_et.date()
         snap = snapshot if snapshot is not None else (self.ledger.latest_snapshot() if self.ledger else None)
+        bctx = self._broker_context(snap)
         eq_usd = float(snap.equity) if snap is not None and snap.equity is not None else None
 
         structs, unk_extra, unreal_usd, unmarked_n = self._resolve_options_live_and_risk(snap, live_structures)
@@ -3197,6 +3504,12 @@ class ReportBuilder:
             upcoming_earnings=upcoming_earnings,
             health_registry=self.health_registry,
             default_quote_grade=quote_grade,
+            config=self.config,
+            broker_name=bctx["broker"],
+            is_paper=bctx["is_paper"],
+            read_only=bctx["read_only"],
+            write_reason=bctx["write_reason"],
+            epoch_line=bctx["epoch_line"],
         )
 
     async def build_weekly_options_scorecard(
@@ -3205,7 +3518,7 @@ class ReportBuilder:
         as_of_date: date | None = None,
         closed_rows: Sequence[Mapping[str, Any]] | None = None,
         family_stages: Mapping[str, str] | None = None,
-        quote_grade: str = "indicative",
+        quote_grade: str | None = None,
         hedge_budget_pct_used: float | None = None,
         hedge_stress_reduction_ok: bool = True,
         acknowledged_breach_ids: Collection[str] = (),
@@ -3219,6 +3532,10 @@ class ReportBuilder:
         )
 
         ref_d = as_of_date or self._now_et().date()
+        snap = self.ledger.last_snapshot() if self.ledger else None
+        bctx = self._broker_context(snap)
+        structs = [s for s in self._load_options_structures() if getattr(s, "st", None) and s.st.live]
+        has_open = bool((snap is not None and (snap.holdings or snap.legs)) or structs)
         rows = list(closed_rows) if closed_rows is not None else read_closed_rows_from_ledger(self.ledger, self.options_ledger)
         stages = dict(family_stages) if family_stages is not None else read_family_stages_from_ledger(self.ledger, self.options_ledger)
 
@@ -3232,6 +3549,13 @@ class ReportBuilder:
             health_registry=self.health_registry,
             acknowledged_breach_ids=acknowledged_breach_ids,
             since_by_family=since_by_family,
+            config=self.config,
+            broker_name=bctx["broker"],
+            is_paper=bctx["is_paper"],
+            read_only=bctx["read_only"],
+            write_reason=bctx["write_reason"],
+            has_open_positions=has_open,
+            epoch_line=bctx["epoch_line"],
         )
 
 

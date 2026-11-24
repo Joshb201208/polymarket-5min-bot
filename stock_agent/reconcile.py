@@ -962,18 +962,18 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                           action=f"managed qty now {managed}; stop/exits resized to it, never short"))
         ledger.journal.append("state_event", event="operator_close", symbol=sym, position_id=pid,
                               qty=cl["qty"], price=px, fills=cl["fills"], managed_after=str(managed))
-        ledger._raise_alert(Severity.WARNING, f"{sym}: shares I bought were sold outside the bot",
-                            f"{cl['qty']} of my {sym} shares were sold outside the bot"
-                            + (f" at {px}" if px else "") + f". I now manage {managed}; my stop and exits "
-                            "are sized to that and will never sell more than is held.",
-                            key=f"state:manual_close:{pid}:{n}")
+        from .alerts import format_manual_stock_close_alert
+
+        m_title, m_body = format_manual_stock_close_alert(sym, cl["qty"], managed, price=px)
+        ledger._raise_alert(Severity.WARNING, m_title, m_body, key=f"state:manual_close:{pid}:{n}")
     for sym, managed, qty in manual_option_short:
         diffs.append(Diff(DiffKind.MANAGED_QTY_REDUCED, sym, Severity.WARNING, ledger=str(managed),
                           broker=str(qty), explanation="the broker holds fewer contracts than the options book",
                           action="desk closes/rolls only what is held (OptionLeg.manageable_qty)"))
-        ledger._raise_alert(Severity.WARNING, f"{sym}: contracts I hold were closed outside the bot",
-                            f"The options book has {managed} of {sym} but the broker holds {qty}. I will only "
-                            "act on what is held.", key=f"state:manual_option_close:{sym}:{qty}")
+        from .alerts import format_manual_option_close_alert
+
+        opt_title, opt_body = format_manual_option_close_alert(sym, managed, qty)
+        ledger._raise_alert(Severity.WARNING, opt_title, opt_body, key=f"state:manual_option_close:{sym}:{qty}")
     if foreign_orders:
         seen_foreign = set(store.kv_get("foreign_orders_seen", []) or [])
         fresh = sorted(foreign_orders - seen_foreign)

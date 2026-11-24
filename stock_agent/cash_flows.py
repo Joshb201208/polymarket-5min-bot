@@ -156,12 +156,11 @@ def check_cash_jump(ledger: Any, prev_cash: Decimal | None, cash: Decimal, equit
                 "reason": "cash moved by an amount no fill, fee, dividend, interest or recorded cash flow explains"}
         store.kv_set(HOLD_KEY, hold)
         ledger.journal.append("state_event", event="performance_hold", **hold)
+        from .alerts import format_cash_jump_alert
         from .ledger import Severity
-        ledger._raise_alert(
-            Severity.WARNING, "Cash moved without an explanation",
-            f"Cash changed by about USD {residual:.2f} more than trades, fees and recorded flows explain. "
-            "Performance numbers are on hold; trading is not affected. If you deposited or withdrew money, "
-            "record it with `python -m stock_agent.cash_flows record-cash-flow`.", key=ALERT_KEY)
+
+        alert_title, alert_body = format_cash_jump_alert(residual, threshold=limit)
+        ledger._raise_alert(Severity.WARNING, alert_title, alert_body, key=ALERT_KEY)
     elif hold is not None and not over:
         store.kv_set(HOLD_KEY, None)
         ledger.journal.append("state_event", event="performance_hold_cleared", residual=str(residual))
