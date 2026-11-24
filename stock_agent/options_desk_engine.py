@@ -189,8 +189,6 @@ class DeskEngineMixin:
         why = validate_idea(idea, now)
         if why:
             return ScanOutcome(sym, None, f"idea: {why}")
-        if idea.source == IdeaSource.UW_FLOW and idea.proof.kind != ProofKind.FLOW_PLUS_NEWS:
-            return ScanOutcome(sym, None, "flow alone never opens")  # R4
         allowed = openable(self.settings, stage_of=self._stage)  # type: ignore[attr-defined]
         wanted = [f for f in dict.fromkeys(((idea.family_hint,) if idea.family_hint else ()) + idea.proof.families)
                   if f in allowed]

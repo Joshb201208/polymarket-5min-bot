@@ -150,7 +150,7 @@ NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 
 def _proof(**kw) -> EntryProof:
     base = dict(kind=ProofKind.VOL_RICH, version=1, underlying="SPY", view=View.BULLISH,
-                families=(Family.PUT_CREDIT_SPREAD,), predicates={"iv_rich": True}, evidence_ids=("ev1",),
+                families=(Family.PUT_CREDIT_SPREAD,), predicates={"policy_preview": True, "conflict_clear": True, "typed_authority": True}, evidence_ids=("ev1",),
                 asof=NOW - timedelta(minutes=5), expires_at=NOW + timedelta(hours=1))
     base.update(kw)
     return EntryProof(**base)
@@ -158,12 +158,12 @@ def _proof(**kw) -> EntryProof:
 
 @pytest.mark.parametrize("kw,reason", [
     ({}, None),
-    ({"predicates": {"iv_rich": True, "trend": False}}, "proof_predicate_false"),
+    ({"predicates": {"policy_preview": True, "trend": False}}, "proof_predicate_false"),
     ({"expires_at": NOW}, "proof_expired"),
     ({"asof": NOW + timedelta(seconds=1)}, "proof_from_future"),
     ({"effective_conviction": 8}, "proof_invented_conviction"),
     ({"kind": ProofKind.EQUITY_THESIS}, "proof_missing_thesis"),
-    ({"kind": ProofKind.EQUITY_THESIS, "thesis_id": "t", "effective_conviction": 8}, None),
+    ({"kind": ProofKind.EQUITY_THESIS, "thesis_id": "t", "effective_conviction": 8, "families": (Family.LONG_CALL,)}, None),
     ({"kind": ProofKind.PROTECT_LOT}, "proof_missing_lot"),
     ({"kind": ProofKind.EVENT_VOL}, "proof_missing_event"),
     ({"evidence_ids": ()}, "proof_no_evidence"),

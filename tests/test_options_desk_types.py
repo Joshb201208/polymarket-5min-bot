@@ -20,7 +20,7 @@ NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 
 def proof(**kw) -> EntryProof:
     base = dict(kind=ProofKind.VOL_RICH, version=1, underlying="SPY", view=View.RANGE,
-                families=(Family.IRON_CONDOR,), predicates={"ivr_ge_50": True}, evidence_ids=("orats:snap1",),
+                families=(Family.IRON_CONDOR,), predicates={"policy_preview": True, "conflict_clear": True, "typed_authority": True}, evidence_ids=("orats:snap1",),
                 asof=NOW - timedelta(minutes=5), expires_at=NOW + timedelta(minutes=30))
     base.update(kw)
     return EntryProof(**base)
@@ -38,7 +38,13 @@ def proof(**kw) -> EntryProof:
     ({"evidence_ids": ()}, "proof_no_evidence"),
     ({"effective_conviction": 9}, "proof_invented_conviction"),
     ({"kind": ProofKind.EQUITY_THESIS}, "proof_missing_thesis"),
-    ({"kind": ProofKind.EQUITY_THESIS, "thesis_id": "t1", "effective_conviction": 8}, None),
+    ({"kind": ProofKind.EQUITY_THESIS, "thesis_id": "t1", "effective_conviction": 8}, "proof_family_not_authorised"),
+    ({"kind": ProofKind.EQUITY_THESIS, "thesis_id": "t1", "effective_conviction": 8, "view": View.BULLISH,
+      "families": (Family.LONG_CALL,)}, None),
+    ({"kind": ProofKind.FLOW_PLUS_NEWS}, "proof_family_not_authorised"),
+    ({"predicates": {"policy_preview": True, "conflict_clear": True}}, "proof_predicate_missing"),
+    ({"predicates": {"policy_preview": True, "conflict_clear": True, "typed_authority": True, "vibes": True}},
+     "proof_predicate_unknown"),
     ({"kind": ProofKind.PROTECT_LOT}, "proof_missing_lot"),
     ({"kind": ProofKind.EVENT_VOL}, "proof_missing_event"),
 ])

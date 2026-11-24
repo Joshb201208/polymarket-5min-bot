@@ -70,7 +70,7 @@ def orats(sym, quotes, now):
 
 def idea(now, **kw):
     proof = EntryProof(ProofKind.VOL_RICH, 1, "AAA", View.BULLISH, (Family.PUT_CREDIT_SPREAD,),
-                       {"ivr_ge_50": True}, ("synthetic",), now - timedelta(minutes=1), now + timedelta(minutes=30))
+                       {"policy_preview": True, "conflict_clear": True, "typed_authority": True}, ("synthetic",), now - timedelta(minutes=1), now + timedelta(minutes=30))
     base = dict(idea_id="i1", source=IdeaSource.ORATS_SCAN, underlying="AAA", role=Role.INCOME, proof=proof,
                 score=1.0, nominated_at=now, expires_at=now + timedelta(minutes=20),
                 family_hint=Family.PUT_CREDIT_SPREAD)
@@ -160,7 +160,7 @@ def test_idea_gates_flow_alone_expired_paused_and_deadline(world, tmp_path):
     m, risk = desk_manager(world, tmp_path)
     now = world.clock.now()
     dl = now + timedelta(seconds=10)
-    assert run(m.evaluate_idea(idea(now, source=IdeaSource.UW_FLOW), deadline=dl)).reason == "flow alone never opens"
+    assert run(m.evaluate_idea(idea(now, source=IdeaSource.UW_FLOW), deadline=dl)).reason == "idea: flow_without_news"
     assert run(m.evaluate_idea(idea(now), deadline=now)).reason == "idea deadline passed"
     assert run(m.evaluate_idea(idea(now, expires_at=now), deadline=dl)).reason == "idea: idea_expired"
     m._desk = replace(m._desk, stage_of=lambda f: Stage.PAUSED)
@@ -216,7 +216,7 @@ def test_legacy_family_idea_routes_through_the_legacy_open(world, tmp_path):
         return ScanOutcome(c.symbol, None, "legacy path")
 
     m._try_open = fake_try_open
-    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,), {"thesis_ok": True},
+    p = EntryProof(ProofKind.EQUITY_THESIS, 1, "AAA", View.BULLISH, (Family.LONG_CALL,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True},
                    ("thesis:t1",), now - timedelta(minutes=1), now + timedelta(minutes=30), thesis_id="t1",
                    effective_conviction=9)
     out = run(m.evaluate_idea(idea(now, proof=p, family_hint=Family.LONG_CALL, role=Role.DIRECTIONAL,
@@ -239,3 +239,21 @@ def test_one_overlay_plus_one_directional_per_underlying(world, tmp_path):
     assert m._role_conflict("AAA", Role.DIRECTIONAL) and m._role_conflict("AAA", Role.INCOME)
     assert m._role_conflict("AAA", Role.HEDGE) is None
     assert isinstance(datetime.now(), datetime)
+
+
+def test_uw_flow_idea_in_f_format_opens_one_probation_lot(world, tmp_path):
+    """F's real UW output: independent VOL_RICH authority plus material_news/flow_plus_news."""
+    m, risk = desk_manager(world, tmp_path)
+    now = world.clock.now()
+    base = idea(now)
+    preds = dict(base.proof.predicates, material_news=True, flow_plus_news=True)
+    uw = replace(base, source=IdeaSource.UW_FLOW, proof=replace(base.proof, predicates=preds))
+    out = run(m.evaluate_idea(uw, deadline=now + timedelta(seconds=10)))
+    assert out.opened, out.reason
+    intent = risk.intents[0]
+    assert intent.qty == 1 and intent.option_idea_source == "uw_flow" and intent.option_stage == "probation"
+    # the same idea without the news corroboration never reaches B
+    m2, risk2 = desk_manager(world, tmp_path / "b")
+    flow_only = replace(uw, proof=replace(base.proof, predicates=dict(base.proof.predicates, flow_plus_news=True)))
+    assert run(m2.evaluate_idea(flow_only, deadline=now + timedelta(seconds=10))).reason == "idea: flow_without_news"
+    assert not risk2.intents

@@ -392,7 +392,7 @@ def desk_fixture(*, credit=True):
         pr = (stress_leg("put", "95", contracts=-1, contract=legs[0].symbol),
               stress_leg("put", "90", contract=legs[1].symbol, bid=D(".8"), ask=D(".90")))
         proof = ideas.EntryProof(ideas.ProofKind.VOL_RICH, 1, symbol, next(iter(registry.spec(family).views)),
-                                 (family,), {"vol": True}, ("synthetic-proof",), asof=NOW,
+                                 (family,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True}, ("synthetic-proof",), asof=NOW,
                                  expires_at=NOW + timedelta(minutes=5))
     else:
         family = registry.spec("long_call").family
@@ -569,7 +569,7 @@ def test_protective_put_requires_actual_matching_held_lot_and_reduces_pending_bu
     at, controls = desk_fixture(credit=False)
     family = registry.spec("protective_put")
     proof = ideas.EntryProof(ideas.ProofKind.PROTECT_LOT, 1, "SYN", next(iter(family.views)),
-                             (family.family,), {"risk": True}, ("synthetic-mandate",), asof=NOW,
+                             (family.family,), {"policy_preview": True, "conflict_clear": True, "typed_authority": True}, ("synthetic-mandate",), asof=NOW,
                              expires_at=NOW + timedelta(minutes=5), position_id="held-lot")
     contract = "SYN261218P00100000"
     at = replace(at, option_family=family.family, option_entry_proof=proof,

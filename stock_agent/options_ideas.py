@@ -40,6 +40,22 @@ class ProofKind(StrEnum):
 # Sources that may only ever open one lot at the probation ceiling (plan R4).
 PROBATION_ONLY_SOURCES: frozenset[IdeaSource] = frozenset({IdeaSource.UW_FLOW})
 
+# Which families each proof kind may authorise (playbook_rules.md, F's _proof).
+# FLOW_PLUS_NEWS is a corroboration label, never a family authority (R4).
+KIND_FAMILIES: Mapping[ProofKind, frozenset[Family]] = {
+    ProofKind.EQUITY_THESIS: frozenset({Family.LONG_CALL, Family.LONG_PUT,
+                                        Family.CALL_DEBIT_SPREAD, Family.PUT_DEBIT_SPREAD}),
+    ProofKind.VOL_RICH: frozenset({Family.PUT_CREDIT_SPREAD, Family.CALL_CREDIT_SPREAD, Family.IRON_CONDOR}),
+    ProofKind.VOL_CHEAP: frozenset({Family.LONG_STRADDLE, Family.LONG_STRANGLE}),
+    ProofKind.EVENT_VOL: frozenset({Family.LONG_STRADDLE, Family.LONG_STRANGLE}),
+    ProofKind.HEDGE_BETA: frozenset({Family.INDEX_PUT_HEDGE}),
+    ProofKind.PROTECT_LOT: frozenset({Family.PROTECTIVE_PUT}),
+    ProofKind.FLOW_PLUS_NEWS: frozenset(),
+}
+# Every proof carries F's three base predicates; extras are corroboration only.
+BASE_PREDICATES: frozenset[str] = frozenset({"policy_preview", "conflict_clear", "typed_authority"})
+CORROBORATION_PREDICATES: frozenset[str] = frozenset({"material_news", "flow_plus_thesis", "flow_plus_news"})
+
 
 @dataclass(frozen=True)
 class EntryProof:
@@ -94,6 +110,10 @@ def validate_proof(p: EntryProof, now: datetime) -> str | None:
         return "proof_no_predicates"
     if not all(v is True for v in p.predicates.values()):
         return "proof_predicate_false"
+    if not BASE_PREDICATES <= p.predicates.keys():
+        return "proof_predicate_missing"
+    if not p.predicates.keys() <= BASE_PREDICATES | CORROBORATION_PREDICATES:
+        return "proof_predicate_unknown"
     if not p.evidence_ids:
         return "proof_no_evidence"
     if p.kind == ProofKind.EQUITY_THESIS:
@@ -105,6 +125,8 @@ def validate_proof(p: EntryProof, now: datetime) -> str | None:
         return "proof_missing_lot"
     if p.kind == ProofKind.EVENT_VOL and p.event_at is None:
         return "proof_missing_event"
+    if not set(p.families) <= KIND_FAMILIES.get(p.kind, frozenset()):
+        return "proof_family_not_authorised"
     return None
 
 
@@ -115,4 +137,19 @@ def validate_idea(idea: DeskIdea, now: datetime) -> str | None:
         return "idea_expired"
     if idea.family_hint is not None and idea.family_hint not in idea.proof.families:
         return "idea_family_not_proved"
-    return validate_proof(idea.proof, now)
+    why = validate_proof(idea.proof, now)
+    return why or source_corroboration(idea)
+
+
+def source_corroboration(idea: DeskIdea) -> str | None:
+    """News and flow ideas need the corroboration F attaches (R4); others need none."""
+    p = idea.proof.predicates
+    if idea.source == IdeaSource.NEWS and not p.get("material_news"):
+        return "news_not_material"
+    if idea.source == IdeaSource.UW_FLOW:
+        if idea.proof.kind == ProofKind.EQUITY_THESIS:
+            if not p.get("flow_plus_thesis"):
+                return "flow_without_thesis"
+        elif not (p.get("material_news") and p.get("flow_plus_news")):
+            return "flow_without_news"
+    return None
