@@ -1048,13 +1048,28 @@ class OptionsLedger:
             if q:
                 c.execute("UPDATE opt_orders SET leg_quotes_json=? WHERE client_order_id=? AND structure_id=?"
                           " AND leg_quotes_json='{}'", (_quotes_json(q), cid, sid))
+        for cid, g in (d.get("order_grades") or {}).items():
+            if g in ("realtime", "delayed", "indicative"):
+                c.execute("UPDATE opt_orders SET quote_grade=? WHERE client_order_id=? AND structure_id=?", (g, cid, sid))
         for f in d.get("leg_fills") or []:
             if not self._one(c, "SELECT 1 AS x FROM opt_orders WHERE client_order_id=?", (f["cid"],)):
                 continue
+            # the carried record is the order's cumulative leg fill; store only the increment
+            rows = self._q(c, "SELECT source, qty, price FROM opt_fills WHERE client_order_id=? AND contract=?",
+                           (f["cid"], f["contract"]))
+            if any(r["source"] != "book_sync" for r in rows):
+                continue  # broker-event evidence already covers this leg
+            q_old = sum(int(r["qty"]) for r in rows)
+            v_old = sum(int(r["qty"]) * float(r["price"]) for r in rows)
+            q_new = int(f["qty"])
+            dq = q_new - q_old
+            if dq == 0 or abs(q_new) < abs(q_old) or (q_old and (q_new > 0) != (q_old > 0)):
+                continue
+            price = round((q_new * float(f["price"]) - v_old) / dq, 6)
             c.execute("INSERT OR IGNORE INTO opt_fills(evidence_id, structure_id, client_order_id, contract, qty,"
                       " price, at, source) VALUES (?,?,?,?,?,?,?,?)",
-                      (_sha(f["cid"], f["contract"], f["qty"], f["price"], f["at"]), sid, f["cid"], f["contract"],
-                       int(f["qty"]), float(f["price"]), str(f["at"]), "book_sync"))
+                      (_sha(f["cid"], f["contract"], q_new, f["price"], f["at"]), sid, f["cid"], f["contract"],
+                       dq, price, str(f["at"]), "book_sync"))
 
     @staticmethod
     def _cid_units(d: Mapping[str, Any], cid: str) -> int:
@@ -1096,7 +1111,9 @@ class OptionsLedger:
                           " limit_net, quote_grade, broker_order_id, filled_qty, avg_net, prepared_at, reason)"
                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (cid, sid, purpose, n, max(q_init, 1), status,
-                           d.get("limit_debit") if purpose == "open" else None, d.get("quote_grade") or "indicative",
+                           d.get("limit_debit") if purpose == "open" else None,
+                           (d.get("order_grades") or {}).get(cid)
+                           or ((d.get("quote_grade") or "indicative") if purpose == "open" else "indicative"),
                            oid, filled, avg if filled else None, self._now(),
                            d.get("exit_reason") if purpose == "close" else None))
             elif row["status"] not in TERMINAL_ORDER:

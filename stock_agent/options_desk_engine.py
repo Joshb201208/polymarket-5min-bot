@@ -76,6 +76,11 @@ class DeskHooks:
     quote_delay_s: int = 0  # only for a verified delayed feed
 
 
+# exits that must happen even without a usable quote (market fallback, urgent on retry)
+_DEADLINE_EXITS = (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC, ExitReason.DTE_EXIT,
+                   ExitReason.EVENT_EXIT)
+
+
 async def _maybe(x: Any) -> Any:
     return await x if inspect.isawaitable(x) else x
 
@@ -294,6 +299,9 @@ class DeskEngineMixin:
         conflict = self._role_conflict(sym, spec.role)
         if conflict:
             return ScanOutcome(sym, None, conflict)
+        probe = self._credit_probe_state(f)
+        if probe == "latched":
+            return ScanOutcome(sym, None, "credit families paused: mleg credit-sign probe latched", final=False)
         if len(self.live()) >= self.settings.max_open_structures:  # type: ignore[attr-defined]
             return ScanOutcome(sym, None, "structure count limit")
         lock = self._capital_lock  # type: ignore[attr-defined]
@@ -324,6 +332,8 @@ class DeskEngineMixin:
         if self._now() >= deadline:  # type: ignore[attr-defined]
             return ScanOutcome(sym, None, "idea deadline passed", final=False)
         lots = self._lots(spec, sel, stage, equity, idea)
+        if probe == "pending":
+            lots = min(lots, 1)  # first live mleg credit order is the one-lot probe
         if lots < 1:
             return ScanOutcome(sym, None, "max loss per lot above the hard cap")
         dividends = None
@@ -402,6 +412,7 @@ class DeskEngineMixin:
             self.structures.append(st)  # type: ignore[attr-defined]
             self._save()  # type: ignore[attr-defined]
         st.order_quotes[st.open_client_id] = self._leg_quotes(chain.quotes, sel.legs)
+        st.order_grades[st.open_client_id] = sel.grade.value
         self._save()  # type: ignore[attr-defined]
         return await self._v2_submit(st, sel, intent_for, risk)
 
@@ -483,6 +494,7 @@ class DeskEngineMixin:
                     prev = st.order_quotes.get(st.open_client_id or "", {})
                     st.open_client_id = _cid("open", st.id, attempt)
                     st.order_quotes[st.open_client_id] = prev  # same priced chain, re-laddered
+                    st.order_grades[st.open_client_id] = st.quote_grade or QuoteGrade.INDICATIVE.value
                     st.state = StructState.PENDING.value
                     self._save()  # type: ignore[attr-defined]
             st.limit_debit = limit
@@ -496,6 +508,7 @@ class DeskEngineMixin:
                 st.state = StructState.VOID.value
                 st.note(f"open rejected: {e.message}")
                 self._save()  # type: ignore[attr-defined]
+                await self._credit_probe_on_reject(st, e)
                 if self.settings.exec_v2:  # type: ignore[attr-defined]
                     from stock_agent.options_exec import classify_error
 
@@ -513,6 +526,7 @@ class DeskEngineMixin:
             order = await self._wait_or_cancel(order)  # type: ignore[attr-defined]
             self._apply_open_order(st, order)  # type: ignore[attr-defined]  # applies _v2_after_fill
             self._save()  # type: ignore[attr-defined]
+            await self._credit_probe_on_fill(st, order)
             if st.st is not StructState.VOID:
                 break
         if st.st is StructState.OPEN:
@@ -522,6 +536,77 @@ class DeskEngineMixin:
         if st.st is StructState.PENDING:
             return ScanOutcome(st.underlying, None, "open order still working", final=False)
         return ScanOutcome(st.underlying, None, f"not filled ({order.status if order else 'not sent'})")
+
+    # ------------------------------------------------------------ mleg credit-sign probe
+    # Alpaca's mleg credit sign is verified from the docs but not live. The first credit
+    # multi-leg open is one lot; a broker rejection of it, or a fill on the wrong side of
+    # zero, latches a persisted pause on credit families and alerts the owner.
+    CREDIT_PROBE_KEY = "credit_probe"
+    _PROBE_BENIGN = frozenset({"retryable", "uncertain", "auth", "market_hours", "buying_power", "expiry_cutoff",
+                               "expiring_today_limit", "not_tradable"})
+
+    def _credit_probe_state(self, f: Family | str | None) -> str | None:
+        """None = probe does not apply; else pending | verified | latched."""
+        try:
+            spec = REGISTRY[Family(f)]
+        except (ValueError, KeyError):
+            return None
+        if not (spec.credit and spec.legs > 1):
+            return None
+        rec = self.meta.get(self.CREDIT_PROBE_KEY) or {}  # type: ignore[attr-defined]
+        return str(rec.get("state") or "pending")
+
+    def clear_credit_probe_latch(self, *, by: str) -> None:
+        """Owner action after inspecting the broker: re-arms the one-lot probe."""
+        prev = self.meta.pop(self.CREDIT_PROBE_KEY, None)  # type: ignore[attr-defined]
+        self._save()  # type: ignore[attr-defined]
+        self._j("options.credit_probe_cleared", by=by, previous=prev)  # type: ignore[attr-defined]
+
+    async def _credit_probe_latch(self, st: Structure, why: str) -> None:
+        self.meta[self.CREDIT_PROBE_KEY] = {  # type: ignore[attr-defined]
+            "state": "latched", "reason": why, "structure_id": st.id, "family": st.family,
+            "at": self._now().isoformat()}  # type: ignore[attr-defined]
+        self._save()  # type: ignore[attr-defined]
+        self._j("options.credit_probe_latched", structure_id=st.id, family=st.family,  # type: ignore[attr-defined]
+                underlying=st.underlying, reason=why)
+        await self._alert("critical", "Options credit families paused",  # type: ignore[attr-defined]
+                          f"{st.underlying} {st.family} probe: {why}. Credit spreads and condors stay paused "
+                          "until the owner checks the broker and clears the latch.", key=f"opt-credit-probe-{st.id}")
+
+    async def _credit_probe_on_reject(self, st: Structure, e: BrokerError) -> None:
+        if self._credit_probe_state(st.family) != "pending":
+            return
+        from stock_agent.options_exec import classify_error
+
+        kind = classify_error(e).kind.value
+        if kind not in self._PROBE_BENIGN:
+            await self._credit_probe_latch(st, f"broker rejected the probe order ({kind}): {e.message}")
+
+    async def _credit_probe_on_fill(self, st: Structure, order: Any) -> None:
+        if self._credit_probe_state(st.family) != "pending" or order is None:
+            return
+        from stock_agent.options_exec import read_fill
+        from stock_agent.options_structs import LegSpec, to_exec_legs
+
+        legs = to_exec_legs([LegSpec(lg.symbol, lg.side, lg.type, lg.strike, date.fromisoformat(lg.expiry), lg.ratio)
+                             for lg in st.legs])
+        r = read_fill(order, legs)
+        if r.units <= 0:
+            return  # nothing filled: the probe is still pending
+        if r.net is None:
+            self._j("options.credit_probe_unverified", structure_id=st.id,  # type: ignore[attr-defined]
+                    reason="leg fill price missing")
+            await self._alert("warning", "Options credit probe unverified",  # type: ignore[attr-defined]
+                              f"{st.underlying} {st.family}: a leg fill price is missing; the probe stays pending.",
+                              key=f"opt-credit-probe-unverified-{st.id}")
+            return
+        if r.net >= 0:
+            await self._credit_probe_latch(st, f"credit order filled at net {r.net:+.4f} (paid, not received)")
+            return
+        self.meta[self.CREDIT_PROBE_KEY] = {"state": "verified", "structure_id": st.id, "net": r.net,  # type: ignore[attr-defined]
+                                            "at": self._now().isoformat()}  # type: ignore[attr-defined]
+        self._save()  # type: ignore[attr-defined]
+        self._j("options.credit_probe_verified", structure_id=st.id, net=r.net)  # type: ignore[attr-defined]
 
     @staticmethod
     def _v2_after_fill(st: Structure) -> None:
@@ -555,21 +640,28 @@ class DeskEngineMixin:
         return out
 
     def _note_leg_fills(self, st: Structure, order: Any, purpose: str) -> None:
-        """Per-leg fill evidence from the broker order (idempotent per order and contract)."""
+        """Per-leg fill evidence from the broker order: one cumulative record per order and contract."""
         cid = order.client_order_id or (st.open_client_id if purpose == "open" else st.close_client_id) or ""
-        seen = {(f.get("cid"), f.get("contract")) for f in st.leg_fills}
+        idx = {(f.get("cid"), f.get("contract")): i for i, f in enumerate(st.leg_fills)}
         children = list(order.legs or ())
         if not children and len(st.legs) == 1:
             children = [order]
         for bo in children:
             sym = bo.symbol or (st.legs[0].symbol if len(st.legs) == 1 else "")
             qty = int(round(bo.filled_qty or 0))
-            if not sym or qty <= 0 or bo.filled_avg_price is None or (cid, sym) in seen:
+            if not sym or qty <= 0 or bo.filled_avg_price is None:
                 continue
             at = bo.filled_at or order.filled_at or order.updated_at or self._now()  # type: ignore[attr-defined]
-            st.leg_fills.append({"cid": cid, "purpose": purpose, "contract": sym,
-                                 "qty": qty if bo.side == "buy" else -qty, "price": float(bo.filled_avg_price),
-                                 "at": at.isoformat()})
+            rec = {"cid": cid, "purpose": purpose, "contract": sym, "qty": qty if bo.side == "buy" else -qty,
+                   "price": float(bo.filled_avg_price), "at": at.isoformat()}
+            # broker leg fills are cumulative per order: keep the latest reading, the ledger
+            # records the increment as its own slice
+            i = idx.get((cid, sym))
+            if i is None:
+                idx[(cid, sym)] = len(st.leg_fills)
+                st.leg_fills.append(rec)
+            elif abs(rec["qty"]) > abs(int(st.leg_fills[i]["qty"])):
+                st.leg_fills[i] = rec
 
     # ------------------------------------------------------------ exits
     @staticmethod
@@ -716,8 +808,7 @@ class DeskEngineMixin:
         expiry/assignment-driven exits fall back to market without a usable quote."""
         from stock_agent.options_manager import _cid
 
-        urgent = reason in (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC,
-                            ExitReason.DTE_EXIT, ExitReason.REPAIR) and st.close_attempts >= 1
+        urgent = reason in (*_DEADLINE_EXITS, ExitReason.REPAIR) and st.close_attempts >= 1
         fracs: list[float | None] = [None] if urgent or st.close_attempts >= 3 else (
             [self.settings.limit_slippage_frac, 0.6, 1.0] if st.close_attempts == 0 else [1.0])  # type: ignore[attr-defined]
         status = "not sent"
@@ -743,8 +834,7 @@ class DeskEngineMixin:
                     if abs(limit) < 0.005:
                         limit = None  # never send a "-0.00" / zero-price limit
                 if limit is None:
-                    if reason in (ExitReason.TIME_EXIT, ExitReason.EX_DIVIDEND, ExitReason.SHORT_EXTRINSIC,
-                                  ExitReason.DTE_EXIT):
+                    if reason in _DEADLINE_EXITS:
                         st.note("no usable quote for a deadline exit; closing at market")
                     else:
                         st.note("close skipped: no usable quote")
@@ -752,6 +842,8 @@ class DeskEngineMixin:
                         return "no usable quote"
             st.close_client_id = _cid("close", st.id, st.close_attempts * 10 + i)
             st.order_quotes[st.close_client_id] = self._leg_quotes(quotes, st.legs)
+            st.order_grades[st.close_client_id] = (  # the exit's own feed grade, never the entry's
+                self._desk.option_feed_grade if self._desk else QuoteGrade.INDICATIVE.value)
             st.exit_reason = reason.value
             st.state = StructState.CLOSING.value
             self._save()  # type: ignore[attr-defined]
