@@ -15,6 +15,7 @@ from stock_agent.broker import BrokerError, BrokerOrder
 from tests.options_desk_shapes import DESK_CASES
 from tests.test_options_desk_engine_gates import evaluate, seed
 from tests.test_options_desk_engine_gates import manager as _manager
+from tests.options_support import set_capabilities
 
 
 PCS = next(c for c in DESK_CASES if c.family == "put_credit_spread")
@@ -170,7 +171,7 @@ def test_probe_state_is_keyed_per_broker(world, tmp_path):
     m = manager(world, tmp_path, PCS)
     out = evaluate(m, PCS, world)
     assert out.opened and _probe(m) == "verified"
-    m.broker.capabilities = SimpleNamespace(name="ibkr", market_orders_for_options=False)
+    set_capabilities(m.broker, SimpleNamespace(name="ibkr", market_orders_for_options=False))
     assert m._credit_probe_state("put_credit_spread") == "pending"
     st = m.get(out.opened)
     run(m._credit_probe_latch(st, "ibkr probe"))
@@ -178,5 +179,5 @@ def test_probe_state_is_keyed_per_broker(world, tmp_path):
     assert m.meta["credit_probe"]["ibkr"]["state"] == "latched"
     m.clear_credit_probe_latch(by="owner")
     assert set(m.meta["credit_probe"]) == {"alpaca"} and m._credit_probe_state("put_credit_spread") == "pending"
-    del m.broker.capabilities
+    set_capabilities(m.broker, None)
     assert m._credit_probe_state("put_credit_spread") == "verified"

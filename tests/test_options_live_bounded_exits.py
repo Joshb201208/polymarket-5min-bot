@@ -19,6 +19,7 @@ from stock_agent.options_exec import close_value_floor
 from stock_agent.options_manager import OptionsManager
 from stock_agent.options_policy import ExitReason
 from tests.test_options_capped_urgent_close import _close_bodies, _opened
+from tests.options_support import set_capabilities
 
 IBKR_CAPS = SimpleNamespace(name="ibkr", market_orders_for_options=False)
 
@@ -42,7 +43,7 @@ def test_bounded_exits_whenever_the_account_is_live(broker, bounded):
 
 
 def _live(m):
-    m.broker.capabilities = IBKR_CAPS
+    set_capabilities(m.broker, IBKR_CAPS)
 
 
 def test_live_urgent_close_of_a_long_structure_ladders_down_never_market(world, tmp_path):

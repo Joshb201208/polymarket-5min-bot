@@ -27,6 +27,7 @@ from stock_agent.options_policy import ExitReason
 from stock_agent.risk_manager import RiskVerdict
 from tests.fakes import occ_symbol
 from tests.options_support import EXP, make_manager
+from tests.options_support import set_capabilities
 
 P95 = occ_symbol("AAA", EXP, "put", 95)
 P90 = occ_symbol("AAA", EXP, "put", 90)
@@ -428,7 +429,7 @@ def test_live_v1_urgent_close_is_a_bounded_limit_never_market(world, tmp_path):
     assert out.opened, out.reason
     st = m.get(out.opened)
     assert not m.is_v2(st)
-    m.broker.capabilities = SimpleNamespace(name="ibkr", market_orders_for_options=False)
+    set_capabilities(m.broker, SimpleNamespace(name="ibkr", market_orders_for_options=False))
     st.close_attempts = 2  # urgent: the paper path would sell at market
     run(m._close(st, ExitReason.TIME_EXIT, world.clock.now()))
     closes = [r.json for r in world.orders_sent() if isinstance(r.json, dict)

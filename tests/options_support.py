@@ -194,3 +194,15 @@ def main_config(**overrides):
         env[name] = ("true" if value else "false") if isinstance(value, bool) else str(value)
     settings = load_settings(environ=env, load_dotenv_file=False, require_runtime_secrets=False)
     return Config(**{name: getattr(settings, name) for name in Settings.model_fields})
+
+
+def set_capabilities(broker, caps):
+    """Give this one broker instance ``capabilities`` (None restores the class's own).
+    Works whether or not the class defines a getter-only ``capabilities`` property."""
+    base = getattr(broker, "_caps_base_class", None) or type(broker)
+    if caps is None:
+        broker.__class__ = base
+        return broker
+    broker.__class__ = type(base.__name__, (base,), {"capabilities": property(lambda _self: caps),
+                                                     "_caps_base_class": base})
+    return broker
