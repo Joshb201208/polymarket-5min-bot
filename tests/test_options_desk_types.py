@@ -86,3 +86,18 @@ def test_structure_new_fields_round_trip_and_old_reader_drops_them():
     old["from_the_future"] = 1
     o = Structure.from_dict(old)
     assert o.family is None and family_of("bull_call_spread", o.family) is Family.CALL_DEBIT_SPREAD
+
+
+def test_to_exec_legs_round_trip_with_c():
+    from datetime import date
+
+    from stock_agent.options_exec import close_legs
+    from stock_agent.options_structs import LegSpec, to_exec_legs
+
+    exp = date(2026, 12, 24)
+    legs = [LegSpec("AAA261224P00095000", "sell", "put", 95.0, exp), LegSpec("AAA261224P00090000", "buy", "put", 90.0, exp)]
+    opened = to_exec_legs(legs)
+    assert [(e.side, e.intent) for e in opened] == [("sell", "sell_to_open"), ("buy", "buy_to_open")]
+    closed = to_exec_legs(legs, closing=True)
+    assert [(e.side, e.intent) for e in closed] == [("buy", "buy_to_close"), ("sell", "sell_to_close")]
+    assert closed == close_legs(opened)

@@ -6,7 +6,7 @@ Pure data, no I/O. ``LegSpec`` lives here so every slice imports one shape;
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -71,3 +71,17 @@ class EquityLink:
     position_id: str
     role: Literal["protects", "covers", "secures_cash"]
     shares: int
+
+
+def to_exec_legs(legs: Sequence[LegSpec], *, closing: bool = False) -> list:
+    """INTERFACES §13: A's legs as C's ``ExecLeg`` (opening, or reversed for a close)."""
+    from stock_agent.options_exec import ExecLeg
+
+    out = []
+    for lg in legs:
+        if closing:
+            side = "sell" if lg.side == "buy" else "buy"
+            out.append(ExecLeg(lg.symbol, side, lg.close_intent, lg.ratio))
+        else:
+            out.append(ExecLeg(lg.symbol, lg.side, lg.open_intent, lg.ratio))
+    return out
