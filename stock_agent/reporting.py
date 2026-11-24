@@ -328,6 +328,7 @@ def format_input_health_table(health_registry: Any | None) -> tuple[str, list[di
         "ok": "✅",
         "degraded": "⚠️",
         "stale": "⚠️",
+        "plan_blocked": "🔒",
         "unhealthy": "🚨",
         "dead": "🚨",
         "absent": "•",
@@ -344,12 +345,35 @@ def format_input_health_table(health_registry: Any | None) -> tuple[str, list[di
             continue
         icon = icon_map.get(state, "•")
         req_tag = " (required)" if req else " (backup)"
-        note = f" — {err[:90]}" if err and state in ("degraded", "unhealthy", "ok", "stale", "dead", "absent") else ""
+        meta_parts: list[str] = []
+        if r.get("tier"):
+            meta_parts.append(f"tier `{r['tier']}`")
+        if r.get("quote_grade"):
+            meta_parts.append(f"grade `{r['quote_grade']}`")
+        if r.get("quota_used") is not None and r.get("quota_limit"):
+            lim = int(r["quota_limit"])
+            if lim > 0:
+                pct = float(r["quota_used"]) / lim * 100.0
+                meta_parts.append(f"quota {int(r['quota_used']):,}/{lim:,} ({pct:.1f}%)")
+        if state == "plan_blocked":
+            code = r.get("last_status_code") or 403
+            meta_parts.append(f"plan-blocked (HTTP {code}; suppressed 24h)")
+        elif err and state in ("degraded", "unhealthy", "ok", "stale", "dead", "absent"):
+            meta_parts.append(err[:90])
+        note = " — " + "; ".join(meta_parts) if meta_parts else ""
         lines.append(f"{icon} **{prov} {cap}**{req_tag}: {state}{note}")
 
     if not lines:
         return ("All active data sources are healthy.", rows)
-    return ("\n".join(lines[:16]), rows)
+    out_lines: list[str] = []
+    char_used = 0
+    for ln in lines[:24]:
+        add = len(ln) + (1 if out_lines else 0)
+        if char_used + add > 1024:
+            break
+        out_lines.append(ln)
+        char_used += add
+    return ("\n".join(out_lines), rows)
 
 
 def _holding_stop_status(h: Holding, snap: BookSnapshot) -> tuple[str, bool]:
@@ -429,6 +453,7 @@ class ReportBuilder:
         price_service: Any | None = None,
         health_registry: Any | None = None,
         options_store: Any | None = None,
+        options_ledger: Any | None = None,
         calendar: Any | None = None,
         research_store: Any | None = None,
         benchmark_tracker: BenchmarkTracker | None = None,
@@ -439,6 +464,7 @@ class ReportBuilder:
         self.price_service = price_service
         self.health_registry = health_registry
         self.options_store = options_store
+        self.options_ledger = options_ledger
         self._options_store_failed = False
         self.calendar = calendar
         self.research_store = research_store
@@ -2899,6 +2925,12 @@ class ReportBuilder:
             "cluster_cap": "48% theme cluster cap",
             "max_positions": "20-stock slot limit",
         }
+        rk_low = str(reason_key or "").strip().lower()
+        head_only = rk_low.partition(":")[0]
+        if head_only.startswith(("opt_", "desk_", "account_stress_")) or head_only in {"wide_leg", "illiquid", "no_expiry", "needs_greeks", "reward_risk"}:
+            from stock_agent.options_reporting import humanize_option_block_reason
+
+            return redact_secrets_in_text(humanize_option_block_reason(reason_key))
         if ":" in reason_key:
             head, sub = reason_key.split(":", 1)
             head_lbl = labels.get(head, head.replace("_", " "))
@@ -2985,6 +3017,203 @@ class ReportBuilder:
                 lines.append("• Zero fills: no candidate cleared all entry gates in this window.")
 
         return "\n".join(lines)[:1024]
+
+    # ------------------------------------------------------- Options Desk (Slice H)
+
+    def _resolve_options_live_and_risk(
+        self,
+        snapshot: BookSnapshot | None,
+        live_structures: Sequence[Any] | None = None,
+    ) -> tuple[list[Any], int, float, int]:
+        """Return (live_structs, unknown_risk_count, unrealized_pnl_usd, unmarked_count)."""
+        from stock_agent.options_reporting import read_live_structures_from_ledger
+
+        if live_structures is not None:
+            structs = list(live_structures)
+        else:
+            db_live = read_live_structures_from_ledger(self.ledger, self.options_ledger)
+            structs = db_live if db_live else self._load_options_structures()
+
+        unknown_extra = 0
+        unreal_total = 0.0
+        unmarked = 0
+
+        if structs and not isinstance(structs[0], Mapping):
+            from stock_agent.options_book import open_pnl, structure_mark
+
+            live_objs = [
+                s for s in structs
+                if getattr(s, "st", None) is not None and s.st.live
+            ]
+            _, tot_unk = self._option_risk(live_objs, snapshot)
+            obj_nulls = sum(1 for s in live_objs if getattr(s, "max_loss", None) is None)
+            unknown_extra = max(0, tot_unk - obj_nulls)
+            marks = self._option_marks(snapshot, live_objs)
+            for s in live_objs:
+                if str(getattr(s, "state", "")) == "pending":
+                    continue
+                m = structure_mark(s, marks)
+                p = open_pnl(s, m) if m is not None else None
+                if p is None:
+                    unmarked += 1
+                else:
+                    unreal_total += float(p)
+            return (live_objs, unknown_extra, unreal_total, unmarked)
+
+        if snapshot is not None and snapshot.legs and not structs:
+            held_syms = {leg.underlying for leg in snapshot.legs}
+            unknown_extra = len(held_syms)
+
+        for d in structs:
+            if isinstance(d, Mapping):
+                st_s = str(d.get("state") or "open").lower()
+                if st_s in {"open", "closing"}:
+                    u = d.get("unrealised_usd")
+                    if u is None:
+                        unmarked += 1
+                    else:
+                        unreal_total += float(u)
+        return (structs, unknown_extra, unreal_total, unmarked)
+
+    async def build_options_live_risk_panel(
+        self,
+        *,
+        snapshot: BookSnapshot | None = None,
+        session_date: date | None = None,
+        live_structures: Sequence[Any] | None = None,
+        session_new_risk_usd: float = 0.0,
+        session_new_count: int = 0,
+        all_probation: bool | None = None,
+        earnings_risk_usd: float = 0.0,
+        desk_session_pnl_usd: float = 0.0,
+        desk_rolling20_pnl_usd: float = 0.0,
+        upcoming_earnings: Mapping[str, date | str] | None = None,
+        quote_grade: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Build the in-place Live Options Risk Panel (R3 budgets, Greeks, expiries, earnings, health)."""
+        from stock_agent.options_reporting import (
+            read_family_stages_from_ledger,
+            render_options_live_risk_panel,
+        )
+
+        now_et = self._now_et()
+        sess_d = session_date or now_et.date()
+        snap = snapshot if snapshot is not None else (self.ledger.latest_snapshot() if self.ledger else None)
+        eq_usd = float(snap.equity) if snap is not None and snap.equity is not None else None
+
+        structs, unk_extra, _, _ = self._resolve_options_live_and_risk(snap, live_structures)
+        if all_probation is None:
+            stages = read_family_stages_from_ledger(self.ledger, self.options_ledger)
+            all_probation = not any(v == "active" for v in stages.values())
+
+        return render_options_live_risk_panel(
+            session_date=sess_d,
+            now_et=now_et,
+            equity_usd=eq_usd,
+            live_structures=structs,
+            unknown_risk_count=unk_extra,
+            session_new_risk_usd=session_new_risk_usd,
+            session_new_count=session_new_count,
+            all_probation=bool(all_probation),
+            earnings_risk_usd=earnings_risk_usd,
+            desk_session_pnl_usd=desk_session_pnl_usd,
+            desk_rolling20_pnl_usd=desk_rolling20_pnl_usd,
+            upcoming_earnings=upcoming_earnings,
+            health_registry=self.health_registry,
+            default_quote_grade=quote_grade,
+        )
+
+    async def build_daily_options_brief(
+        self,
+        *,
+        snapshot: BookSnapshot | None = None,
+        session_date: date | None = None,
+        live_structures: Sequence[Any] | None = None,
+        closed_today_rows: Sequence[Mapping[str, Any]] | None = None,
+        events_today: Sequence[Mapping[str, Any]] | None = None,
+        blocked_counts: Mapping[str, int] | None = None,
+        assignment_cap_notes: Sequence[str] = (),
+        upcoming_earnings: Mapping[str, date | str] | None = None,
+        quote_grade: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Build the end-of-day Daily Options Desk Brief."""
+        from stock_agent.options_reporting import (
+            _parse_iso_dt,
+            read_blocked_ideas_from_journal,
+            read_closed_rows_from_ledger,
+            read_session_events_from_ledger,
+            render_daily_options_brief,
+        )
+
+        now_et = self._now_et()
+        sess_d = session_date or now_et.date()
+        snap = snapshot if snapshot is not None else (self.ledger.latest_snapshot() if self.ledger else None)
+        eq_usd = float(snap.equity) if snap is not None and snap.equity is not None else None
+
+        structs, unk_extra, unreal_usd, unmarked_n = self._resolve_options_live_and_risk(snap, live_structures)
+
+        if closed_today_rows is None:
+            all_closed = read_closed_rows_from_ledger(self.ledger, self.options_ledger)
+            closed_today = [
+                r for r in all_closed
+                if (_parse_iso_dt(r.get("closed_at")) and _parse_iso_dt(r.get("closed_at")).astimezone(ET).date() == sess_d)
+            ]
+        else:
+            closed_today = list(closed_today_rows)
+
+        evs = list(events_today) if events_today is not None else read_session_events_from_ledger(self.ledger, sess_d)
+        j_counts, j_notes = read_blocked_ideas_from_journal(self.ledger, sess_d)
+        merged_blocked = dict(j_counts)
+        for k, v in (blocked_counts or {}).items():
+            merged_blocked[str(k)] = merged_blocked.get(str(k), 0) + int(v or 0)
+        merged_notes = list(dict.fromkeys([*j_notes, *assignment_cap_notes]))
+
+        return render_daily_options_brief(
+            session_date=sess_d,
+            equity_usd=eq_usd,
+            live_structures=structs,
+            closed_today_rows=closed_today,
+            events_today=evs,
+            unrealized_pnl_usd=unreal_usd,
+            unmarked_count=unmarked_n,
+            unknown_risk_count=unk_extra,
+            blocked_counts=merged_blocked,
+            assignment_cap_notes=merged_notes,
+            upcoming_earnings=upcoming_earnings,
+            health_registry=self.health_registry,
+            default_quote_grade=quote_grade,
+        )
+
+    async def build_weekly_options_scorecard(
+        self,
+        *,
+        as_of_date: date | None = None,
+        closed_rows: Sequence[Mapping[str, Any]] | None = None,
+        family_stages: Mapping[str, str] | None = None,
+        quote_grade: str = "indicative",
+        hedge_budget_pct_used: float | None = None,
+        hedge_stress_reduction_ok: bool = True,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Build the Weekly Per-Family Options Scorecard with authoritative R6 verdicts on pnl_live_equiv."""
+        from stock_agent.options_reporting import (
+            read_closed_rows_from_ledger,
+            read_family_stages_from_ledger,
+            render_weekly_options_scorecard,
+        )
+
+        ref_d = as_of_date or self._now_et().date()
+        rows = list(closed_rows) if closed_rows is not None else read_closed_rows_from_ledger(self.ledger, self.options_ledger)
+        stages = dict(family_stages) if family_stages is not None else read_family_stages_from_ledger(self.ledger, self.options_ledger)
+
+        return render_weekly_options_scorecard(
+            as_of_date=ref_d,
+            closed_rows=rows,
+            family_stages=stages,
+            quote_grade=quote_grade,
+            hedge_budget_pct_used=hedge_budget_pct_used,
+            hedge_stress_reduction_ok=hedge_stress_reduction_ok,
+            health_registry=self.health_registry,
+        )
 
 
 __all__ = [

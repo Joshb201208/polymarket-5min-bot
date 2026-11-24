@@ -18,7 +18,7 @@ from stock_agent.models import DailySummary, Position, Signal, Thesis, Trade
 logger = logging.getLogger(__name__)
 
 _DISCORD_SECRET_RE = re.compile(
-    r"(?i)(\b(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|apikey|api_key|token|secret)\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};&]+)"
+    r"(?i)((?:[?&]|\b)(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|orats[_-]?token|uw[_-]?api[_-]?key|apikey|api_key|token|secret)\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};&]+)"
 )
 
 
@@ -28,6 +28,7 @@ def _scrub_discord_error(text: str) -> str:
     return _DISCORD_SECRET_RE.sub(r"\1[REDACTED]", str(text))
 
 DISCORD_API = "https://discord.com/api/v10"
+SUPPRESS_NOTIFICATIONS_FLAG = 1 << 12  # 4096 — silent post/panel without push buzz
 MAX_CONTENT_LENGTH = 2000
 MAX_EMBEDS_PER_MESSAGE = 10
 MAX_EMBED_TOTAL_CHARS = 6000
@@ -223,6 +224,17 @@ class DiscordReporter:
             return bool(val)
         return os.environ.get("DISCORD_ENABLE_LEGACY_EXTRAS", "").strip().lower() in {"1", "true", "yes", "on"}
 
+    def options_channel(self, fallback_key: str) -> str:
+        """Route options-desk posts to optional #options-desk if configured, else fallback channel."""
+        dedicated = (
+            str(self.channels.get("options_desk") or "").strip()
+            or str(getattr(self.config, "DISCORD_CH_OPTIONS_DESK", "") or "").strip()
+            or os.environ.get("DISCORD_CH_OPTIONS_DESK", "").strip()
+        )
+        if dedicated:
+            return dedicated
+        return str(self.channels.get(fallback_key, "") or "")
+
     def build_critical_mention(self, title: str) -> tuple[str, dict[str, Any]]:
         """Return (content, allowed_mentions) that triggers a phone notification."""
         clean_title = _clamp_optional(title, 300)
@@ -262,6 +274,7 @@ class DiscordReporter:
         embeds: list[dict[str, Any]] | None = None,
         allowed_mentions: dict[str, Any] | None = None,
         reply_to_message_id: str | None = None,
+        suppress_notifications: bool = False,
     ) -> SendOutcome:
         """Single HTTP attempt with full Discord validation and structured outcome for AlertService."""
         if not self.token:
@@ -282,6 +295,8 @@ class DiscordReporter:
 
         for idx, batch in enumerate(batches):
             payload: dict[str, Any] = {"allowed_mentions": mentions}
+            if suppress_notifications:
+                payload["flags"] = SUPPRESS_NOTIFICATIONS_FLAG
             if idx == 0 and content:
                 payload["content"] = _clamp_optional(content, MAX_CONTENT_LENGTH)
             if batch:
@@ -352,6 +367,82 @@ class DiscordReporter:
 
         return SendOutcome(ok=True, status_code=200, message_id=last_message_id)
 
+    async def edit_payload_once(
+        self,
+        channel_id: str,
+        message_id: str,
+        *,
+        content: str | None = None,
+        embeds: list[dict[str, Any]] | None = None,
+        allowed_mentions: dict[str, Any] | None = None,
+    ) -> SendOutcome:
+        """PATCH an existing Discord message in place (used for the Live Options Risk Panel)."""
+        if not self.token:
+            return SendOutcome(ok=False, permanent_error=True, error="discord_not_configured")
+        if not channel_id or not message_id:
+            return SendOutcome(ok=False, permanent_error=True, error="missing_channel_or_message_id")
+
+        mentions = allowed_mentions if allowed_mentions is not None else {"parse": []}
+        url = f"{DISCORD_API}/channels/{channel_id}/messages/{message_id}"
+        client = await self._get_client()
+
+        batches = chunk_embeds_for_discord(embeds or [], mode=self.mode) if embeds else [[]]
+        first_batch = batches[0] if batches else []
+        payload: dict[str, Any] = {
+            "allowed_mentions": mentions,
+            "content": _clamp_optional(content, MAX_CONTENT_LENGTH) if content else "",
+            "embeds": first_batch,
+        }
+        try:
+            resp = await client.patch(url, json=payload)
+            if resp.status_code == 429:
+                retry_after = 1.0
+                try:
+                    retry_after = float(resp.json().get("retry_after", 1.0))
+                except Exception:
+                    pass
+                return SendOutcome(ok=False, status_code=429, retry_after_sec=max(retry_after, 0.1), error="rate_limited")
+            if resp.status_code in (401, 403):
+                return SendOutcome(ok=False, status_code=resp.status_code, auth_error=True, error=f"http_{resp.status_code}")
+            if resp.status_code == 404:
+                return SendOutcome(ok=False, status_code=404, permanent_error=True, error="http_404")
+            if 400 <= resp.status_code < 500:
+                return SendOutcome(ok=False, status_code=resp.status_code, permanent_error=True, error=f"http_{resp.status_code}")
+            resp.raise_for_status()
+            return SendOutcome(ok=True, status_code=resp.status_code, message_id=str(message_id))
+        except httpx.HTTPStatusError as e:
+            return SendOutcome(ok=False, status_code=e.response.status_code, error=f"http_{e.response.status_code}")
+        except Exception as e:
+            clean_err = _scrub_discord_error(str(e))
+            return SendOutcome(ok=False, error=f"{type(e).__name__}: {clean_err}")
+
+    async def upsert_live_panel(
+        self,
+        channel_id: str,
+        embeds: list[dict[str, Any]],
+        *,
+        message_id: str | None = None,
+        content: str | None = None,
+    ) -> SendOutcome:
+        """Edit an existing session panel in place, or POST silently if missing/deleted (404)."""
+        if message_id:
+            edited = await self.edit_payload_once(
+                channel_id,
+                message_id,
+                content=content,
+                embeds=embeds,
+            )
+            if edited.ok:
+                return edited
+            if edited.status_code != 404:
+                return edited
+        return await self.send_payload_once(
+            channel_id,
+            content=content,
+            embeds=embeds,
+            suppress_notifications=True,
+        )
+
     async def send_embed(
         self,
         channel_id: str,
@@ -359,6 +450,7 @@ class DiscordReporter:
         *,
         content: str | None = None,
         allowed_mentions: dict[str, Any] | None = None,
+        suppress_notifications: bool = False,
     ) -> bool:
         """POST an embed to a Discord channel with bounded retry."""
         return await self._send_multi_embed(
@@ -366,6 +458,7 @@ class DiscordReporter:
             [embed],
             content=content,
             allowed_mentions=allowed_mentions,
+            suppress_notifications=suppress_notifications,
         )
 
     async def _send_multi_embed(
@@ -375,6 +468,7 @@ class DiscordReporter:
         *,
         content: str | None = None,
         allowed_mentions: dict[str, Any] | None = None,
+        suppress_notifications: bool = False,
     ) -> bool:
         """Send 1+ embeds respecting Discord's 10-embed and 6,000-char caps. Never lies on 429 exhaustion."""
         if not self.token:
@@ -397,6 +491,7 @@ class DiscordReporter:
                     content=batch_content,
                     embeds=batch,
                     allowed_mentions=mentions,
+                    suppress_notifications=suppress_notifications,
                 )
                 if outcome.ok:
                     sent = True

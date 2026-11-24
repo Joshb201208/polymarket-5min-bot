@@ -1,0 +1,2487 @@
+"""Options Desk plain-language cards, R6 weekly scorecard, daily brief, live risk panel, and data-health rows (Slice H).
+
+All features here are pure formatting / SQLite read helpers gated by ``options_v2_enabled`` when integrated
+into legacy hooks, so ``691e98a`` behavior stays byte-for-byte unchanged when ``OPTIONS_ENGINE_V2`` is off.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+ET = ZoneInfo("America/New_York")
+
+# Discord embed palette
+COLOR_OPEN_DEBIT = 0x3B82F6
+COLOR_OPEN_CREDIT = 0x0EA5E9
+COLOR_PROFIT = 0x22C55E
+COLOR_LOSS = 0xEF4444
+COLOR_ROLL = 0x8B5CF6
+COLOR_ASSIGNMENT = 0xDC2626
+COLOR_BRIEF = 0x2563EB
+COLOR_PANEL_OK = 0x10B981
+COLOR_PANEL_WARN = 0xF59E0B
+COLOR_PANEL_CRIT = 0xEF4444
+
+# Coalescing & cap constants (Slice H / reporting.md §3)
+OPTIONS_MAX_EMBEDS_PER_BATCH = 5
+OPTIONS_ROUTINE_POST_SESSION_CAP = 8
+OPTIONS_COALESCE_WINDOW_SEC = 1800  # 30 minutes once session cap is reached
+BLOCKED_OPTION_IDEA_SESSION_CAP = 3
+LIVE_PANEL_KV_KEY = "discord.options_live_panel"
+
+# Authoritative R3 defaults (OPTIONS_DESK_PLAN.md §R3)
+R3_MAX_TOTAL_LOSS_PCT = 20.0
+R3_MAX_TOTAL_LOSS_CEILING_PCT = 25.0
+R3_MAX_OPEN_STRUCTURES = 20
+R3_MAX_OPEN_STRUCTURES_CEILING = 24
+R3_PROBATION_MAX_LOSS_PCT = 1.0
+R3_PROMOTED_MIN_LOSS_PCT = 1.0
+R3_PROMOTED_MAX_LOSS_PCT = 2.0
+R3_SESSION_NEW_RISK_PCT = 4.0
+R3_SESSION_MAX_NEW_STRUCTURES = 6
+R3_SESSION_MAX_NEW_PROBATION_ONLY = 3
+R3_ISSUER_CAP_PCT = 3.0
+R3_SECTOR_CAP_PCT = 6.0
+R3_EXPIRY_WEEK_CAP_PCT = 8.0
+R3_EARNINGS_TOTAL_CAP_PCT = 3.0
+R3_EARNINGS_ISSUER_CAP_PCT = 1.0
+R3_DESK_SESSION_BRAKE_PCT = 2.0
+R3_DESK_ROLLING20_THROTTLE_PCT = 4.0
+R3_DESK_ROLLING20_PAUSE_PCT = 7.0
+R3_ASSIGNMENT_ISSUER_GROSS_PCT = 25.0
+R3_ASSIGNMENT_TOTAL_GROSS_PCT = 40.0
+R3_HEDGE_30D_BUDGET_PCT = 0.75
+
+# Authoritative R6 verdict thresholds (OPTIONS_DESK_PLAN.md §R6 + Slice K spec)
+R6_PROMOTE_MIN_TRADES = 30
+R6_PROMOTE_MIN_DAYS = 42  # 6 weeks
+R6_PROMOTE_WINDOW_CAP = 40
+R6_PROMOTE_MIN_MEAN_R = 0.10
+R6_CUT_MIN_TRADES = 15
+R6_PAUSE_MIN_TRADES = 8
+R6_PAUSE_MEAN_R = -0.50
+R6_MAX_LOSS_BREACH_MULT = 1.05
+
+# One-sided >=90% Student-t critical values by cluster count G (Slice K)
+_CLUSTER_T_CRIT: dict[int, float] = {
+    2: 3.078,
+    3: 1.886,
+    4: 1.638,
+}
+_CLUSTER_T_CRIT_5PLUS = 1.645
+
+
+def _truthy(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def options_v2_enabled(config: Any | None = None, environ: Mapping[str, str] | None = None) -> bool:
+    """Return True only when OPTIONS_ENGINE_V2 or OPTIONS_DESK_ENABLED is turned on."""
+    env = environ if environ is not None else os.environ
+    for flag in ("OPTIONS_ENGINE_V2", "OPTIONS_DESK_ENABLED"):
+        if config is not None and hasattr(config, flag):
+            val = getattr(config, flag)
+            if val is not None and _truthy(val):
+                return True
+        if _truthy(env.get(flag)):
+            return True
+    return False
+
+
+# Canonical family mappings (INTERFACES.md §2)
+LEGACY_TO_FAMILY: dict[str, str] = {
+    "bull_call_spread": "call_debit_spread",
+    "bear_put_spread": "put_debit_spread",
+    "long_call": "long_call",
+    "long_put": "long_put",
+}
+
+WAVE_1_FAMILIES: tuple[str, ...] = (
+    "long_call",
+    "long_put",
+    "call_debit_spread",
+    "put_debit_spread",
+    "put_credit_spread",
+    "call_credit_spread",
+    "iron_condor",
+    "long_straddle",
+    "long_strangle",
+    "protective_put",
+    "index_put_hedge",
+)
+
+HEDGE_FAMILIES: frozenset[str] = frozenset({"protective_put", "index_put_hedge"})
+
+
+@dataclass(frozen=True)
+class FamilyMeta:
+    family: str
+    label: str
+    is_credit: bool
+    is_hedge: bool
+    concept_blurb: str
+    default_exit_triggers: tuple[str, ...]
+
+
+FAMILY_META: dict[str, FamilyMeta] = {
+    "long_call": FamilyMeta(
+        family="long_call",
+        label="Long Call",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="owns upside above our strike with worst-case loss strictly capped to cash paid",
+        default_exit_triggers=(
+            "Take profit at +80% to +100% gain on cash paid",
+            "Cut loss if option value drops 50% or stock thesis breaks",
+            "Close no later than 2 trading days before expiry (T-2 rule) so nothing sits into expiry pin risk",
+        ),
+    ),
+    "long_put": FamilyMeta(
+        family="long_put",
+        label="Long Put",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="profits when the stock falls while capping worst-case loss to cash paid",
+        default_exit_triggers=(
+            "Take profit at +80% to +100% gain on cash paid",
+            "Cut loss if option value drops 50% or bearish thesis breaks",
+            "Close no later than 2 trading days before expiry (T-2 rule)",
+        ),
+    ),
+    "call_debit_spread": FamilyMeta(
+        family="call_debit_spread",
+        label="Call Debit Spread",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="buys a call and sells a higher call to lower entry cost and cap both risk and upside",
+        default_exit_triggers=(
+            "Take profit at 65%–75% of max spread profit",
+            "Cut loss at -50% of debit paid or if bullish thesis breaks",
+            "Close at T-2 trading days before expiry (or before ex-dividend if short call is ITM)",
+        ),
+    ),
+    "put_debit_spread": FamilyMeta(
+        family="put_debit_spread",
+        label="Put Debit Spread",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="buys a put and sells a lower put to cheapen bearish protection with capped risk",
+        default_exit_triggers=(
+            "Take profit at 65%–75% of max spread profit",
+            "Cut loss at -50% of debit paid or if bearish thesis breaks",
+            "Close no later than T-2 trading days before expiry",
+        ),
+    ),
+    "put_credit_spread": FamilyMeta(
+        family="put_credit_spread",
+        label="Put Credit Spread",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="collects cash up front that we keep if the stock stays above our short put, with a lower long put capping worst-case loss",
+        default_exit_triggers=(
+            "Buy back to lock in 50% of credit collected",
+            "Stop out if loss reaches 1.5x credit collected (or short put delta breaches 0.50)",
+            "Mandatory close by T-2 trading days before expiry to prevent pin/assignment surprises",
+        ),
+    ),
+    "call_credit_spread": FamilyMeta(
+        family="call_credit_spread",
+        label="Call Credit Spread",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="collects cash up front if the stock stays below our short call, with a higher long call capping worst-case loss",
+        default_exit_triggers=(
+            "Buy back to lock in 50% of credit collected",
+            "Stop out if loss reaches 1.5x credit collected or before ex-dividend if short call is near/in the money",
+            "Mandatory close by T-2 trading days before expiry",
+        ),
+    ),
+    "iron_condor": FamilyMeta(
+        family="iron_condor",
+        label="Iron Condor",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="collects cash from both a put spread below and a call spread above when options look overpriced and the stock is range-bound",
+        default_exit_triggers=(
+            "Buy back to lock in 50% of total credit collected",
+            "Stop out if loss hits 1.5x credit collected or either short strike is threatened",
+            "Mandatory close by T-2 trading days before expiry (and before any ex-dividend risk on the short call)",
+        ),
+    ),
+    "long_straddle": FamilyMeta(
+        family="long_straddle",
+        label="Long Straddle",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="buys both a call and a put at the same strike to profit from a big move in either direction around a catalyst",
+        default_exit_triggers=(
+            "Take profit at +60% gain or on the session immediately after the catalyst event",
+            "Cut loss at -45% of debit paid if expected move fails to materialize",
+            "Mandatory close after event passes or by T-2 trading days before expiry",
+        ),
+    ),
+    "long_strangle": FamilyMeta(
+        family="long_strangle",
+        label="Long Strangle",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="buys an out-of-the-money call and put to profit from an outsized move either way with capped debit risk",
+        default_exit_triggers=(
+            "Take profit at +60% gain or on the session immediately after the catalyst event",
+            "Cut loss at -45% of debit paid if volatility collapses without price follow-through",
+            "Mandatory close after event passes or by T-2 trading days before expiry",
+        ),
+    ),
+    "protective_put": FamilyMeta(
+        family="protective_put",
+        label="Protective Put",
+        is_credit=False,
+        is_hedge=True,
+        concept_blurb="acts like crash insurance under an existing stock holding while keeping our normal stock stop in place",
+        default_exit_triggers=(
+            "Close or monetize if the protected stock lot is sold or drops deep through the put strike",
+            "Close when the feared event/risk window passes",
+            "Close or roll no later than T-2 trading days before expiry",
+        ),
+    ),
+    "index_put_hedge": FamilyMeta(
+        family="index_put_hedge",
+        label="Index Put Spread Hedge",
+        is_credit=False,
+        is_hedge=True,
+        concept_blurb="uses liquid SPY/QQQ/IWM put spreads to cushion the whole stock portfolio during a broad market selloff",
+        default_exit_triggers=(
+            "Monetize at 70% of max spread value during a market drop",
+            "Unwind when market stress clears and index reclaims trend",
+            "Close or roll no later than T-2 trading days before expiry",
+        ),
+    ),
+    # Wave 2 & 3 display support
+    "iron_butterfly": FamilyMeta(
+        family="iron_butterfly",
+        label="Iron Butterfly",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="collects credit centered on a target price with long wings capping loss on both sides",
+        default_exit_triggers=(
+            "Take profit at 35%–50% of credit collected",
+            "Stop out at 1.5x credit loss",
+            "Mandatory close by T-2 trading days before expiry",
+        ),
+    ),
+    "cash_secured_put": FamilyMeta(
+        family="cash_secured_put",
+        label="Cash-Secured Put",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="gets paid cash to wait to buy 100 shares at a lower strike, fully backed by cash",
+        default_exit_triggers=(
+            "Buy back at 50%–65% of credit collected",
+            "Close if stock thesis breaks or before T-2 unless willing to take share assignment",
+        ),
+    ),
+    "covered_call": FamilyMeta(
+        family="covered_call",
+        label="Covered Call",
+        is_credit=True,
+        is_hedge=False,
+        concept_blurb="collects option income against 100 owned shares (using a software stock stop while shares cover the call)",
+        default_exit_triggers=(
+            "Buy back call at 65%–75% profit",
+            "Close call + shares together if stock breaches software stop",
+            "Close or roll by T-2 trading days before expiry",
+        ),
+    ),
+    "collar": FamilyMeta(
+        family="collar",
+        label="Protective Collar",
+        is_credit=False,
+        is_hedge=True,
+        concept_blurb="pairs a protective put floor with a covered call cap on 100 owned shares (opened sequentially per Alpaca rules)",
+        default_exit_triggers=(
+            "Unwind both option legs if underlying stock position is closed",
+            "Close or roll both legs together by T-2 trading days before expiry",
+        ),
+    ),
+    "calendar": FamilyMeta(
+        family="calendar",
+        label="Calendar Spread",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="sells a near-dated option and buys a longer-dated option at the same strike for capped debit risk",
+        default_exit_triggers=(
+            "Take profit at +35%–50% of debit paid",
+            "Close whole spread by T-2 trading days before the front-month expiry",
+        ),
+    ),
+    "diagonal": FamilyMeta(
+        family="diagonal",
+        label="Diagonal Spread",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="pairs a longer-dated option with a shorter-dated wing for defined debit risk",
+        default_exit_triggers=(
+            "Take profit at +40%–60% of debit paid",
+            "Close whole spread by T-2 trading days before the front-month expiry",
+        ),
+    ),
+    "custom": FamilyMeta(
+        family="custom",
+        label="Adopted Defined-Risk Option",
+        is_credit=False,
+        is_hedge=False,
+        concept_blurb="inherited broker structure managed under defined-risk exit rules",
+        default_exit_triggers=("Close on target/stop or no later than T-2 trading days before expiry",),
+    ),
+}
+
+
+def canonical_family(family_or_strategy: str | None) -> str:
+    raw = str(family_or_strategy or "").strip().lower()
+    if not raw:
+        return "custom"
+    return LEGACY_TO_FAMILY.get(raw, raw)
+
+
+def get_family_meta(family_or_strategy: str | None) -> FamilyMeta:
+    fam = canonical_family(family_or_strategy)
+    if fam in FAMILY_META:
+        return FAMILY_META[fam]
+    label = fam.replace("_", " ").title() if fam else "Options Structure"
+    return FamilyMeta(
+        family=fam,
+        label=label,
+        is_credit="credit" in fam,
+        is_hedge="hedge" in fam or "protective" in fam,
+        concept_blurb="defined-risk options structure with capped downside",
+        default_exit_triggers=(
+            "Take profit on target",
+            "Cut loss on structure stop or broken thesis",
+            "Close no later than T-2 trading days before expiry",
+        ),
+    )
+
+
+def normalize_quote_grade(grade: Any) -> str:
+    raw = str(grade or "").strip().lower()
+    if raw in {"realtime", "delayed", "indicative"}:
+        return raw
+    return "indicative"
+
+
+def format_quote_grade_badge(grade: Any, *, quote_age_s: float | None = None) -> str:
+    """Format quote grade per R2 ('delayed quotes' label whenever below realtime)."""
+    g = normalize_quote_grade(grade)
+    age_note = f" ({quote_age_s:.0f}s old)" if quote_age_s is not None and quote_age_s >= 0 else ""
+    if g == "realtime":
+        return f"🟢 `realtime` — live OPRA quotes{age_note}"
+    if g == "delayed":
+        return f"🟡 `delayed` — delayed quotes (15m ORATS feed{age_note}; 1-lot probation cap)"
+    return f"🟡 `indicative` — delayed quotes (Alpaca indicative feed{age_note}; 1-lot probation cap)"
+
+
+def humanize_idea_source(source: str | None) -> str:
+    s = str(source or "").strip().lower()
+    mapping = {
+        "equity_research": "high-conviction stock research",
+        "scheduled": "scheduled research",
+        "scan": "scheduled options scan",
+        "news": "live breaking-news reaction",
+        "orats_scan": "ORATS volatility & skew screen",
+        "uw_flow": "Unusual Whales institutional flow + news check",
+        "hedge": "portfolio crash-hedge protection",
+        "overlay": "existing stock-holding protection",
+        "rescan": "intraday thesis follow-up",
+        "adopted": "inherited broker position",
+    }
+    return mapping.get(s, s.replace("_", " ") if s else "scheduled desk scan")
+
+
+def humanize_option_exit_reason(reason: str | None) -> str:
+    r = str(reason or "").strip()
+    if not r:
+        return "Scheduled rule exit"
+    key = r.lower().strip()
+    mapping = {
+        "profit_target": "Hit profit target — locked in gains",
+        "take_profit": "Hit profit target — locked in gains",
+        "stop_loss": "Hit loss-cut rule — exited to preserve remaining capital",
+        "premium_stop": "Hit loss-cut rule — exited to preserve remaining capital",
+        "credit_stop": "Hit 1.5x credit stop-loss — bought spread back before deeper loss",
+        "delta_breach": "Short strike delta breached safety limit — exited early",
+        "time_exit": "Mandatory T-2 pre-expiry safety exit (avoids expiry-day pin/assignment risk)",
+        "time_exit_t2": "Mandatory T-2 pre-expiry safety exit (avoids expiry-day pin/assignment risk)",
+        "dte_exit": "Mandatory T-2 pre-expiry safety exit (avoids expiry-day pin/assignment risk)",
+        "near_expiry": "Mandatory pre-expiry safety exit (avoids expiry-day pin/assignment risk)",
+        "post_event": "Catalyst event passed — closed volatility trade per plan",
+        "event_passed": "Catalyst event passed — closed volatility trade per plan",
+        "thesis_broken": "Underlying research thesis weakened/reversed — exited immediately",
+        "ex_div_risk": "Closed ahead of ex-dividend date to avoid early short-call assignment",
+        "benchmark_reclaimed": "Market stress cleared — closed portfolio hedge per plan",
+        "protected_lot_closed": "Protected stock position was sold — closed linked put",
+        "roll_out": "Closed near-dated structure as part of a planned roll",
+        "assignment": "Settled via option assignment",
+        "exercise": "Settled via option exercise",
+    }
+    return mapping.get(key, r)
+
+
+# Blocked-idea / funnel reason dictionary (Slice H / reporting.md §7 + INTERFACES.md §7/§10)
+OPTION_BLOCK_REASON_LABELS: dict[str, str] = {
+    "opt_quote_stale": "option quote too old or missing",
+    "opt_spread_too_wide": "bid-ask spread too wide (high slippage cost)",
+    "wide_leg": "option leg bid-ask spread too wide (high slippage cost)",
+    "illiquid": "low option open interest or volume",
+    "opt_low_open_interest": "low option open interest or volume",
+    "no_expiry": "no liquid expiration in target DTE window",
+    "needs_greeks": "live/delayed Greeks unavailable (no local Black-Scholes guessing per R2)",
+    "opt_iv_too_high_for_debit": "options overpriced for buying premium (high IV rank)",
+    "opt_iv_too_low_for_credit": "option premium too thin to sell credit safely (low IV rank)",
+    "reward_risk": "reward-to-risk ratio below family minimum",
+    "opt_earnings_blackout": "earnings date falls inside trade window (3% total / 1% issuer cap)",
+    "opt_earnings_cap": "3% earnings-spanning risk cap reached",
+    "opt_budget_total_cap": "20% total options max-loss budget full",
+    "opt_max_open_structures": "20-structure open slot limit full",
+    "opt_session_new_risk_cap": "4% daily new-options risk cap reached",
+    "opt_session_structure_cap": "daily new-structure count cap reached",
+    "opt_issuer_cap": "3% single-issuer options risk cap reached",
+    "opt_sector_cap": "6% sector options risk cap reached",
+    "opt_expiry_week_cap": "8% single-expiration-week concentration cap reached",
+    "opt_assignment_issuer_cap": "25% single-issuer gross assignment funding cap",
+    "opt_assignment_total_cap": "40% aggregate gross assignment funding cap",
+    "opt_desk_session_brake": "2% single-session options loss brake active today",
+    "opt_desk_rolling20_throttle": "4% 20-session options loss throttle (1-lot probation only)",
+    "opt_desk_rolling20_pause": "7% 20-session options loss pause (opens paused 5 sessions)",
+    "opt_family_paused": "strategy family paused by weekly R6 scorecard",
+    "opt_family_disabled": "strategy family not enabled in wave allow-list",
+    "opt_probation_cap": "1-lot / 1.0% probation size cap",
+    "opt_level_insufficient": "broker options approval level below structure requirement",
+    "opt_conviction_floor": "research conviction below minimum floor (8 spreads / 9 singles)",
+    "opt_flow_unconfirmed": "unusual options flow had no confirming news or vol edge (R4)",
+    "opt_unbounded_payoff": "rejected because payoff was not strictly bounded",
+    # Authoritative Slice B RiskVerdict codes
+    "desk_assignment_issuer": "25% single-issuer gross assignment funding cap (excludes oversized 1-lot SPY/QQQ short legs)",
+    "desk_assignment_total": "40% aggregate gross assignment funding cap (excludes oversized 1-lot SPY/QQQ short legs)",
+    "desk_assignment_cash": "cash/margin reservation needed if short option leg were assigned (excludes oversized 1-lot SPY/QQQ short legs)",
+    "desk_earnings_total": "3% total earnings-spanning options risk cap reached",
+    "desk_earnings_issuer": "1% single-issuer earnings-spanning options risk cap reached",
+    "desk_earnings_family": "short-premium structures blocked across earnings (debit/long-premium only per R3)",
+    "desk_earnings_ambiguous": "earnings date/timing ambiguous inside option hold window",
+    "desk_session_new_risk": "4% daily new-options risk cap reached",
+    "desk_session_new_count": "6-structure daily new-open cap reached",
+    "desk_session_new_probation": "3-structure daily probation open cap reached",
+    "desk_stress_name": "single-name -10% shock stress cap reached",
+    "desk_stress_index": "broad market -7% index crash stress cap reached",
+    "desk_stress_iv": "volatility spike stress cap reached",
+    "account_stress_name": "combined stock+options single-name crash stress limit",
+    "account_stress_index": "combined stock+options market crash stress limit",
+    "account_stress_maintenance": "projected broker maintenance margin floor under stress",
+    "desk_net_delta": "options desk net directional delta limit reached",
+    "desk_gross_delta": "options desk gross directional delta limit reached",
+    "desk_net_gamma": "options desk net gamma convexity limit reached",
+    "desk_gross_gamma": "options desk gross gamma limit reached",
+    "desk_net_vega": "options desk net volatility (vega) exposure limit reached",
+    "desk_gross_vega": "options desk gross volatility (vega) limit reached",
+    "desk_net_theta": "options desk daily time-decay (theta) limit reached",
+    "desk_gross_theta": "options desk gross theta limit reached",
+    "desk_session_loss": "2% single-session options loss brake active today (exits still run)",
+    "desk_rolling_throttle": "4% 20-session rolling options loss throttle (1-lot probation size only)",
+    "desk_rolling_pause": "7% 20-session rolling options loss pause (new opens paused 5 sessions)",
+}
+
+_OPTION_BLOCK_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
+    ("desk_earnings_", "earnings-window options risk rule"),
+    ("desk_session_new_", "daily new-options opening budget"),
+    ("desk_stress_", "options desk stress-test limit"),
+    ("account_stress_", "combined account crash-stress limit"),
+    ("desk_net_", "options desk net Greek exposure cap"),
+    ("desk_gross_", "options desk gross Greek exposure cap"),
+    ("desk_assignment_", "gross share-assignment funding cap"),
+)
+
+
+def humanize_option_block_reason(code: str) -> str:
+    raw = str(code or "").strip()
+    if not raw:
+        return "risk or liquidity filter"
+    head, _, sub = raw.partition(":")
+    key = head.lower().strip()
+    base = OPTION_BLOCK_REASON_LABELS.get(key)
+    if base is None:
+        for pref, lbl in _OPTION_BLOCK_PREFIX_LABELS:
+            if key.startswith(pref):
+                tail = key[len(pref):].replace("_", " ")
+                base = f"{lbl} ({tail})" if tail else lbl
+                break
+    if base:
+        return f"{base} ({sub.strip()})" if sub.strip() else base
+    return raw.replace("_", " ")
+
+
+def humanize_option_order_notes(notes: Sequence[str] | None) -> list[str]:
+    """Translate Selection / RiskVerdict.option_order_risk.notes into plain English for cards."""
+    if not notes:
+        return []
+    out: list[str] = []
+    for n in notes:
+        s = str(n or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if "dividend date unknown" in low or low == "dividend_date_unknown":
+            out.append(
+                "Dividend date unknown — watching short-call extrinsic value daily to guard against early assignment"
+            )
+        else:
+            out.append(s)
+    return out
+
+
+def _fmt_usd(val: float | None, *, signed: bool = False, decimals: int = 0) -> str:
+    if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+        return "N/A"
+    if signed:
+        sign = "+" if val >= 0 else "-"
+        return f"{sign}${abs(val):,.{decimals}f}"
+    if val < 0:
+        return f"-${abs(val):,.{decimals}f}"
+    return f"${val:,.{decimals}f}"
+
+
+def format_legs_plain(legs: Sequence[Any], qty: int = 1) -> str:
+    """Turn a sequence of Leg / LegSpec / dicts into plain English."""
+    if not legs:
+        return f"{qty} contract structure"
+    parts: list[str] = []
+    for leg in legs:
+        if isinstance(leg, Mapping):
+            side = str(leg.get("side", "buy")).lower()
+            opt_type = str(leg.get("type", "call")).lower()
+            strike = leg.get("strike")
+            expiry = leg.get("expiry", "")
+            ratio = int(leg.get("ratio", 1) or 1)
+        else:
+            side = str(getattr(leg, "side", "buy")).lower()
+            opt_type = str(getattr(leg, "type", "call")).lower()
+            strike = getattr(leg, "strike", None)
+            expiry = getattr(leg, "expiry", "")
+            ratio = int(getattr(leg, "ratio", 1) or 1)
+        verb = "Bought" if side == "buy" else "Sold"
+        total_contracts = max(1, qty * ratio)
+        strike_str = f"${float(strike):g}" if strike is not None else "?"
+        exp_str = f" ({expiry})" if expiry else ""
+        parts.append(f"{verb} {total_contracts}x {strike_str} {opt_type}{exp_str}")
+    return " + ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 1. Plain-Language Trade Lifecycle Cards (Open / Close / Roll / Assignment)
+# ---------------------------------------------------------------------------
+
+
+def build_option_open_embed(
+    *,
+    underlying: str,
+    family: str | None = None,
+    strategy: str | None = None,
+    legs_summary: str = "",
+    legs: Sequence[Any] = (),
+    qty: int = 1,
+    net_premium_usd: float | None = None,
+    debit_total: float | None = None,
+    max_loss: float | None = None,
+    max_profit: float | None = None,
+    target_profit_usd: float | None = None,
+    breakevens: Sequence[float] = (),
+    expiry: str | date | None = None,
+    exit_triggers: Sequence[str] | None = None,
+    quote_grade: str | None = None,
+    quote_age_s: float | None = None,
+    stage: str | None = "probation",
+    conviction: int | None = None,
+    reason: str = "",
+    origin: str = "SCHEDULED",
+    equity_usd: float | None = None,
+    iv_pctile: float | None = None,
+    notes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English Discord embed for an options open (debit or credit)."""
+    sym = str(underlying or "?").upper()
+    meta = get_family_meta(family or strategy)
+    legs_txt = legs_summary.strip() or format_legs_plain(legs, qty=qty)
+
+    # Signed net cash flow: + = debit paid, - = credit collected
+    if net_premium_usd is not None:
+        signed_cash = float(net_premium_usd)
+    elif debit_total is not None:
+        signed_cash = float(debit_total)
+    else:
+        signed_cash = 0.0
+
+    is_credit = signed_cash < 0 or (signed_cash == 0.0 and meta.is_credit)
+    cash_abs = abs(signed_cash)
+    cash_field_name = "Cash Collected (Credit)" if is_credit else "Cash Paid (Debit)"
+    cash_sentence = (
+        f"collected **{_fmt_usd(cash_abs)}** up front"
+        if is_credit
+        else f"paid **{_fmt_usd(cash_abs)}** cash"
+    )
+
+    stage_norm = str(stage or "probation").strip().lower()
+    stage_badge = (
+        "Probation (1-lot learning size)"
+        if stage_norm == "probation"
+        else f"{stage_norm.title()} stage"
+    )
+    grade_norm = normalize_quote_grade(quote_grade)
+    grade_badge = format_quote_grade_badge(grade_norm, quote_age_s=quote_age_s)
+    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+
+    if max_loss is not None:
+        pct_eq = (
+            f" ({(float(max_loss) / float(equity_usd)) * 100.0:.2f}% of account)"
+            if equity_usd and equity_usd > 0
+            else ""
+        )
+        max_loss_line = f"**{_fmt_usd(float(max_loss))}**{pct_eq}"
+        max_loss_field = f"{_fmt_usd(float(max_loss))}{pct_eq}"
+    else:
+        max_loss_line = "**Unknown — flagged for safety review**"
+        max_loss_field = "Unknown (flagged)"
+
+    if target_profit_usd is not None:
+        target_str = _fmt_usd(float(target_profit_usd))
+    elif max_profit is not None:
+        mult = 0.50 if is_credit else 0.70
+        target_str = f"~{_fmt_usd(float(max_profit) * mult)} (max {_fmt_usd(float(max_profit))})"
+    else:
+        target_str = f"~{_fmt_usd(cash_abs * 0.85)} (max uncapped)" if cash_abs > 0 else "Uncapped"
+
+    if breakevens:
+        be_str = " / ".join(f"${float(b):,.2f}" for b in breakevens)
+        target_str = f"{target_str} • Breakeven {be_str}"
+
+    iv_note = ""
+    if iv_pctile is not None:
+        pct_v = float(iv_pctile) * 100.0 if float(iv_pctile) <= 1.0 else float(iv_pctile)
+        iv_note = (
+            f" Option implied volatility is in the {pct_v:.0f}th percentile of its 1-year range."
+        )
+
+    why_txt = (reason or f"Setup from {humanize_idea_source(origin)}.").strip()
+    triggers = list(exit_triggers) if exit_triggers else list(meta.default_exit_triggers)
+    triggers_txt = "\n".join(f"• {t}" for t in triggers[:4])
+
+    desc = (
+        f"Opened a **{meta.label}** on **{sym}** ({qty} lot{'s' if qty != 1 else ''}, {cash_sentence}) "
+        f"via {humanize_idea_source(origin)}.{delayed_tag}\n\n"
+        f"**Plain English:** This structure {meta.concept_blurb}.\n"
+        f"**Why now:** {why_txt}{iv_note}\n"
+        f"**Worst-case max loss if completely wrong:** {max_loss_line}"
+    )
+
+    fields: list[dict[str, Any]] = [
+        {"name": "Contracts", "value": legs_txt, "inline": False},
+        {"name": cash_field_name, "value": _fmt_usd(cash_abs, decimals=0), "inline": True},
+        {"name": "Max Possible Loss", "value": max_loss_field, "inline": True},
+        {"name": "Target & Breakeven", "value": target_str, "inline": True},
+        {"name": "Stage", "value": stage_badge, "inline": True},
+    ]
+    if expiry:
+        fields.append({"name": "Expiration", "value": str(expiry), "inline": True})
+    if conviction is not None:
+        fields.append({"name": "Conviction", "value": f"{conviction}/10", "inline": True})
+    fields.append({"name": "What Makes Us Exit", "value": triggers_txt, "inline": False})
+    note_lines = humanize_option_order_notes(notes)
+    if note_lines:
+        fields.append({"name": "Risk Notes", "value": "\n".join(f"• {x}" for x in note_lines[:3]), "inline": False})
+    fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
+
+    return {
+        "title": f"🎯 Options Opened — {sym} ({meta.label}){delayed_tag}",
+        "description": desc,
+        "color": COLOR_OPEN_CREDIT if is_credit else COLOR_OPEN_DEBIT,
+        "fields": fields,
+    }
+
+
+def build_option_close_embed(
+    *,
+    underlying: str,
+    family: str | None = None,
+    strategy: str | None = None,
+    legs_summary: str = "",
+    realized_pnl: float,
+    pnl_live_equiv: float | None = None,
+    max_loss: float | None = None,
+    exit_reason: str = "",
+    realized_pnl_pct: float | None = None,
+    held_days: int | None = None,
+    entry_net_ps: float | None = None,
+    exit_net_ps: float | None = None,
+    quote_grade: str | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English Discord embed for an options close, highlighting pnl_live_equiv and R."""
+    sym = str(underlying or "?").upper()
+    meta = get_family_meta(family or strategy)
+    primary_pnl = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
+    won = primary_pnl >= 0.0
+    word = "profit" if won else "loss"
+
+    r_mult: float | None = None
+    breach = False
+    if max_loss is not None and float(max_loss) > 0:
+        ml = float(max_loss)
+        r_mult = primary_pnl / ml
+        if primary_pnl < -R6_MAX_LOSS_BREACH_MULT * ml or float(realized_pnl) < -R6_MAX_LOSS_BREACH_MULT * ml:
+            breach = True
+
+    r_note = f" ({r_mult:+.2f}R)" if r_mult is not None else (
+        f" ({realized_pnl_pct:+.1%})" if realized_pnl_pct is not None else ""
+    )
+    plain_exit = humanize_option_exit_reason(exit_reason)
+    grade_norm = normalize_quote_grade(quote_grade)
+    grade_badge = format_quote_grade_badge(grade_norm)
+    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+
+    breach_line = (
+        f"\n🚨 **Model Breach Check:** Realized/live-equiv loss exceeded 1.05x stated max loss ({_fmt_usd(max_loss)}) — "
+        "family auto-paused for review."
+        if breach
+        else ""
+    )
+
+    pnl_label = "live-equivalent" if pnl_live_equiv is not None else "realized"
+    desc = (
+        f"Closed our **{meta.label}** on **{sym}** for a **{_fmt_usd(abs(primary_pnl), decimals=2)} {pnl_label} {word}**{r_note}.{delayed_tag}\n\n"
+        f"**Why we closed it:** {plain_exit}{breach_line}"
+    )
+
+    fields: list[dict[str, Any]] = [
+        {"name": "Contracts", "value": legs_summary or meta.label, "inline": False},
+        {
+            "name": "Live-Equiv Result (Scored)",
+            "value": f"{'✅' if won else '❌'} {_fmt_usd(primary_pnl, signed=True, decimals=2)}{r_note}",
+            "inline": True,
+        },
+        {
+            "name": "Paper Fill Result",
+            "value": _fmt_usd(float(realized_pnl), signed=True, decimals=2),
+            "inline": True,
+        },
+        {"name": "Exit Trigger", "value": plain_exit, "inline": False},
+    ]
+    if entry_net_ps is not None and exit_net_ps is not None:
+        fields.append(
+            {
+                "name": "Entry → Exit (per sh)",
+                "value": f"{_fmt_usd(entry_net_ps, signed=True, decimals=2)} → {_fmt_usd(exit_net_ps, signed=True, decimals=2)}",
+                "inline": True,
+            }
+        )
+    if max_loss is not None:
+        fields.append({"name": "Original Max Loss", "value": _fmt_usd(float(max_loss), decimals=0), "inline": True})
+    if held_days is not None:
+        fields.append({"name": "Days Held", "value": str(held_days), "inline": True})
+    fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
+
+    return {
+        "title": f"{'📈' if won else '📉'} Options Closed — {sym} ({meta.label}){delayed_tag}",
+        "description": desc,
+        "color": COLOR_LOSS if breach or not won else COLOR_PROFIT,
+        "fields": fields,
+    }
+
+
+def build_option_roll_embed(
+    *,
+    underlying: str,
+    family: str | None = None,
+    old_legs_summary: str,
+    new_legs_summary: str = "",
+    closed_realized_pnl: float,
+    closed_pnl_live_equiv: float | None = None,
+    new_net_premium_usd: float | None = None,
+    new_max_loss: float | None = None,
+    new_target_profit_usd: float | None = None,
+    new_expiry: str | date | None = None,
+    exit_triggers: Sequence[str] | None = None,
+    quote_grade: str | None = None,
+    atomic: bool = False,
+    leg_abandoned: bool = False,
+    reason: str = "",
+    notes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English Discord embed for a 1-order atomic roll or 2-step close-then-open roll."""
+    sym = str(underlying or "?").upper()
+    meta = get_family_meta(family)
+    closed_scored = float(closed_pnl_live_equiv) if closed_pnl_live_equiv is not None else float(closed_realized_pnl)
+    grade_norm = normalize_quote_grade(quote_grade)
+    grade_badge = format_quote_grade_badge(grade_norm)
+    delayed_tag = " [delayed quotes]" if grade_norm in {"delayed", "indicative"} else ""
+
+    if leg_abandoned:
+        desc = (
+            f"Closed the outgoing **{meta.label}** on **{sym}** ({_fmt_usd(closed_scored, signed=True, decimals=2)} live-equiv) "
+            f"and **stayed flat** because the replacement leg did not clear liquidity/risk checks.{delayed_tag}\n\n"
+            f"**Why:** {reason or 'Step 2 replacement did not meet entry filters, so we kept capital safe in cash.'}"
+        )
+        return {
+            "title": f"🔄 Options Roll Stopped Cleanly After Close — {sym}",
+            "description": desc,
+            "color": COLOR_ROLL,
+            "fields": [
+                {"name": "Step 1 Closed", "value": old_legs_summary, "inline": False},
+                {"name": "Locked Result", "value": _fmt_usd(closed_scored, signed=True, decimals=2), "inline": True},
+                {"name": "Step 2 Status", "value": "Skipped — flat & safe in cash", "inline": True},
+                {"name": "Quote Grade", "value": grade_badge, "inline": False},
+            ],
+        }
+
+    mode_lbl = "Atomic 1-Order Roll" if atomic else "2-Step Roll (Close Then Re-Open)"
+    triggers = list(exit_triggers) if exit_triggers else list(meta.default_exit_triggers)
+    triggers_txt = "\n".join(f"• {t}" for t in triggers[:3])
+    max_loss_txt = _fmt_usd(new_max_loss, decimals=0) if new_max_loss is not None else "Unknown (flagged)"
+    target_txt = _fmt_usd(new_target_profit_usd, decimals=0) if new_target_profit_usd is not None else "Per family rule"
+    net_txt = (
+        f"{_fmt_usd(abs(new_net_premium_usd), decimals=0)} {'credit' if new_net_premium_usd < 0 else 'debit'}"
+        if new_net_premium_usd is not None
+        else "—"
+    )
+
+    desc = (
+        f"Rolled our **{meta.label}** on **{sym}** ({mode_lbl}).{delayed_tag}\n\n"
+        f"**Why:** {reason or 'Extended time / adjusted strikes while keeping worst-case loss strictly capped.'}\n"
+        f"**Outgoing leg locked:** **{_fmt_usd(closed_scored, signed=True, decimals=2)}** live-equiv "
+        f"({_fmt_usd(closed_realized_pnl, signed=True, decimals=2)} paper fill)\n"
+        f"**New worst-case max loss:** **{max_loss_txt}**"
+    )
+    fields: list[dict[str, Any]] = [
+        {"name": "Closed Outgoing Leg", "value": old_legs_summary, "inline": False},
+        {"name": "Opened Replacement Leg", "value": new_legs_summary or meta.label, "inline": False},
+        {"name": "Locked P&L (Step 1)", "value": _fmt_usd(closed_scored, signed=True, decimals=2), "inline": True},
+        {"name": "New Cash Flow", "value": net_txt, "inline": True},
+        {"name": "New Max Loss", "value": max_loss_txt, "inline": True},
+        {"name": "New Target", "value": target_txt, "inline": True},
+    ]
+    if new_expiry:
+        fields.append({"name": "New Expiration", "value": str(new_expiry), "inline": True})
+    fields.append({"name": "What Makes Us Exit", "value": triggers_txt, "inline": False})
+    note_lines = humanize_option_order_notes(notes)
+    if note_lines:
+        fields.append({"name": "Risk Notes", "value": "\n".join(f"• {x}" for x in note_lines[:3]), "inline": False})
+    fields.append({"name": "Quote Grade", "value": grade_badge, "inline": False})
+
+    return {
+        "title": f"🔄 Options Rolled — {sym} ({meta.label}){delayed_tag}",
+        "description": desc,
+        "color": COLOR_ROLL,
+        "fields": fields,
+    }
+
+
+def build_option_assignment_embed(
+    *,
+    underlying: str,
+    event_kind: str = "assignment",
+    option_symbol: str = "",
+    shares_delta: int,
+    strike: float,
+    cash_impact_usd: float | None = None,
+    effective_basis_ps: float | None = None,
+    follow_up_action: str = "",
+    stop_price: float | None = None,
+    max_loss_after_usd: float | None = None,
+    quote_grade: str | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English Critical alert embed for option assignment (OPASN) or exercise (OPEXC)."""
+    sym = str(underlying or "?").upper()
+    kind_lbl = "Exercise" if str(event_kind).lower().startswith("exerc") else "Assignment"
+    abs_sh = abs(int(shares_delta))
+    action_verb = "bought" if shares_delta > 0 else "delivered / sold"
+    cash_val = (
+        float(cash_impact_usd)
+        if cash_impact_usd is not None
+        else -float(shares_delta) * float(strike)
+    )
+    basis_txt = f"${float(effective_basis_ps):,.2f}/sh" if effective_basis_ps is not None else f"${float(strike):,.2f}/sh"
+    grade_badge = format_quote_grade_badge(quote_grade)
+
+    if follow_up_action:
+        next_step = follow_up_action
+    elif shares_delta < 0:
+        next_step = (
+            "If this created a short stock balance, new entries are locked and the bot will cover the short "
+            "at the next market open per R3 safety rules."
+        )
+    elif stop_price is not None:
+        next_step = f"Adopted the {abs_sh} shares with a protective stop at ${float(stop_price):,.2f}."
+    else:
+        next_step = (
+            "Checking portfolio stock caps: will place a protective stop if within limits, or sell cleanly "
+            "at the next regular market open."
+        )
+
+    max_risk_txt = (
+        _fmt_usd(max_loss_after_usd, decimals=0)
+        if max_loss_after_usd is not None
+        else ("Stop-capped at open" if stop_price is None else _fmt_usd(max(0.0, (strike - stop_price) * abs_sh)))
+    )
+
+    desc = (
+        f"**Option {kind_lbl} on {sym}:** Our contract `{option_symbol or sym}` settled into shares — "
+        f"the account **{action_verb} {abs_sh} shares of {sym} at ${float(strike):,.2f}/sh**.\n\n"
+        f"**Plain English:** Option {kind_lbl.lower()} turns the option contract into real stock shares at the strike price.\n"
+        f"**Automated Next Step (Exit Trigger):** {next_step}"
+    )
+    fields: list[dict[str, Any]] = [
+        {"name": "Shares Impact", "value": f"{shares_delta:+d} sh {sym} @ ${float(strike):,.2f}", "inline": True},
+        {"name": "Cash Impact", "value": _fmt_usd(cash_val, signed=True, decimals=0), "inline": True},
+        {"name": "Effective Cost Basis", "value": basis_txt, "inline": True},
+        {"name": "Post-Assignment Max Loss / Protection", "value": max_risk_txt, "inline": True},
+        {"name": "Target / Plan", "value": next_step, "inline": False},
+        {"name": "Quote Grade", "value": grade_badge, "inline": False},
+    ]
+    return {
+        "title": f"⚠️ Option {kind_lbl} — {sym} ({shares_delta:+d} shares)",
+        "description": desc,
+        "color": COLOR_ASSIGNMENT,
+        "fields": fields,
+    }
+
+
+def summarize_card_batch_for_discord(
+    cards: Sequence[dict[str, Any]],
+    *,
+    max_embeds: int = OPTIONS_MAX_EMBEDS_PER_BATCH,
+) -> list[dict[str, Any]]:
+    """Cap a single Discord trade-batch POST to <=5 embeds, summarizing overflow in embed #5."""
+    items = list(cards)
+    if len(items) <= max_embeds:
+        return [dict(c.get("embed") or c) for c in items]
+
+    ranked = sorted(
+        items,
+        key=lambda c: float(c.get("max_loss") or 0.0),
+        reverse=True,
+    )
+    keep_n = max(1, max_embeds - 1)
+    kept = [dict(c.get("embed") or c) for c in ranked[:keep_n]]
+    rest = ranked[keep_n:]
+
+    total_extra_risk = sum(float(c.get("max_loss") or 0.0) for c in rest)
+    lines: list[str] = []
+    for c in rest[:12]:
+        emb = c.get("embed") or c
+        title = str(emb.get("title") or c.get("summary") or "Options trade")
+        ml = c.get("max_loss")
+        ml_note = f" (max loss {_fmt_usd(float(ml))})" if ml is not None else ""
+        lines.append(f"• {title}{ml_note}")
+    if len(rest) > 12:
+        lines.append(f"• …and {len(rest) - 12} more")
+
+    overflow_embed: dict[str, Any] = {
+        "title": f"📋 Plus {len(rest)} More Small Options Trade{'s' if len(rest) != 1 else ''}",
+        "description": (
+            f"Batched {len(rest)} smaller trade card(s) (combined max loss {_fmt_usd(total_extra_risk)}) "
+            "to keep Discord readable:\n" + "\n".join(lines)
+        ),
+        "color": COLOR_BRIEF,
+    }
+    kept.append(overflow_embed)
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# 2. Weekly Per-Family Scorecard & Authoritative R6 Verdict Engine
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _ny_iso_week(raw_ts: Any) -> tuple[int, int]:
+    dt = _parse_iso_dt(raw_ts)
+    if dt is None:
+        return (1970, 1)
+    et_dt = dt.astimezone(ET)
+    iso = et_dt.isocalendar()
+    return (int(iso.year), int(iso.week))
+
+
+def _is_adopted_row(row: Mapping[str, Any]) -> bool:
+    src = str(row.get("idea_source") or row.get("source") or "").strip().lower()
+    stage = str(row.get("stage_at_entry") or "").strip().lower()
+    fam = str(row.get("family") or "").strip().lower()
+    return src in {"adopted", "legacy", "rollback_import"} or stage == "adopted" or fam == "custom"
+
+
+@dataclass(frozen=True)
+class FamilyScorecardRow:
+    family: str
+    label: str
+    is_hedge: bool
+    current_stage: str
+    closed_trades: int
+    scorable_trades: int
+    span_days: int
+    cluster_weeks: int
+    win_rate: float | None
+    avg_win_usd: float | None
+    avg_loss_usd: float | None
+    expectancy_usd: float | None
+    expectancy_r: float | None
+    window_mean_r: float | None
+    lower_bound_r: float | None
+    pnl_live_equiv_usd: float
+    pnl_paper_raw_usd: float
+    max_loss_breach: bool
+    breach_structure_ids: tuple[str, ...]
+    quote_grade: str
+    verdict: str  # PROMOTE | HOLD | CUT | PAUSE
+    size_up_allowed: bool
+    effective_stage_recommendation: str
+    plain_reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "label": self.label,
+            "is_hedge": self.is_hedge,
+            "current_stage": self.current_stage,
+            "closed_trades": self.closed_trades,
+            "scorable_trades": self.scorable_trades,
+            "span_days": self.span_days,
+            "cluster_weeks": self.cluster_weeks,
+            "win_rate": round(self.win_rate, 4) if self.win_rate is not None else None,
+            "avg_win_usd": round(self.avg_win_usd, 2) if self.avg_win_usd is not None else None,
+            "avg_loss_usd": round(self.avg_loss_usd, 2) if self.avg_loss_usd is not None else None,
+            "expectancy_usd": round(self.expectancy_usd, 2) if self.expectancy_usd is not None else None,
+            "expectancy_r": round(self.expectancy_r, 4) if self.expectancy_r is not None else None,
+            "window_mean_r": round(self.window_mean_r, 4) if self.window_mean_r is not None else None,
+            "lower_bound_r": round(self.lower_bound_r, 4) if self.lower_bound_r is not None else None,
+            "pnl_live_equiv_usd": round(self.pnl_live_equiv_usd, 2),
+            "pnl_paper_raw_usd": round(self.pnl_paper_raw_usd, 2),
+            "max_loss_breach": self.max_loss_breach,
+            "breach_structure_ids": list(self.breach_structure_ids),
+            "quote_grade": self.quote_grade,
+            "verdict": self.verdict,
+            "size_up_allowed": self.size_up_allowed,
+            "effective_stage_recommendation": self.effective_stage_recommendation,
+            "plain_reason": self.plain_reason,
+        }
+
+
+def compute_weekly_cluster_lower_bound(
+    scorable_items: Sequence[tuple[float, tuple[int, int]]],
+) -> tuple[float | None, float | None, int]:
+    """Compute (mean_R, one_sided_90_lower_bound_R, cluster_count_G) on <=40 latest scorable closes.
+
+    Implements Slice K's exact cluster-robust formula by NY ISO entry week:
+      z_g = sum(R_i - mean_R) per cluster g
+      SE = sqrt(G / (G - 1) * sum(z_g^2)) / N
+      t_crit = {2: 3.078, 3: 1.886, 4: 1.638, >=5: 1.645}
+      LB = mean_R - t_crit * SE
+    """
+    window = list(scorable_items)[-R6_PROMOTE_WINDOW_CAP:]
+    n = len(window)
+    if n == 0:
+        return (None, None, 0)
+    mean_r = sum(r for r, _ in window) / n
+    by_week: dict[tuple[int, int], list[float]] = defaultdict(list)
+    for r, wk in window:
+        by_week[wk].append(r)
+    g = len(by_week)
+    if g < 2:
+        return (mean_r, None, g)
+    sum_z2 = 0.0
+    for vals in by_week.values():
+        z_g = sum(v - mean_r for v in vals)
+        sum_z2 += z_g * z_g
+    se = math.sqrt((g / (g - 1.0)) * sum_z2) / n
+    t_crit = _CLUSTER_T_CRIT.get(g, _CLUSTER_T_CRIT_5PLUS)
+    lb = mean_r - t_crit * se
+    return (mean_r, lb, g)
+
+
+def evaluate_family_verdict_r6(
+    family: str,
+    closed_rows: Sequence[Mapping[str, Any]],
+    *,
+    current_stage: str = "probation",
+    quote_grade: str = "indicative",
+    as_of: datetime | date | None = None,
+    hedge_budget_pct_used: float | None = None,
+    hedge_stress_reduction_ok: bool = True,
+) -> FamilyScorecardRow:
+    """Evaluate a single family against authoritative R6 rules on pnl_live_equiv_usd.
+
+    Priority order: PAUSE > CUT > PROMOTE > HOLD.
+    Hedge families (protective_put, index_put_hedge) are judged on book stress reduction
+    and premium budget, NOT standalone expectancy (except >1.05x max-loss bug PAUSE).
+    """
+    fam = canonical_family(family)
+    meta = get_family_meta(fam)
+    q_grade = normalize_quote_grade(quote_grade)
+    stage_in = str(current_stage or "probation").strip().lower()
+
+    # Filter non-adopted rows for this family & sort deterministically by (closed_at, structure_id)
+    fam_rows = [
+        r for r in closed_rows
+        if canonical_family(r.get("family") or r.get("strategy")) == fam and not _is_adopted_row(r)
+    ]
+    fam_rows.sort(
+        key=lambda r: (
+            str(r.get("closed_at") or r.get("updated_at") or ""),
+            str(r.get("structure_id") or r.get("id") or ""),
+        )
+    )
+
+    total_live_equiv = 0.0
+    total_paper_raw = 0.0
+    wins: list[float] = []
+    losses: list[float] = []
+    scorable: list[tuple[float, tuple[int, int], datetime | None]] = []
+    breach_ids: list[str] = []
+
+    for r in fam_rows:
+        sid = str(r.get("structure_id") or r.get("id") or "?")
+        raw_pnl = r.get("realised_usd")
+        if raw_pnl is None:
+            raw_pnl = r.get("realized_pnl", 0.0)
+        raw_val = float(raw_pnl or 0.0)
+
+        live_eq = r.get("pnl_live_equiv_usd")
+        if live_eq is None:
+            live_eq = r.get("pnl_live_equiv")
+        live_val = float(live_eq) if live_eq is not None else raw_val
+
+        total_paper_raw += raw_val
+        total_live_equiv += live_val
+
+        if live_val > 0:
+            wins.append(live_val)
+        elif live_val < 0:
+            losses.append(live_val)
+
+        ml_raw = r.get("max_loss_usd")
+        if ml_raw is None:
+            ml_raw = r.get("max_loss")
+        ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
+
+        if ml is not None:
+            if live_val < -R6_MAX_LOSS_BREACH_MULT * ml or raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
+                breach_ids.append(sid)
+            r_mult_col = r.get("r_multiple")
+            r_val = float(r_mult_col) if r_mult_col is not None and live_eq is not None else (live_val / ml)
+            entry_wk = _ny_iso_week(r.get("opened_at") or r.get("created_at") or r.get("closed_at"))
+            close_dt = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
+            scorable.append((r_val, entry_wk, close_dt))
+
+    n_closed = len(fam_rows)
+    n_scorable = len(scorable)
+    win_rate = (len(wins) / n_closed) if n_closed > 0 else None
+    avg_win = (sum(wins) / len(wins)) if wins else None
+    avg_loss = (sum(losses) / len(losses)) if losses else None
+    expectancy_usd = (total_live_equiv / n_closed) if n_closed > 0 else None
+    expectancy_r = (sum(x[0] for x in scorable) / n_scorable) if n_scorable > 0 else None
+
+    # Span in calendar days from first scorable close
+    span_days = 0
+    if scorable:
+        close_dates = [x[2].astimezone(ET).date() for x in scorable if x[2] is not None]
+        if close_dates:
+            first_d = min(close_dates)
+            if isinstance(as_of, datetime):
+                ref_d = max(max(close_dates), as_of.astimezone(ET).date())
+            elif isinstance(as_of, date):
+                ref_d = max(max(close_dates), as_of)
+            else:
+                ref_d = max(close_dates)
+            span_days = max(0, (ref_d - first_d).days)
+
+    win_mean_r, lb_r, g_weeks = compute_weekly_cluster_lower_bound([(x[0], x[1]) for x in scorable])
+    has_breach = len(breach_ids) > 0
+
+    # Priority 1 (applies to ALL families including hedges): >1.05x max-loss breach = bug -> PAUSE + owner alert
+    if has_breach:
+        return FamilyScorecardRow(
+            family=fam,
+            label=meta.label,
+            is_hedge=meta.is_hedge,
+            current_stage=stage_in,
+            closed_trades=n_closed,
+            scorable_trades=n_scorable,
+            span_days=span_days,
+            cluster_weeks=g_weeks,
+            win_rate=win_rate,
+            avg_win_usd=avg_win,
+            avg_loss_usd=avg_loss,
+            expectancy_usd=expectancy_usd,
+            expectancy_r=expectancy_r,
+            window_mean_r=win_mean_r,
+            lower_bound_r=lb_r,
+            pnl_live_equiv_usd=total_live_equiv,
+            pnl_paper_raw_usd=total_paper_raw,
+            max_loss_breach=True,
+            breach_structure_ids=tuple(breach_ids),
+            quote_grade=q_grade,
+            verdict="PAUSE",
+            size_up_allowed=False,
+            effective_stage_recommendation="paused",
+            plain_reason=(
+                f"PAUSED (BUG CHECK): Trade(s) {', '.join(breach_ids)} lost more than 1.05x stated max loss — "
+                "owner alerted; family frozen until payoff/execution audit completes."
+            ),
+        )
+
+    # Hedge Track (R6 / playbook_rules.md: judged on book stress reduction & 0.75% 30d premium budget, NOT standalone R)
+    if meta.is_hedge:
+        stress_benefits: list[float] = []
+        for r in fam_rows:
+            sb = r.get("stress_benefit_pct")
+            if sb is None and r.get("notes_json"):
+                try:
+                    nj = json.loads(str(r["notes_json"])) if isinstance(r["notes_json"], str) else r["notes_json"]
+                    if isinstance(nj, Mapping):
+                        sb = nj.get("stress_benefit_pct")
+                except Exception:
+                    sb = None
+            if sb is not None:
+                val_sb = float(sb)
+                # Normalise percentage e.g. 12.0 -> 0.12 if given in percent points > 1.5
+                stress_benefits.append(val_sb / 100.0 if abs(val_sb) > 1.5 else val_sb)
+
+        def _median(vals: Sequence[float]) -> float:
+            s = sorted(vals)
+            m = len(s) // 2
+            return s[m] if len(s) % 2 == 1 else 0.5 * (s[m - 1] + s[m])
+
+        over_budget = (
+            hedge_budget_pct_used is not None and float(hedge_budget_pct_used) > R3_HEDGE_30D_BUDGET_PCT
+        )
+        size_up_ok = False
+        if not hedge_stress_reduction_ok or over_budget:
+            verdict = "PAUSE"
+            rec_stage = "paused"
+            reason_txt = (
+                f"30-day hedge spend ({hedge_budget_pct_used:.2f}% of equity) exceeded {R3_HEDGE_30D_BUDGET_PCT:.2f}% cap — "
+                "new hedges paused."
+                if over_budget
+                else "Hedge failed portfolio crash-stress reduction check — paused pending review."
+            )
+        elif len(stress_benefits) >= R6_PAUSE_MIN_TRADES and _median(stress_benefits[-R6_PAUSE_MIN_TRADES:]) <= 0.0:
+            med8 = _median(stress_benefits[-R6_PAUSE_MIN_TRADES:])
+            verdict = "PAUSE"
+            rec_stage = "paused"
+            reason_txt = f"Last {R6_PAUSE_MIN_TRADES} hedges had {med8:.1%} median crash-stress reduction (≤ 0%) — paused."
+        elif len(stress_benefits) >= R6_CUT_MIN_TRADES and _median(stress_benefits[-R6_CUT_MIN_TRADES:]) < 0.10:
+            med15 = _median(stress_benefits[-R6_CUT_MIN_TRADES:])
+            verdict = "CUT"
+            rec_stage = "probation"
+            reason_txt = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
+        elif (
+            n_closed >= R6_PROMOTE_MIN_TRADES
+            and span_days >= R6_PROMOTE_MIN_DAYS
+            and len(stress_benefits) >= R6_PROMOTE_MIN_TRADES
+            and _median(stress_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
+        ):
+            med_all = _median(stress_benefits[-R6_PROMOTE_WINDOW_CAP:])
+            verdict = "PROMOTE"
+            size_up_ok = q_grade == "realtime"
+            rec_stage = "active" if size_up_ok else "probation"
+            reason_txt = (
+                f"Hedge passed R6 ({n_closed} closes over {span_days}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
+                if size_up_ok
+                else (
+                    f"Hedge passed R6 ({med_all:.1%} median stress reduction ≥ 10%). "
+                    "Ready to size up on real-time quotes; still one contract on delayed quotes."
+                )
+            )
+        else:
+            verdict = "HOLD"
+            rec_stage = stage_in
+            budget_note = (
+                f"{hedge_budget_pct_used:.2f}%/{R3_HEDGE_30D_BUDGET_PCT:.2f}% 30d budget used"
+                if hedge_budget_pct_used is not None
+                else "within crash-insurance budget"
+            )
+            reason_txt = f"Judged on portfolio crash protection & premium budget ({budget_note}), not standalone R."
+
+        return FamilyScorecardRow(
+            family=fam,
+            label=meta.label,
+            is_hedge=True,
+            current_stage=stage_in,
+            closed_trades=n_closed,
+            scorable_trades=n_scorable,
+            span_days=span_days,
+            cluster_weeks=g_weeks,
+            win_rate=win_rate,
+            avg_win_usd=avg_win,
+            avg_loss_usd=avg_loss,
+            expectancy_usd=expectancy_usd,
+            expectancy_r=expectancy_r,
+            window_mean_r=win_mean_r,
+            lower_bound_r=lb_r,
+            pnl_live_equiv_usd=total_live_equiv,
+            pnl_paper_raw_usd=total_paper_raw,
+            max_loss_breach=False,
+            breach_structure_ids=(),
+            quote_grade=q_grade,
+            verdict=verdict,
+            size_up_allowed=size_up_ok,
+            effective_stage_recommendation=rec_stage,
+            plain_reason=reason_txt,
+        )
+
+    # Non-hedge R6 evaluation on scorable current-epoch closes
+    if n_scorable >= R6_PAUSE_MIN_TRADES:
+        last_8_mean = sum(x[0] for x in scorable[-R6_PAUSE_MIN_TRADES:]) / R6_PAUSE_MIN_TRADES
+        if last_8_mean <= R6_PAUSE_MEAN_R:
+            return FamilyScorecardRow(
+                family=fam,
+                label=meta.label,
+                is_hedge=False,
+                current_stage=stage_in,
+                closed_trades=n_closed,
+                scorable_trades=n_scorable,
+                span_days=span_days,
+                cluster_weeks=g_weeks,
+                win_rate=win_rate,
+                avg_win_usd=avg_win,
+                avg_loss_usd=avg_loss,
+                expectancy_usd=expectancy_usd,
+                expectancy_r=expectancy_r,
+                window_mean_r=win_mean_r,
+                lower_bound_r=lb_r,
+                pnl_live_equiv_usd=total_live_equiv,
+                pnl_paper_raw_usd=total_paper_raw,
+                max_loss_breach=False,
+                breach_structure_ids=(),
+                quote_grade=q_grade,
+                verdict="PAUSE",
+                size_up_allowed=False,
+                effective_stage_recommendation="paused",
+                plain_reason=(
+                    f"Last {R6_PAUSE_MIN_TRADES} trades averaged {last_8_mean:+.2f}R on live-equiv P&L "
+                    f"(below {R6_PAUSE_MEAN_R:+.2f}R floor) — new opens paused."
+                ),
+            )
+
+    if n_scorable >= R6_CUT_MIN_TRADES:
+        last_15_mean = sum(x[0] for x in scorable[-R6_CUT_MIN_TRADES:]) / R6_CUT_MIN_TRADES
+        if last_15_mean < 0.0:
+            return FamilyScorecardRow(
+                family=fam,
+                label=meta.label,
+                is_hedge=False,
+                current_stage=stage_in,
+                closed_trades=n_closed,
+                scorable_trades=n_scorable,
+                span_days=span_days,
+                cluster_weeks=g_weeks,
+                win_rate=win_rate,
+                avg_win_usd=avg_win,
+                avg_loss_usd=avg_loss,
+                expectancy_usd=expectancy_usd,
+                expectancy_r=expectancy_r,
+                window_mean_r=win_mean_r,
+                lower_bound_r=lb_r,
+                pnl_live_equiv_usd=total_live_equiv,
+                pnl_paper_raw_usd=total_paper_raw,
+                max_loss_breach=False,
+                breach_structure_ids=(),
+                quote_grade=q_grade,
+                verdict="CUT",
+                size_up_allowed=False,
+                effective_stage_recommendation="probation",
+                plain_reason=(
+                    f"Last {R6_CUT_MIN_TRADES} trades averaged {last_15_mean:+.2f}R (< 0R) on live-equiv P&L — "
+                    "cut back to 1-lot probation size."
+                ),
+            )
+
+    if (
+        n_scorable >= R6_PROMOTE_MIN_TRADES
+        and span_days >= R6_PROMOTE_MIN_DAYS
+        and win_mean_r is not None
+        and win_mean_r >= R6_PROMOTE_MIN_MEAN_R
+        and lb_r is not None
+        and lb_r > 0.0
+    ):
+        realtime_ok = q_grade == "realtime"
+        rec_stage = "active" if realtime_ok else "probation"
+        reason_txt = (
+            f"Passed R6 promotion ({n_scorable} trades over {span_days}d, {win_mean_r:+.2f}R mean, "
+            f"{lb_r:+.2f}R cluster lower bound > 0) — eligible for active 1%–2% sizing."
+            if realtime_ok
+            else (
+                f"Passed R6 statistical edge ({n_scorable} trades over {span_days}d, {win_mean_r:+.2f}R mean, "
+                f"{lb_r:+.2f}R lower bound > 0). Ready to size up on real-time quotes; still one contract on delayed quotes."
+            )
+        )
+        return FamilyScorecardRow(
+            family=fam,
+            label=meta.label,
+            is_hedge=False,
+            current_stage=stage_in,
+            closed_trades=n_closed,
+            scorable_trades=n_scorable,
+            span_days=span_days,
+            cluster_weeks=g_weeks,
+            win_rate=win_rate,
+            avg_win_usd=avg_win,
+            avg_loss_usd=avg_loss,
+            expectancy_usd=expectancy_usd,
+            expectancy_r=expectancy_r,
+            window_mean_r=win_mean_r,
+            lower_bound_r=lb_r,
+            pnl_live_equiv_usd=total_live_equiv,
+            pnl_paper_raw_usd=total_paper_raw,
+            max_loss_breach=False,
+            breach_structure_ids=(),
+            quote_grade=q_grade,
+            verdict="PROMOTE",
+            size_up_allowed=realtime_ok,
+            effective_stage_recommendation=rec_stage,
+            plain_reason=reason_txt,
+        )
+
+    # Default: HOLD
+    if n_scorable == 0:
+        hold_reason = "No closed trades yet — staying on 1-lot probation while sample builds."
+    elif n_scorable < R6_PROMOTE_MIN_TRADES or span_days < R6_PROMOTE_MIN_DAYS:
+        hold_reason = (
+            f"Learning sample ({n_scorable}/{R6_PROMOTE_MIN_TRADES} trades, {span_days}/{R6_PROMOTE_MIN_DAYS} days, "
+            f"{(expectancy_r or 0.0):+.2f}R live-equiv) — holding 1-lot probation."
+        )
+    else:
+        lb_txt = f"{lb_r:+.2f}R" if lb_r is not None else "N/A (<2 entry weeks)"
+        hold_reason = (
+            f"Sample complete ({n_scorable} trades, {(win_mean_r or 0.0):+.2f}R mean, lower bound {lb_txt}) "
+            "— positive edge not yet clear enough to promote; holding current stage."
+        )
+
+    return FamilyScorecardRow(
+        family=fam,
+        label=meta.label,
+        is_hedge=False,
+        current_stage=stage_in,
+        closed_trades=n_closed,
+        scorable_trades=n_scorable,
+        span_days=span_days,
+        cluster_weeks=g_weeks,
+        win_rate=win_rate,
+        avg_win_usd=avg_win,
+        avg_loss_usd=avg_loss,
+        expectancy_usd=expectancy_usd,
+        expectancy_r=expectancy_r,
+        window_mean_r=win_mean_r,
+        lower_bound_r=lb_r,
+        pnl_live_equiv_usd=total_live_equiv,
+        pnl_paper_raw_usd=total_paper_raw,
+        max_loss_breach=False,
+        breach_structure_ids=(),
+        quote_grade=q_grade,
+        verdict="HOLD",
+        size_up_allowed=False,
+        effective_stage_recommendation=stage_in,
+        plain_reason=hold_reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Options Data-Health Rows (ORATS, Unusual Whales, Quote Grade)
+# ---------------------------------------------------------------------------
+
+OPTIONS_HEALTH_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("alpaca", "options_quotes", "Options Quote Grade (Alpaca/OPRA)", "prices & bid/ask execution ladder"),
+    ("orats", "quotes_greeks", "ORATS Quotes & Greeks", "option deltas, IV & credit-spread selection"),
+    ("orats", "vol_surface", "ORATS Volatility Surface", "1-year IV rank, skew & earnings move"),
+    ("orats", "eod_history", "ORATS Historical EOD", "offline replay & calibration"),
+    ("unusual_whales", "flow", "Unusual Whales Options Flow", "unusual institutional sweeps (context only)"),
+    ("unusual_whales", "market_positioning", "Unusual Whales Market Tide", "broad market put/call positioning"),
+    ("unusual_whales", "darkpool", "Unusual Whales Dark Pool", "block print context"),
+)
+
+
+def format_options_data_health_rows(
+    health_registry: Any | None,
+    *,
+    default_quote_grade: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build plain-English health rows for ORATS, Unusual Whales, and Quote Grade (R2 & R7)."""
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    if health_registry is not None:
+        try:
+            raw_rows: list[dict[str, Any]] = []
+            if hasattr(health_registry, "summary_rows"):
+                raw_rows = list(health_registry.summary_rows() or [])
+            elif hasattr(health_registry, "get_input_health"):
+                statuses = health_registry.get_input_health() or {}
+                raw_rows = [
+                    st.to_dict() if hasattr(st, "to_dict") else dict(st)
+                    for st in statuses.values()
+                ]
+            for r in raw_rows:
+                p = str(r.get("provider") or "").strip().lower()
+                c = str(r.get("capability") or "").strip().lower()
+                if p and c:
+                    by_key[(p, c)] = dict(r)
+        except Exception as exc:
+            logger.warning("Could not read options health rows (%s)", type(exc).__name__)
+
+    icon_map = {
+        "healthy": "✅",
+        "ok": "✅",
+        "degraded": "⚠️",
+        "stale": "⚠️",
+        "plan_blocked": "🔒",
+        "unhealthy": "🚨",
+        "dead": "🚨",
+        "disabled": "⏸️",
+        "absent": "•",
+        "unknown": "•",
+    }
+
+    lines: list[str] = []
+    structured: list[dict[str, Any]] = []
+
+    for prov, cap, label, role_desc in OPTIONS_HEALTH_SPECS:
+        row = by_key.get((prov, cap))
+        if row is None and prov == "alpaca" and cap == "options_quotes":
+            g = normalize_quote_grade(default_quote_grade)
+            badge = format_quote_grade_badge(g)
+            lines.append(f"• **{label}**: {badge}")
+            structured.append(
+                {
+                    "provider": prov,
+                    "capability": cap,
+                    "label": label,
+                    "state": "healthy" if g == "realtime" else "degraded",
+                    "quote_grade": g,
+                    "required_for_trading": False,
+                }
+            )
+            continue
+
+        if row is None:
+            lines.append(f"⏸️ **{label}**: disabled — API key not configured yet ({role_desc}; stock trading unaffected)")
+            structured.append(
+                {
+                    "provider": prov,
+                    "capability": cap,
+                    "label": label,
+                    "state": "disabled",
+                    "required_for_trading": False,
+                }
+            )
+            continue
+
+        state = str(row.get("state") or "unknown").lower()
+        icon = icon_map.get(state, "•")
+        q_grade = row.get("quote_grade") or (default_quote_grade if prov == "alpaca" else None)
+        tier = row.get("tier")
+        q_age = row.get("quote_age_sec")
+        q_used = row.get("quota_used")
+        q_limit = row.get("quota_limit")
+        err = str(row.get("last_error_summary") or "").strip()
+
+        extras: list[str] = []
+        if tier:
+            extras.append(f"tier `{tier}`")
+        if q_grade:
+            extras.append(format_quote_grade_badge(q_grade, quote_age_s=q_age))
+        elif q_age is not None:
+            extras.append(f"quote age {float(q_age):.0f}s")
+        if q_used is not None and q_limit and int(q_limit) > 0:
+            pct = (float(q_used) / float(q_limit)) * 100.0
+            warn = " ⚠️ near daily cap" if pct >= 80.0 else ""
+            extras.append(f"quota {int(q_used):,}/{int(q_limit):,} ({pct:.1f}%){warn}")
+        if state == "plan_blocked":
+            code = row.get("last_status_code") or 403
+            extras.append(f"endpoint not in current subscription plan (HTTP {code}; suppressed 24h)")
+        elif state == "disabled":
+            extras.append("disabled — key not configured (stock trading unaffected)")
+        elif err and state in {"degraded", "stale", "unhealthy", "dead"}:
+            extras.append(err[:90])
+
+        detail_str = " — " + "; ".join(extras) if extras else ""
+        lines.append(f"{icon} **{label}**: {state}{detail_str}")
+        merged = dict(row)
+        merged["label"] = label
+        if q_grade:
+            merged["quote_grade"] = normalize_quote_grade(q_grade)
+        structured.append(merged)
+
+    return ("\n".join(lines), structured)
+
+
+# ---------------------------------------------------------------------------
+# 4. SQLite / Ledger Readers for Slice D Schema (with graceful fallback)
+# ---------------------------------------------------------------------------
+
+
+def read_closed_rows_from_ledger(ledger: Any | None, options_ledger: Any | None = None) -> list[dict[str, Any]]:
+    """Read v_opt_closed rows via OptionsLedger.closed() or raw SQLite query on ledger.store."""
+    if options_ledger is not None and hasattr(options_ledger, "closed"):
+        try:
+            return [dict(r) if isinstance(r, Mapping) else r.__dict__ for r in (options_ledger.closed() or ())]
+        except Exception as exc:
+            logger.warning("OptionsLedger.closed() failed (%s)", type(exc).__name__)
+
+    store = getattr(ledger, "store", None) if ledger is not None else None
+    conn = getattr(store, "_conn", None) if store is not None else None
+    if conn is not None:
+        try:
+            cur = conn.execute("SELECT * FROM v_opt_closed")
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+        except Exception:
+            pass
+    return []
+
+
+def read_family_stages_from_ledger(ledger: Any | None, options_ledger: Any | None = None) -> dict[str, str]:
+    """Read current stage per family from OptionsLedger.family_stages() or v_opt_family_stage_current."""
+    out: dict[str, str] = {}
+    if options_ledger is not None and hasattr(options_ledger, "family_stages"):
+        try:
+            raw = options_ledger.family_stages()
+            if isinstance(raw, Mapping):
+                return {canonical_family(k): str(v).lower() for k, v in raw.items()}
+            for row in raw or ():
+                if isinstance(row, Mapping):
+                    out[canonical_family(row.get("family"))] = str(row.get("stage") or "probation").lower()
+            if out:
+                return out
+        except Exception:
+            pass
+
+    store = getattr(ledger, "store", None) if ledger is not None else None
+    conn = getattr(store, "_conn", None) if store is not None else None
+    if conn is not None:
+        for sql in (
+            "SELECT family, stage FROM v_opt_family_stage_current",
+            "SELECT family, stage FROM opt_family_stage ORDER BY decided_at ASC",
+        ):
+            try:
+                for fam, stg in conn.execute(sql).fetchall():
+                    out[canonical_family(fam)] = str(stg or "probation").lower()
+                if out:
+                    return out
+            except Exception:
+                continue
+    return out
+
+
+def read_live_structures_from_ledger(ledger: Any | None, options_ledger: Any | None = None) -> list[dict[str, Any]]:
+    """Read live opt_structures (+ latest opt_signals greeks if present) from Slice D tables."""
+    if options_ledger is not None and hasattr(options_ledger, "live"):
+        try:
+            return [dict(r) if isinstance(r, Mapping) else r.__dict__ for r in (options_ledger.live() or ())]
+        except Exception:
+            pass
+
+    store = getattr(ledger, "store", None) if ledger is not None else None
+    conn = getattr(store, "_conn", None) if store is not None else None
+    if conn is not None:
+        try:
+            cur = conn.execute(
+                """
+                SELECT s.*,
+                       sig.net_delta, sig.net_gamma, sig.net_theta, sig.net_vega,
+                       sig.spot AS entry_spot, sig.catalyst_kind, sig.catalyst_at
+                  FROM opt_structures s
+                  LEFT JOIN opt_signals sig ON sig.structure_id = s.structure_id
+                 WHERE s.state IN ('pending', 'open', 'closing', 'unknown', 'repair')
+                """
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+        except Exception:
+            try:
+                cur = conn.execute(
+                    "SELECT * FROM opt_structures WHERE state IN ('pending', 'open', 'closing', 'unknown', 'repair')"
+                )
+                cols = [d[0] for d in cur.description]
+                return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+            except Exception:
+                pass
+    return []
+
+
+def read_session_events_from_ledger(
+    ledger: Any | None,
+    session_date: date,
+) -> list[dict[str, Any]]:
+    """Read opt_events occurring on ET session_date from SQLite if opt_events exists."""
+    store = getattr(ledger, "store", None) if ledger is not None else None
+    conn = getattr(store, "_conn", None) if store is not None else None
+    if conn is None:
+        return []
+    try:
+        cur = conn.execute(
+            """
+            SELECT e.*, s.underlying, s.family, s.quote_grade, s.max_loss_usd, s.pnl_live_equiv_usd, s.realised_usd
+              FROM opt_events e
+              LEFT JOIN opt_structures s ON s.structure_id = e.structure_id
+             ORDER BY e.at ASC
+            """
+        )
+        cols = [d[0] for d in cur.description]
+        out: list[dict[str, Any]] = []
+        for raw in cur.fetchall():
+            d = dict(zip(cols, raw, strict=False))
+            dt = _parse_iso_dt(d.get("at"))
+            if dt is not None and dt.astimezone(ET).date() == session_date:
+                out.append(d)
+        return out
+    except Exception:
+        return []
+
+
+def read_blocked_ideas_from_journal(
+    ledger: Any | None,
+    session_date: date,
+) -> tuple[dict[str, int], list[str]]:
+    """Aggregate blocked option idea counts & R3 assignment-cap notes from Journal JSONL and/or SQLite."""
+    counts: dict[str, int] = defaultdict(int)
+    notes: list[str] = []
+    if ledger is None:
+        return ({}, [])
+
+    def _ingest_event(ev_type: str, payload: Mapping[str, Any]) -> None:
+        if ev_type in {"options.idea_funnel", "options_desk.funnel", "options_scan.funnel"}:
+            for k, v in (payload.get("blocked_by_reason") or payload.get("rejects") or {}).items():
+                counts[str(k)] += int(v or 0)
+            if payload.get("assignment_cap_excluded_etfs"):
+                syms = ", ".join(str(x) for x in payload["assignment_cap_excluded_etfs"])
+                note = (
+                    f"1-lot short-put/spread structures on **{syms}** are currently excluded by the "
+                    f"{R3_ASSIGNMENT_ISSUER_GROSS_PCT:.0f}% single-issuer / {R3_ASSIGNMENT_TOTAL_GROSS_PCT:.0f}% "
+                    "aggregate gross-assignment funding cap (R3)."
+                )
+                if note not in notes:
+                    notes.append(note)
+        else:
+            reason = str(payload.get("reason") or payload.get("code") or "other")
+            counts[reason] += 1
+            sym = str(payload.get("underlying") or payload.get("symbol") or "").upper()
+            if sym in {"SPY", "QQQ", "IWM"} and "assignment" in reason.lower():
+                note = (
+                    f"1-lot option structures with short legs on **{sym}** were excluded by the "
+                    f"{R3_ASSIGNMENT_ISSUER_GROSS_PCT:.0f}%/{R3_ASSIGNMENT_TOTAL_GROSS_PCT:.0f}% gross-assignment funding cap (R3)."
+                )
+                if note not in notes:
+                    notes.append(note)
+
+    journal = getattr(ledger, "journal", None)
+    if journal is not None and hasattr(journal, "read"):
+        try:
+            for ev in journal.read(
+                kinds={"options.idea_funnel", "options.scan_reject", "options.blocked_idea", "options_desk.funnel", "options_scan.funnel"}
+            ):
+                if not isinstance(ev, Mapping):
+                    continue
+                dt = _parse_iso_dt(ev.get("ts"))
+                ev_day_str = str(ev.get("session_date") or "")[:10]
+                if ev_day_str:
+                    if ev_day_str != session_date.isoformat():
+                        continue
+                elif dt is not None and dt.astimezone(ET).date() != session_date:
+                    continue
+                _ingest_event(str(ev.get("kind") or ""), ev)
+        except Exception:
+            pass
+
+    store = getattr(ledger, "store", None)
+    if store is not None and hasattr(store, "query"):
+        try:
+            rows = store.query(
+                "SELECT ts, event_type, payload_json FROM journal_events "
+                "WHERE event_type IN ('options.idea_funnel', 'options.scan_reject', 'options.blocked_idea')"
+            )
+            for ts_raw, ev_type, p_raw in rows:
+                dt = _parse_iso_dt(ts_raw)
+                if dt is not None and dt.astimezone(ET).date() != session_date:
+                    continue
+                payload = json.loads(p_raw) if isinstance(p_raw, str) else (p_raw or {})
+                if isinstance(payload, Mapping):
+                    _ingest_event(str(ev_type), payload)
+        except Exception:
+            pass
+    return (dict(counts), notes)
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Options Risk Panel, Daily Options Brief & Weekly Per-Family Scorecard
+# ---------------------------------------------------------------------------
+
+
+def _approx_t_minus_2(exp_date: date) -> date:
+    """Return 2 business days before expiry (weekday calendar fallback when exchange calendar absent)."""
+    cur = exp_date
+    steps = 0
+    while steps < 2:
+        cur -= timedelta(days=1)
+        if cur.weekday() < 5:
+            steps += 1
+    return cur
+
+
+def _parse_date_safe(val: Any) -> date | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    try:
+        return date.fromisoformat(str(val)[:10])
+    except ValueError:
+        return None
+
+
+def _extract_struct_dict(s: Any) -> dict[str, Any]:
+    """Normalize either an options_book.Structure object or an opt_structures SQLite row dict."""
+    if isinstance(s, Mapping):
+        d = dict(s)
+        ml = d.get("max_loss_usd") if "max_loss_usd" in d else d.get("max_loss")
+        return {
+            "structure_id": str(d.get("structure_id") or d.get("id") or ""),
+            "underlying": str(d.get("underlying") or "?").upper(),
+            "family": canonical_family(d.get("family") or d.get("strategy")),
+            "state": str(d.get("state") or "open").lower(),
+            "qty": int(d.get("qty_open") or d.get("qty_initial") or d.get("qty") or 1),
+            "first_expiry": _parse_date_safe(d.get("first_expiry") or d.get("expiry")),
+            "max_loss_usd": float(ml) if ml is not None else None,
+            "quote_grade": d.get("quote_grade"),
+            "stage": str(d.get("stage_at_entry") or d.get("stage") or "probation").lower(),
+            "opened_at": d.get("opened_at") or d.get("created_at"),
+            "net_delta": d.get("net_delta"),
+            "net_gamma": d.get("net_gamma"),
+            "net_vega": d.get("net_vega"),
+            "net_theta": d.get("net_theta"),
+            "catalyst_kind": d.get("catalyst_kind"),
+            "catalyst_at": d.get("catalyst_at"),
+            "unrealised_usd": d.get("unrealised_usd"),
+            "idea_source": d.get("idea_source") or d.get("source") or "scan",
+        }
+    greeks = getattr(s, "entry_greeks", None) or getattr(s, "greeks", None) or {}
+    ml = getattr(s, "max_loss", None)
+    return {
+        "structure_id": str(getattr(s, "id", "") or ""),
+        "underlying": str(getattr(s, "underlying", "?") or "?").upper(),
+        "family": canonical_family(getattr(s, "family", None) or getattr(s, "strategy", None)),
+        "state": str(getattr(s, "state", "open") or "open").lower(),
+        "qty": int(getattr(s, "qty", 1) or 1),
+        "first_expiry": _parse_date_safe(getattr(s, "expiry", None)),
+        "max_loss_usd": float(ml) if ml is not None else None,
+        "quote_grade": getattr(s, "quote_grade", None),
+        "stage": str(getattr(s, "stage_at_entry", None) or "probation").lower(),
+        "opened_at": getattr(s, "opened_at", None),
+        "net_delta": greeks.get("delta") if isinstance(greeks, Mapping) else None,
+        "net_gamma": greeks.get("gamma") if isinstance(greeks, Mapping) else None,
+        "net_vega": greeks.get("vega") if isinstance(greeks, Mapping) else None,
+        "net_theta": greeks.get("theta") if isinstance(greeks, Mapping) else None,
+        "catalyst_kind": None,
+        "catalyst_at": None,
+        "unrealised_usd": None,
+        "idea_source": getattr(s, "idea_source", None) or getattr(s, "source", "scan"),
+    }
+
+
+def render_options_live_risk_panel(
+    *,
+    session_date: date,
+    now_et: datetime,
+    equity_usd: float | None,
+    live_structures: Sequence[Any],
+    unknown_risk_count: int = 0,
+    session_new_risk_usd: float = 0.0,
+    session_new_count: int = 0,
+    all_probation: bool = True,
+    earnings_risk_usd: float = 0.0,
+    desk_session_pnl_usd: float = 0.0,
+    desk_rolling20_pnl_usd: float = 0.0,
+    upcoming_earnings: Mapping[str, date | str] | None = None,
+    health_registry: Any | None = None,
+    default_quote_grade: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Render the single-embed Live Options Risk Panel (R3 budgets, Greeks, expiries, earnings, health)."""
+    norm_structs = [_extract_struct_dict(s) for s in live_structures]
+    active = [s for s in norm_structs if s["state"] in {"pending", "open", "closing", "unknown", "repair"}]
+
+    known_max_loss = sum(float(s["max_loss_usd"]) for s in active if s["max_loss_usd"] is not None)
+    unk_count = int(unknown_risk_count) + sum(1 for s in active if s["max_loss_usd"] is None)
+    open_count = len(active)
+
+    eq = float(equity_usd) if equity_usd is not None and float(equity_usd) > 0 else None
+    budget_limit_usd = (eq * R3_MAX_TOTAL_LOSS_PCT / 100.0) if eq else None
+    used_pct_eq = (known_max_loss / eq * 100.0) if eq else None
+    new_limit_usd = (eq * R3_SESSION_NEW_RISK_PCT / 100.0) if eq else None
+    new_count_cap = R3_SESSION_MAX_NEW_PROBATION_ONLY if all_probation else R3_SESSION_MAX_NEW_STRUCTURES
+    earn_limit_usd = (eq * R3_EARNINGS_TOTAL_CAP_PCT / 100.0) if eq else None
+
+    # Desk brake status (R3)
+    sess_loss_pct = (min(0.0, float(desk_session_pnl_usd)) / eq * -100.0) if eq else 0.0
+    roll20_loss_pct = (min(0.0, float(desk_rolling20_pnl_usd)) / eq * -100.0) if eq else 0.0
+    if unk_count > 0 or sess_loss_pct >= R3_DESK_SESSION_BRAKE_PCT or roll20_loss_pct >= R3_DESK_ROLLING20_PAUSE_PCT:
+        panel_color = COLOR_PANEL_CRIT
+        brake_status = (
+            "🚨 Desk brake ACTIVE — new option opens paused (exits & stops remain active)"
+            if (sess_loss_pct >= R3_DESK_SESSION_BRAKE_PCT or roll20_loss_pct >= R3_DESK_ROLLING20_PAUSE_PCT)
+            else f"🚨 {unk_count} structure(s) with unknown max loss — new opens blocked until reconciled"
+        )
+    elif roll20_loss_pct >= R3_DESK_ROLLING20_THROTTLE_PCT or (used_pct_eq is not None and used_pct_eq >= R3_MAX_TOTAL_LOSS_PCT * 0.80):
+        panel_color = COLOR_PANEL_WARN
+        brake_status = (
+            f"⚠️ 20-session loss throttle ({roll20_loss_pct:.1f}% ≥ {R3_DESK_ROLLING20_THROTTLE_PCT:.0f}%) — 1-lot probation only"
+            if roll20_loss_pct >= R3_DESK_ROLLING20_THROTTLE_PCT
+            else "⚠️ Options risk budget above 80% full"
+        )
+    else:
+        panel_color = COLOR_PANEL_OK
+        brake_status = "✅ Normal — within all R3 safety caps"
+
+    # Risk budget lines (never sum unknown max loss as $0!)
+    if unk_count > 0 and known_max_loss <= 0:
+        total_risk_str = f"**Unknown ({unk_count} structure(s); no known maximum)**"
+    elif unk_count > 0:
+        total_risk_str = f"**{_fmt_usd(known_max_loss)} known + {unk_count} structure(s) with unknown max loss**"
+    elif budget_limit_usd is not None and used_pct_eq is not None:
+        total_risk_str = (
+            f"**{_fmt_usd(known_max_loss)} / {_fmt_usd(budget_limit_usd)}** "
+            f"({used_pct_eq:.1f}% of equity; {R3_MAX_TOTAL_LOSS_PCT:.0f}% R3 cap)"
+        )
+    else:
+        total_risk_str = f"**{_fmt_usd(known_max_loss)}** (equity snapshot pending)"
+
+    new_risk_str = (
+        f"{_fmt_usd(session_new_risk_usd)} / {_fmt_usd(new_limit_usd)} • {session_new_count}/{new_count_cap} opens today"
+        if new_limit_usd is not None
+        else f"{_fmt_usd(session_new_risk_usd)} • {session_new_count}/{new_count_cap} opens today"
+    )
+    earn_str = (
+        f"{_fmt_usd(earnings_risk_usd)} / {_fmt_usd(earn_limit_usd)} ({R3_EARNINGS_TOTAL_CAP_PCT:.0f}% cap)"
+        if earn_limit_usd is not None
+        else _fmt_usd(earnings_risk_usd)
+    )
+    budget_block = (
+        f"• **Open + Pending Max Loss:** {total_risk_str}\n"
+        f"• **Open Structures:** {open_count} / {R3_MAX_OPEN_STRUCTURES} slots\n"
+        f"• **New Risk Today:** {new_risk_str}\n"
+        f"• **Earnings-Spanning Risk:** {earn_str}\n"
+        f"• **Desk Loss Brakes:** Today {sess_loss_pct:.2f}%/{R3_DESK_SESSION_BRAKE_PCT:.0f}% • "
+        f"20d {roll20_loss_pct:.2f}%/{R3_DESK_ROLLING20_THROTTLE_PCT:.0f}%–{R3_DESK_ROLLING20_PAUSE_PCT:.0f}%"
+    )
+
+    # Portfolio Greeks (plain English)
+    has_any_greek = any(
+        s[k] is not None for s in active for k in ("net_delta", "net_gamma", "net_vega", "net_theta")
+    )
+    if not active:
+        greeks_txt = "Flat (0 open option structures)"
+        greeks_dict = {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0, "known": True}
+    elif not has_any_greek:
+        greeks_txt = "N/A (awaiting ORATS Greeks snapshot — no local Black-Scholes guessing per R2)"
+        greeks_dict = {"delta": None, "gamma": None, "vega": None, "theta": None, "known": False}
+    else:
+        tot_delta = sum(float(s["net_delta"] or 0.0) for s in active)
+        tot_gamma = sum(float(s["net_gamma"] or 0.0) for s in active)
+        tot_vega = sum(float(s["net_vega"] or 0.0) for s in active)
+        tot_theta = sum(float(s["net_theta"] or 0.0) for s in active)
+        greeks_txt = (
+            f"• **Directional Tilt (Delta):** {_fmt_usd(tot_delta, signed=True)} per 1% move\n"
+            f"• **Big-Move Curvature (5% Gamma):** {_fmt_usd(tot_gamma, signed=True)}\n"
+            f"• **Volatility Sensitivity (Vega):** {_fmt_usd(tot_vega, signed=True)} per +1 IV pt\n"
+            f"• **Daily Time Decay (Theta):** {_fmt_usd(tot_theta, signed=True)}/day"
+        )
+        greeks_dict = {"delta": tot_delta, "gamma": tot_gamma, "vega": tot_vega, "theta": tot_theta, "known": True}
+
+    # Upcoming expiries (<= 7 calendar days) with mandatory T-2 exit date
+    exp_lines: list[str] = []
+    for s in sorted(active, key=lambda x: x["first_expiry"] or date.max):
+        exp_d = s["first_expiry"]
+        if exp_d is None:
+            continue
+        dte = (exp_d - session_date).days
+        if dte <= 10:
+            t2 = _approx_t_minus_2(exp_d)
+            urgent = " ⚠️ **T-2 flat rule due!**" if session_date >= t2 else f" (mandatory exit by {t2.isoformat()})"
+            exp_lines.append(
+                f"• **{s['underlying']}** {get_family_meta(s['family']).label} — exp `{exp_d.isoformat()}` ({dte}d){urgent}"
+            )
+    expiries_txt = "\n".join(exp_lines[:6]) if exp_lines else "None expiring in the next 10 days."
+
+    # Upcoming earnings (<= 10 calendar days) on held underlyings
+    earn_lines: list[str] = []
+    earn_map = dict(upcoming_earnings or {})
+    for s in active:
+        if s["catalyst_kind"] == "earnings" and s["catalyst_at"] and s["underlying"] not in earn_map:
+            earn_map[s["underlying"]] = s["catalyst_at"]
+    for sym, ed_raw in sorted(earn_map.items()):
+        ed = _parse_date_safe(ed_raw)
+        if ed is None:
+            continue
+        days_away = (ed - session_date).days
+        if 0 <= days_away <= 10:
+            earn_lines.append(f"• **{sym}** reports `{ed.isoformat()}` (in {days_away}d)")
+    earnings_txt = "\n".join(earn_lines[:6]) if earn_lines else "No earnings within 10 days on open option underlyings."
+
+    # Quote grade & vendor health strip
+    grades = [normalize_quote_grade(s["quote_grade"]) for s in active if s["quote_grade"]]
+    effective_grade = (
+        "indicative"
+        if "indicative" in grades
+        else ("delayed" if "delayed" in grades else (grades[0] if grades else normalize_quote_grade(default_quote_grade)))
+    )
+    health_txt, health_rows = format_options_data_health_rows(
+        health_registry,
+        default_quote_grade=effective_grade,
+    )
+    compact_health = "\n".join(health_txt.splitlines()[:4])
+
+    embed: dict[str, Any] = {
+        "title": f"🎛️ Live Options Desk Risk Panel — {session_date.isoformat()}",
+        "description": f"**Status:** {brake_status}\n**Active Quote Grade:** {format_quote_grade_badge(effective_grade)}",
+        "color": panel_color,
+        "fields": [
+            {"name": "R3 Risk Budgets & Headroom", "value": budget_block, "inline": False},
+            {"name": "Portfolio Greeks (Plain English)", "value": greeks_txt, "inline": False},
+            {"name": "Upcoming Expiries & Mandatory T-2 Exits", "value": expiries_txt, "inline": False},
+            {"name": "Upcoming Earnings Watch", "value": earnings_txt, "inline": False},
+            {"name": "Options Data Health (ORATS • UW • Quotes)", "value": compact_health, "inline": False},
+        ],
+        "footer": {
+            "text": f"Updated {now_et.strftime('%H:%M:%S ET')} • Edited in-place silently • Stock Agent Options Desk"
+        },
+    }
+
+    payload = {
+        "session_date": session_date.isoformat(),
+        "known_max_loss_usd": round(known_max_loss, 2),
+        "unknown_risk_count": unk_count,
+        "open_structures": open_count,
+        "max_open_structures": R3_MAX_OPEN_STRUCTURES,
+        "max_loss_budget_pct": R3_MAX_TOTAL_LOSS_PCT,
+        "used_pct_of_equity": round(used_pct_eq, 3) if used_pct_eq is not None else None,
+        "quote_grade": effective_grade,
+        "greeks": greeks_dict,
+        "health_rows": health_rows,
+        "brake_status": brake_status,
+    }
+    return ([embed], payload)
+
+
+def render_daily_options_brief(
+    *,
+    session_date: date,
+    equity_usd: float | None,
+    live_structures: Sequence[Any],
+    closed_today_rows: Sequence[Mapping[str, Any]],
+    events_today: Sequence[Mapping[str, Any]] = (),
+    unrealized_pnl_usd: float | None = 0.0,
+    unmarked_count: int = 0,
+    unknown_risk_count: int = 0,
+    blocked_counts: Mapping[str, int] | None = None,
+    assignment_cap_notes: Sequence[str] = (),
+    upcoming_earnings: Mapping[str, date | str] | None = None,
+    health_registry: Any | None = None,
+    default_quote_grade: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Render the end-of-day Daily Options Desk Brief (single compact Discord message)."""
+    norm_live = [_extract_struct_dict(s) for s in live_structures if _extract_struct_dict(s)["state"] in {"pending", "open", "closing", "unknown", "repair"}]
+
+    realized_live_equiv = 0.0
+    realized_paper_raw = 0.0
+    for r in closed_today_rows:
+        raw_v = float(r.get("realised_usd") if r.get("realised_usd") is not None else (r.get("realized_pnl") or 0.0))
+        eq_v = float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else raw_v)
+        realized_paper_raw += raw_v
+        realized_live_equiv += eq_v
+
+    known_max_loss = sum(float(s["max_loss_usd"]) for s in norm_live if s["max_loss_usd"] is not None)
+    unk_risk = int(unknown_risk_count) + sum(1 for s in norm_live if s["max_loss_usd"] is None)
+
+    if unmarked_count > 0 and (unrealized_pnl_usd is None or unrealized_pnl_usd == 0.0):
+        open_pnl_str = f"N/A ({unmarked_count} open structure(s) awaiting trusted mark)"
+    elif unmarked_count > 0:
+        open_pnl_str = f"{_fmt_usd(unrealized_pnl_usd, signed=True, decimals=2)} known + {unmarked_count} unmarked"
+    else:
+        open_pnl_str = _fmt_usd(unrealized_pnl_usd or 0.0, signed=True, decimals=2)
+
+    if unk_risk > 0 and known_max_loss <= 0:
+        risk_str = f"unknown ({unk_risk} structure(s); no known maximum)"
+    elif unk_risk > 0:
+        risk_str = f"{_fmt_usd(known_max_loss)} known + {unk_risk} structure(s) with unknown max loss"
+    elif equity_usd and equity_usd > 0:
+        risk_str = f"{_fmt_usd(known_max_loss)} ({known_max_loss / float(equity_usd) * 100.0:.1f}% of equity vs {R3_MAX_TOTAL_LOSS_PCT:.0f}% cap)"
+    else:
+        risk_str = _fmt_usd(known_max_loss)
+
+    # Activity summary
+    opens_n = sum(1 for e in events_today if str(e.get("kind")) in {"open", "partial_open"})
+    closes_n = max(len(closed_today_rows), sum(1 for e in events_today if str(e.get("kind")) == "close"))
+    rolls_n = sum(1 for e in events_today if str(e.get("kind")) in {"roll_out", "roll_in"})
+    assign_n = sum(1 for e in events_today if str(e.get("kind")) in {"assignment", "exercise"})
+
+    trade_lines: list[str] = []
+    for r in list(closed_today_rows)[:5]:
+        sym = str(r.get("underlying") or "?").upper()
+        fam_lbl = get_family_meta(r.get("family") or r.get("strategy")).label
+        eq_v = float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else (r.get("realised_usd") or 0.0))
+        qg = normalize_quote_grade(r.get("quote_grade") or default_quote_grade)
+        trade_lines.append(
+            f"• Closed **{sym}** {fam_lbl}: **{_fmt_usd(eq_v, signed=True, decimals=2)}** live-equiv "
+            f"({humanize_option_exit_reason(r.get('exit_reason'))}; `{qg}`)"
+        )
+    if not trade_lines:
+        trade_lines.append(
+            f"• Opened {opens_n} • Closed {closes_n} • Rolled {rolls_n} • Assigned/Exercised {assign_n}"
+            if (opens_n or closes_n or rolls_n or assign_n)
+            else "• Quiet session — no option structures opened or closed today."
+        )
+
+    # Blocked ideas & R3 SPY/QQQ assignment-cap note
+    b_counts = dict(blocked_counts or {})
+    notes_out = list(assignment_cap_notes)
+    for k in b_counts:
+        if any(tag in k.lower() for tag in ("desk_assignment_", "opt_assignment_")):
+            auto_note = (
+                f"1-lot short-leg credit structures on high-share-price ETFs (**SPY / QQQ**) were held back by the "
+                f"{R3_ASSIGNMENT_ISSUER_GROSS_PCT:.0f}% issuer / {R3_ASSIGNMENT_TOTAL_GROSS_PCT:.0f}% total gross-assignment funding cap (R3)."
+            )
+            if not notes_out:
+                notes_out.append(auto_note)
+            break
+
+    if b_counts:
+        top_b = sorted(b_counts.items(), key=lambda kv: (-int(kv[1]), kv[0]))[:5]
+        blocked_txt = "\n".join(f"• {humanize_option_block_reason(k)}: **{v}**" for k, v in top_b)
+    else:
+        blocked_txt = "No qualified option setups were blocked by risk/liquidity filters today."
+    if notes_out:
+        blocked_txt += "\n" + "\n".join(f"ℹ️ {n}" for n in notes_out[:2])
+
+    # Tomorrow's T-2 watchlist
+    next_watch: list[str] = []
+    for s in sorted(norm_live, key=lambda x: x["first_expiry"] or date.max):
+        exp_d = s["first_expiry"]
+        if exp_d is not None:
+            t2 = _approx_t_minus_2(exp_d)
+            if (t2 - session_date).days <= 2:
+                next_watch.append(
+                    f"• **{s['underlying']}** {get_family_meta(s['family']).label}: mandatory T-2 exit window (`{t2.isoformat()}` before `{exp_d.isoformat()}` expiry)"
+                )
+    for sym, ed_raw in sorted((upcoming_earnings or {}).items()):
+        ed = _parse_date_safe(ed_raw)
+        if ed is not None and 0 <= (ed - session_date).days <= 3:
+            next_watch.append(f"• **{sym}** earnings on `{ed.isoformat()}`")
+    watch_txt = "\n".join(next_watch[:5]) if next_watch else "No mandatory T-2 option exits or imminent earnings tomorrow."
+
+    health_txt, health_rows = format_options_data_health_rows(
+        health_registry,
+        default_quote_grade=default_quote_grade,
+    )
+
+    desc = (
+        f"Plain-English recap of our Options Desk for **{session_date.isoformat()}**.\n"
+        f"**Today's Scored Desk P&L (Live-Equiv):** **{_fmt_usd(realized_live_equiv, signed=True, decimals=2)}** "
+        f"(paper fills: {_fmt_usd(realized_paper_raw, signed=True, decimals=2)}) • "
+        f"**Open Mark-to-Market:** {open_pnl_str}"
+    )
+    embed: dict[str, Any] = {
+        "title": f"🧭 Daily Options Desk Brief — {session_date.isoformat()}",
+        "description": desc,
+        "color": COLOR_PROFIT if realized_live_equiv >= 0 else COLOR_LOSS,
+        "fields": [
+            {
+                "name": "Open Risk & Activity",
+                "value": (
+                    f"• **Open Max Loss:** {risk_str}\n"
+                    f"• **Open Structures:** {len(norm_live)}/{R3_MAX_OPEN_STRUCTURES}\n"
+                    f"• **Today's Counts:** {opens_n} opened • {closes_n} closed • {rolls_n} rolled • {assign_n} assigned"
+                ),
+                "inline": False,
+            },
+            {"name": "Today's Closed / Notable Trades", "value": "\n".join(trade_lines), "inline": False},
+            {"name": "Why We Passed on Blocked Option Ideas", "value": blocked_txt[:1020], "inline": False},
+            {"name": "Tomorrow's Mandatory Exits & Watchlist", "value": watch_txt[:1020], "inline": False},
+            {"name": "Options Data Health (ORATS • Unusual Whales • Quote Grade)", "value": health_txt[:1020], "inline": False},
+        ],
+    }
+
+    payload = {
+        "session_date": session_date.isoformat(),
+        "open_count": len(norm_live),
+        "opened_today": opens_n,
+        "closed_today": closes_n,
+        "rolled_today": rolls_n,
+        "assigned_today": assign_n,
+        "realized_pnl_live_equiv_usd": round(realized_live_equiv, 2),
+        "realized_pnl_paper_raw_usd": round(realized_paper_raw, 2),
+        "unrealized_pnl_usd": round(float(unrealized_pnl_usd), 2) if unrealized_pnl_usd is not None and unmarked_count == 0 else None,
+        "unmarked_count": unmarked_count,
+        "known_max_loss_usd": round(known_max_loss, 2),
+        "unknown_risk_count": unk_risk,
+        "blocked_by_reason": b_counts,
+        "assignment_cap_notes": list(notes_out),
+        "health_rows": health_rows,
+    }
+    return ([embed], payload)
+
+
+def render_weekly_options_scorecard(
+    *,
+    as_of_date: date,
+    closed_rows: Sequence[Mapping[str, Any]],
+    family_stages: Mapping[str, str] | None = None,
+    quote_grade: str = "indicative",
+    hedge_budget_pct_used: float | None = None,
+    hedge_stress_reduction_ok: bool = True,
+    health_registry: Any | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Render the Weekly Per-Family Options Scorecard with authoritative R6 verdicts on pnl_live_equiv."""
+    stages = {canonical_family(k): str(v).lower() for k, v in (family_stages or {}).items()}
+    q_grade = normalize_quote_grade(quote_grade)
+
+    # Include all 11 Wave-1 families plus any non-adopted family with closed rows
+    seen_fams = list(WAVE_1_FAMILIES)
+    for r in closed_rows:
+        if _is_adopted_row(r):
+            continue
+        f = canonical_family(r.get("family") or r.get("strategy"))
+        if f and f not in seen_fams:
+            seen_fams.append(f)
+
+    family_cards: list[FamilyScorecardRow] = []
+    breaches: list[dict[str, Any]] = []
+
+    for fam in seen_fams:
+        row_eval = evaluate_family_verdict_r6(
+            fam,
+            closed_rows,
+            current_stage=stages.get(fam, "probation"),
+            quote_grade=q_grade,
+            as_of=as_of_date,
+            hedge_budget_pct_used=hedge_budget_pct_used if fam in HEDGE_FAMILIES else None,
+            hedge_stress_reduction_ok=hedge_stress_reduction_ok if fam in HEDGE_FAMILIES else True,
+        )
+        family_cards.append(row_eval)
+        if row_eval.max_loss_breach:
+            breaches.append(
+                {
+                    "family": row_eval.family,
+                    "structure_ids": list(row_eval.breach_structure_ids),
+                }
+            )
+
+    # Separate Adopted / Legacy bucket (never mixed into strategy edge verdicts!)
+    adopted_rows = [r for r in closed_rows if _is_adopted_row(r)]
+    adopted_pnl = sum(
+        float(r.get("pnl_live_equiv_usd") if r.get("pnl_live_equiv_usd") is not None else (r.get("realised_usd") or r.get("realized_pnl") or 0.0))
+        for r in adopted_rows
+    )
+
+    verdict_icons = {
+        "PROMOTE": "🟢 PROMOTE",
+        "HOLD": "🔵 HOLD",
+        "CUT": "🟠 CUT → Probation",
+        "PAUSE": "🛑 PAUSE",
+    }
+
+    speculative_lines: list[str] = []
+    hedge_lines: list[str] = []
+
+    for fc in family_cards:
+        v_badge = verdict_icons.get(fc.verdict, fc.verdict)
+        if fc.closed_trades == 0:
+            stats_str = "0 trades • Win rate N/A • Avg win/loss N/A • Expectancy N/A"
+        else:
+            wr_s = f"{fc.win_rate * 100.0:.0f}%" if fc.win_rate is not None else "N/A"
+            aw_s = _fmt_usd(fc.avg_win_usd, decimals=0) if fc.avg_win_usd is not None else "N/A"
+            al_s = _fmt_usd(fc.avg_loss_usd, decimals=0) if fc.avg_loss_usd is not None else "N/A"
+            exp_r_s = f"{fc.expectancy_r:+.2f}R" if fc.expectancy_r is not None else "N/A"
+            lb_s = f", LB90 {fc.lower_bound_r:+.2f}R" if fc.lower_bound_r is not None and not fc.is_hedge else ""
+            stats_str = (
+                f"{fc.closed_trades} tr | WR {wr_s} | W {aw_s} / L {al_s} | "
+                f"Exp {_fmt_usd(fc.expectancy_usd, signed=True, decimals=0)} ({exp_r_s}{lb_s}) | "
+                f"Live-Equiv {_fmt_usd(fc.pnl_live_equiv_usd, signed=True, decimals=0)} "
+                f"(paper {_fmt_usd(fc.pnl_paper_raw_usd, signed=True, decimals=0)})"
+            )
+        entry_line = f"**{fc.label}** — {v_badge}\n  {stats_str}\n  ↳ {fc.plain_reason}"
+        if fc.is_hedge:
+            hedge_lines.append(entry_line)
+        else:
+            speculative_lines.append(entry_line)
+
+    total_live_eq = sum(fc.pnl_live_equiv_usd for fc in family_cards)
+    total_paper = sum(fc.pnl_paper_raw_usd for fc in family_cards)
+    total_trades = sum(fc.closed_trades for fc in family_cards)
+
+    # Split speculative lines across 2 fields if >1024 chars so nothing truncates
+    spec_fields: list[dict[str, Any]] = []
+    chunk: list[str] = []
+    chunk_len = 0
+    part = 1
+    for line in speculative_lines:
+        if chunk and chunk_len + len(line) + 2 > 980:
+            title_s = "Strategy Families (Scored on Live-Equiv P&L)" if part == 1 else f"Strategy Families (Part {part})"
+            spec_fields.append({"name": title_s, "value": "\n".join(chunk), "inline": False})
+            chunk = []
+            chunk_len = 0
+            part += 1
+        chunk.append(line)
+        chunk_len += len(line) + 2
+    if chunk:
+        title_s = "Strategy Families (Scored on Live-Equiv P&L)" if part == 1 else f"Strategy Families (Part {part})"
+        spec_fields.append({"name": title_s, "value": "\n".join(chunk), "inline": False})
+
+    fields: list[dict[str, Any]] = list(spec_fields)
+    fields.append(
+        {
+            "name": "Portfolio Hedges (Scored on Crash Stress Reduction & 0.75% Budget, Not Standalone R)",
+            "value": "\n".join(hedge_lines) if hedge_lines else "No hedge families registered.",
+            "inline": False,
+        }
+    )
+    if adopted_rows:
+        fields.append(
+            {
+                "name": "Adopted / Inherited Positions (Excluded from Strategy Edge Stats)",
+                "value": f"{len(adopted_rows)} closed structure(s) • Net {_fmt_usd(adopted_pnl, signed=True, decimals=2)}",
+                "inline": False,
+            }
+        )
+
+    health_txt, health_rows = format_options_data_health_rows(health_registry, default_quote_grade=q_grade)
+    fields.append(
+        {
+            "name": "Quote Grade & Options Data Feeds",
+            "value": health_txt[:1020],
+            "inline": False,
+        }
+    )
+
+    desc = (
+        f"Weekly plain-English review of every options family as of **{as_of_date.isoformat()}**.\n"
+        f"**All verdicts use `pnl_live_equiv` (after spread haircut & regulatory fees per R2/R6)** — never raw paper fills.\n"
+        f"**Total Closed Trades:** {total_trades} • **Live-Equiv P&L:** **{_fmt_usd(total_live_eq, signed=True, decimals=2)}** "
+        f"(raw paper: {_fmt_usd(total_paper, signed=True, decimals=2)}) • **Quote Grade:** `{q_grade}`"
+    )
+    embed: dict[str, Any] = {
+        "title": f"🏆 Weekly Options Per-Family Scorecard (R6) — {as_of_date.isoformat()}",
+        "description": desc,
+        "color": COLOR_LOSS if breaches else (COLOR_PROFIT if total_live_eq >= 0 else COLOR_BRIEF),
+        "fields": fields,
+    }
+
+    scorecard_dict = {
+        "as_of_date": as_of_date.isoformat(),
+        "quote_grade": q_grade,
+        "total_closed_trades": total_trades,
+        "total_pnl_live_equiv_usd": round(total_live_eq, 2),
+        "total_pnl_paper_raw_usd": round(total_paper, 2),
+        "families": {fc.family: fc.to_dict() for fc in family_cards},
+        "adopted_closed_count": len(adopted_rows),
+        "adopted_pnl_usd": round(adopted_pnl, 2),
+        "max_loss_breaches": breaches,
+        "health_rows": health_rows,
+    }
+    return ([embed], scorecard_dict)
+
+
+__all__ = [
+    "BLOCKED_OPTION_IDEA_SESSION_CAP",
+    "FAMILY_META",
+    "FamilyMeta",
+    "FamilyScorecardRow",
+    "HEDGE_FAMILIES",
+    "LEGACY_TO_FAMILY",
+    "LIVE_PANEL_KV_KEY",
+    "OPTIONS_COALESCE_WINDOW_SEC",
+    "OPTIONS_HEALTH_SPECS",
+    "OPTIONS_MAX_EMBEDS_PER_BATCH",
+    "OPTIONS_ROUTINE_POST_SESSION_CAP",
+    "OPTION_BLOCK_REASON_LABELS",
+    "R3_ASSIGNMENT_ISSUER_GROSS_PCT",
+    "R3_ASSIGNMENT_TOTAL_GROSS_PCT",
+    "R3_DESK_ROLLING20_PAUSE_PCT",
+    "R3_DESK_ROLLING20_THROTTLE_PCT",
+    "R3_DESK_SESSION_BRAKE_PCT",
+    "R3_EARNINGS_ISSUER_CAP_PCT",
+    "R3_EARNINGS_TOTAL_CAP_PCT",
+    "R3_EXPIRY_WEEK_CAP_PCT",
+    "R3_HEDGE_30D_BUDGET_PCT",
+    "R3_ISSUER_CAP_PCT",
+    "R3_MAX_OPEN_STRUCTURES",
+    "R3_MAX_TOTAL_LOSS_PCT",
+    "R3_PROBATION_MAX_LOSS_PCT",
+    "R3_PROMOTED_MAX_LOSS_PCT",
+    "R3_SECTOR_CAP_PCT",
+    "R3_SESSION_MAX_NEW_PROBATION_ONLY",
+    "R3_SESSION_MAX_NEW_STRUCTURES",
+    "R3_SESSION_NEW_RISK_PCT",
+    "R6_CUT_MIN_TRADES",
+    "R6_MAX_LOSS_BREACH_MULT",
+    "R6_PAUSE_MEAN_R",
+    "R6_PAUSE_MIN_TRADES",
+    "R6_PROMOTE_MIN_DAYS",
+    "R6_PROMOTE_MIN_MEAN_R",
+    "R6_PROMOTE_MIN_TRADES",
+    "R6_PROMOTE_WINDOW_CAP",
+    "WAVE_1_FAMILIES",
+    "build_option_assignment_embed",
+    "build_option_close_embed",
+    "build_option_open_embed",
+    "build_option_roll_embed",
+    "canonical_family",
+    "compute_weekly_cluster_lower_bound",
+    "evaluate_family_verdict_r6",
+    "format_legs_plain",
+    "format_options_data_health_rows",
+    "format_quote_grade_badge",
+    "get_family_meta",
+    "humanize_idea_source",
+    "humanize_option_block_reason",
+    "humanize_option_exit_reason",
+    "humanize_option_order_notes",
+    "normalize_quote_grade",
+    "options_v2_enabled",
+    "read_blocked_ideas_from_journal",
+    "read_closed_rows_from_ledger",
+    "read_family_stages_from_ledger",
+    "read_live_structures_from_ledger",
+    "read_session_events_from_ledger",
+    "render_daily_options_brief",
+    "render_options_live_risk_panel",
+    "render_weekly_options_scorecard",
+    "summarize_card_batch_for_discord",
+]

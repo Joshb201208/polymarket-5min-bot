@@ -38,10 +38,10 @@ from stock_agent.telegram_alerts import TelegramReporter, _escape_html
 logger = logging.getLogger(__name__)
 
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)((?:[?&]|\b)(?:apikey|api_key|token|access_token|secret|password|auth|key)=)([^&\s'\"<>]+)"
+    r"(?i)((?:[?&]|\b)(?:[a-z0-9_]*_)?(?:apikey|api_key|token|access_token|secret|password|auth|key)=)([^&\s'\"<>]+)"
 )
 _HEADER_SECRET_RE = re.compile(
-    r"(?i)(\b(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|apikey|api_key|secret_key)\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
+    r"(?i)(\b(?:authorization|apca-api-key-id|apca-api-secret-key|x-finnhub-token|x-api-key|(?:[a-z0-9_]*_)?(?:apikey|api_key|secret_key|token))\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
 )
 _BOT_PATH_RE = re.compile(r"/bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
 
@@ -267,6 +267,9 @@ class AlertService:
         self.outbox: list[OutboxItem] = []
         self.active_keys: dict[str, DedupState] = {}
         self.blocked_buys: dict[str, dict[str, Any]] = {}
+        self.options_sessions: dict[str, dict[str, Any]] = {}
+        self.blocked_option_ideas: dict[str, dict[str, Any]] = {}
+        self.options_live_panel_state: dict[str, str] = {}
         self._in_flight_ids: set[str] = set()
         self._discord_halted_until: datetime | None = None
         self._load()
@@ -327,6 +330,31 @@ class AlertService:
                     "overflow_emitted": bool(state_v.get("overflow_emitted", False)),
                 }
             self.blocked_buys = _prune_blocked_buy_sessions(loaded_blocked)
+            loaded_opt_sessions: dict[str, dict[str, Any]] = {}
+            for day_k, st_v in (raw.get("options_sessions") or {}).items():
+                if not isinstance(st_v, dict):
+                    continue
+                loaded_opt_sessions[str(day_k)[:10]] = {
+                    "posts_sent": max(0, int(st_v.get("posts_sent", 0) or 0)),
+                    "last_post_at": str(st_v["last_post_at"]) if st_v.get("last_post_at") else None,
+                    "pending_cards": list(st_v.get("pending_cards") or []),
+                    "seen_card_keys": list(dict.fromkeys(str(x) for x in (st_v.get("seen_card_keys") or []) if x)),
+                }
+            self.options_sessions = _prune_blocked_buy_sessions(loaded_opt_sessions)
+            loaded_opt_blocked: dict[str, dict[str, Any]] = {}
+            for day_k, st_v in (raw.get("blocked_option_ideas") or {}).items():
+                if not isinstance(st_v, dict):
+                    continue
+                loaded_opt_blocked[str(day_k)[:10]] = {
+                    "seen": list(dict.fromkeys(str(x) for x in (st_v.get("seen") or []) if x)),
+                    "sent_count": max(0, int(st_v.get("sent_count", 0) or 0)),
+                    "overflow_count": max(0, int(st_v.get("overflow_count", 0) or 0)),
+                    "overflow_emitted": bool(st_v.get("overflow_emitted", False)),
+                }
+            self.blocked_option_ideas = _prune_blocked_buy_sessions(loaded_opt_blocked)
+            panel_raw = raw.get("options_live_panel_state")
+            if isinstance(panel_raw, dict):
+                self.options_live_panel_state = {str(k): str(v) for k, v in panel_raw.items() if v}
             if self._prune_active_keys(self._clock()):
                 self._save()
         except Exception as e:
@@ -334,11 +362,16 @@ class AlertService:
             self.outbox = []
             self.active_keys = {}
             self.blocked_buys = {}
+            self.options_sessions = {}
+            self.blocked_option_ideas = {}
+            self.options_live_panel_state = {}
 
     def _save(self) -> None:
         try:
             self.outbox_path.parent.mkdir(parents=True, exist_ok=True)
             self.blocked_buys = _prune_blocked_buy_sessions(self.blocked_buys)
+            self.options_sessions = _prune_blocked_buy_sessions(self.options_sessions)
+            self.blocked_option_ideas = _prune_blocked_buy_sessions(self.blocked_option_ideas)
             payload: dict[str, Any] = {
                 "version": 1,
                 "outbox": [item.to_dict() for item in self.outbox],
@@ -346,6 +379,12 @@ class AlertService:
             }
             if self.blocked_buys:
                 payload["blocked_buys"] = self.blocked_buys
+            if self.options_sessions:
+                payload["options_sessions"] = self.options_sessions
+            if self.blocked_option_ideas:
+                payload["blocked_option_ideas"] = self.blocked_option_ideas
+            if self.options_live_panel_state:
+                payload["options_live_panel_state"] = self.options_live_panel_state
             fd, tmp_name = tempfile.mkstemp(
                 prefix=".alert_outbox_",
                 suffix=".tmp",
@@ -663,7 +702,10 @@ class AlertService:
             if not any(x.event.event_id == ev.event_id for x in self.outbox):
                 continue
 
-            if ev.channel_key in ("daily_pnl", "daily_summary", "weekly_eli5", "announcements"):
+            if ev.channel_key.startswith("options:"):
+                fb_key = ev.channel_key.split(":", 1)[1]
+                ch_id = self.discord.options_channel(fb_key) or self.discord.channels.get("risk", "")
+            elif ev.channel_key in ("daily_pnl", "daily_summary", "weekly_eli5", "announcements"):
                 ch_id = (
                     self.discord.channels.get(ev.channel_key)
                     or (
@@ -1185,8 +1227,65 @@ class AlertService:
         reason: str = "",
         origin: str = "SCHEDULED",
         structure_id: str | None = None,
+        family: str | None = None,
+        legs: Sequence[Any] = (),
+        qty: int = 1,
+        net_premium_usd: float | None = None,
+        target_profit_usd: float | None = None,
+        breakevens: Sequence[float] = (),
+        exit_triggers: Sequence[str] | None = None,
+        quote_grade: str | None = None,
+        quote_age_s: float | None = None,
+        stage: str | None = None,
+        equity_usd: float | None = None,
+        iv_pctile: float | None = None,
+        notes: Sequence[str] | None = None,
+        coalesce: bool = False,
+        session_date: date | str | None = None,
     ) -> bool:
         """Plain-English message when an options trade opens, highlighting exact max loss."""
+        from stock_agent.options_reporting import build_option_open_embed, options_v2_enabled
+
+        has_v2_args = any(
+            x is not None for x in (family, net_premium_usd, target_profit_usd, exit_triggers, quote_grade, stage, notes)
+        ) or bool(breakevens) or bool(legs)
+        if options_v2_enabled(self.config) or has_v2_args:
+            embed = build_option_open_embed(
+                underlying=underlying,
+                family=family,
+                strategy=strategy,
+                legs_summary=legs_summary,
+                legs=legs,
+                qty=qty,
+                net_premium_usd=net_premium_usd,
+                debit_total=debit_total,
+                max_loss=max_loss,
+                max_profit=max_profit,
+                target_profit_usd=target_profit_usd,
+                breakevens=breakevens,
+                expiry=expiry,
+                exit_triggers=exit_triggers,
+                quote_grade=quote_grade,
+                quote_age_s=quote_age_s,
+                stage=stage or "probation",
+                conviction=conviction,
+                reason=reason,
+                origin=origin,
+                equity_usd=equity_usd,
+                iv_pctile=iv_pctile,
+                notes=notes,
+            )
+            card_key = f"opt_open:{structure_id}" if structure_id else None
+            return self.queue_option_card(
+                embed,
+                title=f"Options opened on {str(underlying).upper()}",
+                body=str(embed.get("description") or ""),
+                card_key=card_key,
+                max_loss=max_loss,
+                session_date=session_date,
+                flush_now=not coalesce,
+            )
+
         sym = str(underlying).upper()
         strat_label = strategy.replace("_", " ").title()
         origin_note = "live news reaction" if str(origin).upper() == "NEWS" else "scheduled research"
@@ -1237,8 +1336,65 @@ class AlertService:
         realized_pnl_pct: float | None = None,
         held_days: int | None = None,
         structure_id: str | None = None,
+        family: str | None = None,
+        pnl_live_equiv: float | None = None,
+        max_loss: float | None = None,
+        entry_net_ps: float | None = None,
+        exit_net_ps: float | None = None,
+        quote_grade: str | None = None,
+        coalesce: bool = False,
+        session_date: date | str | None = None,
     ) -> bool:
         """Plain-English message when an options structure closes, with clear exit reason."""
+        from stock_agent.options_reporting import (
+            R6_MAX_LOSS_BREACH_MULT,
+            build_option_close_embed,
+            options_v2_enabled,
+        )
+
+        has_v2_args = any(
+            x is not None for x in (family, pnl_live_equiv, max_loss, entry_net_ps, exit_net_ps, quote_grade)
+        )
+        if options_v2_enabled(self.config) or has_v2_args:
+            embed = build_option_close_embed(
+                underlying=underlying,
+                family=family,
+                strategy=strategy,
+                legs_summary=legs_summary,
+                realized_pnl=realized_pnl,
+                pnl_live_equiv=pnl_live_equiv,
+                max_loss=max_loss,
+                exit_reason=exit_reason,
+                realized_pnl_pct=realized_pnl_pct,
+                held_days=held_days,
+                entry_net_ps=entry_net_ps,
+                exit_net_ps=exit_net_ps,
+                quote_grade=quote_grade,
+            )
+            # R6 mandatory owner bug alert if loss exceeds 1.05x stated max loss
+            if max_loss is not None and float(max_loss) > 0:
+                ml = float(max_loss)
+                scored = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
+                if float(realized_pnl) < -R6_MAX_LOSS_BREACH_MULT * ml or scored < -R6_MAX_LOSS_BREACH_MULT * ml:
+                    self.alert_option_max_loss_breach(
+                        underlying=underlying,
+                        family=family or strategy,
+                        structure_id=structure_id or "unknown",
+                        stated_max_loss=ml,
+                        realized_pnl=float(realized_pnl),
+                        pnl_live_equiv=scored,
+                    )
+            card_key = f"opt_close:{structure_id}" if structure_id else None
+            return self.queue_option_card(
+                embed,
+                title=f"Options closed on {str(underlying).upper()}",
+                body=str(embed.get("description") or ""),
+                card_key=card_key,
+                max_loss=max_loss,
+                session_date=session_date,
+                flush_now=not coalesce,
+            )
+
         sym = str(underlying).upper()
         strat_label = strategy.replace("_", " ").title()
         won = realized_pnl >= 0
@@ -1273,6 +1429,389 @@ class AlertService:
             embeds=[embed],
             mirror_telegram=True,
         )
+
+    def send_option_structure_rolled(
+        self,
+        *,
+        underlying: str,
+        family: str,
+        old_legs_summary: str,
+        new_legs_summary: str = "",
+        closed_realized_pnl: float,
+        closed_pnl_live_equiv: float | None = None,
+        new_net_premium_usd: float | None = None,
+        new_max_loss: float | None = None,
+        new_target_profit_usd: float | None = None,
+        new_expiry: str | date | None = None,
+        exit_triggers: Sequence[str] | None = None,
+        quote_grade: str | None = None,
+        atomic: bool = False,
+        leg_abandoned: bool = False,
+        reason: str = "",
+        notes: Sequence[str] | None = None,
+        roll_id: str | None = None,
+        coalesce: bool = False,
+        session_date: date | str | None = None,
+    ) -> bool:
+        """Plain-English card for an atomic or 2-step options roll (or clean Step-2 skip)."""
+        from stock_agent.options_reporting import build_option_roll_embed
+
+        embed = build_option_roll_embed(
+            underlying=underlying,
+            family=family,
+            old_legs_summary=old_legs_summary,
+            new_legs_summary=new_legs_summary,
+            closed_realized_pnl=closed_realized_pnl,
+            closed_pnl_live_equiv=closed_pnl_live_equiv,
+            new_net_premium_usd=new_net_premium_usd,
+            new_max_loss=new_max_loss,
+            new_target_profit_usd=new_target_profit_usd,
+            new_expiry=new_expiry,
+            exit_triggers=exit_triggers,
+            quote_grade=quote_grade,
+            atomic=atomic,
+            leg_abandoned=leg_abandoned,
+            reason=reason,
+            notes=notes,
+        )
+        card_key = f"opt_roll:{roll_id}" if roll_id else None
+        return self.queue_option_card(
+            embed,
+            title=f"Options rolled on {str(underlying).upper()}",
+            body=str(embed.get("description") or ""),
+            card_key=card_key,
+            max_loss=new_max_loss,
+            session_date=session_date,
+            flush_now=not coalesce,
+        )
+
+    def alert_option_assignment(
+        self,
+        *,
+        underlying: str,
+        event_kind: str = "assignment",
+        option_symbol: str = "",
+        shares_delta: int,
+        strike: float,
+        cash_impact_usd: float | None = None,
+        effective_basis_ps: float | None = None,
+        follow_up_action: str = "",
+        stop_price: float | None = None,
+        max_loss_after_usd: float | None = None,
+        quote_grade: str | None = None,
+        event_id: str | None = None,
+    ) -> bool:
+        """Critical immediate owner alert for option assignment (OPASN) or exercise (OPEXC) — bypasses routine caps."""
+        from stock_agent.options_reporting import build_option_assignment_embed
+
+        embed = build_option_assignment_embed(
+            underlying=underlying,
+            event_kind=event_kind,
+            option_symbol=option_symbol,
+            shares_delta=shares_delta,
+            strike=strike,
+            cash_impact_usd=cash_impact_usd,
+            effective_basis_ps=effective_basis_ps,
+            follow_up_action=follow_up_action,
+            stop_price=stop_price,
+            max_loss_after_usd=max_loss_after_usd,
+            quote_grade=quote_grade,
+        )
+        sym = str(underlying).upper()
+        kind_lbl = "Exercise" if str(event_kind).lower().startswith("exerc") else "Assignment"
+        dedup = f"opt_assign:{event_id or option_symbol or sym}:{shares_delta}"
+        return self.alert(
+            Severity.CRITICAL,
+            f"Option {kind_lbl} on {sym} ({shares_delta:+d} shares)",
+            str(embed.get("description") or ""),
+            key=dedup,
+            dedupe_window_sec=86400,
+            category=AlertCategory.OPTION_STRUCTURE,
+            channel_key="options:risk",
+            embeds=[embed],
+            mirror_telegram=True,
+        )
+
+    def alert_option_max_loss_breach(
+        self,
+        *,
+        underlying: str,
+        family: str,
+        structure_id: str,
+        stated_max_loss: float,
+        realized_pnl: float,
+        pnl_live_equiv: float | None = None,
+    ) -> bool:
+        """Critical R6 bug alert when any closed option trade loses >1.05x stated max loss."""
+        sym = str(underlying).upper()
+        live_val = float(pnl_live_equiv) if pnl_live_equiv is not None else float(realized_pnl)
+        worst = min(float(realized_pnl), live_val)
+        mult = abs(worst) / float(stated_max_loss) if stated_max_loss > 0 else 0.0
+        body = (
+            f"Closed **{family}** (`{structure_id}`) on **{sym}** lost **${abs(worst):,.2f}** "
+            f"(paper `${realized_pnl:+,.2f}`, live-equiv `${live_val:+,.2f}`), which is **{mult:.2f}x** "
+            f"our stated worst-case max loss of **${stated_max_loss:,.2f}** (> 1.05x R6 bug threshold).\n\n"
+            f"**Action taken:** Strategy family `{family}` is immediately **PAUSED** pending payoff/execution investigation."
+        )
+        return self.alert(
+            Severity.CRITICAL,
+            f"Options max-loss breach ({mult:.2f}x) — {sym} ({family})",
+            body,
+            key=f"opt_maxloss_breach:{structure_id}",
+            dedupe_window_sec=86400 * 7,
+            category=AlertCategory.RISK_BLOCK,
+            channel_key="risk",
+            mirror_telegram=True,
+        )
+
+    def queue_option_card(
+        self,
+        embed: dict[str, Any],
+        *,
+        title: str,
+        body: str,
+        card_key: str | None = None,
+        max_loss: float | None = None,
+        session_date: date | str | None = None,
+        flush_now: bool = True,
+    ) -> bool:
+        """Queue a routine option trade card with per-pass batching (<=5 embeds) and 8-post/session cap."""
+        day_str = _session_day_str(session_date, self._clock)
+        st = self.options_sessions.setdefault(
+            day_str,
+            {"posts_sent": 0, "last_post_at": None, "pending_cards": [], "seen_card_keys": []},
+        )
+        if card_key and card_key in st["seen_card_keys"]:
+            return False
+        if card_key:
+            st["seen_card_keys"].append(card_key)
+
+        st["pending_cards"].append(
+            {
+                "title": redact_secrets_in_text(title),
+                "body": redact_secrets_in_text(body),
+                "card_key": card_key,
+                "max_loss": float(max_loss) if max_loss is not None else 0.0,
+                "embed": _redact_structure(dict(embed)),
+                "queued_at": self._clock().isoformat(),
+            }
+        )
+        if flush_now:
+            self.flush_options_card_batch(session_date=day_str, force=False)
+        else:
+            self._save()
+        return True
+
+    def flush_options_card_batch(
+        self,
+        *,
+        session_date: date | str | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Flush queued option cards into 1 Discord message (<=5 embeds).
+
+        Posts 1..8 flush immediately; once >=8 routine posts were sent in this ET session,
+        cards coalesce into a 30-minute digest window unless ``force=True`` (e.g. session close).
+        """
+        from stock_agent.options_reporting import (
+            OPTIONS_COALESCE_WINDOW_SEC,
+            OPTIONS_MAX_EMBEDS_PER_BATCH,
+            OPTIONS_ROUTINE_POST_SESSION_CAP,
+            summarize_card_batch_for_discord,
+        )
+
+        day_str = _session_day_str(session_date, self._clock)
+        st = self.options_sessions.get(day_str)
+        if not st or not st.get("pending_cards"):
+            return False
+
+        now = self._clock()
+        posts_sent = int(st.get("posts_sent", 0) or 0)
+        last_post_dt = _parse_dt(st.get("last_post_at"))
+        if not force and posts_sent >= OPTIONS_ROUTINE_POST_SESSION_CAP and last_post_dt is not None:
+            if (now - last_post_dt).total_seconds() < OPTIONS_COALESCE_WINDOW_SEC:
+                self._save()
+                return False
+
+        pending = list(st["pending_cards"])
+        embeds = summarize_card_batch_for_discord(pending, max_embeds=OPTIONS_MAX_EMBEDS_PER_BATCH)
+        first = pending[0]
+        if len(pending) == 1:
+            msg_title = str(first.get("title") or "Options Desk Trade")
+            msg_body = str(first.get("body") or "")
+            dedup_key = first.get("card_key")
+        else:
+            msg_title = f"Options Desk Batch — {len(pending)} trades ({day_str})"
+            msg_body = f"Coalesced {len(pending)} options desk trade updates into one post."
+            dedup_key = None
+
+        queued = self.alert(
+            Severity.INFO,
+            msg_title,
+            msg_body,
+            key=dedup_key,
+            category=AlertCategory.OPTION_STRUCTURE,
+            channel_key="options:trades",
+            embeds=embeds,
+            mirror_telegram=(posts_sent < OPTIONS_ROUTINE_POST_SESSION_CAP),
+        )
+        if queued:
+            st["pending_cards"] = []
+            st["posts_sent"] = posts_sent + 1
+            st["last_post_at"] = now.isoformat()
+            self._save()
+        return queued
+
+    def alert_blocked_option_idea(
+        self,
+        underlying: str,
+        family: str,
+        reason_code: str,
+        *,
+        detail: str = "",
+        scanner_only: bool = False,
+        session_date: date | str | None = None,
+    ) -> bool:
+        """Emit up to 3 plain-English #risk notices per session for confirmed live-news option blocks.
+
+        Routine scanner rejects (``scanner_only=True``) are silently recorded in the Daily Options Brief only.
+        """
+        if scanner_only:
+            return False
+        from stock_agent.options_reporting import (
+            BLOCKED_OPTION_IDEA_SESSION_CAP,
+            get_family_meta,
+            humanize_option_block_reason,
+        )
+
+        sym = re.sub(r"[^A-Z0-9./-]", "", str(underlying or "").strip().upper())[:16]
+        if not sym:
+            return False
+        meta = get_family_meta(family)
+        bucket = str(reason_code or "risk_gate").partition(":")[0].strip().lower() or "risk_gate"
+        day_str = _session_day_str(session_date, self._clock)
+
+        state = self.blocked_option_ideas.setdefault(
+            day_str,
+            {"seen": [], "sent_count": 0, "overflow_count": 0, "overflow_emitted": False},
+        )
+        dedupe_sig = f"{sym}:{meta.family}:{bucket}"
+        if dedupe_sig in state["seen"]:
+            return False
+
+        why_plain = humanize_option_block_reason(reason_code)
+        extra = f" ({redact_secrets_in_text(detail.strip())})" if detail.strip() else ""
+        body = (
+            f"Skipped opening a **{meta.label}** on **{sym}** because of **{why_plain}**{extra}. "
+            "All blocked option ideas are tallied in tonight's Daily Options Brief."
+        )
+
+        if int(state.get("sent_count", 0)) < BLOCKED_OPTION_IDEA_SESSION_CAP:
+            state["seen"].append(dedupe_sig)
+            state["sent_count"] = int(state.get("sent_count", 0)) + 1
+            queued = self.alert(
+                Severity.INFO,
+                f"Option idea blocked — {sym} ({meta.label})",
+                body,
+                key=f"blocked_opt:{day_str}:{dedupe_sig}",
+                dedupe_window_sec=86400,
+                category=AlertCategory.RISK_BLOCK,
+                channel_key="options:risk",
+                mirror_telegram=False,
+            )
+            if not queued:
+                state["seen"].remove(dedupe_sig)
+                state["sent_count"] = max(0, int(state.get("sent_count", 1)) - 1)
+                self._save()
+                return False
+            return True
+
+        state["seen"].append(dedupe_sig)
+        state["overflow_count"] = int(state.get("overflow_count", 0)) + 1
+        self._save()
+        return False
+
+    def flush_blocked_option_overflow(self, session_date: date | str | None = None) -> bool:
+        """Emit at most one 'and N more' summary when >3 live-news option ideas were blocked today."""
+        from stock_agent.options_reporting import BLOCKED_OPTION_IDEA_SESSION_CAP
+
+        day_str = _session_day_str(session_date, self._clock)
+        state = self.blocked_option_ideas.get(day_str)
+        if not state:
+            return False
+        overflow_n = int(state.get("overflow_count", 0) or 0)
+        if overflow_n <= 0 or bool(state.get("overflow_emitted", False)):
+            return False
+        state["overflow_emitted"] = True
+        body = (
+            f"After the first {BLOCKED_OPTION_IDEA_SESSION_CAP} blocked-option notices in the {day_str} session, "
+            f"risk/liquidity gates held back **{overflow_n} more** option idea(s). "
+            "Full counts appear in tonight's Daily Options Brief."
+        )
+        queued = self.alert(
+            Severity.INFO,
+            f"Blocked option ideas — and {overflow_n} more",
+            body,
+            key=f"blocked_opt_overflow:{day_str}",
+            dedupe_window_sec=172800,
+            category=AlertCategory.RISK_BLOCK,
+            channel_key="options:risk",
+            mirror_telegram=False,
+        )
+        if not queued and f"blocked_opt_overflow:{day_str}" not in self.active_keys:
+            state["overflow_emitted"] = False
+            self._save()
+            return False
+        return queued
+
+    async def upsert_options_live_risk_panel(
+        self,
+        embeds: list[dict[str, Any]],
+        *,
+        session_date: date | str | None = None,
+        store: Any | None = None,
+    ) -> bool:
+        """Create once per ET session and PATCH in-place on refreshes (falls back to POST on 404)."""
+        from stock_agent.options_reporting import LIVE_PANEL_KV_KEY
+
+        day_str = _session_day_str(session_date, self._clock)
+        ch_id = self.discord.options_channel("portfolio") or self.discord.channels.get("daily_pnl", "")
+        if not ch_id:
+            return False
+
+        state = dict(self.options_live_panel_state)
+        if store is not None and hasattr(store, "kv_get"):
+            try:
+                kv_val = store.kv_get(LIVE_PANEL_KV_KEY)
+                if isinstance(kv_val, dict) and kv_val.get("message_id"):
+                    state = {str(k): str(v) for k, v in kv_val.items() if v}
+            except Exception:
+                pass
+
+        existing_msg_id = (
+            state.get("message_id")
+            if state.get("session_date") == day_str and state.get("channel_id") == ch_id
+            else None
+        )
+        outcome = await self.discord.upsert_live_panel(
+            ch_id,
+            _redact_structure(list(embeds)),
+            message_id=existing_msg_id,
+        )
+        if outcome.ok and outcome.message_id:
+            new_state = {
+                "session_date": day_str,
+                "channel_id": ch_id,
+                "message_id": str(outcome.message_id),
+            }
+            self.options_live_panel_state = new_state
+            self._save()
+            if store is not None and hasattr(store, "kv_set"):
+                try:
+                    store.kv_set(LIVE_PANEL_KV_KEY, new_state)
+                except Exception:
+                    pass
+        return outcome.ok
 
     def send_normalise_plan(self, steps: Sequence[str], *, session_note: str = "") -> bool:
         """Post the one-time account clean-up plan before executing it (DECISIONS B3)."""

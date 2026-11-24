@@ -62,7 +62,11 @@ class InputHealthStatus:
     blocked_until: datetime | None = None
     row_count: int | None = None
     age_days: float | None = None
+    quote_grade: str | None = None
     tier: str | None = None
+    quote_age_sec: float | None = None
+    quota_used: int | None = None
+    quota_limit: int | None = None
 
     @property
     def key(self) -> str:
@@ -85,8 +89,16 @@ class InputHealthStatus:
             payload["row_count"] = self.row_count
         if self.age_days is not None:
             payload["age_days"] = round(float(self.age_days), 3)
+        if self.quote_grade is not None:
+            payload["quote_grade"] = self.quote_grade
         if self.tier is not None:
             payload["tier"] = self.tier
+        if self.quote_age_sec is not None:
+            payload["quote_age_sec"] = round(float(self.quote_age_sec), 2)
+        if self.quota_used is not None:
+            payload["quota_used"] = int(self.quota_used)
+        if self.quota_limit is not None:
+            payload["quota_limit"] = int(self.quota_limit)
         return payload
 
 
@@ -207,6 +219,44 @@ class ProviderHealthRegistry:
                 required_for_trading=required,
             )
 
+        from stock_agent.options_reporting import options_v2_enabled
+
+        if options_v2_enabled(self.config):
+            self.seed_options_desk_rows()
+
+    def seed_options_desk_rows(self) -> None:
+        """Seed ORATS, Unusual Whales, and Quote-Grade health rows with required_for_trading=False (R7)."""
+        alpaca_configured = bool(
+            getattr(self.config, "ALPACA_API_KEY", "") and getattr(self.config, "ALPACA_SECRET_KEY", "")
+        )
+        orats_configured = bool(
+            getattr(self.config, "ORATS_API_TOKEN", "")
+            or getattr(self.config, "ORATS_API_KEY", "")
+        )
+        uw_configured = bool(
+            getattr(self.config, "UW_API_TOKEN", "")
+            or getattr(self.config, "UNUSUAL_WHALES_API_KEY", "")
+        )
+        opt_defaults: tuple[tuple[str, str, bool], ...] = (
+            ("alpaca", "options_quotes", alpaca_configured),
+            ("orats", "quotes_greeks", orats_configured),
+            ("orats", "vol_surface", orats_configured),
+            ("orats", "eod_history", orats_configured),
+            ("unusual_whales", "flow", uw_configured),
+            ("unusual_whales", "market_positioning", uw_configured),
+            ("unusual_whales", "darkpool", uw_configured),
+        )
+        for provider, capability, enabled in opt_defaults:
+            if (provider, capability) in self._statuses:
+                continue
+            self._statuses[(provider, capability)] = InputHealthStatus(
+                provider=provider,
+                capability=capability,
+                state=HealthState.UNKNOWN if enabled else HealthState.DISABLED,
+                required_for_trading=False,
+                quote_grade="indicative" if (provider, capability) == ("alpaca", "options_quotes") else None,
+            )
+
     def load_state(self) -> bool:
         """Hydrate persisted plan-blocks and statuses from StateStore once open."""
         if self.store is None:
@@ -262,7 +312,11 @@ class ProviderHealthRegistry:
                 blocked_until=blocked_until,
                 row_count=int(item["row_count"]) if item.get("row_count") is not None else None,
                 age_days=float(item["age_days"]) if item.get("age_days") is not None else None,
+                quote_grade=str(item["quote_grade"]) if item.get("quote_grade") is not None else None,
                 tier=str(item["tier"]) if item.get("tier") is not None else None,
+                quote_age_sec=float(item["quote_age_sec"]) if item.get("quote_age_sec") is not None else None,
+                quota_used=int(item["quota_used"]) if item.get("quota_used") is not None else None,
+                quota_limit=int(item["quota_limit"]) if item.get("quota_limit") is not None else None,
             )
 
         sym_blocks = raw.get("symbol_blocks", {})
@@ -375,6 +429,11 @@ class ProviderHealthRegistry:
         *,
         required: bool | None = None,
         at: datetime | None = None,
+        quote_grade: str | None = None,
+        tier: str | None = None,
+        quote_age_sec: float | None = None,
+        quota_used: int | None = None,
+        quota_limit: int | None = None,
     ) -> InputHealthStatus:
         """Record a successful provider/capability call."""
         self._ensure_loaded()
@@ -396,9 +455,64 @@ class ProviderHealthRegistry:
             last_status_code=200,
             last_error_summary=None,
             blocked_until=None,
+            quote_grade=quote_grade if quote_grade is not None else (prev.quote_grade if prev else None),
+            tier=tier if tier is not None else (prev.tier if prev else None),
+            quote_age_sec=quote_age_sec if quote_age_sec is not None else (prev.quote_age_sec if prev else None),
+            quota_used=quota_used if quota_used is not None else (prev.quota_used if prev else None),
+            quota_limit=quota_limit if quota_limit is not None else (prev.quota_limit if prev else None),
         )
         self._statuses[key] = updated
         if prev_state is HealthState.PLAN_BLOCKED or (prev and prev.consecutive_failures > 0):
+            self._persist()
+        self._emit_if_changed(prev_state, updated)
+        return updated
+
+    def record_options_health(
+        self,
+        provider: str,
+        capability: str,
+        state: HealthState | str = HealthState.HEALTHY,
+        *,
+        quote_grade: str | None = None,
+        tier: str | None = None,
+        quote_age_sec: float | None = None,
+        quota_used: int | None = None,
+        quota_limit: int | None = None,
+        status_code: int | None = None,
+        summary: str = "",
+        at: datetime | None = None,
+    ) -> InputHealthStatus:
+        """Record ORATS, Unusual Whales, or Alpaca options quote-grade health (never blocks equity trading)."""
+        self._ensure_loaded()
+        ts = utc_datetime(at or self._now())
+        key = (provider, capability)
+        prev = self._statuses.get(key)
+        prev_state = prev.state if prev else HealthState.UNKNOWN
+        resolved_state = state if isinstance(state, HealthState) else HealthState(str(state))
+        if status_code in (402, 403):
+            resolved_state = HealthState.PLAN_BLOCKED
+        clean_summary = scrub_secrets(summary)[:240] if summary else None
+        is_ok = resolved_state in (HealthState.HEALTHY, HealthState.OK)
+        blocked_until = (ts + self.plan_block_ttl) if resolved_state is HealthState.PLAN_BLOCKED else None
+        updated = InputHealthStatus(
+            provider=provider,
+            capability=capability,
+            state=resolved_state,
+            required_for_trading=False,
+            last_ok_at=ts if is_ok else (prev.last_ok_at if prev else None),
+            last_error_at=None if is_ok else ts,
+            consecutive_failures=0 if is_ok else ((prev.consecutive_failures if prev else 0) + 1),
+            last_status_code=status_code if status_code is not None else (200 if is_ok else None),
+            last_error_summary=clean_summary,
+            blocked_until=blocked_until,
+            quote_grade=quote_grade if quote_grade is not None else (prev.quote_grade if prev else None),
+            tier=tier if tier is not None else (prev.tier if prev else None),
+            quote_age_sec=quote_age_sec,
+            quota_used=quota_used if quota_used is not None else (prev.quota_used if prev else None),
+            quota_limit=quota_limit if quota_limit is not None else (prev.quota_limit if prev else None),
+        )
+        self._statuses[key] = updated
+        if prev_state != resolved_state or status_code in (401, 402, 403):
             self._persist()
         self._emit_if_changed(prev_state, updated)
         return updated
