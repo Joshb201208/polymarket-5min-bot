@@ -165,8 +165,9 @@ def _vertical_credit(chain: Chain, e: date, right: str, short_rng, min_credit_fr
 
 
 # Minimum credit as a share of width (playbook_rules K prelaunch adjustment, 24 Nov 2026):
-# put spreads 0.18 (0.22 was infeasible under downside skew), call spreads 0.22, condor 0.25 x wing.
-MIN_CREDIT_FRAC = {"put_credit_spread": 0.18, "call_credit_spread": 0.22, "iron_condor": 0.25}
+# put spreads 0.18 (0.22 was infeasible under downside skew); call spreads 0.17 (K freeze: 0.22 passed
+# 0/144 synthetic call grids); condor 0.25 x wing. All at the worst rung.
+MIN_CREDIT_FRAC = {"put_credit_spread": 0.18, "call_credit_spread": 0.17, "iron_condor": 0.25}
 
 
 def _pick_credit(right: str, dte):

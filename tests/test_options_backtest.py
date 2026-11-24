@@ -423,7 +423,9 @@ def test_credit_floor_boundaries():
     assert credit_floor("put_credit_spread", put) == pytest.approx(0.90)  # 0.18 x $5
     assert 0.90 >= credit_floor("put_credit_spread", put) - 1e-9
     assert 0.89 < credit_floor("put_credit_spread", put) - 1e-9
-    assert credit_floor("call_credit_spread", call) == pytest.approx(1.10)  # unchanged 0.22: $0.90 fails
+    assert credit_floor("call_credit_spread", call) == pytest.approx(0.85)  # K freeze 0.17 x $5
+    assert 0.85 >= credit_floor("call_credit_spread", call) - 1e-9
+    assert 0.84 < credit_floor("call_credit_spread", call) - 1e-9
     condor = (Leg("put", 90, "buy"), Leg("put", 95, "sell"), Leg("call", 105, "sell"), Leg("call", 110, "buy"))
     assert credit_floor("iron_condor", condor) == pytest.approx(1.25)
     assert credit_floor("long_call", (Leg("call", 100, "buy"),)) is None
@@ -449,8 +451,8 @@ def _fixed_credit_template(family, right, credit_quote):
 @pytest.mark.parametrize("family,right,credit,opens", [
     ("put_credit_spread", "put", 0.90, True),
     ("put_credit_spread", "put", 0.89, False),
-    ("call_credit_spread", "call", 0.90, False),
-    ("call_credit_spread", "call", 1.10, True),
+    ("call_credit_spread", "call", 0.85, True),
+    ("call_credit_spread", "call", 0.84, False),
 ])
 def test_credit_floor_applies_at_fill_price(family, right, credit, opens):
     ds = path_source(date(2024, 1, 1), [100.0] * 12)
