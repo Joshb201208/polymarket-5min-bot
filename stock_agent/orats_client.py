@@ -382,6 +382,7 @@ class OratsWhamRow:
     contango_10d: float | None
     hv: float | None
     event_days: tuple[dict[str, Any], ...]
+    calendar: tuple[tuple[date, str | None, str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -875,6 +876,22 @@ def normalize_wham_row(raw: Mapping[str, Any]) -> OratsWhamRow | None:
         for item in events_raw[:64]:
             if isinstance(item, dict):
                 events.append({ _clean_str(k, max_len=32): item[k] for k in list(item)[:16] })
+    # The separate calendar lists weekdays (including labelled holidays).
+    # eventDays is a priced subset, so it cannot establish absence of releases.
+    calendar = []
+    calendar_raw = raw.get("calendar")
+    if isinstance(calendar_raw, list) and 0 < len(calendar_raw) <= 64:
+        for item in calendar_raw:
+            day = _parse_date(item.get("date")) if isinstance(item, dict) else None
+            if day is None or "eventType" not in item:
+                calendar.clear()
+                break
+            kind, when = item["eventType"], item.get("timeEt")
+            if ((kind is not None and (not isinstance(kind, str) or len(kind) > 32))
+                    or (when is not None and (not isinstance(when, str) or len(when) > 5))):
+                calendar.clear()
+                break
+            calendar.append((day, kind, when))
     return OratsWhamRow(
         symbol=sym,
         trade_date=_parse_date(raw.get("tradeDate")),
@@ -885,6 +902,7 @@ def normalize_wham_row(raw: Mapping[str, Any]) -> OratsWhamRow | None:
         contango_10d=as_decimal_signed(raw.get("contango10d"), max_abs=50.0),
         hv=as_decimal_vol(raw.get("hv")),
         event_days=tuple(events),
+        calendar=tuple(calendar),
     )
 
 
@@ -3022,19 +3040,23 @@ class OratsClient:
             return dict(quotes), None
 
         expiries = sorted({q.expiry for q in quotes.values()})
-        today = utc_datetime(now or self._now()).date()
+        now_utc = utc_datetime(now or self._now())
+        today = now_utc.date()
         strikes_env = await self.get_chain_strikes(
             sym,
             min_dte=max(0, (min(expiries) - today).days - 1) if expiries else 7,
             max_dte=max(1, (max(expiries) - today).days + 1) if expiries else 65,
             priority=BudgetPriority.P1_ORDER,
         )
-        orats_map = strikes_env.data
+        orats_map = {} if strikes_env.truncated else strikes_env.data
         live_fields = {f.name for f in dataclasses.fields(ContractQuote)}
         merged_quotes: dict[str, ContractQuote] = {}
+        delay = 900 if tier is OratsTier.DELAYED else 0
         for occ, q in quotes.items():
             oq = orats_map.get(occ)
-            if oq is None:
+            if (oq is None or oq.quote_at is None or not (
+                delay <= (now_utc - oq.quote_at).total_seconds() < delay + 120
+            )):
                 merged_quotes[occ] = q
                 continue
             # R2: upgrade quote bid/ask to ORATS Live OPRA when Alpaca feed is indicative
@@ -3052,7 +3074,7 @@ class OratsClient:
                 "iv": iv_val if iv_val is not None else q.iv,
                 "open_interest": oq.open_interest if oq.open_interest is not None else q.open_interest,
             }
-            if "greeks_source" in live_fields and (oq.delta is not None or iv_val is not None):
+            if "greeks_source" in live_fields and oq.delta is not None:
                 upd["greeks_source"] = "orats"
             if "volume" in live_fields and oq.volume is not None:
                 upd["volume"] = oq.volume

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -75,28 +75,13 @@ async def _scheduled_scan(world, monkeypatch, orats_key):
 
     sched = StockAgentScheduler(config)
     try:
-        await sched.startup()
-        # Exercise the real first-run broker policy and asset refresh before
-        # claiming a slot, rather than wiring readiness or admission in tests.
-        await sched.engine.run_normalise()
-        assert await sched._reconcile_scheduler("normalise completed")
-        await sched._job_tasks["assets_startup"]
-        gate = await sched._option_order_gate("entry")
-        assert gate.allowed, gate
-        now = world.clock.now()
-        bounds = sched._options_window(now.astimezone(sched.calendar.state.session.opens_at.tzinfo))
-        assert bounds is not None
-        scan = sched._desk_schedule.claim(now, *bounds)
-        assert scan and ":scheduled:" in scan.key and not scan.nominations
-        outcome = await sched._run_desk_scan(scan)
-        assert outcome.status == JobStatus.DONE, outcome
+        outcome, why = await _run_production_slot(sched, world, symbol)
         if not orats_key:
             world.assert_no_orders()
-            assert "orats_missing_key" in str(outcome.detail)
+            assert outcome.detail["no_idea_reasons"] == {"orats_missing_key": 1}
             assert not world.net.requests(service="orats")
             assert not world.openai.prompts
             return
-        why = sched._desk_provider.snapshot.reason(Nomination(f"{scan.key}:{symbol}", "orats_scan", symbol))
         assert len(world.openai.prompts) == 1, (outcome, why)
         orders = world.orders_sent()
         assert len(orders) == 1, (outcome, orders)
@@ -107,5 +92,114 @@ async def _scheduled_scan(world, monkeypatch, orats_key):
         assert Decimal(str(order.json["limit_price"])) > 0
         assert {leg["symbol"] for leg in order.json["legs"]} == {c.symbol for c in contracts}
         assert {leg["position_intent"] for leg in order.json["legs"]} == {"buy_to_open"}
+    finally:
+        await sched._cleanup()
+
+
+async def _run_production_slot(sched, world, symbol):
+    await sched.startup()
+    # Exercise the real first-run broker policy and asset refresh before
+    # claiming a slot, rather than overriding readiness or admission.
+    await sched.engine.run_normalise()
+    assert await sched._reconcile_scheduler("normalise completed")
+    await sched._job_tasks["assets_startup"]
+    gate = await sched._option_order_gate("entry")
+    assert gate.allowed, gate
+    now = world.clock.now()
+    bounds = sched._options_window(now.astimezone(sched.calendar.state.session.opens_at.tzinfo))
+    assert bounds is not None
+    scan = sched._desk_schedule.claim(now, *bounds)
+    assert scan and ":scheduled:" in scan.key and not scan.nominations
+    outcome = await sched._run_desk_scan(scan)
+    assert outcome.status == JobStatus.DONE, outcome
+    nomination = Nomination(f"{scan.key}:{symbol}", "orats_scan", symbol)
+    return outcome, sched._desk_provider.snapshot.reason(nomination)
+
+
+@pytest.mark.parametrize(("family", "macro_release"), [
+    ("put_credit_spread", False),
+    ("call_credit_spread", False),
+    ("iron_condor", False),
+    ("iron_condor", True),
+])
+def test_scheduled_rich_vol_credit_lanes(world, family, macro_release):
+    asyncio.run(_scheduled_credit(world, family, macro_release))
+
+
+async def _scheduled_credit(world, family, macro_release):
+    etf = family == "iron_condor"
+    symbol = "SPY" if etf else "ZZZ"
+    expiry, earnings = date(2026, 12, 24), date(2027, 1, 14)
+    world.clock.advance(minutes=45)
+    config = Config(
+        MODE="PAPER", PRIORITY_SYMBOLS=[symbol],
+        OPTIONS_ENGINE_V2=True, OPTIONS_DESK_ENABLED=True, OPTIONS_DESK_LEDGER=True, OPTIONS_EXEC_V2=True,
+        OPTIONS_FAMILIES=[family], ORATS_ENABLED=True, ORATS_API_TOKEN="synthetic-orats",
+    )
+    world.price(symbol, 100)
+    close = {"put_credit_spread": 99, "call_credit_spread": 101, "iron_condor": 100}[family]
+    world.alpaca.seed_daily_bars(symbol, [close] * 20)
+    world.alpaca.set_options_level(3)
+    world.orats.seed_synthetic_symbol("SPY")
+    world.orats.seed_synthetic_symbol(symbol, spot=100)
+    world.orats.ivrank_rows[symbol]["ivPct1y"] = 75
+    world.orats.core_rows[symbol].update(
+        nextErn=earnings.isoformat(), nextErnTod=3, orIvXern20d=28, orFcst20d=19,
+    )
+    world.finnhub.on("GET", "/api/v1/calendar/earnings", {
+        "earningsCalendar": [{"symbol": symbol, "date": earnings.isoformat(), "hour": "amc"}],
+    })
+    if etf:
+        today = world.clock.now_et().date()
+        event_day = today + timedelta(days=2)
+        dates = [today + timedelta(days=i) for i in range(16)]
+        world.orats.wham_rows[symbol] = {
+            "ticker": symbol, "tradeDate": today.isoformat(), "quoteDate": world.clock.now().isoformat(),
+            "calendar": [
+                {"date": day.isoformat(), "eventType": "FOMC", "timeEt": "14:00"}
+                if macro_release and day == event_day else {"date": day.isoformat(), "eventType": "other"}
+                for day in dates if day.weekday() < 5
+            ],
+        }
+    row = world.orats.strike_rows[symbol][0]
+    strikes = [(90, .90, ".34", ".36"), (95, .80, "1.42", "1.44"),
+               (105, .20, "1.42", "1.44"), (110, .10, ".34", ".36")]
+    world.orats.strike_rows[symbol] = []
+    for strike, delta, bid, ask in strikes:
+        contracts = world.alpaca.add_option_chain(symbol, expiry, [strike])
+        for contract in contracts:
+            world.alpaca.set_option_quote(contract.symbol, float(bid), float(ask))
+        world.orats.strike_rows[symbol].append(dict(row) | {
+            "expirDate": expiry.isoformat(), "dte": 31, "strike": strike, "delta": delta,
+            "callBidPrice": float(bid), "callAskPrice": float(ask),
+            "putBidPrice": float(bid), "putAskPrice": float(ask),
+        })
+
+    def choose(body):
+        packet = json.loads(body["input"])
+        assert packet["template_id"] == family and packet["proof_kind"] == "vol_rich"
+        return LLMReply(json.dumps({
+            "candidate_id": packet["candidate_id"], "template_id": family, "verdict": "nominate",
+            "claim_ids": packet["claims"], "veto": "none", "priority": 2,
+        }), input_tokens=320, output_tokens=92)
+
+    world.openai.respond_with(choose)
+    sched = StockAgentScheduler(config)
+    try:
+        outcome, why = await _run_production_slot(sched, world, symbol)
+        if macro_release:
+            assert why == "macro_release_buffer", outcome
+            world.assert_no_orders()
+            assert not world.openai.prompts
+            return
+        assert len(world.openai.prompts) == 1, (outcome, why)
+        orders = world.orders_sent()
+        assert len(orders) == 1, (outcome, why, orders)
+        order = orders[0]
+        assert order.status == 200
+        assert order.json["order_class"] == "mleg"
+        assert Decimal(str(order.json["qty"])) == 1
+        assert Decimal(str(order.json["limit_price"])) < 0
+        assert len(order.json["legs"]) == (4 if etf else 2)
     finally:
         await sched._cleanup()

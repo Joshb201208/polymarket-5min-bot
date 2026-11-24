@@ -7,9 +7,10 @@ clients and A's no-order preview. Unknown inputs stay missing.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,20 +20,29 @@ from stock_agent.http_safety import SafeHttpError
 from stock_agent.options_families import Family, Role, View
 from stock_agent.options_funnel import (
     CandidateSnapshot, EventFacts, EvidenceRef, FlowNomination, NominationLike, TemplateFacts, ThesisFacts,
-    event_facts_from_orats, nominate_flow,
+    VolFacts, event_facts_from_orats, nominate_flow,
 )
 from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
 from stock_agent.options_registry import REGISTRY
 from stock_agent.options_select import Selection
-from stock_agent.options_tables import FEE_PER_CONTRACT
-from stock_agent.orats_client import OratsTier
+from stock_agent.options_tables import CONDOR_ETFS, FEE_PER_CONTRACT
+from stock_agent.orats_client import BudgetPriority, OratsTier, StalenessLabel
 from stock_agent.uw_client import FlowAlert, UWError
 
 _ET = ZoneInfo("America/New_York")
 _FINNHUB = "https://finnhub.io/api/v1/calendar/earnings"
 _EVENT_FAMILIES = (Family.LONG_STRADDLE,)
+_RICH = {
+    Family.PUT_CREDIT_SPREAD: View.BULLISH,
+    Family.CALL_CREDIT_SPREAD: View.BEARISH,
+    Family.IRON_CONDOR: View.RANGE,
+}
 _OBSERVATION_LIMIT = timedelta(seconds=120)
 _CALENDAR_TTL = timedelta(minutes=3)
+_FORECAST_LIMIT = timedelta(days=1)
+_MACRO_BUFFER = timedelta(hours=1)
+_MACRO_TIMES = {"CPI": "08:30", "Jobs (NFP)": "08:30", "FOMC": "14:00"}
+_OTHER_WHAM_TYPES = {None, "other", "PCE", "ISM", "Retail Sales", "JOLTS", "Powell"}
 
 
 @dataclass(frozen=True)
@@ -41,11 +51,44 @@ class _Earnings:
     timing: str
 
 
+@dataclass(frozen=True)
+class _RichVol:
+    facts: VolFacts
+    next_earnings: date | None
+    ma20: float | None
+
+
+def _wham_hazard(rows, *, now: datetime, through: date) -> bool | None:
+    """True = hazardous, False = complete clear calendar, None = unknown."""
+    today = now.astimezone(_ET).date()
+    required = {today + timedelta(days=i) for i in range((through - today).days + 1)
+                if (today + timedelta(days=i)).weekday() < 5}
+    by_day = {}
+    for day, kind, when in rows:
+        if day not in required:
+            continue
+        if day in by_day or kind not in _MACRO_TIMES and kind not in _OTHER_WHAM_TYPES:
+            return None
+        by_day[day] = kind, when
+    if not required or set(by_day) != required:
+        return None
+    for day, (kind, when) in by_day.items():
+        if kind not in _MACRO_TIMES:
+            continue
+        if when != _MACRO_TIMES[kind]:
+            return None
+        release = datetime.combine(day, time.fromisoformat(when), _ET)
+        if now < release + _MACRO_BUFFER:
+            return True
+    return False
+
+
 class OptionsSnapshotService:
     def __init__(self, *, config, orats, uw, options, ledger, prices, research_store,
-                 clock: Callable[[], datetime], http):
+                 clock: Callable[[], datetime], http, short_vol_brake=None):
         self.config, self.orats, self.uw, self.options, self.ledger = config, orats, uw, options, ledger
         self.http, self.clock = http, clock
+        self.prices, self._short_vol_brake = prices, short_vol_brake
         self._calendar: dict[str, _Earnings | None] = {}
         self._calendar_at: datetime | None = None
         self._calendar_lock = asyncio.Lock()
@@ -124,12 +167,16 @@ class OptionsSnapshotService:
             return True
 
     async def earnings(self, symbol: str) -> tuple[bool, date | None]:
+        if symbol in CONDOR_ETFS:
+            return True, None  # these index trackers do not have issuer earnings
         if not await self._update_calendar() or symbol not in self._calendar:
             return False, None
         event = self._calendar[symbol]
         return (True, event.day) if event is not None else (False, None)
 
     async def options_vol(self, symbol, quotes, now):
+        if symbol in CONDOR_ETFS:
+            return await self.orats.desk_vol_hook(symbol, quotes, now)
         listed = self._calendar.get(symbol) if await self._update_calendar() else None
         return await self.orats.desk_vol_hook(
             symbol, quotes, now, confirmed_next_earn=listed.day if listed else None,
@@ -168,6 +215,116 @@ class OptionsSnapshotService:
         )
         return (facts, "event_ready") if facts else (None, "orats_event_stale_or_unmatched")
 
+    async def _macro_hazard(self, symbol: str, now: datetime, through: date) -> bool | None:
+        try:
+            env = await self.orats.get_wham([symbol])
+            row = env.data.get(symbol)
+            if (row and not env.truncated and env.label is StalenessLabel.FRESH and row.quote_at is not None
+                    and timedelta(0) <= now - row.quote_at <= timedelta(minutes=65)
+                    and row.trade_date == now.astimezone(_ET).date()):
+                decision = _wham_hazard(row.calendar, now=now, through=through)
+                if decision is not None:
+                    return decision
+        except SafeHttpError:
+            pass
+        try:
+            from stock_agent import macro_calendar
+        except ImportError:
+            return None
+        if macro_calendar.is_valid(now, through=through):
+            return any(
+                now < event.at + _MACRO_BUFFER
+                for event in macro_calendar.next_events(now - _MACRO_BUFFER, through=through)
+            )
+        return None
+
+    def _sessions_forward(self, today: date, count: int) -> date | None:
+        day = today
+        for _ in range(count):
+            session = self.options.calendar.next_session(day)
+            if session is None:
+                return None
+            day = session.date
+        return day
+
+    async def _rich_vol(self, symbol: str, now: datetime, expiry: datetime) -> tuple[_RichVol | None, str]:
+        etf = symbol in CONDOR_ETFS
+        if not self.orats.enabled:
+            reason = "orats_missing_key" if getattr(self.config, "ORATS_ENABLED", False) else "orats_disabled"
+            return None, reason
+        book = self.ledger.last_snapshot()
+        if self._short_vol_brake is None or book is None:
+            return None, "short_vol_brake_unknown"
+        brake = await self._short_vol_brake(now=now, snapshot=book)
+        if brake is not False:
+            return None, "short_vol_halted" if brake is True else "short_vol_brake_unknown"
+        if not etf and not await self._update_calendar():
+            return None, "earnings_calendar_unavailable"
+        try:
+            priority = BudgetPriority.P2_SCAN
+            ce, se, re = await asyncio.gather(self.orats.get_cores([symbol], priority=priority),
+                                              self.orats.get_summaries([symbol], priority=priority),
+                                              self.orats.get_ivrank([symbol], priority=priority))
+        except SafeHttpError:
+            return None, "orats_surface_unavailable"
+        core, summary, rank = ce.data.get(symbol), se.data.get(symbol), re.data.get(symbol)
+        now = self.clock()
+        if (not core or not summary or not rank or not core.updated_at or not summary.quote_at or not rank.updated_at
+                or any(env.truncated or env.fetched_at is None or env.fetched_at > now for env in (ce, se, re))
+                or not (core.updated_at <= ce.fetched_at and summary.quote_at <= se.fetched_at
+                        and rank.updated_at <= re.fetched_at)
+                or not (timedelta(0) <= now - core.updated_at < _FORECAST_LIMIT
+                        and timedelta(0) <= now - rank.updated_at < _FORECAST_LIMIT)):
+            return None, "orats_surface_unavailable"
+        delay = 900 if self.orats.latched_tier is OratsTier.DELAYED else 0
+        if not delay <= (now - summary.quote_at).total_seconds() < delay + 120:
+            return None, "orats_surface_stale"
+        implied, forecast = core.or_iv_xern_20d, core.or_fcst_20d
+        if (implied is None or forecast is None or rank.iv_pct_1y is None
+                or not (0 < implied <= 5 and 0 < forecast <= 5 and 0 <= rank.iv_pct_1y <= 100)):
+            return None, "orats_surface_unavailable"
+        if rank.iv_pct_1y < 55 or implied < max(forecast * 1.12, forecast + .03):
+            return None, "no_verified_setup"
+        today = now.astimezone(_ET).date()
+        if etf:
+            through = self._sessions_forward(today, 7)
+            hazard = await self._macro_hazard(symbol, now, through) if through else None
+            if hazard is not False:
+                return None, "macro_release_buffer" if hazard else "macro_calendar_unavailable"
+            earnings = None
+        else:
+            listed = self._calendar.get(symbol)
+            two = self._sessions_forward(today, 2)
+            if not listed or listed.day != core.next_ern or listed.timing != core.next_ern_tod or not two:
+                return None, "event_unconfirmed"
+            if listed.day <= two:
+                return None, "earnings_overlap"
+            earnings = listed.day
+            if self._calendar_at is None:
+                return None, "event_unconfirmed"
+            expiry = min(expiry, self._calendar_at + _CALENDAR_TTL)
+        bars = (await self.prices.get_daily_bars([symbol], sessions=20, end_date=today - timedelta(days=1))).get(
+            symbol, ())
+        last = self.options.calendar.previous_session(today)
+        ma20 = None
+        if (last and len(bars) == 20 and bars[-1].session_date == last.date
+                and all(math.isfinite(float(b.close)) and b.close > 0 for b in bars)):
+            ma20 = sum(float(b.close) for b in bars) / 20
+        # Trend uses the same underlier quote as A's verified preview; the
+        # completed MA can be absent only when a current thesis supplies bias.
+        expiry = min(expiry, summary.quote_at + timedelta(seconds=delay + 120),
+                     core.updated_at + _FORECAST_LIMIT, rank.updated_at + _FORECAST_LIMIT)
+        if self.clock() >= expiry:
+            return None, "orats_surface_stale"
+        evidence = EvidenceRef(
+            f"orats:ex-earnings-20s:{symbol}:{summary.quote_at.isoformat()}:"
+            f"{core.updated_at.isoformat()}:{rank.updated_at.isoformat()}",
+            summary.quote_at, max(ce.fetched_at, se.fetched_at, re.fetched_at), expiry,
+        )
+        facts = VolFacts(evidence, True, True, True, rank.iv_pct_1y, implied, forecast, core.or_hv_20d,
+                         verified_delay_seconds=delay)
+        return _RichVol(facts, earnings, ma20), "rich_vol_ready"
+
     def _thesis(self, symbol: str, now: datetime, expiry: datetime) -> ThesisFacts | None:
         verdict = self.options.gate.is_entry_eligible(symbol, now)
         direction = str(verdict.direction or "").lower()
@@ -203,10 +360,12 @@ class OptionsSnapshotService:
         # News is not reclassified as research, and UW always requires F's
         # independent active thesis plus a current exact alert ID.
         thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
-        if thesis and nomination.source != "uw_flow" and nomination.direction is not None:
-            if nomination.direction.lower() not in {thesis.view, "buy" if thesis.view == "bullish" else "bearish"}:
-                thesis = None
-        if thesis and (nomination.source != "uw_flow" or nomination.key in self._flows):
+        direction_match = (thesis and (nomination.direction is None or nomination.source == "uw_flow"
+                           or nomination.direction.lower() in {
+                               thesis.view, "buy" if thesis.view == "bullish" else "bearish",
+                           }))
+        if direction_match and (nomination.source != "uw_flow" or nomination.key in self._flows):
+            assert thesis is not None
             view = View(thesis.view)
             paths = (Family.CALL_DEBIT_SPREAD, Family.LONG_CALL) if view == View.BULLISH else (
                 Family.PUT_DEBIT_SPREAD, Family.LONG_PUT,
@@ -220,13 +379,38 @@ class OptionsSnapshotService:
                                    expiry, thesis_id=thesis.thesis_id, effective_conviction=thesis.effective_conviction)
                 probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
                                                       Role.DIRECTIONAL, proof, 0, now, expiry, family_hint=family)))
+        rich, rich_facts = None, None
+        credit = tuple((family, view) for family, view in _RICH.items() if family.value in families
+                       and (family is not Family.IRON_CONDOR or symbol in CONDOR_ETFS))
+        if credit and nomination.source not in {"news", "uw_flow"}:
+            rich, rich_reason = await self._rich_vol(symbol, now, expiry)
+            if rich is None and not probes:
+                self._reason(nomination, rich_reason)
+        if rich is not None:
+            for family, view in credit:
+                ref = rich.facts.evidence
+                proof = EntryProof(ProofKind.VOL_RICH, 1, symbol, view, (family,), {}, (ref.key,),
+                                   ref.observed_at, ref.expires_at)
+                probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
+                                                      Role.INCOME, proof, 0, now, ref.expires_at, family_hint=family)))
         templates = []
         for family, view, probe in probes:
             if self.clock() >= expiry:
                 break
+            if self.clock() >= probe.expires_at:
+                continue
             result = await self.options.preview(symbol, family, view, idea=probe)
             if isinstance(result, Selection):
-                template = self._template(nomination, result, event, thesis, expiry)
+                if family in _RICH:
+                    assert rich is not None
+                    if rich.next_earnings is not None and rich.next_earnings <= result.expiry:
+                        self._reason(nomination, "earnings_overlap")
+                        continue
+                    if rich_facts is None:
+                        trend = result.spot / rich.ma20 - 1 if rich.ma20 else None
+                        rich_facts = replace(rich.facts, trend_vs_ma20=trend)
+                template = self._template(nomination, result, event, thesis, probe.expires_at,
+                                          rich=rich_facts if family in _RICH else None)
                 if template:
                     templates.append(template)
             else:
@@ -235,6 +419,7 @@ class OptionsSnapshotService:
             return None
         self._reason(nomination, "snapshot_ready")
         return CandidateSnapshot(symbol, session, now, expiry, tuple(templates), thesis=thesis, event=event,
+                                 vol=rich_facts,
                                  flow=self._flows.get(nomination.key))
 
     @staticmethod
@@ -254,7 +439,7 @@ class OptionsSnapshotService:
                         })
 
     def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None, thesis: ThesisFacts | None,
-                  expiry: datetime) -> TemplateFacts | None:
+                  expiry: datetime, *, rich: VolFacts | None = None) -> TemplateFacts | None:
         now, snapshot = self.clock(), self.ledger.last_snapshot()
         if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
                 or snapshot.quality != "live" or sel.underlying in snapshot.blocked_symbols):
@@ -279,10 +464,15 @@ class OptionsSnapshotService:
         if is_event and event and debit_fraction and event.median_abs_move > 0:
             headroom = 1 - max(event.implied_move * 1.10, debit_fraction * 1.05) / event.median_abs_move
             edge = max(0.0, min(1.0, .75 + headroom))
+        elif rich is not None:
+            condor = sel.family is Family.IRON_CONDOR
+            threshold = max(rich.forecast * (1.15 if condor else 1.12), rich.forecast + (.04 if condor else .03))
+            edge = max(0.0, min(1.0, .75 + (rich.implied - threshold) / threshold))
         elif thesis is not None:
             edge = thesis.effective_conviction / 10
-        evidence_quality = (.9 if is_event and event and not event.verified_delay_seconds else
-                            .8 if is_event or thesis is not None else 0.0)
+        evidence_quality = (.9 if (is_event and event and not event.verified_delay_seconds
+                                    or rich is not None and not rich.verified_delay_seconds) else
+                            .8 if is_event or thesis is not None or rich is not None else 0.0)
         return TemplateFacts(
             family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
             standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
@@ -297,4 +487,5 @@ class OptionsSnapshotService:
             evidence_quality=evidence_quality,
             event_expiry_buffer=buffer or 0, abs_net_delta=abs(delta) if delta is not None else None,
             worst_debit_fraction_of_spot=debit_fraction,
+            no_earnings_through_expiry=rich is not None,
         )
