@@ -226,15 +226,15 @@ def test_scheduled_condor_falls_back_to_official_calendar_when_wham_absent(world
 
 
 @pytest.mark.parametrize(("scan_day", "earliest", "timing", "cutoff"), [
-    (23, date(2026, 12, 3), "", None),
-    (23, date(2026, 12, 4), "", "2026-12-03T21:00:00+00:00"),
-    (23, date(2026, 12, 4), "amc", "2026-12-03T21:00:00+00:00"),
-    (23, date(2026, 12, 4), "bmo", "2026-12-03T21:00:00+00:00"),
-    (17, date(2026, 11, 30), "amc", "2026-11-27T18:00:00+00:00"),
+    (date(2026, 11, 23), date(2026, 12, 3), "", None),
+    (date(2026, 11, 23), date(2026, 12, 4), "", "2026-12-03T21:00:00+00:00"),
+    (date(2026, 11, 23), date(2026, 12, 4), "amc", "2026-12-03T21:00:00+00:00"),
+    (date(2026, 11, 23), date(2026, 12, 4), "bmo", "2026-12-03T21:00:00+00:00"),
+    (date(2026, 12, 15), date(2026, 12, 28), "amc", "2026-12-24T18:00:00+00:00"),
 ], ids=["session-seven-blocked", "session-eight-unknown", "session-eight-after-close",
         "session-eight-before-open", "early-close-cutoff"])
 def test_scheduled_credit_r10_uses_earlier_source_session_boundary(world, scan_day, earliest, timing, cutoff):
-    world.clock.set_et(2026, 11, scan_day, 9, 30)
+    world.clock.set_et(scan_day.year, scan_day.month, scan_day.day, 9, 30)
     asyncio.run(_scheduled_credit(world, "put_credit_spread", False, earliest=earliest, timing=timing, cutoff=cutoff))
 
 
@@ -242,8 +242,7 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, timi
                             use_wham=True, macro_reason=None):
     etf = family == "iron_condor"
     symbol = "SPY" if etf else "ZZZ"
-    expiration_offset = 37 if world.clock.now_et().date() == date(2026, 11, 17) else 31
-    expiry = world.clock.now_et().date() + timedelta(days=expiration_offset)
+    expiry = world.clock.now_et().date() + timedelta(days=31)
     earnings = expiry + timedelta(days=21)
     world.clock.advance(minutes=45)
     config = Config(
@@ -284,6 +283,10 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, timi
     world.orats.strike_rows[symbol] = []
     for strike, delta, bid, ask in strikes:
         contracts = world.alpaca.add_option_chain(symbol, expiry, [strike])
+        if cutoff is not None:
+            # Give the expiry-spanning case a marketable first quote so it
+            # proves persistence on a held position, not a canceled ticket.
+            ask = bid
         for contract in contracts:
             world.alpaca.set_option_quote(contract.symbol, float(bid), float(ask))
         world.orats.strike_rows[symbol].append(dict(row) | {
@@ -328,5 +331,12 @@ async def _scheduled_credit(world, family, macro_release, *, earliest=None, timi
         assert Decimal(str(order.json["qty"])) == 1
         assert Decimal(str(order.json["limit_price"])) < 0
         assert len(order.json["legs"]) == (4 if etf else 2)
+        if cutoff is not None:
+            sched.options.load_state()
+            assert len(sched.options.live()) == 1, [(s.state, s.notes) for s in sched.options.structures]
+            active, = sched.options.live()
+            assert active.earnings_date == earliest.isoformat()
+            assert active.earnings_cutoff_at == cutoff
+            assert active.earnings_session_distance == 8
     finally:
         await sched._cleanup()
