@@ -332,7 +332,7 @@ def test_manual_trades_are_foreign_and_visible(gw):
     fl = gw.manual_trade(gw.stock("AAA"), "BUY", 5, 50.0)
     assert fl.execution.permId == 0 and fl.execution.clientId == 0 and fl.execution.orderRef == ""
     gw.manual_order(gw.stock("AAA"), limit_order("SELL", 5, 60.0, tif="GTC"))
-    assert [o.clientId for o in run(ib.reqAllOpenOrdersAsync())] == [0]
+    assert [t.order.clientId for t in run(ib.reqAllOpenOrdersAsync())] == [0]
     assert run(ib.reqOpenOrdersAsync()) == []
 
 

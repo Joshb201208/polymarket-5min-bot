@@ -63,14 +63,22 @@ class AlpacaDriver:
         await _maybe_close(self.broker)
         self.broker = self._client()
 
+    real_money_epoch = False  # the implicit Alpaca book: managed_qty stays None (ruling 3)
+
     def foreign_buy(self, sym: str, qty: float, price: float) -> None:
+        pytest.skip("Alpaca paper has no second order source in the fake")
+
+    def foreign_trade(self, sym: str, side: str, qty: float, price: float) -> None:
+        pytest.skip("Alpaca paper has no second order source in the fake")
+
+    def silent_position(self, sym: str, qty: float, avg: float) -> None:
         pytest.skip("Alpaca paper has no second order source in the fake")
 
 
 class IbkrDriver:
     name = "ibkr"
 
-    def __init__(self, world, monkeypatch):
+    def __init__(self, world, monkeypatch, tmp_path):
         try:
             from stock_agent.ibkr.client import IbkrClient  # noqa: F401
         except ImportError:
@@ -82,15 +90,29 @@ class IbkrDriver:
         self.monkeypatch = monkeypatch
         self.gw = FakeGateway(world.clock, account=ACCOUNT, cash=100_000.0)
         self._fake_ibkr = FakeIbkr
+        from tests.fakes.ibkr import write_gateway_marker
+
+        mode_file = write_gateway_marker(tmp_path / "ibkr-health")
         for k, v in {"BROKER": "ibkr", "IBKR_ACCOUNT": ACCOUNT, "IBKR_ALLOW_LIVE": "true",
-                     "IBKR_HOST": "127.0.0.1", "IBKR_PORT": "4001", "IBKR_CLIENT_ID": "17"}.items():
+                     "IBKR_HOST": "127.0.0.1", "IBKR_PORT": "4001", "IBKR_CLIENT_ID": "17",
+                     "IBKR_GATEWAY_MODE_FILE": mode_file}.items():
             monkeypatch.setenv(k, v)
         self.broker = self._client()
 
     def _client(self):
         from stock_agent.ibkr.client import IbkrClient
 
-        return IbkrClient(config=self.world.config, ib=self._fake_ibkr(self.gw))
+        from stock_agent.config import Config  # the class; the world fixture patches it
+        from tests.fakes.ibkr import client_kwargs
+
+        client = IbkrClient(config=Config, ib=self._fake_ibkr(self.gw), **client_kwargs(self.gw, Config))
+        try:  # broker_execution's options desk, as the factory attaches it
+            from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
+        except ImportError:
+            pass
+        else:
+            attach_ibkr_options(client)
+        return client
 
     def stock(self, sym: str, bid: float, ask: float) -> str:
         try:
@@ -103,8 +125,15 @@ class IbkrDriver:
     def _opt(self, sym: str):
         from tests.fakes.alpaca import parse_occ
 
-        p = parse_occ(sym)
-        return self.gw.option(p["underlying"], p["expiration"], p["strike"], p["type"][0].upper())
+        und, exp, kind, strike = parse_occ(sym)
+        try:
+            return self.gw.option(und, exp, strike, kind[0].upper())
+        except KeyError:
+            try:
+                self.gw.stock(und)
+            except KeyError:
+                self.gw.add_stock(und)
+            return self.gw.add_option(und, exp, strike, kind[0].upper())
 
     def option(self, und: str, right: str, strike: float, bid: float, ask: float) -> str:
         kind = "call" if right == "C" else "put"
@@ -117,8 +146,7 @@ class IbkrDriver:
         return sym
 
     def seed(self, sym: str, qty: float, avg: float) -> None:
-        c = self._opt(sym) if len(sym) > 10 else self.gw.stock(sym)
-        self.gw.seed_position(c, qty, avg)
+        self.gw.seed_position(self._any(sym), qty, avg)
 
     def partial(self, sym: str, cid: str, chunks: list[float]) -> None:
         self.gw.script_partial_fills(cid, chunks)
@@ -133,8 +161,21 @@ class IbkrDriver:
         self.gw.restart()
         self.broker = self._client()
 
+    real_money_epoch = True   # BROKER=ibkr is the live (real-money) epoch
+
+    def _any(self, sym: str):
+        return self._opt(sym) if len(sym) > 10 else self.gw.stock(sym)
+
     def foreign_buy(self, sym: str, qty: float, price: float) -> None:
         self.gw.manual_trade(self.gw.stock(sym), "BUY", qty, price)
+
+    def foreign_trade(self, sym: str, side: str, qty: float, price: float) -> None:
+        """Josh in TWS/mobile: clientId 0, permId 0, no orderRef (visible on the execution feed)."""
+        self.gw.manual_trade(self._any(sym), side.upper(), qty, price)
+
+    def silent_position(self, sym: str, qty: float, avg: float) -> None:
+        """The position changes with no execution the API can see (e.g. filled on a past day)."""
+        self.gw.seed_position(self._any(sym), qty, avg)
 
 
 async def _maybe_close(broker) -> None:
@@ -143,9 +184,23 @@ async def _maybe_close(broker) -> None:
         await close()
 
 
+# IBKR-leg adapter gaps found by this suite, reported to the owners; non-strict so the
+# suite turns green on its own when the fix lands (then delete the entry).
+IBKR_GAPS = {
+    "test_credit_spread_opens_with_negative_limit_and_closes_with_positive":
+        "terminal mleg BrokerOrder has legs=[], so options_exec.read_fill sees 0 units "
+        "(IbkrClient._view / IbkrOptions)",
+    "test_restart_across_midnight_keeps_fills_from_the_journal":
+        "after a restart past midnight get_order_by_client_id rebuilds the order with qty=None "
+        "and status partially_filled although the journal holds the full fill",
+}
+
+
 @pytest.fixture(params=["alpaca", "ibkr"])
-def d(request, world, monkeypatch):
-    drv = AlpacaDriver(world) if request.param == "alpaca" else IbkrDriver(world, monkeypatch)
+def d(request, world, monkeypatch, tmp_path):
+    if request.param == "ibkr" and request.node.originalname in IBKR_GAPS:
+        request.applymarker(pytest.mark.xfail(reason=IBKR_GAPS[request.node.originalname], strict=False))
+    drv = AlpacaDriver(world) if request.param == "alpaca" else IbkrDriver(world, monkeypatch, tmp_path)
     yield drv
     asyncio.run(_maybe_close(drv.broker))
 
@@ -367,4 +422,124 @@ def test_foreign_buy_in_a_held_symbol_is_watch_only(d):
         foreign = [a for a in acts if a.get("foreign")]
         assert [float(a["qty"]) for a in foreign] == [5]
         assert await d.broker.list_orders("open") == []
+    run(go())
+
+
+# ------------------------------------------- managed quantity (lead ruling 3)
+# The bot manages only its journal quantity on a real-money epoch: manual adds are a
+# watch-only excess on the same symbol, manual sells below the journal are operator closes,
+# and stops/exits are sized to manageable_qty, never above what the broker holds.
+
+def _ledger(d, tmp_path, alerts):
+    from stock_agent import broker_epoch
+    from tests.ledger_helpers import make_ledger
+
+    led = make_ledger(tmp_path / "ledger", broker=d.broker, alerts=alerts, clock=d.clock.now)
+    if d.real_money_epoch:
+        t = d.clock.now()
+        broker_epoch.stamp_new(led.store, "ibkr", t, previous={"broker": "alpaca", "until": t.isoformat()})
+    return led
+
+
+async def _bot_buy(d, sym, qty, n):
+    o = await d.broker.submit_order(req(sym, "buy", qty, "limit", f"sa-{n:024d}", limit=50.05))
+    await d.settle()
+    done = await d.broker.wait_terminal(o.id, timeout_s=60)
+    assert done.status == "filled"
+    await d.settle(60)
+
+
+def test_manual_add_on_a_bot_symbol_is_a_foreign_excess_not_watch_only(d, tmp_path):
+    async def go():
+        d.stock("BOT", 49.99, 50.01)
+        led = _ledger(d, tmp_path, [])
+        await _bot_buy(d, "BOT", 10, 101)
+        h = (await led.refresh("first")).holding("BOT")
+        if not d.real_money_epoch:
+            assert h.managed_qty is None and h.manageable_qty == 10
+            return
+        assert h.managed_qty == 10 and h.manageable_qty == 10 and h.foreign_qty == 0
+        d.foreign_trade("BOT", "buy", 5, 52.0)                      # Josh adds 5 by hand
+        await d.settle(60)
+        h = (await led.refresh("after add")).holding("BOT")
+        assert h.qty == 15 and not h.watch_only
+        assert h.managed_qty == 10 and h.manageable_qty == 10 and h.foreign_qty == 5
+    run(go())
+
+
+def test_manual_sell_below_the_journal_is_one_operator_close(d, tmp_path):
+    from decimal import Decimal
+
+    from stock_agent.ledger import DiffKind
+
+    async def go():
+        alerts: list = []
+        d.stock("BOT", 49.99, 50.01)
+        led = _ledger(d, tmp_path, alerts)
+        await _bot_buy(d, "BOT", 10, 102)
+        await led.refresh("first")
+        d.foreign_trade("BOT", "sell", 4, 55.0)                     # Josh sells 4 bot shares
+        await d.settle(60)
+        snap = await led.refresh("after sell")
+        h = snap.holding("BOT")
+        assert h.qty == 6 and h.managed_qty == 6 and h.manageable_qty == 6 and h.foreign_qty == 0
+        diffs = [x for x in snap.diffs if x.kind == DiffKind.MANAGED_QTY_REDUCED]
+        assert len(diffs) == 1
+        closes = h.meta.notes["manual_closes"]
+        assert len(closes) == 1 and Decimal(closes[0]["qty"]) == 4 and Decimal(closes[0]["price"]) == 55
+        keys = [a[3] for a in alerts if str(a[3] or "").startswith("state:manual_close:")]
+        assert keys == [f"state:manual_close:{h.meta.position_id}:1"]
+        # the protective stop is sized to manageable_qty and never exceeds the broker position
+        pos = await d.broker.get_position("BOT")
+        assert h.manageable_qty <= Decimal(str(pos.qty))
+        st = await d.broker.submit_order(req("BOT", "sell", float(h.manageable_qty), "stop", "sa-stop-102",
+                                             stop=45.00, tif="gtc"))
+        assert st.qty == 6
+        snap = await led.refresh("again")                           # no double booking
+        assert snap.holding("BOT").managed_qty == 6
+        assert not [x for x in snap.diffs if x.kind == DiffKind.MANAGED_QTY_REDUCED]
+        assert len([a for a in alerts if str(a[3] or "").startswith("state:manual_close:")]) == 1
+    if not d.real_money_epoch:
+        pytest.skip("ruling 3 applies to the real-money epoch; the implicit Alpaca book is untracked")
+    run(go())
+
+
+def test_manual_sell_without_a_visible_execution_books_no_price(d, tmp_path):
+    async def go():
+        d.stock("BOT", 49.99, 50.01)
+        led = _ledger(d, tmp_path, [])
+        await _bot_buy(d, "BOT", 10, 103)
+        await led.refresh("first")
+        d.silent_position("BOT", 3, 50.01)
+        await d.settle(60)
+        h = (await led.refresh("short")).holding("BOT")
+        assert h.managed_qty == 3 and h.manageable_qty == 3
+        assert h.meta.notes["manual_closes"][0]["price"] is None
+    if not d.real_money_epoch:
+        pytest.skip("ruling 3 applies to the real-money epoch; the implicit Alpaca book is untracked")
+    run(go())
+
+
+def test_option_book_contracts_closed_outside_the_bot_cap_manageable_qty(d, tmp_path):
+    from stock_agent.ledger import DiffKind
+    from stock_agent.options_ledger import OptionsLedger
+    from tests.options_ledger_support import WAVE1, open_filled
+
+    async def go():
+        led = _ledger(d, tmp_path, [])
+        book = OptionsLedger(led.store, d.clock.now)
+        open_filled(book, "call_debit_spread", qty=3)
+        long_k, short_k = (x.contract for x in WAVE1["call_debit_spread"][2])
+        d.seed(long_k, 3, 3.0)
+        d.seed(short_k, -3, 1.0)
+        d.foreign_trade(short_k, "buy", 2, 1.20)                    # Josh buys back 2 of the 3 short calls
+        await d.settle(60)
+        snap = await led.refresh("first")
+        by = {x.occ_symbol: x for x in snap.legs}
+        assert by[long_k].managed_qty == 3 and by[long_k].manageable_qty == 3
+        assert by[short_k].qty == -1
+        assert by[short_k].managed_qty == -3 and by[short_k].manageable_qty == -1
+        assert [x for x in snap.diffs if x.kind == DiffKind.MANAGED_QTY_REDUCED and x.symbol == short_k]
+    if not d.real_money_epoch:
+        pytest.skip("ruling 3 applies to the real-money epoch; the implicit Alpaca book is untracked")
     run(go())

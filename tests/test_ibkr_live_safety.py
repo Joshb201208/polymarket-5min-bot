@@ -11,7 +11,7 @@ import pytest
 
 from stock_agent.broker import BrokerError, OrderRequest
 from tests.fakes import ET
-from tests.fakes.ibkr import FakeGateway, FakeIbkr
+from tests.fakes.ibkr import FakeGateway, FakeIbkr, client_kwargs, write_gateway_marker
 
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
 
@@ -38,6 +38,17 @@ def gw(world):
     return g
 
 
+@pytest.fixture
+def marker_dir(tmp_path):
+    return tmp_path / "ibkr-health"
+
+
+@pytest.fixture(autouse=True)
+def _healthy_marker(marker_dir, monkeypatch):
+    """A fresh write_enabled/verified gateway health marker unless a test overrides it."""
+    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", write_gateway_marker(marker_dir))
+
+
 def make(world, gw, monkeypatch, **env):
     cls = _client_cls()
     base = {"BROKER": "ibkr", "IBKR_ACCOUNT": ACCOUNT, "IBKR_ALLOW_LIVE": "true", "IBKR_CLIENT_ID": "17"}
@@ -47,7 +58,9 @@ def make(world, gw, monkeypatch, **env):
             monkeypatch.delenv(k, raising=False)
         else:
             monkeypatch.setenv(k, v)
-    return cls(config=world.config, ib=FakeIbkr(gw))
+    from stock_agent.config import Config  # the class; the world fixture patches it
+
+    return cls(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
 
 
 def buy(cid, qty=1, limit=50.05):
@@ -89,6 +102,41 @@ def test_live_without_allow_or_matching_pin_is_read_only(world, gw, monkeypatch,
         with pytest.raises(BrokerError):
             await b.exercise("AAA261218C00050000")
         assert gw.exercise_requests == []
+    run(go())
+
+
+# ------------------------------------------- gateway health marker (lead ruling)
+@pytest.mark.parametrize("marker", [
+    {"mode": "read_only\n"},
+    {"settings": "unverified\n"},
+    {"status": "starting\n"},
+    {"age_s": 400.0},              # stale: older than the 180 s freshness window
+    {"mode": None},                # missing files
+    {"status": None, "mode": None, "settings": None},
+], ids=["mode-read-only", "settings-unverified", "status-not-ready", "stale", "mode-missing", "all-missing"])
+def test_unhealthy_gateway_marker_is_read_only(world, gw, monkeypatch, marker_dir, marker):
+    write_gateway_marker(marker_dir, **marker)
+
+    async def go():
+        b = make(world, gw, monkeypatch)
+        assert (await b.get_account()).equity > 0      # reads still work
+        with pytest.raises(BrokerError):
+            await b.submit_order(buy("ls-mk-1"))
+        with pytest.raises(BrokerError):
+            await b.exercise("AAA261218C00050000")
+        assert gw.orders == {} and gw.exercise_requests == []
+    run(go())
+
+
+def test_marker_going_stale_mid_session_stops_writes(world, gw, monkeypatch, marker_dir):
+    async def go():
+        b = make(world, gw, monkeypatch)
+        await b.submit_order(buy("ls-mk-ok"))
+        n = len(gw.orders)
+        write_gateway_marker(marker_dir, age_s=400.0)  # the health writer stopped refreshing
+        with pytest.raises(BrokerError):
+            await b.submit_order(buy("ls-mk-stale"))
+        assert len(gw.orders) == n
     run(go())
 
 

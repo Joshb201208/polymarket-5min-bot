@@ -1224,13 +1224,14 @@ class FakeIbkr:
             if key in self._trades:
                 self._sync_trade(self._trades[key], rec)
 
-    async def reqOpenOrdersAsync(self) -> list[Order]:
+    async def reqOpenOrdersAsync(self) -> list[Trade]:
+        # ib_async 2.1.0 returns Trades (wrapper.openOrder appends the trade to the results)
         await self._io()
-        return [self._trade_for(r).order for r in self.gateway.open_orders() if r.client_id == self.client_id]
+        return [self._trade_for(r) for r in self.gateway.open_orders() if r.client_id == self.client_id]
 
-    async def reqAllOpenOrdersAsync(self) -> list[Order]:
+    async def reqAllOpenOrdersAsync(self) -> list[Trade]:
         await self._io()
-        return [self._trade_for(r).order for r in self.gateway.open_orders()]
+        return [self._trade_for(r) for r in self.gateway.open_orders()]
 
     async def reqCompletedOrdersAsync(self, apiOnly: bool = True) -> list[Trade]:
         await self._io()
@@ -1500,3 +1501,48 @@ __all__ = [
     "is_info", "limit_order", "occ_local_symbol", "stop_order",
 ]
 
+
+
+def client_kwargs(gw: FakeGateway, config: object) -> dict[str, object]:
+    """Store kwargs for IbkrClient over this gateway: broker_execution's persistent id map when
+    present, else a memory map flagged persistent and kept on the gateway so it survives the
+    client "restart" (a process restart keeps the sqlite file). Without a persistent map the
+    client refuses writes by design."""
+    store = getattr(gw, "_client_order_store", None)
+    if store is None:
+        try:
+            from stock_agent.ibkr.orders_store import make_order_store  # type: ignore[attr-defined]
+            store = make_order_store(config)
+        except ImportError:
+            from stock_agent.ibkr.ports import MemoryOrderStore
+
+            class _DiskLikeStore(MemoryOrderStore):
+                persistent = True
+
+            store = _DiskLikeStore()
+        gw._client_order_store = store
+    return {"order_store": store}
+
+
+def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None = "write_enabled\n",
+                         settings: str | None = "verified_by_operator\n", age_s: float = 0.0) -> str:
+    """The gateway health marker the IbkrClient checks before any write (ibkr_equity
+    gateway_marker.py): three 0644 files next to each other; returns the `mode` path for
+    IBKR_GATEWAY_MODE_FILE. None leaves a file out; age_s back-dates the mtimes (wall clock,
+    as the client reads them)."""
+    import os
+    import time
+    from pathlib import Path
+
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    t = time.time() - age_s
+    for name, text in (("status", status), ("mode", mode), ("settings", settings)):
+        p = d / name
+        if text is None:
+            p.unlink(missing_ok=True)
+            continue
+        p.write_text(text)
+        p.chmod(0o644)
+        os.utime(p, (t, t))
+    return str(d / "mode")
