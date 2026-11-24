@@ -42,6 +42,8 @@ class OptionsProviderRuntime:
 
         self.health = scheduler.health
         self._ledger, self._clock = scheduler.ledger, clock
+        self._config, self._alert = config, scheduler._alert
+        self._warned_missing: set[str] = set()
         self.orats = OratsClient(config, http=scheduler.http, health=self.health, store=scheduler.store, now=clock)
         self.uw = UnusualWhalesClient.from_config(config, http=getattr(services, "options_uw_http", None), clock=clock)
         self.context = context_factory(
@@ -120,12 +122,36 @@ class OptionsProviderRuntime:
 
     async def probe(self) -> None:
         await asyncio.gather(
-            self._bounded(self.orats.probe_and_latch_tier, "ORATS probe"),
+            self._bounded(self._probe_orats, "ORATS probe"),
             self._bounded(self._probe_uw, "Unusual Whales probe"),
         )
 
+    async def _missing_key(self, provider: str, capability: str, label: str) -> None:
+        latch = getattr(self.health, "latch_missing_key", None)
+        if latch is not None:
+            latch(provider, capability)
+        if provider not in self._warned_missing:
+            self._warned_missing.add(provider)
+            await self._alert(
+                "warning", f"{label} credential is not configured",
+                "Signals that depend on this provider are unavailable. Equity trading and options exits are unchanged.",
+                key=f"options-missing-key:{provider}",
+            )
+
+    async def _probe_orats(self) -> None:
+        if getattr(self._config, "ORATS_ENABLED", False) is True and not self.orats.enabled:
+            await self._missing_key("orats", "tier", "ORATS")
+            return
+        await self.orats.probe_and_latch_tier()
+
     async def _probe_uw(self) -> None:
         row = await self.uw.probe()
+        if row.status == "missing_key":
+            await self._missing_key("unusual_whales", "flow", "Unusual Whales")
+            return
+        if row.status == "unauthorized" and (latch := getattr(self.health, "latch_rejected_key", None)):
+            latch("unusual_whales", "flow")
+            return
         record = getattr(self.health, "record_options_health", None)
         if record is None:
             return
