@@ -55,7 +55,7 @@ commits = [
 [[rules]]
 id = "orats-query-or-env-token"
 description = "ORATS API token in api.orats.io URL query string or ORATS_API_TOKEN assignment"
-regex = '''(?i)(?:api\.orats\.io/[^\s'\"<>]*[?&]token=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,})|\bORATS_API_TOKEN\s*[:=]\s*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,}))'''
+regex = '''(?i)(?:api\.orats\.io/[^\s'\"<>]*[?&]token=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,})|\bORATS_API_TOKEN[ \t]*[:=][ \t]*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{20,}))'''
 keywords = ["orats.io", "ORATS_API_TOKEN"]
 [rules.allowlist]
 regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted)''']
@@ -63,7 +63,7 @@ regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeh
 [[rules]]
 id = "unusual-whales-api-key"
 description = "Unusual Whales API key in UNUSUAL_WHALES_API_KEY assignment or request header"
-regex = '''(?i)\bUNUSUAL_WHALES_API_KEY\s*[:=]\s*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9._-]{20,})'''
+regex = '''(?i)\bUNUSUAL_WHALES_API_KEY[ \t]*[:=][ \t]*['\"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9._-]{20,})'''
 keywords = ["UNUSUAL_WHALES_API_KEY"]
 [rules.allowlist]
 regexes = ['''(?i)(?:synth|synthetic|test|fake|dummy|mock|fixture|example|placeholder|redacted)''']
