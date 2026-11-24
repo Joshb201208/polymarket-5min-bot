@@ -536,6 +536,9 @@ class CloseReport:
     interest_unposted_est: Decimal = ZERO      # estimated interest accrued, not yet posted by the broker
     interest_posted: Decimal = ZERO            # real broker margin-interest postings to date
     twr_after_cost_pct: Decimal | None = None
+    # I27: set while an unexplained cash move holds performance attribution (never trading)
+    attribution_held: dict | None = None
+    commissions_provisional: bool = False
 
 
 async def close_session(ledger: Ledger, snapshot: BookSnapshot, session_date: date, *,
@@ -566,13 +569,21 @@ async def close_session(ledger: Ledger, snapshot: BookSnapshot, session_date: da
     dep = net_deposits(flows, session_date)
     dd, hwm = drawdown(marks)
     acts = [json.loads(r[0]) for r in ledger.store.query("SELECT raw_json FROM broker_activities")]
-    real = realised_fifo(acts)
+    real = realised_fifo(acts, fx_to_usd=getattr(getattr(snapshot, "margin_capacity", None), "fx_to_usd", None))
     if real.unmatched:
         warnings.append(f"{len(real.unmatched)} option close events without an opening lot in history")
+    if real.provisional_orders:
+        warnings.append(f"{len(real.provisional_orders)} order(s) on provisional commissions")
+    from .cash_flows import performance_hold
+    held = performance_hold(ledger.store)
+    if held:
+        warnings.append("performance attribution held: unexplained cash move "
+                        f"(about USD {held.get('residual')}) since {held.get('since')}")
     rep = CloseReport(session_date=session_date, equity=equity, day_pnl=pnl, day_pnl_pct=pnl_pct,
                       total_return_pct=_pct(equity - dep, dep) if dep > 0 else None,
                       twr_pct=twr(marks, flows), drawdown_pct=dd, hwm=hwm, deposits=dep,
-                      realised_pnl=real.total, dividends=real.dividends, fees=real.fees, warnings=warnings)
+                      realised_pnl=real.total, dividends=real.dividends, fees=real.fees, warnings=warnings,
+                      attribution_held=held, commissions_provisional=bool(real.provisional_orders))
     interest = margin_interest(marks, acts, rate=margin_rate(getattr(ledger, "config", None)))
     mark_today = next((m for m in marks if m.session_date == session_date), None)
     cash = mark_today.cash if mark_today is not None and mark_today.cash is not None else snapshot.cash

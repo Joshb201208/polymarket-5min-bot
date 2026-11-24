@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
-from stock_agent import broker_epoch
+from stock_agent import broker_epoch, cash_flows
 from stock_agent.ledger import (
     BookSnapshot,
     Diff,
@@ -919,6 +919,13 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
     pc = prev_book.get("cash")
     if pc is not None and Decimal(str(pc)) != cash:
         diffs.append(Diff(DiffKind.CASH_CHANGED, None, Severity.INFO, ledger=str(pc), broker=str(cash)))
+    if watch_foreign:
+        # I27: an unexplained cash move holds performance attribution (never trading)
+        try:
+            cash_flows.check_cash_jump(ledger, Decimal(str(pc)) if pc is not None else None, cash, equity,
+                                       new_acts)
+        except Exception as e:      # the detector must never break a reconcile
+            journal.append("state_event", event="cash_jump_check_failed", error_class=type(e).__name__)
     for sym in prev_book.get("blocked", []):
         if sym not in blocked and any(h.symbol == sym and h.qty < 0 for h in holdings):
             blocked.add(sym)
