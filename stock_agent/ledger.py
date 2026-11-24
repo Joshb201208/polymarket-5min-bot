@@ -562,6 +562,8 @@ class Ledger:
         self._listeners: list[Callable[[BookSnapshot], Any]] = []
         self._exit_fill_handler: Callable[..., Any] | None = None
         self._snapshot_start_seq = -1
+        # Settlement calendar (MarketCalendar.next_session) for settle dates; None = 2 weekdays.
+        self.next_session: Callable[..., Any] | None = None
 
     def now(self) -> datetime:
         return self._clock()
@@ -572,7 +574,7 @@ class Ledger:
         The single production source for ``capacity.with_unsettled_usd_debits``: pass
         ``.unsettled_usd_debits`` (None = incomplete, fall back to the broker schedule)."""
         from .settlement import unsettled_usd_debits
-        return unsettled_usd_debits(self.store, self.now(), next_session=next_session)
+        return unsettled_usd_debits(self.store, self.now(), next_session=next_session or self.next_session)
 
     # --------------------------------------------------------------- book
     async def refresh(self, reason: str, *, rebuild: bool = False) -> BookSnapshot:

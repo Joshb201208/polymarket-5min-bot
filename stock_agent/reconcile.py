@@ -24,6 +24,7 @@ import logging
 import math
 import re
 from datetime import date, datetime, timedelta, timezone
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
@@ -1050,4 +1051,32 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
         ledger._raise_alert(Severity.WARNING, "Books rebuilt from broker",
                             f"Trading resumed after a clean reconcile. Previous block: {old}",
                             key="state:rebuilt")
-    return snap
+    return _apply_settlement_evidence(ledger, snap, now)
+
+
+def _apply_settlement_evidence(ledger: Any, snap: BookSnapshot, now: datetime) -> BookSnapshot:
+    """Risk P0: with no broker SettledCash, derive settled USD from the proven journal.
+
+    Runs after this reconcile is recorded, so the evidence is time-aligned with the same
+    read (its fills, its diffs, its run ``at``).  Incomplete evidence (None) leaves the
+    capacity exactly as the broker mapper built it, so the mapper's schedule bound stands.
+    ``with_unsettled_usd_debits`` itself keeps a smaller broker bound and ignores a broker
+    SettledCash; it is duck-typed so brokers without it are untouched."""
+    cap = snap.margin_capacity
+    apply = getattr(cap, "with_unsettled_usd_debits", None)
+    if cap is None or not callable(apply):
+        return snap
+    from .settlement import unsettled_usd_debits
+    try:
+        ev = unsettled_usd_debits(ledger.store, now, next_session=getattr(ledger, "next_session", None))
+    except Exception as e:                       # never let evidence break a reconcile; fail closed
+        ledger.store.kv_set("settlement_evidence", {"at": now.isoformat(), "complete": False,
+                                                    "reason": f"error: {type(e).__name__}"})
+        return snap
+    ledger.store.kv_set("settlement_evidence", {
+        "at": now.isoformat(), "complete": ev.complete, "reason": ev.reason,
+        "unsettled_usd_debits": None if ev.unsettled_usd_debits is None else str(ev.unsettled_usd_debits)})
+    if not ev.complete or ev.unsettled_usd_debits is None:
+        return snap
+    new_cap = apply(ev.unsettled_usd_debits)
+    return snap if new_cap is cap else replace(snap, margin_capacity=new_cap)

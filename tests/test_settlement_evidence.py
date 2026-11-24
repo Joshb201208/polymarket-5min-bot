@@ -82,3 +82,43 @@ def test_ledger_facade_matches_module(tmp_path):
     led = _led(tmp_path, br)
     run(led.refresh("first"))
     assert led.unsettled_evidence() == unsettled_usd_debits(led.store, led.now())
+
+
+class _Cap:
+    """Duck-typed stand-in for MarginCapacity (risk owns the real derivation rules)."""
+
+    def __init__(self, seen=None):
+        self.seen = [] if seen is None else seen
+
+    def with_unsettled_usd_debits(self, debits):
+        self.seen.append(debits)
+        return _Cap(self.seen)
+
+
+def test_reconcile_applies_evidence_to_the_snapshot_capacity_when_known_complete(tmp_path):
+    br = AccountBroker()
+    cap = _Cap()
+    br.account_extra["margin_capacity"] = cap
+    f = br.fill("BOT", "sell", 10, 50, ts="2026-11-24T15:00:00Z")
+    f["commission"], f["commission_currency"] = "1.00", "USD"
+    led = _led(tmp_path, br)                       # explicitly known complete: epoch 30 days old
+    snap = run(led.refresh("first"))
+    assert cap.seen == [D("499")] and snap.margin_capacity is not cap
+    assert led.store.kv_get("settlement_evidence")["complete"] is True
+
+
+def test_reconcile_leaves_capacity_untouched_when_evidence_is_incomplete(tmp_path):
+    br = AccountBroker()
+    cap = _Cap()
+    br.account_extra["margin_capacity"] = cap
+    led = _led(tmp_path, br, epoch_start=NOW - timedelta(hours=1))    # same-day epoch: NOT complete
+    snap = run(led.refresh("first"))
+    assert cap.seen == [] and snap.margin_capacity is cap
+    assert led.store.kv_get("settlement_evidence")["complete"] is False
+
+
+def test_reconcile_without_capacity_or_hook_is_unchanged(tmp_path):
+    br = AccountBroker()
+    br.account_extra["margin_capacity"] = object()
+    snap = run(_led(tmp_path, br).refresh("first"))
+    assert type(snap.margin_capacity) is object
