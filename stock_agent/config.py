@@ -14,7 +14,9 @@ How to add a setting (for peer modules):
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import json
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -348,6 +350,47 @@ def _validate_family_stage_overrides(raw: Mapping[str, Any]) -> dict[str, str]:
     return normalized
 
 
+def _merge_stage_overrides(target: dict[str, str], incoming: Mapping[str, str]) -> None:
+    for fam, stage in incoming.items():
+        prev = target.get(fam)
+        if prev is None or _FAMILY_STAGE_TIGHTNESS_RANK[stage] >= _FAMILY_STAGE_TIGHTNESS_RANK[prev]:
+            target[fam] = stage
+
+
+def _parse_stage_overrides_spec(raw: Any) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, Mapping):
+        return _validate_family_stage_overrides(raw)
+    if not isinstance(raw, str):
+        raise ValueError("Stage overrides must be a mapping or 'family:stage,family=stage' string")
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON stage overrides: {exc.msg}") from exc
+        if not isinstance(decoded, Mapping):
+            raise ValueError("JSON stage overrides must decode to an object")
+        return _validate_family_stage_overrides(decoded)
+    merged: dict[str, str] = {}
+    for token in text.replace(";", ",").split(","):
+        item = token.strip()
+        if not item:
+            continue
+        sep = ":" if ":" in item else ("=" if "=" in item else None)
+        if sep is None:
+            raise ValueError(
+                f"Invalid stage override entry {item!r}; expected 'family:stage' or 'family=stage'"
+            )
+        fam_raw, stage_raw = item.split(sep, 1)
+        validated = _validate_family_stage_overrides({fam_raw.strip(): stage_raw.strip()})
+        _merge_stage_overrides(merged, validated)
+    return merged
+
+
 class Settings(BaseModel):
     """Single validated settings object loaded at startup."""
 
@@ -591,11 +634,7 @@ class Settings(BaseModel):
     @field_validator("OPTIONS_FAMILY_STAGE_OVERRIDES", mode="before")
     @classmethod
     def _parse_family_stage_overrides(cls, value: Any) -> dict[str, str]:
-        if value is None:
-            return {}
-        if not isinstance(value, Mapping):
-            raise ValueError("OPTIONS_FAMILY_STAGE_OVERRIDES must be a mapping of family -> stage")
-        return _validate_family_stage_overrides(value)
+        return _parse_stage_overrides_spec(value)
 
     @field_validator("PRIORITY_SYMBOLS", mode="before")
     @classmethod
@@ -950,14 +989,25 @@ def load_settings(
         enabled = _parse_strict_bool(raw_opt_enabled, "OPTIONS_ENABLED")
         raw_values["OPTIONS_MODE"] = "defined_risk" if enabled else "off"
 
-    # Per-family stage tightening overrides: OPTIONS_FAMILY_STAGE_<FAMILY>=probation|active|paused|killed
+    # Per-family stage tightening overrides:
+    # OPTIONS_STAGE_OVERRIDES / OPTIONS_FAMILY_STAGES ("fam:stage,...") and
+    # OPTIONS_FAMILY_STAGE_<FAMILY>=probation|active|demoted|paused|killed
     stage_overrides: dict[str, str] = {}
+    for aggregate_key in ("OPTIONS_FAMILY_STAGES", "OPTIONS_STAGE_OVERRIDES"):
+        raw_spec = merged.get(aggregate_key, "").strip()
+        if raw_spec:
+            try:
+                _merge_stage_overrides(stage_overrides, _parse_stage_overrides_spec(raw_spec))
+            except ValueError as exc:
+                raise SettingsError(f"Invalid configuration: {aggregate_key}: {exc}") from exc
     for env_key, env_val in merged.items():
         if env_key.startswith(_FAMILY_STAGE_PREFIX) and env_val.strip():
             raw_family = env_key.removeprefix(_FAMILY_STAGE_PREFIX)
             try:
                 fam = normalize_option_family(raw_family)
-                stage_overrides.update(_validate_family_stage_overrides({fam: env_val}))
+                _merge_stage_overrides(
+                    stage_overrides, _validate_family_stage_overrides({fam: env_val})
+                )
             except ValueError as exc:
                 raise SettingsError(f"Invalid configuration: {env_key}: {exc}") from exc
     if stage_overrides:
@@ -1079,6 +1129,16 @@ def resolve_family_stage_override(
         override = str(overrides_map[canonical]).strip().lower()
 
     if environ is not None:
+        for aggregate_key in ("OPTIONS_FAMILY_STAGES", "OPTIONS_STAGE_OVERRIDES"):
+            raw_spec = environ.get(aggregate_key, "").strip()
+            if raw_spec:
+                parsed_map = _parse_stage_overrides_spec(raw_spec)
+                if canonical in parsed_map:
+                    candidate = parsed_map[canonical]
+                    if override is None or (
+                        _FAMILY_STAGE_TIGHTNESS_RANK[candidate] > _FAMILY_STAGE_TIGHTNESS_RANK[override]
+                    ):
+                        override = candidate
         env_key = f"{_FAMILY_STAGE_PREFIX}{canonical.upper()}"
         raw_env_val = environ.get(env_key, "").strip().lower()
         if raw_env_val:
@@ -1101,6 +1161,267 @@ def resolve_family_stage_override(
         if _FAMILY_STAGE_TIGHTNESS_RANK[override] >= _FAMILY_STAGE_TIGHTNESS_RANK[base_stage]
         else base_stage
     )
+
+
+_KV_ACKNOWLEDGED_BREACH_IDS = "options.r6.acknowledged_breach_ids"
+
+
+def acknowledged_loss_bug_breach_ids(ledger: Any) -> frozenset[str]:
+    """Return structure IDs whose ``>1.05x`` max-loss breach hold was explicitly lifted by an operator."""
+    store = getattr(ledger, "store", None)
+    kv_get = getattr(store, "kv_get", None) if store is not None else None
+    if not callable(kv_get):
+        return frozenset()
+    raw = kv_get(_KV_ACKNOWLEDGED_BREACH_IDS, [])
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(str(item).strip() for item in raw if str(item).strip())
+
+
+def latest_family_stage_record(ledger: Any, family: str) -> dict[str, Any]:
+    """Return the latest durable ``opt_family_stage`` record (with parsed evidence) for ``family``."""
+    canonical = normalize_option_family(family)
+    store = getattr(ledger, "store", None)
+    conn = getattr(store, "conn", None) if store is not None else None
+    if conn is not None:
+        row = conn.execute(
+            "SELECT family, decided_at, stage, rule_text, evidence_json, decided_by "
+            "FROM opt_family_stage WHERE family = ? ORDER BY decided_at DESC LIMIT 1",
+            (canonical,),
+        ).fetchone()
+        if row is not None:
+            raw_ev = row["evidence_json"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[4]
+            try:
+                parsed_ev = json.loads(raw_ev) if raw_ev else {}
+            except (TypeError, ValueError):
+                parsed_ev = {}
+            if not isinstance(parsed_ev, dict):
+                parsed_ev = {}
+            if hasattr(row, "keys"):
+                return {
+                    "family": str(row["family"]),
+                    "decided_at": str(row["decided_at"]),
+                    "stage": str(row["stage"]).strip().lower(),
+                    "rule_text": str(row["rule_text"]),
+                    "decided_by": str(row["decided_by"]),
+                    "evidence": parsed_ev,
+                }
+            return {
+                "family": str(row[0]),
+                "decided_at": str(row[1]),
+                "stage": str(row[2]).strip().lower(),
+                "rule_text": str(row[3]),
+                "decided_by": str(row[5]),
+                "evidence": parsed_ev,
+            }
+    fallback_stage = (
+        str(ledger.stage_of(canonical, default="probation")).strip().lower()
+        if hasattr(ledger, "stage_of")
+        else "probation"
+    )
+    return {
+        "family": canonical,
+        "decided_at": "",
+        "stage": fallback_stage,
+        "rule_text": "DEFAULT_PROBATION",
+        "decided_by": "default",
+        "evidence": {},
+    }
+
+
+def _record_has_pending_cut(record: Mapping[str, Any]) -> bool:
+    stage = str(record.get("stage", "probation")).strip().lower()
+    if stage == "demoted":
+        return True
+    decided_by = str(record.get("decided_by", "")).strip()
+    ev = record.get("evidence") if isinstance(record.get("evidence"), Mapping) else {}
+    verdict = str(ev.get("verdict", "")).strip().upper()
+    underlying = str(ev.get("underlying_verdict", "")).strip().upper()
+    if bool(ev.get("pending_cut")) or underlying == "CUT" or isinstance(ev.get("prior_cut"), Mapping):
+        return True
+    return stage == "probation" and decided_by == "r6_weekly_review" and verdict == "CUT"
+
+
+def apply_operator_stage_override(
+    ledger: Any,
+    *,
+    family: str,
+    action: Literal["promote", "lift_cut", "lift_loss_bug", "pause", "kill", "probation"],
+    reason: str,
+    approved_by: str,
+    approval_ref: str = "",
+    config: Any = None,
+) -> dict[str, Any]:
+    """Record an audited durable R6 operator stage decision in ``opt_family_stage``.
+
+    ``.env`` stage settings remain strictly tighten-only; promotions and lifts of R6
+    ``CUT`` or certified max-loss bug holds require explicit owner approval metadata
+    and never bypass active kill switches, tighter ``.env`` stage ceilings, or
+    Wave 2/3 family blocks.
+    """
+    from stock_agent.logging_setup import redact_text
+
+    try:
+        canonical = normalize_option_family(family)
+    except ValueError as exc:
+        raise SettingsError(str(exc)) from exc
+
+    act = str(action).strip().lower()
+    allowed_actions = {"promote", "lift_cut", "lift_loss_bug", "pause", "kill", "probation"}
+    if act not in allowed_actions:
+        raise SettingsError(f"Unsupported operator stage action {action!r}")
+
+    if canonical in NON_WAVE1_FAMILIES and act not in {"pause", "kill"}:
+        raise SettingsError(
+            f"Family {canonical!r} is disabled in Wave 1 and cannot be promoted or set to probation"
+        )
+
+    clean_by = redact_text(str(approved_by or "").strip())[:120]
+    clean_ref = redact_text(str(approval_ref or "").strip())[:120]
+    clean_reason = redact_text(str(reason or "").strip())[:500]
+    if not clean_by:
+        raise SettingsError("Operator stage override requires non-empty approved_by")
+    if len(clean_reason) < 8:
+        raise SettingsError("Operator stage override requires a descriptive reason (>= 8 chars)")
+
+    target_cfg = Config if config is None else config
+    is_loosening = act in {"promote", "lift_cut", "lift_loss_bug"}
+    if is_loosening:
+        if is_options_paused(target_cfg):
+            raise SettingsError(
+                "Cannot promote or lift family stage while options openings are paused or frozen"
+            )
+        explicit_fields = getattr(target_cfg, "_explicit_fields", None)
+        if explicit_fields is None and hasattr(target_cfg, "model_fields_set"):
+            explicit_fields = getattr(target_cfg, "model_fields_set", ())
+        if explicit_fields and "OPTIONS_FAMILIES" in explicit_fields:
+            configured_families = getattr(target_cfg, "OPTIONS_FAMILIES", WAVE1_OPEN_FAMILIES)
+            if canonical not in configured_families:
+                raise SettingsError(
+                    f"Cannot promote or lift {canonical!r} while it is excluded from OPTIONS_FAMILIES"
+                )
+
+    store = getattr(ledger, "store", None)
+    txn_factory = getattr(store, "transaction", None) if store is not None else None
+    txn_cm = txn_factory() if callable(txn_factory) else contextlib.nullcontext()
+
+    with txn_cm:
+        latest = latest_family_stage_record(ledger, canonical)
+        current_stage = latest["stage"]
+        prev_decided_by = latest["decided_by"]
+        prev_decided_at = latest["decided_at"]
+        prev_ev = latest["evidence"]
+        pending_cut = _record_has_pending_cut(latest)
+
+        preserve_pending_cut = False
+        verdict = ""
+        if act == "promote":
+            if current_stage != "probation":
+                raise SettingsError(
+                    f"Cannot promote {canonical!r} directly from stage {current_stage!r}; stage must be 'probation'"
+                )
+            if pending_cut:
+                raise SettingsError(
+                    f"Family {canonical!r} has an unacknowledged R6 CUT hold; run lift_cut before promote"
+                )
+            target_stage = "active"
+            rule_text = "R6_OPERATOR_PROMOTE"
+            verdict = "PROMOTED"
+        elif act == "lift_cut":
+            if current_stage not in {"probation", "demoted"} or not pending_cut:
+                raise SettingsError(
+                    f"Cannot lift_cut for {canonical!r}: current stage is {current_stage!r} without an active R6 CUT hold"
+                )
+            target_stage = "probation"
+            rule_text = "R6_OPERATOR_LIFT_CUT"
+            verdict = "CUT_LIFTED"
+        elif act == "lift_loss_bug":
+            if current_stage != "paused" or prev_decided_by != "r6_certified_max_loss":
+                raise SettingsError(
+                    f"Cannot lift_loss_bug for {canonical!r}: latest stage is {current_stage!r} "
+                    f"(decided_by={prev_decided_by!r}, expected 'r6_certified_max_loss')"
+                )
+            target_stage = "probation"
+            rule_text = "R6_OPERATOR_LIFT_LOSS_BUG"
+            verdict = "LOSS_BUG_LIFTED"
+            preserve_pending_cut = bool(
+                prev_ev.get("pending_cut")
+                or str(prev_ev.get("underlying_verdict", "")).strip().upper() == "CUT"
+                or isinstance(prev_ev.get("prior_cut"), Mapping)
+            )
+        elif act == "probation":
+            if _FAMILY_STAGE_TIGHTNESS_RANK["probation"] < _FAMILY_STAGE_TIGHTNESS_RANK[current_stage]:
+                raise SettingsError(
+                    f"Action 'probation' is tighten-only and cannot loosen {current_stage!r}; "
+                    "use lift_cut or lift_loss_bug"
+                )
+            target_stage = "probation"
+            rule_text = "R6_OPERATOR_TIGHTEN"
+            verdict = "PROBATION"
+            preserve_pending_cut = pending_cut
+        elif act == "pause":
+            target_stage = "paused"
+            rule_text = "R6_OPERATOR_TIGHTEN"
+            verdict = "PAUSE"
+            preserve_pending_cut = pending_cut
+        else:  # kill
+            target_stage = "killed"
+            rule_text = "R6_OPERATOR_TIGHTEN"
+            verdict = "KILLED"
+            preserve_pending_cut = pending_cut
+
+        if is_loosening:
+            env_override = resolve_family_stage_override(canonical, None, config=target_cfg)
+            if (
+                env_override is not None
+                and _FAMILY_STAGE_TIGHTNESS_RANK[env_override] > _FAMILY_STAGE_TIGHTNESS_RANK[target_stage]
+            ):
+                raise SettingsError(
+                    f"Cannot set {canonical!r} to {target_stage!r}: tighter .env stage override "
+                    f"{env_override!r} is active"
+                )
+
+        evidence: dict[str, Any] = {
+            "action": act,
+            "verdict": verdict,
+            "previous_stage": current_stage,
+            "previous_decided_by": prev_decided_by,
+            "target_stage": target_stage,
+            "approved_by": clean_by,
+            "approval_ref": clean_ref,
+            "reason": clean_reason,
+            "consumed_decided_at": prev_decided_at,
+            "pending_cut": preserve_pending_cut,
+        }
+        if preserve_pending_cut and isinstance(prev_ev.get("prior_cut"), Mapping):
+            evidence["prior_cut"] = dict(prev_ev["prior_cut"])
+
+        if act == "lift_loss_bug":
+            ack_ids = set(acknowledged_loss_bug_breach_ids(ledger))
+            single_id = str(prev_ev.get("structure_id", "") or "").strip()
+            if single_id:
+                ack_ids.add(single_id)
+            for list_key in ("structure_ids", "breach_ids"):
+                raw_ids = prev_ev.get(list_key)
+                if isinstance(raw_ids, (list, tuple, set, frozenset)):
+                    for item in raw_ids:
+                        cleaned_id = str(item).strip()
+                        if cleaned_id:
+                            ack_ids.add(cleaned_id)
+            evidence["acknowledged_breach_ids"] = sorted(ack_ids)
+            kv_set = getattr(store, "kv_set", None) if store is not None else None
+            if callable(kv_set) and ack_ids:
+                kv_set(_KV_ACKNOWLEDGED_BREACH_IDS, sorted(ack_ids))
+
+        ledger.set_family_stage(canonical, target_stage, rule_text, evidence, decided_by="operator")
+
+    return {
+        "family": canonical,
+        "stage": target_stage,
+        "rule_text": rule_text,
+        "decided_by": "operator",
+        **evidence,
+    }
 
 
 class _ConfigMeta(type):
@@ -1160,6 +1481,19 @@ class Config(metaclass=_ConfigMeta):
             if isinstance(val, (dict, list)):
                 val = copy.deepcopy(val)
             object.__setattr__(self, name, val)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Config:
+        """Construct a runtime ``Config`` from ``Settings`` preserving explicit-override provenance."""
+        instance = cls.__new__(cls)
+        object.__setattr__(instance, "_settings", settings)
+        object.__setattr__(instance, "_explicit_fields", frozenset(settings.model_fields_set))
+        for name in Settings.model_fields:
+            val = getattr(settings, name)
+            if isinstance(val, (dict, list)):
+                val = copy.deepcopy(val)
+            object.__setattr__(instance, name, val)
+        return instance
 
     @property
     def trading_base_url(self) -> str:
@@ -1283,7 +1617,10 @@ __all__ = [
     "Settings",
     "SettingsError",
     "WAVE1_OPEN_FAMILIES",
+    "acknowledged_loss_bug_breach_ids",
+    "apply_operator_stage_override",
     "is_options_paused",
+    "latest_family_stage_record",
     "load_settings",
     "normalize_option_family",
     "resolve_family_stage_override",

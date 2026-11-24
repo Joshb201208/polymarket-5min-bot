@@ -131,10 +131,14 @@ def load_options_settings(config: Any = None, environ: Mapping[str, str] | None 
         v = _get(config, cfg_name)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             shared[field_name] = type(getattr(base, field_name))(v)
+    env = os.environ if environ is None else environ
+    raw_families = _get(config, "OPTIONS_FAMILIES")
+    if raw_families is None:
+        raw_families = env.get("OPTIONS_FAMILIES")
     desk = {
-        "engine_v2": _flag(_get(config, "OPTIONS_ENGINE_V2")),
-        "desk_enabled": _flag(_get(config, "OPTIONS_DESK_ENABLED")),
-        "families": _families(_get(config, "OPTIONS_FAMILIES")),
+        "engine_v2": resolve_flag("OPTIONS_ENGINE_V2", config, environ),
+        "desk_enabled": resolve_flag("OPTIONS_DESK_ENABLED", config, environ),
+        "families": _families(raw_families),
     }
     return replace(base, mode=resolve_mode(config, environ), exec_v2=resolve_flag("OPTIONS_EXEC_V2", config, environ),
                    **shared, **desk)

@@ -171,6 +171,7 @@ class ProviderHealthRegistry:
         self._symbol_blocks: dict[tuple[str, str, str], datetime] = {}
         self._quotes: dict[str, SymbolFreshness] = {}
         self._news: dict[str, SymbolFreshness] = {}
+        self._missing_key_alerted: set[str] = set()
         self._state_loaded: bool = store is None
 
         self._seed_defaults()
@@ -190,6 +191,15 @@ class ProviderHealthRegistry:
         tipranks_enabled = bool(getattr(self.config, "TIPRANKS_ENABLED", True))
         orats_flag = bool(getattr(self.config, "ORATS_ENABLED", False))
         uw_flag = bool(getattr(self.config, "UNUSUAL_WHALES_ENABLED", False))
+        proxy = bool(getattr(self.config, "STOCK_AGENT_CREDENTIAL_PROXY", False))
+        orats_has_key = proxy or bool(
+            (getattr(self.config, "ORATS_API_TOKEN", "") or "").strip()
+            or (getattr(self.config, "ORATS_API_KEY", "") or "").strip()
+        )
+        uw_has_key = proxy or bool(
+            (getattr(self.config, "UNUSUAL_WHALES_API_KEY", "") or "").strip()
+            or (getattr(self.config, "UW_API_TOKEN", "") or "").strip()
+        )
         llm_configured = any(
             bool(getattr(self.config, attr, ""))
             for attr in ("PERPLEXITY_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
@@ -211,12 +221,6 @@ class ProviderHealthRegistry:
             ("fmp", "screener", False, fmp_configured),
             ("sec", "edgar", False, True),
             ("tipranks", "screener", False, tipranks_enabled),
-            ("orats", "tier", False, orats_flag),
-            ("orats", "quotes_greeks", False, orats_flag),
-            ("orats", "vol_surface", False, orats_flag),
-            ("orats", "eod_history", False, orats_flag),
-            ("orats", "options_data", False, orats_flag),
-            ("unusual_whales", "flow", False, uw_flag),
         ]
         for provider, capability, required, enabled in defaults:
             if (provider, capability) == ("tipranks", "screener"):
@@ -232,8 +236,47 @@ class ProviderHealthRegistry:
 
         from stock_agent.options_reporting import options_v2_enabled
 
-        if options_v2_enabled(self.config):
+        if options_v2_enabled(self.config) or orats_flag or uw_flag or orats_has_key or uw_has_key:
             self.seed_options_desk_rows()
+
+    def _provider_enabled_without_key(self, provider: str) -> bool:
+        proxy = bool(getattr(self.config, "STOCK_AGENT_CREDENTIAL_PROXY", False))
+        if proxy:
+            return False
+        if provider == "orats":
+            flag = bool(getattr(self.config, "ORATS_ENABLED", False))
+            has_key = bool(
+                (getattr(self.config, "ORATS_API_TOKEN", "") or "").strip()
+                or (getattr(self.config, "ORATS_API_KEY", "") or "").strip()
+            )
+            return flag and not has_key
+        if provider == "unusual_whales":
+            flag = bool(getattr(self.config, "UNUSUAL_WHALES_ENABLED", False))
+            has_key = bool(
+                (getattr(self.config, "UNUSUAL_WHALES_API_KEY", "") or "").strip()
+                or (getattr(self.config, "UW_API_TOKEN", "") or "").strip()
+            )
+            return flag and not has_key
+        return False
+
+    def _emit_missing_key_once(self, status: InputHealthStatus, *, alerts: Any = None) -> None:
+        provider = status.provider
+        if provider in self._missing_key_alerted:
+            return
+        self._missing_key_alerted.add(provider)
+        logger.warning(
+            "Options provider %s enabled without API credential; latched missing_key until restart "
+            "(equity trading and option exits unaffected).",
+            provider,
+        )
+        self._emit_if_changed(HealthState.UNKNOWN, status)
+        if alerts is not None:
+            handler = getattr(alerts, "handle_health_transition", None)
+            if callable(handler) and handler not in self._listeners:
+                try:
+                    handler(status, HealthState.UNKNOWN)
+                except Exception:
+                    logger.debug("Optional missing_key alert sink failed", exc_info=True)
 
     def seed_options_desk_rows(self) -> None:
         """Seed ORATS, Unusual Whales, and Quote-Grade health rows with required_for_trading=False (R7)."""
@@ -252,9 +295,11 @@ class ProviderHealthRegistry:
         )
         opt_defaults: tuple[tuple[str, str, bool], ...] = (
             ("alpaca", "options_quotes", alpaca_configured),
+            ("orats", "tier", orats_configured),
             ("orats", "quotes_greeks", orats_configured),
             ("orats", "vol_surface", orats_configured),
             ("orats", "eod_history", orats_configured),
+            ("orats", "options_data", orats_configured),
             ("unusual_whales", "flow", uw_configured),
             ("unusual_whales", "market_positioning", uw_configured),
             ("unusual_whales", "darkpool", uw_configured),
@@ -507,6 +552,14 @@ class ProviderHealthRegistry:
         prev = self._statuses.get(key)
         prev_state = prev.state if prev else HealthState.UNKNOWN
         resolved_state = state if isinstance(state, HealthState) else HealthState(str(state))
+        if summary == "missing_key" or (
+            resolved_state is HealthState.DISABLED and self._provider_enabled_without_key(provider)
+        ):
+            return self.latch_missing_key(provider, capability, at=at)
+        if status_code == 401 and provider in ("orats", "unusual_whales"):
+            return self.latch_rejected_key(provider, capability, status_code=401, summary=summary, at=at)
+        if summary.startswith("unexpected_shape") and provider in ("orats", "unusual_whales"):
+            return self.latch_unexpected_shape(provider, capability, summary=summary, at=at)
         if status_code in (402, 403):
             resolved_state = HealthState.PLAN_BLOCKED
         clean_summary = scrub_secrets(summary)[:240] if summary else None
@@ -621,6 +674,8 @@ class ProviderHealthRegistry:
     ) -> InputHealthStatus:
         """Record latched ORATS plan tier and converge subordinate ORATS rows with at most 1 transition."""
         self._ensure_loaded()
+        if state is HealthState.DISABLED and self._provider_enabled_without_key("orats"):
+            return self.latch_missing_key("orats", "tier", at=at)
         ts = utc_datetime(at or self._now())
         tier_str = str(tier).strip() or "unavailable"
         if tier_str == "unavailable" and state is not HealthState.DISABLED and status_code in (401, 402, 403):
@@ -928,6 +983,7 @@ class ProviderHealthRegistry:
         provider: str,
         capability: str | None = None,
         *,
+        alerts: Any = None,
         at: datetime | None = None,
     ) -> InputHealthStatus:
         """Latch a missing vendor credential so options signals degrade cleanly without retry spam."""
@@ -967,8 +1023,34 @@ class ProviderHealthRegistry:
                     summary=summary_msg,
                     latched_reason="missing_key",
                 )
+        elif provider == "unusual_whales":
+            for sub_cap in ("flow", "market_positioning", "darkpool"):
+                if sub_cap == cap:
+                    continue
+                sub_prev = self._statuses.get(("unusual_whales", sub_cap))
+                self._statuses[("unusual_whales", sub_cap)] = InputHealthStatus(
+                    provider="unusual_whales",
+                    capability=sub_cap,
+                    state=HealthState.ABSENT,
+                    required_for_trading=False,
+                    last_ok_at=sub_prev.last_ok_at if sub_prev else None,
+                    last_error_at=ts,
+                    consecutive_failures=(sub_prev.consecutive_failures if sub_prev else 0) + 1,
+                    last_status_code=None,
+                    last_error_summary=summary_msg,
+                    blocked_until=None,
+                    tier=sub_prev.tier if sub_prev else None,
+                    latched_reason="missing_key",
+                )
         self._persist()
         self._emit_if_changed(prev_state, updated)
+        if alerts is not None:
+            handler = getattr(alerts, "handle_health_transition", None)
+            if callable(handler) and handler not in self._listeners:
+                try:
+                    handler(updated, prev_state)
+                except Exception:
+                    logger.debug("Optional missing_key alert sink failed", exc_info=True)
         return updated
 
     def latch_rejected_key(
@@ -1031,6 +1113,51 @@ class ProviderHealthRegistry:
         self._emit_if_changed(prev_state, updated)
         return updated
 
+    def latch_unexpected_shape(
+        self,
+        provider: str,
+        capability: str | None = None,
+        *,
+        summary: str = "",
+        at: datetime | None = None,
+    ) -> InputHealthStatus:
+        """Fail closed per provider when live vendor payload fails shape validation."""
+        self._ensure_loaded()
+        ts = utc_datetime(at or self._now())
+        cap = capability or self._OPTIONS_DEFAULT_CAPABILITY.get(provider, "options_data")
+        key = (provider, cap)
+        prev = self._statuses.get(key)
+        clean_summary = (
+            scrub_secrets(summary)[:240]
+            if summary
+            else f"{provider} returned unexpected payload shape; latched until restart"
+        )
+        if (
+            prev is not None
+            and prev.latched_reason == "unexpected_shape"
+            and prev.last_error_summary == clean_summary
+        ):
+            return prev
+        prev_state = prev.state if prev else HealthState.UNKNOWN
+        updated = InputHealthStatus(
+            provider=provider,
+            capability=cap,
+            state=HealthState.UNHEALTHY,
+            required_for_trading=False,
+            last_ok_at=prev.last_ok_at if prev else None,
+            last_error_at=ts,
+            consecutive_failures=(prev.consecutive_failures if prev else 0) + 1,
+            last_status_code=prev.last_status_code if prev else None,
+            last_error_summary=clean_summary,
+            blocked_until=ts + self.plan_block_ttl,
+            tier=prev.tier if prev else None,
+            latched_reason="unexpected_shape",
+        )
+        self._statuses[key] = updated
+        self._persist()
+        self._emit_if_changed(prev_state, updated)
+        return updated
+
     def record_provider_tier(
         self,
         provider: str,
@@ -1073,25 +1200,38 @@ class ProviderHealthRegistry:
         st = self._statuses.get((provider, cap))
         return st.tier if st else None
 
-    def probe_options_provider_keys(self, *, at: datetime | None = None) -> dict[str, InputHealthStatus]:
+    def probe_options_provider_keys(
+        self,
+        *,
+        alerts: Any = None,
+        at: datetime | None = None,
+    ) -> dict[str, InputHealthStatus]:
         """Inspect config for enabled options providers missing keys and latch once without network I/O."""
         self._ensure_loaded()
         proxy = bool(getattr(self.config, "STOCK_AGENT_CREDENTIAL_PROXY", False))
         results: dict[str, InputHealthStatus] = {}
 
         if bool(getattr(self.config, "ORATS_ENABLED", False)):
-            token = (getattr(self.config, "ORATS_API_TOKEN", "") or "").strip()
+            token = (
+                (getattr(self.config, "ORATS_API_TOKEN", "") or "").strip()
+                or (getattr(self.config, "ORATS_API_KEY", "") or "").strip()
+            )
             if not token and not proxy:
-                results["orats"] = self.latch_missing_key("orats", "options_data", at=at)
+                results["orats"] = self.latch_missing_key("orats", "options_data", alerts=alerts, at=at)
             else:
                 st = self.status("orats", "options_data")
                 if st is not None:
                     results["orats"] = st
 
         if bool(getattr(self.config, "UNUSUAL_WHALES_ENABLED", False)):
-            uw_key = (getattr(self.config, "UNUSUAL_WHALES_API_KEY", "") or "").strip()
+            uw_key = (
+                (getattr(self.config, "UNUSUAL_WHALES_API_KEY", "") or "").strip()
+                or (getattr(self.config, "UW_API_TOKEN", "") or "").strip()
+            )
             if not uw_key and not proxy:
-                results["unusual_whales"] = self.latch_missing_key("unusual_whales", "flow", at=at)
+                results["unusual_whales"] = self.latch_missing_key(
+                    "unusual_whales", "flow", alerts=alerts, at=at
+                )
             else:
                 st = self.status("unusual_whales", "flow")
                 if st is not None:
@@ -1123,6 +1263,13 @@ class ProviderHealthRegistry:
             HealthState.DEAD,
         )
 
+    DIRECTIONAL_NO_VENDOR_FAMILIES: tuple[str, ...] = (
+        "long_call",
+        "long_put",
+        "call_debit_spread",
+        "put_debit_spread",
+    )
+
     def filter_openable_families_by_health(
         self,
         families: Iterable[str],
@@ -1131,6 +1278,10 @@ class ProviderHealthRegistry:
             "put_credit_spread",
             "call_credit_spread",
             "iron_condor",
+            "long_straddle",
+            "long_strangle",
+            "protective_put",
+            "index_put_hedge",
         ),
         uw_required_families: Iterable[str] = (),
         now: datetime | None = None,
@@ -1149,6 +1300,33 @@ class ProviderHealthRegistry:
                 continue
             kept.append(fam)
         return tuple(kept)
+
+    def describe_options_family_lanes(
+        self,
+        families: Iterable[str] | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, str]:
+        """Describe day-one lane availability per Wave-1 family without blocking the 4 directional lanes."""
+        from stock_agent.config import WAVE1_OPEN_FAMILIES
+
+        target_families = WAVE1_OPEN_FAMILIES if families is None else families
+        orats_ok = self.is_options_signal_available("orats", "options_data", now=now)
+        orats_st = self.status("orats", "options_data") or self.status("orats", "quotes_greeks")
+        orats_reason = getattr(orats_st, "latched_reason", None) if orats_st is not None else None
+        directional = set(self.DIRECTIONAL_NO_VENDOR_FAMILIES)
+        lanes: dict[str, str] = {}
+        for raw_fam in target_families:
+            fam = str(raw_fam).strip().lower()
+            if fam in directional or orats_ok:
+                lanes[fam] = "active"
+            elif orats_reason == "rejected_key":
+                lanes[fam] = "blocked: ORATS key rejected"
+            elif orats_reason == "unexpected_shape":
+                lanes[fam] = "blocked: ORATS unexpected shape"
+            else:
+                lanes[fam] = "waiting for ORATS key"
+        return lanes
 
     def _has_healthy_llm_route(self, now_utc: datetime) -> bool:
         if self._llm_route_healthy is not None:

@@ -1704,6 +1704,7 @@ def format_options_data_health_rows(
         q_used = row.get("quota_used")
         q_limit = row.get("quota_limit")
         err = str(row.get("last_error_summary") or "").strip()
+        latched_reason = str(row.get("latched_reason") or "").strip().lower()
 
         extras: list[str] = []
         if tier:
@@ -1716,11 +1717,28 @@ def format_options_data_health_rows(
             pct = (float(q_used) / float(q_limit)) * 100.0
             warn = " ⚠️ near daily cap" if pct >= 80.0 else ""
             extras.append(f"quota {int(q_used):,}/{int(q_limit):,} ({pct:.1f}%){warn}")
-        if state == "plan_blocked":
+        if latched_reason == "missing_key":
+            if prov == "orats":
+                extras.append(
+                    "missing_key — waiting for ORATS key (4 directional families active; other lanes waiting for ORATS key)"
+                )
+            else:
+                extras.append(
+                    "missing_key — waiting for Unusual Whales key (4 directional families active; stock trading unaffected)"
+                )
+        elif latched_reason == "rejected_key":
+            code = row.get("last_status_code") or 401
+            extras.append(f"rejected_key — credential rejected (HTTP {code}; latched until restart)")
+        elif latched_reason == "unexpected_shape":
+            extras.append("unexpected_shape — payload shape invalid (latched until restart)")
+        elif state == "plan_blocked":
             code = row.get("last_status_code") or 403
             extras.append(f"endpoint not in current subscription plan (HTTP {code}; suppressed 24h)")
         elif state == "disabled":
-            extras.append("disabled — key not configured (stock trading unaffected)")
+            if prov == "orats":
+                extras.append("disabled — waiting for ORATS key (4 directional families active; stock trading unaffected)")
+            else:
+                extras.append("disabled — key not configured (stock trading unaffected)")
         elif err and state in {"degraded", "stale", "unhealthy", "dead"}:
             extras.append(err[:90])
 

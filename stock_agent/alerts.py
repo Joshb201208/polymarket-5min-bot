@@ -1029,6 +1029,19 @@ class AlertService:
                 channel_key="risk",
                 resolved=True,
             )
+        if st == "missing_key":
+            return self.alert(
+                Severity.WARNING,
+                f"Options data key missing: {provider}",
+                (
+                    f"{provider} is enabled in configuration, but its API credential is not set. "
+                    f"Options signals from {provider} are latched off until restart; "
+                    "existing option exits and stock trading continue normally."
+                ),
+                key=f"input:{provider}:missing_key",
+                category=AlertCategory.INPUT_HEALTH,
+                channel_key="risk",
+            )
         if st in ("disabled", "absent", "unknown"):
             return False
 
@@ -1054,6 +1067,9 @@ class AlertService:
         capability = str(getattr(status, "capability", "api"))
         raw_state = getattr(status, "state", "degraded")
         state_val = str(getattr(raw_state, "value", raw_state))
+        latched_reason = str(getattr(status, "latched_reason", "") or "")
+        if latched_reason == "missing_key":
+            state_val = "missing_key"
         reason = str(getattr(status, "last_error_summary", "") or "")
         required = bool(getattr(status, "required_for_trading", False))
         return self.alert_input_health(

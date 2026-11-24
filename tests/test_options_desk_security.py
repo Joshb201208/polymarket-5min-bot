@@ -634,3 +634,483 @@ def test_missing_and_rejected_key_latch_degrades_options_vendors_only(tmp_path: 
         assert reloaded.provider_tier("orats") == "delayed"
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Production Boot Wiring (__main__.py -> load_settings -> Config.from_settings -> StockAgentScheduler)
+# ---------------------------------------------------------------------------
+
+
+def test_main_boot_wiring_propagates_flags_stage_overrides_and_missing_key_latches(
+    tmp_path: Path,
+    world: object,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from stock_agent.options_registry import Family
+    from stock_agent.options_settings import load_options_settings
+    from stock_agent.scheduler import StockAgentScheduler
+
+    # 1. Verify load_options_settings honors environ fallback consistently across all desk flags.
+    env_only = load_options_settings(
+        None,
+        environ={
+            "OPTIONS_ENGINE_V2": "true",
+            "OPTIONS_DESK_ENABLED": "true",
+            "OPTIONS_EXEC_V2": "true",
+            "OPTIONS_FAMILIES": "long_call,put_credit_spread",
+        },
+    )
+    assert env_only.engine_v2 is True
+    assert env_only.desk_enabled is True
+    assert env_only.exec_v2 is True
+    assert env_only.families == ("long_call", "put_credit_spread")
+
+    # 2. Boot through exact __main__.py sequence: load_settings(env) -> Config.from_settings(settings)
+    data_dir = tmp_path / "boot_data"
+    alp_id = "-".join(("PK", "SYNTH", "BOOT", "01"))
+    alp_sec = "-".join(("SK", "SYNTH", "BOOT", "02"))
+    llm_key = "-".join(("PPLX", "SYNTH", "BOOT", "03"))
+    settings = load_settings(
+        environ={
+            "MODE": "PAPER",
+            "DATA_DIR": str(data_dir),
+            "ALPACA_API_KEY": alp_id,
+            "ALPACA_SECRET_KEY": alp_sec,
+            "PERPLEXITY_API_KEY": llm_key,
+            "OPTIONS_ENGINE_V2": "true",
+            "OPTIONS_DESK_ENABLED": "true",
+            "OPTIONS_DESK_LEDGER": "true",
+            "OPTIONS_EXEC_V2": "true",
+            "OPTIONS_RISK_PROFILE": "small",
+            "OPTIONS_FAMILIES": "long_call,put_credit_spread,iron_condor",
+            "OPTIONS_STAGE_OVERRIDES": "iron_condor:paused",
+            "OPTIONS_FAMILY_STAGES": "put_credit_spread=probation",
+            "ORATS_ENABLED": "true",
+            "ORATS_API_TOKEN": "",
+            "UNUSUAL_WHALES_ENABLED": "true",
+            "UNUSUAL_WHALES_API_KEY": "",
+        },
+        require_runtime_secrets=True,
+    )
+    runtime_config = Config.from_settings(settings)
+
+    # Implicit small-account risk defaults are preserved (not overwritten as explicit overrides!)
+    assert runtime_config.options_desk_risk_overrides() == {}
+    assert runtime_config.OPTIONS_FAMILY_STAGE_OVERRIDES == {
+        "iron_condor": "paused",
+        "put_credit_spread": "probation",
+    }
+
+    snapshot = SimpleNamespace(
+        load=AsyncMock(return_value=None),
+        options_vol=AsyncMock(),
+        earnings=AsyncMock(),
+        poll=AsyncMock(),
+    )
+    context = SimpleNamespace(context=Mock(), prepare=AsyncMock())
+    async def _exercise_boot() -> None:
+        sched = StockAgentScheduler(
+            runtime_config,
+            services=SimpleNamespace(
+                options_snapshot_factory=Mock(return_value=snapshot),
+                options_context_factory=Mock(return_value=context),
+            ),
+        )
+        try:
+            sched.store.open()
+            assert sched._desk_enabled() is True
+            assert sched._desk_provider is not None
+            assert sched.options_ledger is not None
+            assert sched.options.settings.engine_v2 is True
+            assert sched.options.settings.desk_enabled is True
+            assert sched.options.settings.exec_v2 is True
+            assert sched.options.settings.families == (
+                "long_call",
+                "put_credit_spread",
+                "iron_condor",
+            )
+
+            # Stage overrides resolve through StockAgentScheduler._option_family_stage:
+            assert sched._option_family_stage(Family.IRON_CONDOR) == "paused"
+            assert sched._option_family_stage(Family.PUT_CREDIT_SPREAD) == "probation"
+
+            # Seam 10: Startup probe latches blank ORATS & UW keys when enabled as missing_key (ABSENT, NOT DISABLED!)
+            await sched._desk_provider.probe()
+            sched.health.probe_options_provider_keys()
+            for cap in ("tier", "quotes_greeks", "vol_surface", "eod_history", "options_data"):
+                st_orats = sched.health.status("orats", cap)
+                assert st_orats is not None
+                assert st_orats.state is HealthState.ABSENT
+                assert st_orats.latched_reason == "missing_key"
+                assert st_orats.required_for_trading is False
+
+            for cap in ("flow", "market_positioning", "darkpool"):
+                st_uw = sched.health.status("unusual_whales", cap)
+                assert st_uw is not None
+                assert st_uw.state is HealthState.ABSENT
+                assert st_uw.latched_reason == "missing_key"
+                assert st_uw.required_for_trading is False
+
+            # One-time owner warning alert emitted per missing-key provider (deduped across probes):
+            missing_alerts = [
+                item.event
+                for item in sched.alerts.outbox
+                if item.event.key in {"input:orats:missing_key", "input:unusual_whales:missing_key"}
+            ]
+            assert {ev.key for ev in missing_alerts} == {
+                "input:orats:missing_key",
+                "input:unusual_whales:missing_key",
+            }
+            assert len(missing_alerts) == 2
+
+            # Running provider.probe() + probe_options_provider_keys() makes zero vendor network calls,
+            # preserves missing_key (does NOT overwrite with DISABLED), and emits zero duplicate alerts!
+            await sched._desk_provider.probe()
+            sched.health.probe_options_provider_keys()
+            assert sched.health.status("orats", "quotes_greeks").latched_reason == "missing_key"  # type: ignore[union-attr]
+            assert sched.health.status("unusual_whales", "flow").latched_reason == "missing_key"  # type: ignore[union-attr]
+            missing_alerts_after = [
+                item.event
+                for item in sched.alerts.outbox
+                if item.event.key in {"input:orats:missing_key", "input:unusual_whales:missing_key"}
+            ]
+            assert len(missing_alerts_after) == 2
+
+            # Equity ResearchGate A12 remains completely green:
+            now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
+            sched.health.record_broker_ok(at=now)
+            sched.health.record_quote("SPY", now, source="alpaca", fresh=True, now=now)
+            sched.health.record_news_poll(["SPY"], now, source="alpaca", ok=True)
+            sched.health.record_llm_ok("perplexity", at=now)
+            assert sched.health.research_entry_blockers("SPY", now=now) == ()
+            assert world.net.requests(service="orats") == []
+            assert world.net.requests(service="uw") == []
+        finally:
+            await sched._desk_provider.aclose()
+            await sched.http.aclose()
+            sched.store.close()
+
+    asyncio.run(_exercise_boot())
+
+
+# ---------------------------------------------------------------------------
+# 10. Audited Durable R6 Operator Stage Overrides & Guarded CLI
+# ---------------------------------------------------------------------------
+
+
+def test_audited_r6_operator_stage_overrides_and_cli_guards(tmp_path: Path) -> None:
+    from scripts.options_stage_override import run_cli
+    from stock_agent.config import apply_operator_stage_override, latest_family_stage_record
+    from stock_agent.options_ledger import OptionsLedger
+    from stock_agent.state_store import StateStore
+
+    data_dir = tmp_path / "r6_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Config(DATA_DIR=data_dir)
+
+    clock_step = [0]
+
+    def next_iso() -> str:
+        clock_step[0] += 1
+        return f"2026-11-24T15:00:{clock_step[0]:02d}+00:00"
+
+    store = StateStore(data_dir / "state.db")
+    store.open()
+    try:
+        ledger = OptionsLedger(store, clock=next_iso)
+
+        # 1. Probation -> Active approved promotion works and writes operator audit evidence:
+        promoted = apply_operator_stage_override(
+            ledger,
+            family="put_credit_spread",
+            action="promote",
+            approved_by="owner",
+            approval_ref="card-r6-001",
+            reason="Approved Friday R6 promotion card after 34 certified closes",
+            config=cfg,
+        )
+        assert promoted["stage"] == "active"
+        assert promoted["rule_text"] == "R6_OPERATOR_PROMOTE"
+        assert ledger.stage_of("put_credit_spread") == "active"
+
+        # Tighter .env stage override STILL clamps active -> paused without touching ledger history:
+        cfg_clamped = Config(
+            DATA_DIR=data_dir,
+            OPTIONS_FAMILY_STAGE_OVERRIDES={"put_credit_spread": "paused"},
+        )
+        assert (
+            cfg_clamped.resolve_family_stage_override(
+                "put_credit_spread", ledger.stage_of("put_credit_spread")
+            )
+            == "paused"
+        )
+
+        # 2. Automatic R6 weekly CUT (stage='probation', decided_by='r6_weekly_review', verdict='CUT'):
+        # Direct promote is refused until lift_cut acknowledges the CUT!
+        ledger.set_family_stage(
+            "put_credit_spread",
+            "probation",
+            "R6_WEEKLY_CUT",
+            {"verdict": "CUT", "cohort_n": 20, "mean_r": -0.12},
+            decided_by="r6_weekly_review",
+        )
+        with pytest.raises(SettingsError, match="lift_cut"):
+            apply_operator_stage_override(
+                ledger,
+                family="put_credit_spread",
+                action="promote",
+                approved_by="owner",
+                reason="Attempt direct promote without acknowledging CUT",
+                config=cfg,
+            )
+
+        lifted_cut = apply_operator_stage_override(
+            ledger,
+            family="put_credit_spread",
+            action="lift_cut",
+            approved_by="owner",
+            approval_ref="cut-review-1",
+            reason="Reviewed cohort slippage and approved resuming normal probation",
+            config=cfg,
+        )
+        assert lifted_cut["stage"] == "probation"
+        assert lifted_cut["verdict"] == "CUT_LIFTED"
+        assert latest_family_stage_record(ledger, "put_credit_spread")["evidence"]["pending_cut"] is False
+
+        # After lift_cut, operator promote succeeds again:
+        rep = apply_operator_stage_override(
+            ledger,
+            family="put_credit_spread",
+            action="promote",
+            approved_by="owner",
+            reason="Re-promoted after post-cut probation cohort passed",
+            config=cfg,
+        )
+        assert rep["stage"] == "active"
+
+        # 3. Certified max-loss bug hold (decided_by='r6_certified_max_loss') with underlying CUT:
+        # lift_loss_bug refuses non-bug pauses (e.g. weekly expectancy pause), lifts bug pause to
+        # probation, AND preserves underlying pending_cut!
+        ledger.set_family_stage(
+            "iron_condor",
+            "paused",
+            "R6_WEEKLY_PAUSE",
+            {"verdict": "PAUSE", "sessions": 5},
+            decided_by="r6_weekly_review",
+        )
+        with pytest.raises(SettingsError, match="r6_certified_max_loss"):
+            apply_operator_stage_override(
+                ledger,
+                family="iron_condor",
+                action="lift_loss_bug",
+                approved_by="owner",
+                reason="Should refuse lifting weekly expectancy pause via lift_loss_bug",
+                config=cfg,
+            )
+
+        ledger.set_family_stage(
+            "iron_condor",
+            "paused",
+            "R6_CERTIFIED_MAX_LOSS_BREACH",
+            {
+                "structure_id": "struct-synth-bug-01",
+                "ratio": 1.09,
+                "pending_cut": True,
+                "prior_cut": {"cohort_id": "wk-47"},
+            },
+            decided_by="r6_certified_max_loss",
+        )
+        from stock_agent.config import acknowledged_loss_bug_breach_ids
+
+        assert acknowledged_loss_bug_breach_ids(ledger) == frozenset()
+        lifted_bug = apply_operator_stage_override(
+            ledger,
+            family="iron_condor",
+            action="lift_loss_bug",
+            approved_by="owner",
+            reason="Root-caused fee rounding on 4-leg condor and verified fix",
+            config=cfg,
+        )
+        assert lifted_bug["stage"] == "probation"
+        assert lifted_bug["pending_cut"] is True
+        assert lifted_bug["prior_cut"] == {"cohort_id": "wk-47"}
+        assert acknowledged_loss_bug_breach_ids(ledger) == frozenset({"struct-synth-bug-01"})
+        with pytest.raises(SettingsError, match="lift_cut"):
+            apply_operator_stage_override(
+                ledger,
+                family="iron_condor",
+                action="promote",
+                approved_by="owner",
+                reason="Must still lift underlying CUT before promoting iron_condor",
+                config=cfg,
+            )
+
+        # 4. Pause files & Wave 2/3 disabled families cannot be bypassed:
+        pause_marker = data_dir / "OPTIONS_PAUSED"
+        pause_marker.write_text("paused\n", encoding="utf-8")
+        with pytest.raises(SettingsError, match="paused or frozen"):
+            apply_operator_stage_override(
+                ledger,
+                family="long_call",
+                action="promote",
+                approved_by="owner",
+                reason="Cannot promote while runtime pause file is active",
+                config=cfg,
+            )
+        pause_marker.unlink()
+
+        with pytest.raises(SettingsError, match="disabled in Wave 1"):
+            apply_operator_stage_override(
+                ledger,
+                family="covered_call",
+                action="promote",
+                approved_by="owner",
+                reason="Wave 2/3 covered_call must never open in Wave 1",
+                config=cfg,
+            )
+    finally:
+        store.close()
+
+    # 5. Guarded CLI dry-run (no --confirm) does not mutate DB; --confirm persists atomically:
+    rc_dry = run_cli(
+        [
+            "--data-dir",
+            str(data_dir),
+            "--family",
+            "long_call",
+            "--action",
+            "promote",
+            "--approved-by",
+            "owner",
+            "--reason",
+            "Dry run check for long_call promotion",
+        ]
+    )
+    assert rc_dry == 0
+
+    store_verify = StateStore(data_dir / "state.db")
+    store_verify.open()
+    try:
+        assert OptionsLedger(store_verify).stage_of("long_call") == "probation"
+    finally:
+        store_verify.close()
+
+    rc_confirm = run_cli(
+        [
+            "--data-dir",
+            str(data_dir),
+            "--family",
+            "long_call",
+            "--action",
+            "promote",
+            "--approved-by",
+            "owner",
+            "--approval-ref",
+            "cli-001",
+            "--reason",
+            "Confirmed promotion of long_call via guarded CLI",
+            "--confirm",
+        ]
+    )
+    assert rc_confirm == 0
+
+    store_verify2 = StateStore(data_dir / "state.db")
+    store_verify2.open()
+    try:
+        assert OptionsLedger(store_verify2).stage_of("long_call") == "active"
+    finally:
+        store_verify2.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Day-One No-Vendor-Key State & Hidden-Input Secret Helper
+# ---------------------------------------------------------------------------
+
+
+def test_day_one_no_orats_key_runs_four_directional_families_and_reports_waiting_lanes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts.set_server_secret import update_secret_in_env_file
+    from stock_agent.options_reporting import format_options_data_health_rows
+
+    now = datetime(2026, 11, 24, 15, 30, tzinfo=timezone.utc)
+    cfg = Config(
+        DATA_DIR=tmp_path,
+        OPTIONS_ENGINE_V2=True,
+        OPTIONS_DESK_ENABLED=True,
+        OPTIONS_FAMILIES=WAVE1_OPEN_FAMILIES,
+        ORATS_ENABLED=True,
+        ORATS_API_TOKEN="",
+        UNUSUAL_WHALES_ENABLED=True,
+        UNUSUAL_WHALES_API_KEY="",
+    )
+    reg = InputHealthRegistry(config=cfg, now=lambda: now)
+    reg.probe_options_provider_keys(at=now)
+
+    # Exact 4 directional families remain openable without ORATS or UW:
+    openable_now = reg.filter_openable_families_by_health(WAVE1_OPEN_FAMILIES, now=now)
+    assert len(openable_now) == 4
+    assert set(openable_now) == {
+        "long_call",
+        "long_put",
+        "call_debit_spread",
+        "put_debit_spread",
+    }
+
+    # Every other Wave-1 lane reports "waiting for ORATS key":
+    lanes = reg.describe_options_family_lanes(WAVE1_OPEN_FAMILIES, now=now)
+    for fam in ("long_call", "long_put", "call_debit_spread", "put_debit_spread"):
+        assert lanes[fam] == "active"
+    for fam in (
+        "put_credit_spread",
+        "call_credit_spread",
+        "iron_condor",
+        "long_straddle",
+        "long_strangle",
+        "protective_put",
+        "index_put_hedge",
+    ):
+        assert lanes[fam] == "waiting for ORATS key"
+
+    # Daily brief health text plainly reports missing_key + "waiting for ORATS key":
+    brief_txt, _ = format_options_data_health_rows(reg, default_quote_grade="indicative")
+    assert "missing_key" in brief_txt
+    assert "waiting for ORATS key" in brief_txt
+
+    # Startup shape-validation failure latches unexpected_shape cleanly without leaking keys:
+    synth_key = "-".join(("orats", "synth", _synth_uuid(77)))
+    st_shape = reg.latch_unexpected_shape(
+        "orats",
+        "quotes_greeks",
+        summary=f"unexpected_shape: missing data array at https://api.orats.io/datav2/cores?token={synth_key}",
+        at=now,
+    )
+    assert st_shape.state is HealthState.UNHEALTHY
+    assert st_shape.latched_reason == "unexpected_shape"
+    assert synth_key not in (st_shape.last_error_summary or "")
+    shape_txt, _ = format_options_data_health_rows(reg, default_quote_grade="indicative")
+    assert "unexpected_shape" in shape_txt
+    assert synth_key not in shape_txt
+
+    # Hidden-input helper writes 0600 .env without echoing or printing the pasted value:
+    env_path = tmp_path / ".env"
+    env_path.write_text("MODE=PAPER\nORATS_ENABLED=true\n", encoding="utf-8")
+    pasted_val = "-".join(("synth", "hidden", "orats", "987654"))
+    rc = update_secret_in_env_file(
+        env_path,
+        "ORATS_API_TOKEN",
+        prompt_fn=lambda _prompt: pasted_val,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert pasted_val not in captured.out
+    assert pasted_val not in captured.err
+    assert (env_path.stat().st_mode & 0o777) == 0o600
+    loaded = load_settings(env_file=env_path, load_dotenv_file=True, environ={})
+    assert loaded.ORATS_API_TOKEN == pasted_val
+
+
