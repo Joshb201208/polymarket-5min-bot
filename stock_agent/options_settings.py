@@ -79,6 +79,8 @@ class OptionsSettings:
     engine_v2: bool = False
     desk_enabled: bool = False
     families: tuple[str, ...] = _LEGACY_FAMILIES
+    # options desk slice C: signed (credit/debit) mleg execution engine, off by default
+    exec_v2: bool = False
 
 
 _LEGACY_FALSE = {"false", "0", "no", "off"}
@@ -134,7 +136,8 @@ def load_options_settings(config: Any = None, environ: Mapping[str, str] | None 
         "desk_enabled": _flag(_get(config, "OPTIONS_DESK_ENABLED")),
         "families": _families(_get(config, "OPTIONS_FAMILIES")),
     }
-    return replace(base, mode=resolve_mode(config, environ), **shared, **desk)
+    return replace(base, mode=resolve_mode(config, environ), exec_v2=resolve_flag("OPTIONS_EXEC_V2", config, environ),
+                   **shared, **desk)
 
 
 def _flag(v: Any) -> bool:
@@ -153,3 +156,17 @@ def _families(v: Any) -> tuple[str, ...]:
         return _LEGACY_FAMILIES
     out = tuple(dict.fromkeys(str(x).strip().lower() for x in items if str(x).strip()))
     return out
+
+
+_TRUE = {"true", "1", "yes", "on"}
+
+
+def resolve_flag(name: str, config: Any = None, environ: Mapping[str, str] | None = None) -> bool:
+    """A default-off boolean flag: config attribute first, then the environment."""
+    env = os.environ if environ is None else environ
+    raw = _get(config, name)
+    if raw is None:
+        raw = env.get(name)
+    if isinstance(raw, bool):
+        return raw
+    return raw is not None and str(raw).strip().lower() in _TRUE

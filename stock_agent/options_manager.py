@@ -68,6 +68,7 @@ from stock_agent.options_policy import (
     size_structure,
 )
 from stock_agent.options_desk_engine import DeskEngineMixin, DeskHooks, DeskStressReadout
+from stock_agent.options_exec import classify_error
 from stock_agent.options_settings import OptionsSettings, load_options_settings
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
@@ -774,6 +775,15 @@ class OptionsManager(DeskEngineMixin):
                 st.state = StructState.VOID.value
                 st.note(f"open rejected: {e.message}")
                 self._save()
+                if self.settings.exec_v2:
+                    # slice C: broker market rules ("expires soon", expiring-today limit, contract
+                    # not tradable) end the idea quietly; account problems and bugs still page
+                    cls = classify_error(e)
+                    if not cls.alert:
+                        self._j("options.open_skipped", structure_id=st.id, underlying=st.underlying,
+                                error_class=cls.kind.value, message=e.message)
+                        return ScanOutcome(st.underlying, None, f"order rejected ({cls.kind.value}): {e.message}",
+                                           final=cls.final)
                 await self._rejected(st, "buy", st.qty, e.message, f"Options open rejected: {st.underlying}",
                                      key=f"opt-open-{st.id}")
                 return ScanOutcome(st.underlying, None, f"order rejected: {e.message}")

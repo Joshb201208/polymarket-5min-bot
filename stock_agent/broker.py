@@ -51,6 +51,53 @@ OPEN_ORDER_STATUSES = frozenset({
 TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "replaced", "rejected"})
 
 _OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
+
+
+def uncovered_option_open(body: dict[str, Any]) -> str:
+    """Why an options order body would open an uncovered short, or "".
+
+    Never-rule (options desk R1): no uncovered short options. A single-leg
+    ``sell_to_open`` is refused (covered calls and cash-secured puts are wave 2
+    and will come with their own share/cash check). In an mleg order every
+    ``sell_to_open`` leg must be matched, per option type, by ``buy_to_open``
+    ratio on a contract expiring the same day or later. Closing legs
+    (``*_to_close``) never need cover, so rolls and repairs pass."""
+    legs = body.get("legs") if body.get("order_class") == "mleg" else None
+    if legs is None:
+        intent = str(body.get("position_intent") or "")
+        side = str(body.get("side") or "")
+        if intent == "sell_to_open" or (side == "sell" and not intent):
+            return f"single-leg sell to open on {body.get('symbol')} would be an uncovered short"
+        return ""
+    shorts: list[tuple[str, str, int]] = []
+    longs: list[tuple[str, str, int]] = []
+    for leg in legs:
+        sym = str(leg.get("symbol") or "")
+        intent = str(leg.get("position_intent") or "")
+        if not intent:
+            return f"leg {sym} has no position_intent"
+        if not _OCC_RE.match(sym):
+            return f"leg {sym!r} is not an option contract"
+        try:
+            ratio = int(str(leg.get("ratio_qty", "1")))
+        except ValueError:
+            return f"leg {sym} has a bad ratio_qty"
+        kind, expiry = sym[-9], sym[-15:-9]  # C/P and YYMMDD from the OCC symbol
+        if intent == "sell_to_open":
+            shorts.append((kind, expiry, ratio))
+        elif intent == "buy_to_open":
+            longs.append((kind, expiry, ratio))
+    for kind in ("C", "P"):
+        ks = sorted((e, r) for k, e, r in shorts if k == kind)
+        kl = sorted((e, r) for k, e, r in longs if k == kind)
+        # match the latest-expiring shorts first against longs expiring no earlier
+        need = 0
+        for exp, r in sorted(ks, reverse=True):
+            need += r
+            have = sum(lr for le, lr in kl if le >= exp)
+            if have < need:
+                return f"mleg {('call' if kind == 'C' else 'put')} short legs are not covered by long legs"
+    return ""
 _EPS = 1e-9
 
 
@@ -310,10 +357,14 @@ class BrokerOrder(_Model):
     failed_at: datetime | None = None
     replaced_by: str | None = None
     replaces: str | None = None
+    # options: the leg ratio inside an mleg order, and who sent the order
+    # (``alpaca::auto_liquidate`` / ``admin`` mark a broker-side liquidation)
+    ratio_qty: float | None = None
+    source: str | None = None
     legs: list[BrokerOrder] = Field(default_factory=list)
 
     _n = field_validator(
-        "qty", "notional", "filled_qty", "filled_avg_price", "limit_price", "stop_price",
+        "qty", "notional", "filled_qty", "filled_avg_price", "limit_price", "stop_price", "ratio_qty",
         mode="before",
     )(_num)
 
@@ -842,6 +893,9 @@ class AlpacaClient:
         if body.get("order_class") != "mleg" and not _OCC_RE.match(symbol):
             raise BrokerError("guard", "equity orders must go through submit_order", method="POST",
                               path="/v2/orders")
+        why = uncovered_option_open(body)
+        if why:
+            raise BrokerError("guard", f"refused: {why}", method="POST", path="/v2/orders")
         try:
             data = await self._write("POST", "/v2/orders", body)
             return self._parse(BrokerOrder, data, "/v2/orders")
@@ -909,6 +963,14 @@ class AlpacaClient:
 
     async def exercise(self, symbol: str) -> None:
         await self._write("POST", f"/v2/positions/{symbol}/exercise")
+
+    async def do_not_exercise(self, symbol: str) -> None:
+        """Ask Alpaca not to auto-exercise a long contract at expiry (long legs only,
+        before 15:00 ET on expiry day per Alpaca's expiration FAQ)."""
+        if not _OCC_RE.match(symbol or ""):
+            raise BrokerError("guard", f"do-not-exercise needs an option symbol, got {symbol!r}",
+                              method="POST", path="/v2/positions/{symbol}/do-not-exercise")
+        await self._write("POST", f"/v2/positions/{symbol}/do-not-exercise")
 
     async def _get_data(self, path: str, params: dict | None = None) -> Any:
         """GET on the market data host with the same retry rules."""
