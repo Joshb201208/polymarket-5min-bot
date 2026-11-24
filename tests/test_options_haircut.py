@@ -100,6 +100,20 @@ def test_grade_is_per_execution_not_inherited_from_entry():
     assert optimistic.pnl == pytest.approx(105.0 - 38.75 - 2.60) and optimistic.pnl > r.pnl
 
 
+def test_same_order_slices_are_scored_per_slice_not_averaged():
+    """Reference for the ledger: one order fills 1 x $4 then 1 x $6 with the market at $5,
+    closed 2 x $5. Per slice the $4 buy cannot beat the market (scored $5) and the $6 buy
+    keeps its worse price, so P&L is -$100 - fees. Averaging the order to 2 x $5 first
+    would hide the slippage and report -$2.60."""
+    mkt = q(5.00, 5.00)
+    slices = [Execution("open", T0, 1, "realtime", [LegFill(LC, "buy", 1, px, mkt)]) for px in (4.00, 6.00)]
+    close = Execution("close", T1, 2, "realtime", [LegFill(LC, "sell", 1, 5.00, q(5.00, 5.00, T1))])
+    r = pnl_live_equiv([*slices, close], max_loss=1000.0)
+    assert r.scorable and r.pnl == pytest.approx(-102.60)
+    averaged = Execution("open", T0, 2, "realtime", [LegFill(LC, "buy", 1, 5.00, mkt)])
+    assert pnl_live_equiv([averaged, close], max_loss=1000.0).pnl == pytest.approx(-2.60)
+
+
 def test_quote_after_fill_or_older_than_window_is_unscorable():
     later = Execution("open", T0, 1, "delayed", [
         LegFill(SP, "sell", 1, 2.10, q(2.00, 2.20, T0 + timedelta(seconds=1))),
