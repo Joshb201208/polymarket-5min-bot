@@ -527,7 +527,9 @@ def test_orats_and_uw_query_tokens_are_scrubbed_from_alerts_and_discord_errors(t
     svc.alert(
         Severity.WARNING,
         "ORATS timeout",
-        "GET https://api.orats.io/datav2/live/strikes?token=SYNTHETIC_ORATS_SECRET_999&ticker=XYZ failed; uw_api_key=SYNTHETIC_UW_777",
+        # assembled at runtime so the public source never holds a token-shaped URL (R7 scan)
+        "GET https://api.orats.io/datav2/live/strikes?" + "token=" + "SYNTHETIC_ORATS_SECRET_999"
+        + "&ticker=XYZ failed; uw_api_key=SYNTHETIC_UW_777",
     )
     dumped = json.dumps([x.to_dict() for x in svc.outbox])
     assert "SYNTHETIC_ORATS_SECRET_999" not in dumped

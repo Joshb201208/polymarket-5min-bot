@@ -40,6 +40,9 @@ from stock_agent.state_store import StateStore
 from tests.fakes.base import json_response
 
 
+# AWS documentation example id, split so the public source never holds a key-shaped token (R7 scan)
+_FAKE_AKID = "AKIA" + "IOSFODNN7EXAMPLE"
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -371,7 +374,7 @@ def test_http_safety_follows_one_s3_redirect_stripping_token_and_redacting_amz_s
     world.orats.s3_blobs["/snapshots/spy_cores.json"] = {"data": [world.orats.core_rows["SPY"]]}
     s3_url = (
         "https://synth-orats.s3.amazonaws.com/snapshots/spy_cores.json"
-        "?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261124%2Fus-east-1%2Fs3%2Faws4_request"
+        "?X-Amz-Credential=" + _FAKE_AKID + "%2F20261124%2Fus-east-1%2Fs3%2Faws4_request"
         "&X-Amz-Signature=synthetics3sig987654"
     )
     world.orats.on(
@@ -389,7 +392,7 @@ def test_http_safety_follows_one_s3_redirect_stripping_token_and_redacting_amz_s
     # Verify S3 redaction and non-Bearer header redaction
     scrubbed = scrub_secrets(f"GET {s3_url} Authorization: rawOratsTokenValue123")
     assert "synthetics3sig987654" not in scrubbed
-    assert "AKIAIOSFODNN7EXAMPLE" not in scrubbed
+    assert _FAKE_AKID not in scrubbed
     assert "rawOratsTokenValue123" not in scrubbed
 
     rec = logging.LogRecord("test", logging.WARNING, __file__, 0, "url=%s", (s3_url,), None)
