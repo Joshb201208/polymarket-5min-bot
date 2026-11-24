@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 
 import pytest
@@ -45,7 +45,7 @@ def _healthy_marker(tmp_path, monkeypatch):
     monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", write_gateway_marker(tmp_path / "ibkr-health"))
 
 
-def _book(world, gw, monkeypatch, tmp_path):
+def _book(world, gw, monkeypatch, tmp_path, *, epoch_age_days: int = 0):
     try:
         from stock_agent.ibkr.client import IbkrClient
     except ImportError:
@@ -65,7 +65,7 @@ def _book(world, gw, monkeypatch, tmp_path):
         sync_ibkr_config(monkeypatch, Config)
     client = IbkrClient(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
     led = make_ledger(tmp_path / "ledger", broker=client, alerts=[], clock=world.clock.now)
-    t = world.clock.now()
+    t = world.clock.now() - timedelta(days=epoch_age_days)
     broker_epoch.stamp_new(led.store, "ibkr", t, previous={"broker": "alpaca", "until": t.isoformat()})
     return run(led.refresh("sg01"))
 
@@ -95,7 +95,10 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
         pytest.xfail("DEFECT-IBKR-SG-01 mapper fix not on this branch yet (risk_limits_engineer)")
     if evidence == "derived":                         # no SettledCash and no SettledCashByDate rows
         gw.behaviour.settled_cash_by_date = None
-    snap = _book(world, gw, monkeypatch, tmp_path)
+    # The derived route needs a fill journal proved complete: the epoch must be older than the
+    # completeness interval (6 days, risk_limits), with no fills since. A day-one epoch must use
+    # the broker's USD settlement schedule instead.
+    snap = _book(world, gw, monkeypatch, tmp_path, epoch_age_days=7 if evidence == "derived" else 0)
     cap = snap.margin_capacity
     assert cap is not None and cap.ready and cap.regime is not None         # rows are realistic
     assert cap.settled_cash == D(10_000)
