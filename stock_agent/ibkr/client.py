@@ -593,31 +593,72 @@ class IbkrClient:
                 raise BrokerError("guard", f"refused: cover {req.qty:g} exceeds short {abs(pos.qty):g}",
                                   path="ibkr:placeOrder")
 
-    def foreign_net_qty(self, symbol: str) -> float:
-        """Net shares from executions the id map does not own (TWS/mobile/other API)."""
+    def _journal_net(self, symbol: str, *, foreign: bool) -> float:
         net = 0.0
         for a in self.fills.activities():
             a = self._classify(a)
-            if a.get("foreign") and a.get("symbol") == symbol and a.get("asset_class", "us_equity") == "us_equity":
+            if bool(a.get("foreign")) == foreign and a.get("symbol") == symbol:
                 q = float(a["qty"])
                 net += q if a.get("side") == "buy" else -q
         return net
 
-    async def own_held_qty(self, symbol: str) -> float:
-        """The bot's own long shares, from its journal (I22): the smaller of the bot's net
-        journal fills and (broker position - foreign net), never below 0 or above held."""
+    def foreign_net_qty(self, symbol: str) -> float:
+        """Signed net from executions the id map does not own (TWS/mobile/other API)."""
+        return self._journal_net(symbol, foreign=True)
+
+    async def own_net_qty(self, symbol: str) -> float:
+        """The bot's own signed quantity in a stock or OCC option, from its journal (I22):
+        bounded by the broker position and by (position - foreign net); 0 when the signs
+        disagree. Never larger in size than what the broker holds."""
         held = 0.0
         for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
-            if p.account == self.account and getattr(p.contract, "secType", "") == "STK" \
+            if p.account == self.account and getattr(p.contract, "secType", "") in ("STK", "OPT") \
                     and bot_symbol(p.contract) == symbol:
                 held += float(p.position)
-        own = 0.0
-        for a in self.fills.activities():
-            a = self._classify(a)
-            if not a.get("foreign") and a.get("symbol") == symbol and a.get("asset_class", "us_equity") == "us_equity":
-                q = float(a["qty"])
-                own += q if a.get("side") == "buy" else -q
-        return max(0.0, min(own, held - self.foreign_net_qty(symbol), held))
+        own = self._journal_net(symbol, foreign=False)
+        rest = held - self.foreign_net_qty(symbol)
+        if held > 0:
+            return max(0.0, min(own, rest, held))
+        if held < 0:
+            return min(0.0, max(own, rest, held))
+        return 0.0
+
+    async def own_held_qty(self, symbol: str) -> float:
+        """The bot's own long shares (0 when it is not long)."""
+        return max(0.0, await self.own_net_qty(symbol))
+
+    async def raw_is_risk_reducing(self, body: dict[str, Any]) -> bool:
+        """An options body is risk-reducing when every leg is *_to_close and no larger than
+        the bot's own position in that contract on the closing side, and no other own
+        working order touches those contracts (lead ruling: classification from the
+        bot's own journal quantities)."""
+        try:
+            units = float(body.get("qty") or 0)
+            if body.get("order_class") == "mleg":
+                legs = [(str(lg["symbol"]), str(lg.get("side")), str(lg.get("position_intent") or ""),
+                         units * float(str(lg.get("ratio_qty", "1")))) for lg in body.get("legs") or []]
+            else:
+                legs = [(str(body["symbol"]), str(body.get("side")), str(body.get("position_intent") or ""), units)]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not legs or units <= 0:
+            return False
+        cid = str(body.get("client_order_id") or "")
+        symbols = {sym for sym, *_ in legs}
+        for t in self.ib.openTrades():
+            if self._origin(t.order) != OWN or (t.order.orderRef or "") == cid:
+                continue
+            touched = {bot_symbol(t.contract)} | {bot_symbol(f.contract) for f in getattr(t, "fills", []) or []}
+            if t.contract.secType == "BAG" or touched & symbols:
+                return False  # another own order may already be closing these contracts
+        for sym, side, intent, qty in legs:
+            if not intent.endswith("_to_close") or qty <= 0:
+                return False
+            own = await self.own_net_qty(sym)
+            if (side == "sell" and own + 1e-9 < qty) or (side == "buy" and -own + 1e-9 < qty) \
+                    or side not in ("buy", "sell"):
+                return False
+        return True
 
     async def _is_risk_reducing(self, req: OrderRequest) -> bool:
         """A sell_to_close of whole shares no larger than the bot's own held quantity minus
@@ -806,7 +847,18 @@ class IbkrClient:
     async def submit_raw_order(self, body: dict[str, Any]) -> BrokerOrder:
         fn = self._need_options("submit_raw_order")
         await self._started()
-        self.session.require_write("submit_raw_order")
+        self.session.require_read("submit_raw_order")
+        reducing = await self.raw_is_risk_reducing(body)
+        self.session.require_write("submit_raw_order", risk_reducing=reducing)
+        try:
+            takes_flag = "risk_reducing" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            takes_flag = False
+        if takes_flag:  # the desk re-checks at send: session.require_write(op, risk_reducing=...)
+            return await fn(body, risk_reducing=reducing)
+        if reducing:
+            # a desk that cannot carry the flag would re-check as an opening write
+            self.session.require_write("submit_raw_order")
         return await fn(body)
 
     async def exercise(self, symbol: str) -> None:

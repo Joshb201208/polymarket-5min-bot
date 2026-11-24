@@ -667,3 +667,53 @@ def test_accrued_cash_and_dividend_are_exposed():
         assert str(got["AccruedCash"]) == "-1.25" and str(got["AccruedDividend"]) == "3.50"
         await c.aclose()
     run(go())
+
+
+def test_closing_a_bot_spread_is_risk_reducing_while_stale(tmp_path):
+    """B3: an mleg body whose legs all close the bot's own option positions passes the
+    split gate while markers are stale after a latch; an opening body does not."""
+    from stock_agent.ibkr.ib_types import Contract as C
+
+    long_c = C(secType="OPT", symbol="SPYX", localSymbol="SPYX  261218C00050000", conId=21)
+    short_c = C(secType="OPT", symbol="SPYX", localSymbol="SPYX  261218C00055000", conId=22)
+
+    class Desk:
+        def __init__(self):
+            self.calls = []
+
+        async def submit_raw_order(self, body, *, risk_reducing=False):
+            self.calls.append((body["client_order_id"], risk_reducing))
+            return None
+
+    async def go():
+        ib, c = make()
+        desk = Desk()
+        c.attach_options(desk)
+        await c.connect()
+        c.orders.record_intent("sa-spread-open", client_id=17, submitted_at=datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc))
+        c.orders.record_ids("sa-spread-open", order_id=7, perm_id=777)
+        for eid, con, side in (("0300.01", long_c, "BOT"), ("0301.01", short_c, "SLD")):
+            ib.executions.append(Fill(con, Execution(execId=eid, acctNumber=LIVE, side=side, shares=1, price=1.0,
+                                                    permId=777, clientId=17, orderId=7,
+                                                    orderRef="sa-spread-open")))
+        ib.positions = [Position(LIVE, long_c, 1, 1.0), Position(LIVE, short_c, -1, 1.0)]
+        await c.get_activities()                    # journal the leg fills
+        _stale(tmp_path)
+        close = {"order_class": "mleg", "qty": "1", "client_order_id": "sa-spread-close", "type": "limit",
+                 "limit_price": "-0.5", "legs": [
+                     {"symbol": "SPYX261218C00050000", "side": "sell", "ratio_qty": "1",
+                      "position_intent": "sell_to_close"},
+                     {"symbol": "SPYX261218C00055000", "side": "buy", "ratio_qty": "1",
+                      "position_intent": "buy_to_close"}]}
+        await c.submit_raw_order(close)
+        assert desk.calls == [("sa-spread-close", True)]
+        too_big = {**close, "qty": "2", "client_order_id": "sa-spread-close-2"}
+        with pytest.raises(BrokerError):
+            await c.submit_raw_order(too_big)
+        opening = {**close, "client_order_id": "sa-spread-open-2", "legs": [
+            {**close["legs"][0], "side": "buy", "position_intent": "buy_to_open"},
+            {**close["legs"][1], "side": "sell", "position_intent": "sell_to_open"}]}
+        with pytest.raises(BrokerError):
+            await c.submit_raw_order(opening)
+        await c.aclose()
+    run(go())
