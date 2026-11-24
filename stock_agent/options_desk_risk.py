@@ -7,8 +7,10 @@ from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from stock_agent.ibkr_options_risk import IbkrTier, TierAnchor, TierPolicy
 from stock_agent.options_desk_stress import Dividend, leg_greeks, with_risk_iv
 from stock_agent.options_desk_stress import StressLeg as StressLeg
+from stock_agent.options_desk_stress import american_mark, infer_iv
 
 if TYPE_CHECKING:
     from stock_agent.options_select import ChainView, Selection
@@ -291,6 +293,20 @@ class PackageRisk:
     earnings_eligible: bool = False
     stress_legs: tuple[StressLeg, ...] = ()
     earnings_loss: Decimal | None = None  # certified admission loss for a held R10 structure
+    net_credit: bool | None = None
+    directional_groups: tuple[str, ...] = ()
+
+    @property
+    def verified_xsp(self) -> bool:
+        return (bool(self.stress_legs) and len(self.expirations) == 1
+                and all(leg.xsp_settlement_verified and leg.underlying == "XSP" and leg.expiry == self.expirations[0]
+                        for leg in self.stress_legs))
+
+    @property
+    def short_premium(self) -> bool:
+        # A short leg alone also occurs in a debit vertical. Package cash flow
+        # is journaled separately; missing evidence conservatively counts it.
+        return self.net_credit is not False and any(leg.shares < 0 for leg in self.stress_legs)
 
     def __post_init__(self) -> None:
         if (not self.structure_id or not self.issuer or not self.sector or not self.expirations
@@ -355,6 +371,7 @@ class DeskRiskContext:
     profile: RiskProfile = STANDARD_PROFILE
     stock_betas: Mapping[str, Decimal] | None = None
     session_index: int | None = None
+    tier_anchor: TierAnchor | None = None
 
 
 def stress_legs_from(
@@ -381,6 +398,7 @@ def stress_legs_from(
             quote_at=q.quote_at, spot_at=chain.spot_at, quote_grade=grade,
             quote_delay_s=quote_delay_s if grade == "delayed" else 0,
             assignment_maintenance_floor=assignment_maintenance_floor,
+            xsp_settlement_verified=getattr(q, "xsp_settlement_verified", False),
         ), chain.today))
     return tuple(result)
 
@@ -431,6 +449,8 @@ def package_reasons(
     lots: int, family_limit: Decimal, probation: bool, all_families_probation: bool,
     session_risk: Decimal, session_count: int,
     profile: RiskProfile = STANDARD_PROFILE,
+    tier: TierPolicy | None = None,
+    as_of: date | None = None,
 ) -> tuple[str, ...]:
     if (not equity.is_finite() or equity <= ZERO or type(lots) is not int or lots < 1
             or type(session_count) is not int or session_count < 0
@@ -442,17 +462,24 @@ def package_reasons(
     reasons = []
     if probation and lots != 1:
         reasons.append("desk_probation_lots")
-    if candidate.max_loss <= ZERO or candidate.max_loss > equity * profile.trade_limit(
-        probation=probation, family_limit=family_limit,
-    ):
+    per_trade = profile.trade_limit(probation=probation, family_limit=family_limit)
+    if tier is not None:
+        tier_limit = tier.xsp_trade if candidate.verified_xsp and candidate.short_premium else tier.other_trade
+        per_trade = tier_limit if tier.tier is not IbkrTier.STANDARD else min(per_trade, tier_limit)
+    if candidate.max_loss <= ZERO or candidate.max_loss > equity * per_trade:
         reasons.append("desk_trade_loss")
-    if sum((p.max_loss for p in packages), ZERO) > equity * profile.total_loss:
+    total = profile.total_loss if tier is None or tier.tier is IbkrTier.STANDARD else tier.total
+    slots = profile.structures if tier is None or tier.tier is IbkrTier.STANDARD else tier.slots
+    new_risk = profile.session_risk if tier is None or tier.tier is IbkrTier.STANDARD else tier.new_risk
+    if sum((p.max_loss for p in packages), ZERO) > equity * total:
         reasons.append("desk_total_loss")
-    if len(packages) > profile.structures:
+    if len(packages) > slots:
         reasons.append("desk_structure_count")
-    if session_risk + candidate.max_loss > equity * profile.session_risk:
+    if session_risk + candidate.max_loss > equity * new_risk:
         reasons.append("desk_session_new_risk")
     limit = min(profile.session_count, profile.probation_session_count) if all_families_probation else profile.session_count
+    if tier is not None and tier.tier is not IbkrTier.STANDARD:
+        limit = tier.opens
     if session_count >= limit:
         reasons.append("desk_session_new_count")
     issuer: dict[str, Decimal] = defaultdict(Decimal)
@@ -461,10 +488,11 @@ def package_reasons(
     earnings: dict[str, Decimal] = defaultdict(Decimal)
     assignment: dict[str, Decimal] = defaultdict(Decimal)
     for p in packages:
-        issuer[p.issuer] += p.max_loss
-        sector[p.sector] += p.max_loss
-        for week in {(x.isocalendar().year, x.isocalendar().week) for x in p.expirations}:
-            expiry[week] += p.max_loss
+        if tier is None or not p.verified_xsp:
+            issuer[p.issuer] += p.max_loss
+            sector[p.sector] += p.max_loss
+            for week in {(x.isocalendar().year, x.isocalendar().week) for x in p.expirations}:
+                expiry[week] += p.max_loss
         if p.earnings_spanning:
             earnings[p.issuer] += p.max_loss if p.earnings_loss is None else p.earnings_loss
             if not p.earnings_eligible:
@@ -482,4 +510,66 @@ def package_reasons(
     if gross_assignment > equity * profile.assignment_total:
         reasons.append("desk_assignment_total")
     reasons.extend(greek_reasons(packages, equity))
+    if tier is not None:
+        if as_of is None:
+            raise ValueError("missing I30 stress date")
+        reasons.extend(tier_concentration(packages, equity, tier, as_of))
     return tuple(dict.fromkeys(reasons))
+
+
+def tier_concentration(
+    packages: Sequence[PackageRisk], equity: Decimal, tier: TierPolicy, as_of: date,
+) -> tuple[str, ...]:
+    """Gross authenticated risk, including working reservations. No cross-package IV credit."""
+    reasons = []
+    xsp = tuple(p for p in packages if p.verified_xsp)
+    if sum((p.max_loss for p in packages if p.short_premium), ZERO) > tier.short_premium * equity:
+        reasons.append("ibkr_short_premium_concentration")
+    if sum((p.max_loss for p in xsp), ZERO) > tier.xsp_total * equity:
+        reasons.append("ibkr_xsp_concentration")
+    if len(xsp) > tier.xsp_slots:
+        reasons.append("ibkr_xsp_slots")
+    other = [p.issuer for p in packages if not p.verified_xsp]
+    if len(set(other)) != len(other):
+        reasons.append("ibkr_underlying_slots")
+    weeks = defaultdict(Decimal)
+    bias = defaultdict(int)
+    for p in xsp:
+        weeks[p.expirations[0].isocalendar()[:2]] += p.max_loss
+        if p.short_premium:
+            for right in {leg.right for leg in p.stress_legs if leg.shares < 0}:
+                bias[right] += 1
+    if max(weeks.values(), default=ZERO) > tier.xsp_week * equity:
+        reasons.append("ibkr_xsp_expiry_week")
+    if max(bias.values(), default=0) > tier.same_bias:
+        reasons.append("ibkr_xsp_same_bias")
+    if abs(sum((p.greeks.delta for p in xsp), ZERO)) > tier.xsp_delta * equity:
+        reasons.append("ibkr_xsp_delta")
+    vol_loss = ZERO
+    for p in xsp:
+        pnl = ZERO
+        for leg in p.stress_legs:
+            iv = infer_iv(leg, as_of)
+            pnl += (american_mark(leg, as_of, leg.spot, iv + D(".10"))
+                    - american_mark(leg, as_of, leg.spot, iv)) * leg.shares
+        vol_loss += max(ZERO, -pnl)
+    if vol_loss > tier.xsp_vol_loss * equity:
+        reasons.append("ibkr_xsp_vol_shock")
+    def groups(p: PackageRisk) -> tuple[str, ...]:
+        if p.issuer in {"XSP", "SPX", "SPY", "ES", "MES", "VOO", "IVV"}:
+            return (*p.directional_groups, "SP500")
+        return p.directional_groups or ((p.sector,) if p.sector not in {"Unknown", "Broad Index ETF"} else ())
+
+    directional = defaultdict(Decimal)
+    known_groups = {group for p in packages for group in groups(p)} or {"unclassified"}
+    for p in packages:
+        # These are adverse price directions, not return signs; they never net.
+        signs = {"down" if p.greeks.delta > ZERO else "up"} if p.greeks.delta else {"up", "down"}
+        if p.short_premium:
+            signs |= {"down" if leg.right == "put" else "up" for leg in p.stress_legs if leg.shares < 0}
+        for group in set(groups(p)) or known_groups:
+            for sign in signs:
+                directional[group, sign] += p.max_loss
+    if max(directional.values(), default=ZERO) > tier.directional_cluster * equity:
+        reasons.append("ibkr_directional_cluster")
+    return tuple(reasons)

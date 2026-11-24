@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from stock_agent.ledger import BookSnapshot, OptionLeg
+from stock_agent.margin_capacity import MarginCapacity
 from stock_agent.market_calendar import ET, MarketCalendar, Session
 from stock_agent.options_book import KvOptionsStore
 from stock_agent.options_desk_context import DeskContextService, DeskContextUnavailable
@@ -131,6 +132,27 @@ def test_bootstrap_write_then_restart_and_exact_held_marks(desk):
     desk.age = timedelta(minutes=3)
     with pytest.raises(DeskContextUnavailable, match="marks stale"):
         read(desk, fill)
+
+
+def test_ibkr_opening_anchor_is_persisted_once_and_cannot_be_created_intraday(desk):
+    desk.service.config = SimpleNamespace(BROKER="ibkr")
+    opening = desk.calendar.session_on(desk.calendar.sessions[0]).opens_at
+    capture = opening + timedelta(seconds=15)
+    cap = MarginCapacity(capture, "USD", None, D(10_000), ready=True)
+    account = replace(snapshot(opening), equity=D(10_000), margin_capacity=cap)
+    anchor = desk.service.observe_session_start(capture, snapshot=account)
+    assert anchor is not None and anchor.equity == D(10_000)
+    desk.restart()
+    desk.service.config = SimpleNamespace(BROKER="ibkr")
+    assert desk.service._tier_anchor() == anchor
+    later = capture + timedelta(minutes=1)
+    revised = replace(account, as_of=later, equity=D(25_000), margin_capacity=replace(cap, at=later, equity=D(25_000)))
+    assert desk.service.observe_session_start(later, snapshot=revised) == anchor
+    next_start = desk.calendar.session_on(desk.calendar.sessions[1]).opens_at
+    late = next_start + timedelta(minutes=15)
+    late_snapshot = replace(revised, as_of=late, margin_capacity=replace(revised.margin_capacity, at=late))
+    assert desk.service.observe_session_start(late, snapshot=late_snapshot) is None
+    assert desk.service._tier_anchor() == anchor
 
 
 def test_closed_risk_is_preserved_and_overnight_change_not_double_counted(desk):

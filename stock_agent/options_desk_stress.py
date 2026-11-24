@@ -46,6 +46,7 @@ class StressLeg:
     quote_grade: str | None = None
     quote_delay_s: int = 0
     assignment_maintenance_floor: Decimal = ZERO
+    xsp_settlement_verified: bool = False
 
     def __post_init__(self) -> None:
         numbers = (self.strike, self.spot, self.bid, self.ask, self.beta, self.rate, self.assignment_maintenance_floor)
@@ -59,6 +60,8 @@ class StressLeg:
                 or (self.quote_grade is not None and self.quote_grade not in {"realtime", "delayed", "indicative"})
                 or (self.iv is not None and (not self.iv.is_finite() or not ZERO < self.iv <= 5))):
             raise ValueError("invalid or unsupported stress option leg")
+        if type(self.xsp_settlement_verified) is not bool or self.xsp_settlement_verified and self.underlying != "XSP":
+            raise ValueError("invalid XSP settlement evidence")
 
     def fresh(self, now: datetime, *, max_age: int = 120) -> bool:
         if (now.tzinfo is None or self.quote_at is None or self.spot_at is None
@@ -133,7 +136,8 @@ def american_mark(leg: StressLeg, at: date, spot: Decimal, iv: Decimal) -> Decim
         stock = left + escrow[step]
         for col in range(step + 1):
             exercise = max(0.0, sign * (stock - strike))
-            values[col] = max(exercise, discount * ((1 - p) * values[col] + p * values[col + 1]))
+            continuation = discount * ((1 - p) * values[col] + p * values[col + 1])
+            values[col] = continuation if leg.xsp_settlement_verified else max(exercise, continuation)
             stock = (stock - escrow[step]) * up_squared + escrow[step]
     if not isfinite(values[0]):
         raise ValueError("nonfinite stress repricing")
@@ -210,7 +214,9 @@ class StressScenario:
         return D(".03") if abs(self.price_move) == D(".20") else None
 
 
-def stress_grid(issuers: set[str], at: date, next_session: date) -> tuple[StressScenario, ...]:
+def stress_grid(
+    issuers: set[str], at: date, next_session: date, *, two_sided_index: bool = False,
+) -> tuple[StressScenario, ...]:
     if next_session <= at:
         raise ValueError("risk needs the next exchange session date")
     return tuple(
@@ -218,7 +224,9 @@ def stress_grid(issuers: set[str], at: date, next_session: date) -> tuple[Stress
         for when in (at, next_session)
         for scenario in (
             *(StressScenario("iv", None, ZERO, iv, when) for iv in (-_IV_SHOCK, _IV_SHOCK)),
-            *(StressScenario("index", None, INDEX_SHOCK, iv, when) for iv in (ZERO, -_IV_SHOCK, _IV_SHOCK)),
+            *(StressScenario("index", None, price, iv, when)
+              for price in (INDEX_SHOCK, -INDEX_SHOCK)[:2 if two_sided_index else 1]
+              for iv in (ZERO, -_IV_SHOCK, _IV_SHOCK)),
             *(StressScenario("name", issuer, jump, iv, when) for issuer in sorted(issuers)
               for jump in _NAME_SHOCKS for iv in (ZERO, -_IV_SHOCK, _IV_SHOCK)),
         )
@@ -244,7 +252,7 @@ def _leg_stress(
         spread = (leg.ask - leg.bid) / 2
         future = max(intrinsic, future - spread) if leg.shares > 0 else future + spread
     pnl = (future - leg.midpoint) * leg.shares
-    if leg.shares < 0:
+    if leg.shares < 0 and not leg.xsp_settlement_verified:
         # Gross delivery is tested independently of any contingent long exercise. When
         # ITM, short-option P&L is also bounded by immediate stock delivery + remediation.
         if intrinsic > ZERO:
@@ -310,6 +318,7 @@ def stress_reasons(
     equity: Decimal, maintenance: Decimal, as_of: date, next_session: date, friction: Decimal,
     report_existing: bool = False, baseline_maintenance: Decimal | None = None,
     existing_packages: tuple[tuple[StressLeg, ...], ...] | None = None,
+    two_sided_index: bool = False, verified_reducing_hedge: bool = False,
 ) -> tuple[str, ...]:
     if not all(x.is_finite() for x in (equity, maintenance, friction)) or min(equity, maintenance, friction) < ZERO:
         raise ValueError("invalid account stress inputs")
@@ -321,7 +330,7 @@ def stress_reasons(
     if existing_packages is not None and tuple(leg for row in existing_packages for leg in row) != existing:
         raise ValueError("existing stress package legs do not match the book")
     reasons: set[str] = set()
-    for scenario in stress_grid(issuers, as_of, next_session):
+    for scenario in stress_grid(issuers, as_of, next_session, two_sided_index=two_sided_index):
         # Positions with the same security are deliberately not netted across packages.
         existing_shocks = [_package_stress(row, scenario, as_of) for row in packages]
         candidate_pnl, candidate_delivery = _package_stress(candidate, scenario, as_of)
@@ -329,7 +338,8 @@ def stress_reasons(
         new_pnl = candidate_pnl - friction
         options_pnl = existing_pnl + new_pnl
         stock_pnl = sum((s.shares * s.spot * (scenario.spot_factor(s.issuer, s.beta) - 1) for s in stocks), ZERO)
-        if -options_pnl * 14 > scenario.desk_cap * equity * 20:
+        if (-options_pnl * 14 > scenario.desk_cap * equity * 20
+                and (not verified_reducing_hedge or new_pnl <= ZERO)):
             reasons.add(f"desk_stress_{scenario.kind}")
         account_loss = -(options_pnl + stock_pnl)
         if (scenario.account_cap is not None and account_loss > equity * scenario.account_cap

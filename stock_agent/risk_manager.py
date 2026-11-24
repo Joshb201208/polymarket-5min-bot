@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo
 
 from stock_agent.config import Config
+from stock_agent.ibkr_options_risk import enabled as ibkr_tier_enabled
+from stock_agent.ibkr_options_risk import tier_policy
 from stock_agent.broker_factory import broker_name
 from stock_agent.ledger import BookSnapshot
 from stock_agent.margin_capacity import ENTRY_BUFFER, TRIM_BUFFER, MarginCapacity, MarginProjection
@@ -125,6 +127,8 @@ class TradeIntent:
     option_earnings_date: date | None = None  # earliest plausible release (NY date)
     option_earnings_session_distance: int | None = None  # sessions after entry through that release
     option_event_exit_at: datetime | None = None  # last regular close before it (mandatory exit)
+    option_planned_stop_loss: Decimal | None = None  # all-in loss including both sides' fees
+    option_friction_ratio: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -954,6 +958,7 @@ class RiskManager:
                 existing=existing, candidate=(), stocks=stocks, equity=book.equity,
                 maintenance=book.maintenance, as_of=context.as_of, next_session=context.next_session,
                 friction=_ZERO, report_existing=True, existing_packages=packages,
+                two_sided_index=ibkr_tier_enabled(self.config),
             ))
             beta_delta = sum((s.shares * s.spot * s.beta for s in stocks), _ZERO)
             beta_delta += sum((greeks_from_stress_legs(row.stress_legs, context.as_of).delta * row.stress_legs[0].beta
@@ -991,10 +996,10 @@ class RiskManager:
         try:
             book = self._project_book(snapshot, controls, include_pending=False, allow_unpriced=True)
             delivered = book.stocks.get(broker_symbol.strip().upper()) if broker_symbol else None
-            if broker_action and broker_symbol and delivered is None:
+            if broker_action and broker_symbol and (delivered is None or delivered.watch_only):
                 return ()  # Do not repair unrelated holdings when the delivery's mark is unavailable.
             for stock in book.stocks.values():
-                if stock.qty < 0 and (delivered is None or stock == delivered):
+                if stock.qty < 0 and not stock.watch_only and (delivered is None or stock == delivered):
                     return (TradeIntent(TradeKind.BUY_TO_COVER, stock.symbol, -stock.qty,
                                         stock.mark, reason="unexpected_short"),)
             breaches = self._breaches(book)
@@ -1009,7 +1014,7 @@ class RiskManager:
                     # Prefer the newly delivered name if fully saleable.
                     candidates = [
                         stock for stock in book.stocks.values()
-                        if stock.qty > 0 and stock.qty == stock.qty.to_integral_value()
+                        if not stock.watch_only and stock.qty > 0 and stock.qty == stock.qty.to_integral_value()
                         and self._covered_shares(snapshot, stock.symbol) == 0
                         and (delivered is None or stock == delivered)
                     ]
@@ -1025,7 +1030,7 @@ class RiskManager:
                             or counters.get((breach.kind, breach.key), 0) < self.config.RISK_DRIFT_CONFIRM_SESSIONS):
                         continue
                 candidates = [s for s in book.stocks.values()
-                              if s.qty > 0 and self._contributes(s, breach)
+                              if not s.watch_only and s.qty > 0 and self._contributes(s, breach)
                               and (not broker_action or delivered is None or s == delivered)]
                 candidates.sort(key=lambda s: (s.symbol != broker_symbol, -s.qty * s.mark, s.symbol))
                 cushion = Decimal(0) if broker_action else headroom
@@ -1393,6 +1398,10 @@ class RiskManager:
         reasons = []
         option = kind in {TradeKind.OPTION_OPEN, TradeKind.CASH_SECURED_PUT}
         desk = self._desk_enabled() and option and intent.option_family is not None
+        if option and not desk and broker_name(self.config) == "ibkr":
+            reasons.append("ibkr_options_desk_only")
+        if intent.symbol.strip().upper() in getattr(snapshot, "watch_only_symbols", ()):
+            reasons.append("watch_only_position")
         if controls.pause_new_buys or self.config.RISK_PAUSE_NEW_BUYS:
             reasons.append("entries_paused")
         if (controls.drawdown.paused or (option and controls.drawdown.is_throttled(self.config))
@@ -1574,6 +1583,12 @@ class RiskManager:
             return reject("desk_risk_profile_mismatch")
         if context.as_of != snapshot.as_of.astimezone(_ET).date() or context.next_session <= context.as_of:
             return reject("desk_risk_session_mismatch")
+        tier = None
+        anchor = context.tier_anchor
+        if ibkr_tier_enabled(self.config):
+            if anchor is None or anchor.session != context.as_of or anchor.source_at > now:
+                return reject("ibkr_session_tier_unproved")
+            tier = tier_policy(self.config, anchor.tier)
         if context.brake.reasons:
             return reject(*context.brake.reasons)
         if (context.brake.state.last_observed is None
@@ -1589,10 +1604,11 @@ class RiskManager:
             return reject("desk_quote_grade")
         weak_quote = intent.option_quote_grade != "realtime"
         paper = getattr(self.config, "MODE", None) == "PAPER"
-        if weak_quote and not paper:
+        if weak_quote and (tier is not None or not paper):
             return reject("desk_realtime_required")
         probation = (weak_quote or intent.option_stage == "probation" or context.brake.probation_only
-                     or intent.option_idea_source == "uw_flow")
+                     or intent.option_idea_source == "uw_flow"
+                     or (tier is not None and getattr(intent.option_entry_proof, "native_vol", None) is not None))
         family = spec(intent.option_family)
         if family.wave != 1 or kind != TradeKind.OPTION_OPEN:
             return reject("desk_family_not_wave_one")
@@ -1623,6 +1639,17 @@ class RiskManager:
             if (occ is None or occ.underlying != symbol or occ.expiry != leg.expiry
                     or occ.type != leg.type or _decimal(occ.strike) != _decimal(leg.strike)):
                 return reject("desk_option_contract_mismatch")
+        verified_xsp = (tier is not None and symbol == "XSP" and len(intent.option_stress_legs) == len(legs)
+                        and all(mark.xsp_settlement_verified for mark in intent.option_stress_legs))
+        if tier is not None:
+            if symbol == "XSP" and (not verified_xsp or (legs[0].expiry - context.as_of).days <= 7):
+                return reject("ibkr_xsp_settlement_or_expiry_unproved")
+            if verified_xsp and family.credit and getattr(intent.option_entry_proof, "native_vol", None) is None:
+                return reject("ibkr_native_credit_proof_unavailable")
+            # Until the physical delivery and broker flatten paths are proved,
+            # no new package containing a physical short can pass this stage.
+            if not verified_xsp and any(leg.side == "sell" for leg in legs):
+                return reject("ibkr_physical_delivery_unproved")
         observed_family, _ = classify(legs)
         expected_family = {"protective_put": "long_put", "index_put_hedge": "put_debit_spread"}.get(
             family.family, family.family,
@@ -1636,12 +1663,14 @@ class RiskManager:
         net, debit = map(_decimal, (intent.option_net_premium, intent.option_cash_debit))
         if net == _ZERO or (net < _ZERO) != family.credit or debit != max(_ZERO, net):
             return reject("desk_option_premium_sign")
-        if family.credit and sector != "Broad Index ETF" and not intent.option_earnings_known:
+        if family.credit and not verified_xsp and sector != "Broad Index ETF" and not intent.option_earnings_known:
             return reject("desk_earnings_calendar_unknown")
         event = intent.option_earnings_date
         if event is not None and type(event) is not date:
             return reject("desk_earnings_calendar_unknown")
-        spanning = intent.option_earnings_spanning or event is not None and event <= legs[0].expiry
+        spanning = not verified_xsp and (
+            intent.option_earnings_spanning or event is not None and event <= legs[0].expiry
+        )
         earnings_eligible = net > _ZERO
         if spanning and family.credit:
             # R10: expiry overlap uses the earnings budget; it never permits
@@ -1677,7 +1706,7 @@ class RiskManager:
         candidate_legs = tuple(
             self._delivery_floor(replace(mark, issuer=classified.issuer)) for mark in intent.option_stress_legs
         )
-        if any(not mark.fresh(now) for mark in candidate_legs):
+        if any(not mark.fresh(now, max_age=30 if tier is not None else 120) for mark in candidate_legs):
             return reject("desk_option_stress_stale")
         if intent.option_quote_grade != weakest(mark.quote_grade for mark in candidate_legs):
             return reject("desk_option_quote_grade_mismatch")
@@ -1687,14 +1716,15 @@ class RiskManager:
                 return reject("desk_option_quotes_unsynchronized")
         unknown_dividends = any(mark.dividends is None for mark in candidate_legs)
         short_call = any(mark.right == "call" and mark.contracts < 0 for mark in candidate_legs)
-        if unknown_dividends and (intent.option_dividend_event_known or short_call and (not paper or not probation)):
+        if (not verified_xsp and unknown_dividends
+                and (intent.option_dividend_event_known or short_call and (not paper or not probation))):
             return reject("desk_dividend_schedule_required")
         packages = tuple(tuple(self._delivery_floor(leg) for leg in row.stress_legs)
                          for row in context.portfolio)
         existing_legs = tuple(leg for row in packages for leg in row)
         if not self._desk_book_matches(snapshot, controls, context.portfolio, existing_legs):
             return reject("desk_option_book_mismatch")
-        if any(row.stress_legs[0].underlying == symbol for row in context.portfolio):
+        if not verified_xsp and any(row.stress_legs[0].underlying == symbol for row in context.portfolio):
             return reject("desk_underlying_already_open")
         if any(not mark.fresh(now) for mark in existing_legs):
             return reject("desk_option_stress_stale")
@@ -1711,7 +1741,7 @@ class RiskManager:
         # R3 deliberately limits this gross stock-delivery budget to credit verticals
         # and iron condors. All short legs still enter delivery stress below.
         assignment = _ZERO
-        if family.credit:
+        if family.credit and not verified_xsp:
             assignment = sum((abs(mark.shares) * (mark.strike if mark.right == "put"
                                                   else mark.spot * Decimal("1.20"))
                               for mark in candidate_legs if mark.contracts < 0), _ZERO)
@@ -1726,7 +1756,8 @@ class RiskManager:
             return reject("desk_option_reservation_insufficient")
         candidate = PackageRisk(
             intent.structure_id, classified.issuer, sector, tuple({leg.expiry for leg in legs}),
-            costs.max_loss, greeks, assignment, spanning, earnings_eligible, candidate_legs,
+            costs.max_loss, greeks, assignment, spanning, earnings_eligible, candidate_legs, net_credit=family.credit,
+            directional_groups=classified.clusters,
         )
         before = self._breaches(book)
         equity_before = book.equity
@@ -1734,15 +1765,29 @@ class RiskManager:
         book.equity -= fee
         if book.equity <= _ZERO:
             return reject("nonpositive_projected_equity")
+        if tier is not None:
+            assert anchor is not None
+            admission_equity = anchor.budget_equity(book.equity)
+            stop = intent.option_planned_stop_loss
+            if (stop is None or not _ZERO < _decimal(stop) <= min(costs.max_loss, tier.planned_stop * admission_equity)
+                    or _decimal(stop) < fee):
+                return reject("ibkr_planned_stop_loss")
+            friction = intent.option_friction_ratio
+            ceiling = (tier.condor_friction_max if verified_xsp and family.family == "iron_condor"
+                       else tier.friction_max)
+            if friction is None or not _ZERO < _decimal(friction) <= ceiling:
+                return reject("ibkr_option_friction")
+        else:
+            admission_equity = book.equity
         book.option_loss += costs.max_loss
         book.option_count += 1
         book.reserve_option(costs.cash_reserved, costs.options_bp_reserved, costs.maintenance_reserved)
         reasons = list(package_reasons(
-            candidate=candidate, portfolio=refreshed, equity=book.equity, lots=lots,
+            candidate=candidate, portfolio=refreshed, equity=admission_equity, lots=lots,
             family_limit=Decimal(min(200, max(100, family.per_trade_max_loss_bps))) / 10_000,
             probation=probation, all_families_probation=context.all_families_probation,
             session_risk=context.session_risk, session_count=context.session_count,
-            profile=context.profile,
+            profile=context.profile, tier=tier, as_of=context.as_of,
         ))
         if book.options_buying_power is None or book.options_buying_power < _ZERO:
             reasons.append("options_buying_power")
@@ -1767,16 +1812,18 @@ class RiskManager:
                 reasons.append("account_beta_delta")
             midpoint = sum((mark.midpoint * mark.shares for mark in candidate_legs), _ZERO)
             scenario_friction = costs.cash_reserved - max(_ZERO, worst_net) + max(_ZERO, worst_net - midpoint)
-            if hedge and not hedge_reduces_stress(
+            reducing_hedge = hedge and hedge_reduces_stress(
                 existing_packages=packages, candidate=candidate_legs, stocks=stocks, as_of=context.as_of,
                 issuer=classified.issuer if family.family == "protective_put" else None,
                 friction=scenario_friction,
-            ):
+            )
+            if hedge and not reducing_hedge:
                 reasons.append("desk_pending_stock_buy_priority" if pending_stock else "desk_hedge_stress_benefit")
             reasons.extend(stress_reasons(
                 existing=existing_legs, candidate=candidate_legs, stocks=stocks, equity=equity_before,
                 maintenance=book.maintenance, as_of=context.as_of, next_session=context.next_session,
                 friction=scenario_friction, baseline_maintenance=maintenance_before, existing_packages=packages,
+                two_sided_index=tier is not None, verified_reducing_hedge=tier is not None and reducing_hedge,
             ))
         return RiskVerdict(not reasons, tuple(dict.fromkeys(reasons)), book.totals(),
                            allowed_existing_breaches=tolerated if not reasons else (), option_order_risk=costs)

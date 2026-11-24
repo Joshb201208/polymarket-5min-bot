@@ -845,6 +845,14 @@ class StockAgentScheduler:
         if self._shutdown:
             return
         if snapshot is not None and self._reconciled:
+            provider = getattr(self, "_desk_provider", None)
+            observe = getattr(getattr(provider, "context", None), "observe_session_start", None)
+            if observe is not None:
+                try:
+                    observe(_now_utc(), snapshot=snapshot)
+                except (ArithmeticError, TypeError, ValueError, RuntimeError):
+                    # A missing anchor blocks IBKR option entries, not protection.
+                    logger.warning("options session-start equity anchor unavailable")
             quantities = tuple(sorted((holding.symbol, holding.qty) for holding in snapshot.holdings))
             if self._desk_stock_quantities is not None and quantities != self._desk_stock_quantities:
                 self._queue_desk_stress()  # includes stops and broker-side fills not in ExecutionEngine

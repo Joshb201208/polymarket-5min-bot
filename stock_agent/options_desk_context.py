@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, NamedTuple
 
+from stock_agent.ibkr_options_risk import TierAnchor, advance_tier, enabled, tier_policy
+from stock_agent.margin_capacity import MarginCapacity
 from stock_agent.market_calendar import ET
 from stock_agent.options_book import StructState
 from stock_agent.options_desk_risk import (
@@ -121,7 +123,8 @@ class DeskContextService:
             *(self.spot(symbol) for symbol in names),
         )
         spot_by_symbol = dict(zip(names, spots, strict=True))
-        quotes = {symbol: replace(quote, grade=self.quote_grade) for symbol, quote in quotes.items()}
+        quotes = {symbol: (quote if getattr(quote, "quote_clock_source", None) == "ibkr_gateway"
+                           else replace(quote, grade=self.quote_grade)) for symbol, quote in quotes.items()}
         packages = []
         for row in priced:
             sym = row.underlying
@@ -142,11 +145,13 @@ class DeskContextService:
             )
             f = family_of(row.strategy, row.family)
             credit = f in REGISTRY and REGISTRY[f].credit
+            verified_xsp = (enabled(self.config) and sym == "XSP"
+                            and all(leg.xsp_settlement_verified for leg in risk_legs))
             assignment = sum(
                 (abs(leg.shares) * (leg.strike if leg.right == "put" else leg.spot * Decimal("1.20"))
-                 for leg in risk_legs if credit and leg.contracts < 0), ZERO,
+                 for leg in risk_legs if credit and not verified_xsp and leg.contracts < 0), ZERO,
             )
-            known, event = (True, None) if sym in {"SPY", "QQQ", "IWM"} else (
+            known, event = (True, None) if verified_xsp or sym in {"SPY", "QQQ", "IWM"} else (
                 self.earnings(sym) if self.earnings is not None else (False, None)
             )
             # An unknown event schedule cannot free up the earnings budget.
@@ -177,7 +182,8 @@ class DeskContextService:
                     )
             packages.append(PackageRisk(
                 row.sid, classified.issuer, sector, exps, row.max_loss, greeks_from_stress_legs(risk_legs, day),
-                assignment, spanning, earnings_eligible, risk_legs, earnings_loss,
+                assignment, spanning, earnings_eligible, risk_legs, earnings_loss, net_credit=credit,
+                directional_groups=classified.clusters,
             ))
         return PreparedDeskRisk(positions, tuple(packages), recovery)
 
@@ -215,6 +221,57 @@ class DeskContextService:
                 or (closing and snapshot.as_of < day_session.closes_at)):
             raise DeskContextUnavailable("desk session or snapshot unverified")
         return day, next_session.date
+
+    def _tier_anchor(self) -> TierAnchor | None:
+        if not enabled(self.config):
+            return None
+        from stock_agent.session_records import get
+
+        raw = get(self.ledger.store, "equity_tier")
+        if raw is None:
+            return None
+        return TierAnchor.from_record({k: v for k, v in raw.items() if k not in {"saved_at", "previous"}})
+
+    def current_ibkr_policy(self, now: datetime):
+        """Selector's read-only tier view; final risk still binds the same stored anchor."""
+        anchor = self._tier_anchor()
+        return (tier_policy(self.config, anchor.tier) if anchor is not None and anchor.session == now.astimezone(ET).date()
+                and anchor.source_at <= now else None)
+
+    def observe_session_start(self, now: datetime, *, snapshot: Any) -> TierAnchor | None:
+        """Record the first verified broker NLV in the first 15 minutes, never intraday."""
+        if not enabled(self.config) or snapshot is None:
+            return None
+        from stock_agent.session_records import save_once
+
+        day = now.astimezone(ET).date()
+        session = self.calendar.session_on(day)
+        if session is None or not session.opens_at <= now < session.opens_at + timedelta(minutes=15):
+            return None
+        cap = getattr(snapshot, "margin_capacity", None)
+        if (not isinstance(cap, MarginCapacity) or not cap.ready or cap.currency != "USD"
+                or cap.at.utcoffset() is None or not session.opens_at <= cap.at <= now
+                or not session.opens_at <= snapshot.as_of <= now
+                or max(now - cap.at, now - snapshot.as_of) > timedelta(seconds=60)
+                or cap.equity != _money(snapshot.equity)):
+            return None
+        previous = self.calendar.previous_session(day)
+        with self.ledger.store.transaction():
+            prior = self._tier_anchor()
+            if prior is not None and prior.session == day:
+                return prior
+            anchor = advance_tier(prior, session=day, previous=previous.date if previous is not None else None,
+                                  source_at=cap.at, equity=cap.equity)
+            save_once(self.ledger.store, "equity_tier", day.isoformat(), anchor.to_record())
+            return anchor
+
+    def _brake_policy(self, day: date, snapshot: Any):
+        base = risk_profile_from_config(self.config)
+        anchor = self._tier_anchor()
+        equity = _money(snapshot.equity)
+        if anchor is not None and anchor.session <= day:
+            return tier_policy(self.config, anchor.tier).brake_profile(base), anchor.budget_equity(equity)
+        return base, equity
 
     def _read_brake(self):
         raw, checkpoint = self.ledger.load_desk_brake()
@@ -299,8 +356,7 @@ class DeskContextService:
     def _brake(self, now: datetime, day: date, snapshot: Any, cumulative: Decimal, *, closing: bool, observe: bool,
                history: tuple[date, ...] = ()):
         state, checkpoint = self._read_brake()
-        profile = risk_profile_from_config(self.config)
-        equity = _money(snapshot.equity)
+        profile, equity = self._brake_policy(day, snapshot)
         inception = checkpoint is None
         events = []
         if inception:
@@ -353,6 +409,7 @@ class DeskContextService:
     ) -> DeskRiskContext:
         """No network I/O. Opening calls hold the shared lock through reservation."""
         day, next_day = self._session(now, snapshot, closing=False)
+        anchor = self._tier_anchor()
         positions = self._positions()
         if positions != prepared.positions or {p.sid for p in positions if p.sid != exclude} != {
             p.structure_id for p in prepared.packages
@@ -372,7 +429,7 @@ class DeskContextService:
         return DeskRiskContext(
             day, next_day, prepared.packages, sum((loss for _, loss in eligible), ZERO), len(eligible),
             not active or brake.probation_only, brake,
-            profile=risk_profile_from_config(self.config), session_index=index,
+            profile=risk_profile_from_config(self.config), session_index=index, tier_anchor=anchor,
         )
 
     def close_session(self, now: datetime, *, snapshot: Any, history: tuple[date, ...] = ()) -> bool:
@@ -418,9 +475,10 @@ class DeskContextService:
                 unrealized = self._unrealized(snapshot, self._positions())
                 day = current.astimezone(ET).date()
                 realized, _ = self.ledger.desk_risk_totals(day, through=current)
+                profile, equity = self._brake_policy(completed.date, snapshot)
                 state, checkpoint, events = self._recover(
                     current, completed=completed, state=state, checkpoint=checkpoint, cumulative=realized + unrealized,
-                    equity=_money(snapshot.equity), profile=risk_profile_from_config(self.config), history=history,
+                    equity=equity, profile=profile, history=history,
                 )
                 if events:
                     self.ledger.save_brake(state.to_record(), events, checkpoint=checkpoint)
