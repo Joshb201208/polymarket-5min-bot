@@ -11,6 +11,7 @@ import pytest
 
 from stock_agent.broker import BrokerError, OrderRequest
 from tests.fakes import ET
+from tests.ibkr_fee_cert import ready_for_opens_async
 from tests.fakes.ibkr import FakeGateway, FakeIbkr, client_kwargs, write_gateway_marker
 
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
@@ -286,6 +287,8 @@ def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world,
         b = make(world, gw, monkeypatch)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        await b.get_account()  # connect first: the underlying proof reads contract details
+        await ready_for_opens_async(monkeypatch, b.options, gw)  # the desk's scan-time fee certification
         alerts = _alerts(b)
         legs = open_legs([(s_sym, "sell", 1), (l_sym, "buy", 1)])
         o = await b.submit_raw_order(order_body(legs, 1, -1.05, "sa-cs-open", expect="credit"))
@@ -317,6 +320,8 @@ def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, g
         b = make(world, gw, monkeypatch)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        await b.get_account()  # connect first: the underlying proof reads contract details
+        await ready_for_opens_async(monkeypatch, b.options, gw)  # the desk's scan-time fee certification
         alerts = _alerts(b)
         legs = open_legs([("AAA261218P00050000", "sell", 1), ("AAA261218P00045000", "buy", 1)])
         o = await b.submit_raw_order(order_body(legs, 1, -1.60, "sa-cs-rest", expect="credit"))  # rests
@@ -346,6 +351,8 @@ def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, gw, mon
         b = make(world, gw, monkeypatch)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
+        await b.get_account()  # connect first: the underlying proof reads contract details
+        await ready_for_opens_async(monkeypatch, b.options, gw)  # the desk's scan-time fee certification
         legs = open_legs([("AAA261218P00050000", "sell", 1), ("AAA261218P00045000", "buy", 1)])
         o = await b.submit_raw_order(order_body(legs, 1, -1.60, "sa-cs-pend", expect="credit"))  # rests
         world.clock.advance(5)

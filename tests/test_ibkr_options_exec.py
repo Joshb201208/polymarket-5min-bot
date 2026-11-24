@@ -13,6 +13,7 @@ from stock_agent.ibkr.fills import FillJournal
 from stock_agent.ibkr.options_exec_ibkr import IbkrOptions
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from tests.fakes.clock import SimClock
+from tests.ibkr_fee_cert import ready_for_opens
 from tests.fakes.ibkr import FakeGateway, FakeIbkr
 
 EXP = date(2026, 12, 18)
@@ -25,7 +26,7 @@ def run(c):
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
     clock = SimClock.at_et(2026, 11, 23, 10, 0)
     gw = FakeGateway(clock, cash=10_000.0, account=ACCT)
     gw.add_stock("AAA")
@@ -41,6 +42,7 @@ def world(tmp_path):
     ib.commissionReportEvent.connect(lambda tr, fl, rep: journal.record_commission(rep))
     store = SqliteOrderStore(tmp_path / "orders.sqlite3")
     opts = IbkrOptions(ib, account=ACCT, client_id=17, store=store, journal=journal, clock=clock.now)
+    ready_for_opens(monkeypatch, opts, gw)  # the desk's scan-time fee certification + quotes
     return gw, ib, opts
 
 

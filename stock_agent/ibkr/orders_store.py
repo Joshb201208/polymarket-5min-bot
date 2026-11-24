@@ -36,11 +36,12 @@ CREATE TABLE IF NOT EXISTS option_permission (
 );
 CREATE TABLE IF NOT EXISTS option_route_dark (
   account_fp TEXT NOT NULL,
-  epoch_id TEXT NOT NULL,
   route TEXT NOT NULL,
+  epoch_id TEXT,
   reason TEXT NOT NULL,
   at TEXT NOT NULL,
-  PRIMARY KEY (account_fp, epoch_id, route)
+  alerted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_fp, route)
 );
 """
 
@@ -77,21 +78,27 @@ class _PermissionLatch:
 
 
 class _RouteLatch:
-    """Fee-overrun latch per (account fingerprint, epoch, route): a real commission above
-    the admitted ceiling darkens new opens on that route until an operator reviews it."""
+    """Fee-overrun latch per (stable account fingerprint, route): a real commission above
+    the certified ceiling darkens new opens on that route until an operator reviews it.
+    Not scoped to the book epoch, so a restart or a new epoch never forgets it."""
 
-    def latch_route_dark(self, account_fp: str, epoch_id: str, route: str, *, reason: str, at: datetime) -> bool:
+    def latch_route_dark(self, account_fp: str, route: str, *, reason: str, at: datetime,
+                         epoch_id: str | None = None) -> bool:
         with self._lock:  # type: ignore[attr-defined]
             cur = self._db.execute(  # type: ignore[attr-defined]
-                "INSERT OR IGNORE INTO option_route_dark (account_fp, epoch_id, route, reason, at) VALUES (?,?,?,?,?)",
-                (account_fp, epoch_id, route, reason, at.isoformat()))
+                "INSERT OR IGNORE INTO option_route_dark (account_fp, route, epoch_id, reason, at) VALUES (?,?,?,?,?)",
+                (account_fp, route, epoch_id, reason, at.isoformat()))
             return cur.rowcount == 1
 
-    def dark_routes(self, account_fp: str, epoch_id: str) -> dict[str, dict]:
+    def dark_routes(self, account_fp: str) -> dict[str, dict]:
         rows = self._db.execute(  # type: ignore[attr-defined]
-            "SELECT route, reason, at FROM option_route_dark WHERE account_fp=? AND epoch_id=?",
-            (account_fp, epoch_id)).fetchall()
-        return {r[0]: {"state": "dark", "reason": r[1], "at": r[2]} for r in rows}
+            "SELECT route, reason, at, alerted FROM option_route_dark WHERE account_fp=?", (account_fp,)).fetchall()
+        return {r[0]: {"state": "dark", "reason": r[1], "at": r[2], "alerted": bool(r[3])} for r in rows}
+
+    def mark_route_alerted(self, account_fp: str, route: str) -> None:
+        with self._lock:  # type: ignore[attr-defined]
+            self._db.execute("UPDATE option_route_dark SET alerted=1 WHERE account_fp=? AND route=?",  # type: ignore[attr-defined]
+                             (account_fp, route))
 
 
 class SqliteOrderStore(_PermissionLatch, _RouteLatch):

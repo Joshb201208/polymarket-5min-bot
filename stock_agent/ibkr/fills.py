@@ -146,18 +146,30 @@ class FillJournal:
             self._db.execute("UPDATE execs SET commission=?, commission_currency=? WHERE exec_id=?", (fee, ccy, eid))
 
     # ----------------------------------------------------------------- read side
-    def fee_rows(self, exec_id: str) -> list[dict]:
-        """Every leg execution of the same order and contract as `exec_id` (fee checks)."""
-        one = self._db.execute("SELECT order_ref, con_id, sec_type, client_id FROM execs WHERE exec_id=?",
-                               (str(exec_id),)).fetchone()
-        if one is None:
-            return []
+    def fee_cohort_of(self, exec_id: str) -> tuple[str, int] | None:
+        """(orderRef, conId) of one journalled execution, for the fee check."""
+        one = self._db.execute("SELECT order_ref, con_id FROM execs WHERE exec_id=?", (str(exec_id),)).fetchone()
+        return None if one is None else (str(one[0]), int(one[1]))
+
+    def fee_cohorts(self) -> list[tuple[str, int]]:
+        """Every (orderRef, conId) of our own option leg executions (bind-time fee sweep)."""
+        return [(str(r[0]), int(r[1])) for r in self._db.execute(
+            "SELECT DISTINCT order_ref, con_id FROM execs WHERE sec_type='OPT' AND client_id=? AND order_ref LIKE ?",
+            (self.our_client_id, OUR_PREFIX + "%"))]
+
+    def fee_rows(self, order_ref: str, con_id: int, *, client_id: int) -> list[dict]:
+        """Newest revision of each execution of one of our option legs (one order, one
+        contract, our client id): the same correction truth as activities()."""
         rows = self._db.execute(
-            "SELECT exec_id, shares, commission, commission_currency FROM execs WHERE order_ref=? AND con_id=?",
-            (one[0], one[1])).fetchall()
-        return [{"exec_id": r[0], "shares": float(r[1]), "commission": r[2], "currency": r[3],
-                 "order_ref": one[0], "con_id": int(one[1]), "sec_type": one[2], "client_id": int(one[3])}
-                for r in rows]
+            "SELECT exec_id, correction_key, rank, perm_id, shares, commission, commission_currency FROM execs"
+            " WHERE order_ref=? AND con_id=? AND client_id=? AND sec_type='OPT'",
+            (str(order_ref), int(con_id), int(client_id))).fetchall()
+        newest: dict[str, tuple] = {}
+        for r in rows:
+            if r[1] not in newest or r[2] > newest[r[1]][2]:
+                newest[r[1]] = r
+        return [{"exec_id": r[0], "perm_id": int(r[3] or 0), "shares": float(r[4]), "commission": r[5],
+                 "currency": r[6]} for r in sorted(newest.values())]
 
     def activities(self, *, after: datetime | None = None, order_id: str | None = None) -> list[dict]:
         q = "SELECT * FROM execs"

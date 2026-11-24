@@ -97,6 +97,9 @@ def make(world, gw, monkeypatch, *, level: int | None = 3, account: str = ACCOUN
     client.on_option_permission_dark = lambda family, title, body: alerts.append((family, title, body))
     run(client.get_account())                          # connect: the account fingerprint comes from the session
     client.book_epoch_id = EPOCH                        # the scheduler sets this after a bound preflight
+    from tests.ibkr_fee_cert import ready_for_opens
+
+    ready_for_opens(monkeypatch, client.options, gw)    # the desk's scan-time fee certification
     if hasattr(client.options, "what_if_timeout_s"):
         client.options.what_if_timeout_s = 0.05         # keep the ambiguous-timeout case fast
     return client, alerts
@@ -291,3 +294,22 @@ def test_attestation_for_another_epoch_is_pending(world, gw, monkeypatch):
     assert run(b.option_open_permission(DEBIT, minimum_level=2, epoch_id="ep-000000000002")) == "pending"
     b.book_epoch_id = None
     assert run(b.option_open_permission(DEBIT, minimum_level=2)) == "pending"            # no epoch at all
+
+
+def test_fee_overrun_before_bind_darkens_smart_and_alerts_once_after_bind(world, gw, monkeypatch):
+    """Strategy/lead blocker 2: an overrun commission arriving before the scheduler binds the
+    epoch and the alert callback still latches the route (by account fingerprint) and raises
+    exactly one critical alert once bound; exits stay open."""
+    client, alerts = make(world, gw, monkeypatch)
+    client.on_option_permission_dark = None            # before _sync_session_broker wires it
+    client.book_epoch_id = None
+    gw.behaviour.option_commission_per_contract = 5.0  # synthetic: above the SMART ceiling
+    run(client.options.submit_raw_order(_legs_body(CREDIT, "sa-fee-1")))
+    gw.pump()
+    assert set(client.options.option_route_state()) == {"SMART"} and alerts == []
+    client.book_epoch_id = EPOCH                       # bind
+    client.on_option_permission_dark = lambda family, title, body: alerts.append((family, title, body))
+    for _ in range(2):
+        with pytest.raises(BrokerError):
+            run(client.option_fee_bound("AAA", now=world.clock.now()))
+    assert [a[0] for a in alerts] == ["route_SMART"]

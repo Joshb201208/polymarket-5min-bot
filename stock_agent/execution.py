@@ -55,8 +55,8 @@ class ExecSettings:
     fill_poll_seconds: float = 2.0
     cancel_confirm_seconds: float = 30.0
     stop_renew_days: int = 7                # renew GTC stops this close to their expiry
-    # Alpaca cancels GTC orders after 90 days; IBKR's GTC life is shorter in practice
-    # (I23: 80 days, renewed stop_renew_days before), so one value serves both brokers.
+    # Capped by the broker's capabilities.gtc_life_days (Alpaca 90; IBKR 80 per I23),
+    # stops renewed stop_renew_days before the effective expiry.
     gtc_life_days: int = 90                 # Alpaca cancels GTC orders after 90 days
     gap_exit_after_minutes: float = 5.0     # a long at/below its stop this long in session -> hard-stop exit
     max_model_exits_per_session: int = 4    # A8; hard stops / covers / normalise are uncapped

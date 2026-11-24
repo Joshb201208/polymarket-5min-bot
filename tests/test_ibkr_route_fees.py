@@ -19,6 +19,7 @@ from stock_agent.ibkr.options_exec_ibkr import IbkrOptions
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from tests.fakes.clock import SimClock
 from tests.fakes.ibkr import FakeGateway, FakeIbkr
+from tests.ibkr_fee_cert import gateway_quotes
 
 EXP = date(2026, 12, 18)
 P50, P45 = "AAA261218P00050000", "AAA261218P00045000"
@@ -65,7 +66,9 @@ def world(tmp_path):
         opts.on_commission(rep)
 
     ib.commissionReportEvent.connect(on_commission)
-    return SimpleNamespace(gw=gw, ib=ib, opts=opts, alerts=alerts, clock=clock)
+    opts.quotes = gateway_quotes(gw)
+    run(opts.option_fee_bound("AAA", now=clock.now()))  # the scan's certification
+    return SimpleNamespace(gw=gw, ib=ib, opts=opts, alerts=alerts, clock=clock, store=store, journal=journal)
 
 
 def _smart_bound(w) -> Decimal:
@@ -89,7 +92,7 @@ def test_overrun_darkens_the_whole_route_once_and_exits_still_go(world):
     run(w.opts.submit_raw_order(body(OPEN, -1.05, "sa-rf-2")))
     w.gw.pump()
     assert set(w.opts.option_route_state()) == {"SMART"}
-    assert len(w.alerts) == 1 and w.alerts[0][0] == "route_SMART"
+    assert len(w.alerts) == 1 and w.alerts[0][0] == "route_SMART" and w.alerts[0][1].startswith("IBKR SMART")
     with pytest.raises(BrokerError):  # preselect: no fee bound, so the desk certifies nothing
         run(w.opts.option_fee_bound("AAA", now=w.clock.now()))
     with pytest.raises(BrokerError) as e:  # send
@@ -150,6 +153,159 @@ def test_sell_leg_proceeds_above_the_reserve_horizon_refuse_an_open_only(world):
     with pytest.raises(BrokerError) as e:
         run(w.opts.submit_raw_order(body(OPEN, -1.05, "sa-rf-6")))
     assert "horizon" in e.value.message and w.opts.store.lookup("sa-rf-6") is None
+
+
+def _no_new_open(w, cid, **kw):
+    with pytest.raises(BrokerError) as e:
+        run(w.opts.submit_raw_order(body(OPEN, -1.05, cid), **kw))
+    assert e.value.kind == "guard" and w.opts.store.lookup(cid) is None
+    return e.value.message
+
+
+def _exit_still_goes(w, cid):
+    o = run(w.opts.submit_raw_order(body(CLOSE, 5.00, cid), risk_reducing=True))
+    assert o is not None and w.opts.store.lookup(cid) is not None
+
+
+def test_open_without_a_scan_certification_is_refused_and_an_exit_is_not(world):
+    w = world
+    w.opts._certified.clear()  # e.g. a restart between scan and send
+    assert "no fee certification" in _no_new_open(w, "sa-fc-1")
+    _exit_still_goes(w, "sa-fc-x1")
+
+
+@pytest.mark.parametrize("quote", [None, (2.0, None), (2.0, 0.0), (2.0, float("nan")), (2.0, float("inf"))])
+def test_open_needs_a_finite_positive_sell_leg_ask(world, quote):
+    w = world
+
+    async def quotes(symbols):
+        return {} if quote is None else {s: quote for s in symbols}
+
+    w.opts.quotes = quotes
+    assert "no current ask" in _no_new_open(w, "sa-fc-2")
+    _exit_still_goes(w, "sa-fc-x2")
+
+
+def test_no_quote_source_refuses_an_open(world):
+    w = world
+    w.opts.quotes = None
+    assert "no current ask" in _no_new_open(w, "sa-fc-3")
+    _exit_still_goes(w, "sa-fc-x3")
+
+
+def test_crossing_into_an_expired_schedule_refuses_an_open(world):
+    w = world
+    w.clock.set_et(2027, 1, 4, 10, 0)  # past the dated row; the certification was for another day
+    assert "another route or day" in _no_new_open(w, "sa-fc-4")
+    w.opts._certified["AAA"] = (w.opts._certified["AAA"][0], "SMART", date(2027, 1, 4))
+    assert "no IBKR option fee schedule" in _no_new_open(w, "sa-fc-5")
+    _exit_still_goes(w, "sa-fc-x4")
+
+
+def test_a_changed_bound_is_never_grown_at_send(world, monkeypatch):
+    w = world
+    from dataclasses import replace
+
+    monkeypatch.setattr(fees, "SCHEDULES", (replace(fees.SCHEDULES[0], sec_sell_reserve=Decimal("1")),))
+    assert "changed since certification" in _no_new_open(w, "sa-fc-6")
+
+
+def test_send_stores_exactly_the_certified_number(world):
+    w = world
+    w.opts._certified["AAA"] = (Decimal("3.5963"), "SMART", date(2026, 11, 24))
+    run(w.opts.submit_raw_order(body(OPEN, -1.05, "sa-fc-7")))
+    assert w.opts.store.lookup("sa-fc-7").fee_cap == 3.5963
+
+
+def _journal_over(w, cid="sa-rf-r", fee=50.0, eid="0000cccc.01"):
+    w.store.record_intent(cid, client_id=17, submitted_at=w.clock.now(), qty=1.0, fee_cap=3.0, route="SMART")
+    c, ex = _exec(1, eid, 1.0, cid)
+    ex.time = w.clock.now()
+    w.journal.record_execution(c, ex)
+    rep = SimpleNamespace(execId=eid, commission=fee, currency="USD")
+    w.journal.record_commission(rep)
+    return rep
+
+
+def test_overrun_replayed_before_bind_darkens_the_route_after_bind_with_one_alert(world):
+    w = world
+    fp = w.opts.account_fp
+    w.opts.account_fp = lambda: None          # initial resync: account/epoch/alerts not bound yet
+    w.opts.on_permission_dark = None
+    w.opts.on_commission(_journal_over(w))
+    assert w.store.dark_routes("fp0000") == {}
+    w.opts.account_fp, w.opts.on_permission_dark = fp, (lambda *a: w.alerts.append(a))  # bind
+    with pytest.raises(BrokerError):           # the first open-side call sweeps the journal
+        run(w.opts.option_fee_bound("AAA", now=w.clock.now()))
+    assert set(w.opts.option_route_state()) == {"SMART"}
+    with pytest.raises(BrokerError):
+        run(w.opts.option_fee_bound("AAA", now=w.clock.now()))
+    assert len(w.alerts) == 1
+    _exit_still_goes(w, "sa-fc-x5")
+
+
+def test_alert_waits_for_the_wiring_and_is_sent_once(world):
+    w = world
+    w.opts.on_permission_dark = lambda *a: False  # the client wrapper before the scheduler wires it
+    w.opts.on_commission(_journal_over(w))
+    assert set(w.opts.option_route_state()) == {"SMART"} and not w.alerts
+    w.opts.on_permission_dark = lambda *a: w.alerts.append(a)
+    for _ in range(2):
+        _no_new_open(w, "sa-fc-8")
+    assert len(w.alerts) == 1
+
+
+def test_latch_survives_a_restart_and_a_new_epoch(world, tmp_path):
+    w = world
+    w.opts.on_commission(_journal_over(w))
+    again = IbkrOptions(w.ib, account=ACCT, client_id=17, store=SqliteOrderStore(tmp_path / "orders.sqlite3"),
+                        journal=w.journal, clock=w.clock.now)
+    again.account_fp, again.epoch_id = (lambda: "fp0000"), (lambda: "epoch0002")
+    again.on_permission_dark = lambda *a: w.alerts.append(a)
+    assert set(again.option_route_state()) == {"SMART"}
+    with pytest.raises(BrokerError):
+        run(again.option_fee_bound("AAA", now=w.clock.now()))
+    assert len(w.alerts) == 1  # alerted before the restart; not again
+
+
+def test_alert_names_the_offending_fill_rate_not_the_average(world):
+    w = world
+    w.store.record_intent("sa-rf-m", client_id=17, submitted_at=w.clock.now(), qty=3.0, fee_cap=3.0,
+                          route="SMART")
+    for i, fee in ((1, 1.0), (2, 1.0), (3, 3.5)):  # average 1.83 is under the cap; one fill is not
+        c, ex = _exec(1, f"0000dddd{i}.01", 1.0, "sa-rf-m")
+        ex.time = w.clock.now()
+        w.journal.record_execution(c, ex)
+        rep = SimpleNamespace(execId=f"0000dddd{i}.01", commission=fee, currency="USD")
+        w.journal.record_commission(rep)
+        w.opts.on_commission(rep)
+    assert "a fill at 3.5000 per contract" in w.opts.option_route_state()["SMART"]["reason"]
+
+
+def test_a_corrected_execution_replaces_its_earlier_revision(world):
+    w = world
+    w.store.record_intent("sa-rf-c", client_id=17, submitted_at=w.clock.now(), qty=1.0, fee_cap=3.0,
+                          route="SMART")
+    for eid, fee in (("0000eeee.01", None), ("0000eeee.02", 2.0)):  # .02 corrects .01
+        c, ex = _exec(1, eid, 1.0, "sa-rf-c")
+        ex.time = w.clock.now()
+        w.journal.record_execution(c, ex)
+    w.journal.record_commission(SimpleNamespace(execId="0000eeee.01", commission=9.0, currency="USD"))
+    w.journal.record_commission(SimpleNamespace(execId="0000eeee.02", commission=2.0, currency="USD"))
+    w.opts.on_commission(SimpleNamespace(execId="0000eeee.02"))
+    assert w.opts.option_route_state() == {}
+
+
+def test_another_client_ids_fill_with_our_ref_is_not_ours(world):
+    w = world
+    w.store.record_intent("sa-rf-o", client_id=17, submitted_at=w.clock.now(), qty=1.0, fee_cap=3.0,
+                          route="SMART")
+    c, ex = _exec(1, "0000ffff.01", 1.0, "sa-rf-o")
+    ex.time, ex.clientId = w.clock.now(), 0  # a manual TWS fill typed with our prefix
+    w.journal.record_execution(c, ex)
+    w.journal.record_commission(SimpleNamespace(execId="0000ffff.01", commission=50.0, currency="USD"))
+    w.opts.on_commission(SimpleNamespace(execId="0000ffff.01"))
+    assert w.opts.option_route_state() == {}
 
 
 def test_unproved_underlying_gives_no_smart_bound(world, monkeypatch):
