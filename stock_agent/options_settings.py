@@ -37,6 +37,9 @@ class OptionsMode(StrEnum):
         return self is not OptionsMode.OFF
 
 
+_LEGACY_FAMILIES = ("long_call", "long_put", "call_debit_spread", "put_debit_spread")
+
+
 @dataclass(frozen=True)
 class OptionsSettings:
     mode: OptionsMode = OptionsMode.DEFINED_RISK
@@ -72,6 +75,10 @@ class OptionsSettings:
     # order handling
     fill_wait_seconds: int = 60
     fill_poll_seconds: float = 2.0
+    # options desk (INTERFACES.md §1); declared on Config by slice I, read here only
+    engine_v2: bool = False
+    desk_enabled: bool = False
+    families: tuple[str, ...] = _LEGACY_FAMILIES
 
 
 _LEGACY_FALSE = {"false", "0", "no", "off"}
@@ -122,4 +129,27 @@ def load_options_settings(config: Any = None, environ: Mapping[str, str] | None 
         v = _get(config, cfg_name)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             shared[field_name] = type(getattr(base, field_name))(v)
-    return replace(base, mode=resolve_mode(config, environ), **shared)
+    desk = {
+        "engine_v2": _flag(_get(config, "OPTIONS_ENGINE_V2")),
+        "desk_enabled": _flag(_get(config, "OPTIONS_DESK_ENABLED")),
+        "families": _families(_get(config, "OPTIONS_FAMILIES")),
+    }
+    return replace(base, mode=resolve_mode(config, environ), **shared, **desk)
+
+
+def _flag(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _families(v: Any) -> tuple[str, ...]:
+    if v is None:
+        return _LEGACY_FAMILIES
+    items = v.split(",") if isinstance(v, str) else list(v) if isinstance(v, (list, tuple, set, frozenset)) else None
+    if items is None:
+        return _LEGACY_FAMILIES
+    out = tuple(dict.fromkeys(str(x).strip().lower() for x in items if str(x).strip()))
+    return out

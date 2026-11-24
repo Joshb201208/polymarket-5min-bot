@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 
 from stock_agent.options_settings import OptionsSettings
+from stock_agent.options_structs import LegSpec  # noqa: F401  (re-exported; one shape for every slice)
 
 MULTIPLIER = 100
 _OCC = re.compile(r"^([A-Z.]{1,6})(\d{6})([CP])(\d{8})$")
@@ -98,6 +99,11 @@ class ContractQuote:
     open_interest: int | None = None
     delta: float | None = None
     iv: float | None = None
+    # options desk (INTERFACES.md §5); defaults describe today's Alpaca indicative quotes
+    grade: str = "indicative"
+    source: str = "alpaca"
+    greeks_source: str | None = None  # "orats" when delta/iv come from ORATS (needed by credit families)
+    volume: int | None = None
 
     @property
     def mid(self) -> float | None:
@@ -150,24 +156,6 @@ def quote_problem(q: ContractQuote, now: datetime, s: OptionsSettings, *, need_b
 
 
 # ---------------------------------------------------------------- proposal
-@dataclass(frozen=True)
-class LegSpec:
-    symbol: str
-    side: str  # buy | sell (opening side)
-    type: str
-    strike: float
-    expiry: date
-    ratio: int = 1
-
-    @property
-    def open_intent(self) -> str:
-        return "buy_to_open" if self.side == "buy" else "sell_to_open"
-
-    @property
-    def close_intent(self) -> str:
-        return "sell_to_close" if self.side == "buy" else "buy_to_close"
-
-
 @dataclass(frozen=True)
 class Proposal:
     underlying: str
@@ -341,6 +329,14 @@ class ExitReason(StrEnum):
     REPAIR = "repair"
     ADOPTED_EXPIRY = "adopted_near_expiry"
     MANUAL = "manual"
+    # options desk families (new members only; legacy values unchanged)
+    EVENT_EXIT = "event_exit"
+    SHORT_DELTA = "short_delta"
+    SHORT_EXTRINSIC = "short_extrinsic"
+    MAX_HOLD = "max_hold"
+    DTE_EXIT = "dte_exit"
+    MANDATE_END = "mandate_end"
+    COVERAGE = "coverage"
 
 
 @dataclass(frozen=True)

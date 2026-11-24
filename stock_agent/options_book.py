@@ -104,6 +104,23 @@ class Structure:
     closed_at: str | None = None
     entry_greeks: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # options desk (INTERFACES.md §3). Defaults keep old blobs decoding, and
+    # 691e98a's from_dict drops these keys, so a rollback still reads the book.
+    family: str | None = None  # Family value; None = legacy, derived from strategy
+    view: str | None = None
+    role: str | None = None
+    max_profit: float | None = None  # dollars, whole structure; None = unbounded or unknown
+    breakevens: list[float] = field(default_factory=list)
+    bp_reserved: float | None = None  # dollars, Alpaca cost basis
+    net_open_ps: float | None = None  # signed per share from fills: + debit, - credit
+    quote_grade: str | None = None
+    stage_at_entry: str | None = None
+    idea_id: str | None = None
+    idea_source: str | None = None
+    equity_link: dict[str, Any] | None = None
+    roll_of: str | None = None
+    rolled_to: str | None = None
+    policy_version: str | None = None
 
     @property
     def st(self) -> StructState:
