@@ -702,6 +702,17 @@ class FakeGateway:
         self._order_error(rec, 202, f"Order Canceled - reason:{reason}")
         self._status(rec)
 
+    def reject_late(self, order_ref: str | None = None, code: int = 201, msg: str | None = None) -> None:
+        """An asynchronous rejection of an already-acknowledged working order (an error on
+        errorEvent after placeOrder returned), e.g. a permission refusal applied at the exchange
+        route. Defaults to the permission text (ASSUMPTIONS FK-14). Without an orderRef it
+        rejects the most recently placed working order."""
+        working = self.open_orders()
+        recs = [r for r in working if r.order.orderRef == order_ref] if order_ref else working[-1:]
+        assert recs, f"no working order with orderRef {order_ref!r}"
+        for rec in recs:
+            self._reject(rec, code, msg or self.behaviour.permission_reject_text)
+
     def cancel_gtc_for(self, symbol: str, reason: str = "corporate action") -> None:
         """IBKR may cancel resting GTC orders on a corporate action (ASSUMPTIONS)."""
         for rec in self.open_orders():
