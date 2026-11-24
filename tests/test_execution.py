@@ -1179,3 +1179,29 @@ def test_margin_trim_skips_when_its_symbol_is_no_longer_first(world, tmp_path, m
     res = run(eng.exit(_margin_intent(eng)))
     assert res.status == IntentStatus.SKIPPED and "ZZZ first" in res.reason
     assert a.position("AAA").qty == 10
+
+
+def _manage_only(eng, sym, managed):
+    """Live-ledger shape (lead ruling 3): the bot's journal holds `managed` of the position."""
+    import dataclasses
+    from decimal import Decimal
+
+    snap = eng.ledger.last_snapshot()
+    hs = tuple(dataclasses.replace(h, managed_qty=Decimal(managed)) if h.symbol == sym else h
+               for h in snap.holdings)
+    eng.ledger._snapshot = dataclasses.replace(snap, holdings=hs)
+
+
+def test_stop_and_exit_are_sized_to_manageable_qty_not_the_broker_qty(world, tmp_path, monkeypatch):
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    a.seed_position("AAA", 10, 45.0)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    run(eng.ledger.refresh("t"))
+    _manage_only(eng, "AAA", 6)  # 4 shares were added by hand: watch-only
+    run(eng.ensure_protection())
+    (stop,) = _stops(a, "AAA")
+    assert stop.qty == 6
+    res = run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model")))
+    assert res.filled_qty == 6 and a.position("AAA").qty == 4 and _no_shorts(a)

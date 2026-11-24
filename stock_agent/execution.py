@@ -1150,6 +1150,9 @@ class ExecutionEngine:
             if pos is None or not pos.is_long:
                 return self._skip(intent, "no long position at the broker", "nothing_to_sell")
             want_qty = min(want_qty, pos.qty, float(await self._free_shares(intent.symbol, pos, own_only=True)))
+        cap = self._manageable_cap(intent.symbol)
+        if cap is not None:  # lead ruling 3: never sell the watch-only / operator lot
+            want_qty = min(want_qty, cap)
         if want_qty <= 0:
             return self._skip(intent, "nothing to sell", "nothing_to_sell")
         if not margin_trim:  # a margin trim never closes a short call to free shares
@@ -1204,6 +1207,15 @@ class ExecutionEngine:
         if filled > 0:
             self._signal_stock_fill(it.symbol)
         return ExecResult(it.intent_id, it.symbol, status, filled, avg, last.status, last.id)
+
+    def _manageable_cap(self, symbol: str) -> float | None:
+        """Holding.manageable_qty when the ledger tracks a managed quantity (live IBKR);
+        None (no cap) for the implicit whole-position book. Only ever lowers a sell."""
+        snap = self.ledger.last_snapshot() if hasattr(self.ledger, "last_snapshot") else None
+        h = snap.holding(symbol) if snap is not None else None
+        if h is None or (getattr(h, "managed_qty", None) is None and not getattr(h, "watch_only", False)):
+            return None
+        return float(h.manageable_qty)
 
     async def _free_shares(self, symbol: str, pos: BrokerPosition, *, own_only: bool = False) -> Decimal:
         """Shares we could sell after cancelling sell orders (only the bot's own when
@@ -1435,6 +1447,9 @@ class ExecutionEngine:
         if pos2 is None or not pos2.is_long:
             return
         qty = min(coverable, pos2.free_whole_qty)
+        cap = self._manageable_cap(sym)
+        if cap is not None:  # lead ruling 3: stops cover Holding.manageable_qty only
+            qty = min(qty, float(int(cap)))
         if qty < 1:
             rep.uncoverable.append(sym)
             return
