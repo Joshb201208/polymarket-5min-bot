@@ -705,10 +705,16 @@ class OptionsLedger:
             self._score(c, sid)
 
     def _score(self, c, sid: str) -> None:
-        """pnl_live_equiv via slice J's model.  Every filled order becomes one
-        Execution from its per-leg fills (opt_fills) and the leg quotes stored on
-        the order; resolved legs become proven Settlements.  Anything missing
-        leaves pnl NULL with the model's reason: never the paper number."""
+        """pnl_live_equiv via slice J's model, one Execution per proved fill slice.
+
+        The haircut is nonlinear (a sub-mid fill is clamped to the model, a worse one
+        is kept), so slices of one order are never averaged first: each slice is
+        scored with its own units, per-leg prices, broker fill time and the leg quote
+        in force at that time, and the model sums them.  If any slice cannot be
+        proved (no fills, no broker time, legs not in the structure's lot ratio,
+        fills not covering the order's filled qty) the whole trade is unscorable:
+        pnl NULL with the reason, never an order average, a local clock or paper.
+        The R denominator is ``max_loss_usd``, the certified loss pinned at open."""
         s = self._struct(c, sid)
         leg_rows = self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? ORDER BY leg_no", (sid,))
         ratio = {lg["contract"]: int(lg["ratio"]) for lg in leg_rows}
@@ -716,38 +722,27 @@ class OptionsLedger:
         reason = None
         for o in self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? AND filled_qty > 0 ORDER BY prepared_at,"
                             " CASE purpose WHEN 'open' THEN 0 ELSE 1 END, attempt", (sid,)):
-            fills = self._q(c, "SELECT contract, SUM(qty) AS q, SUM(qty * price) AS v, MAX(at) AS at FROM opt_fills"
-                               " WHERE client_order_id=? GROUP BY contract", (o["client_order_id"],))
-            if not fills:
-                one = self._single_leg_exec(o, leg_rows)
-                if one is None:
-                    reason = reason or f"no leg fills for {o['client_order_id']}"
-                else:
-                    execs.append(one)
+            got = self._order_slices(c, o, ratio)
+            if isinstance(got, str):
+                reason = reason or got
                 continue
-            quotes = json.loads(o["leg_quotes_json"] or "{}")
-            at = _dt(max(f["at"] for f in fills)) or _dt(o["terminal_at"])
-            legs = []
-            for f in fills:
-                q = quotes.get(f["contract"])
-                legs.append(_hc.LegFill(
-                    symbol=f["contract"], side="buy" if int(f["q"]) > 0 else "sell",
-                    ratio=ratio.get(f["contract"], 1), price=float(f["v"]) / int(f["q"]),
-                    quote=None if q is None else _hc.LegQuote(q[0], q[1], _dt(q[2]))))
-            execs.append(_hc.Execution(kind="open" if o["purpose"] == "open" else "close", at=at,
-                                       units=int(o["filled_qty"]), grade=o["quote_grade"], legs=legs,
-                                       actual_fees=o["actual_fees_usd"]))
+            execs.extend(got)
+        execs.sort(key=lambda e: (e.at, 0 if e.kind == "open" else 1))
         setts = [_hc.Settlement(kind=lg["resolved_kind"], symbol=lg["contract"],
                                 contracts=int(lg["ratio"]) * int(lg["resolved_qty"] or 0),
                                 cashflow=round(-float(lg["resolved_net"]) * MULTIPLIER * int(lg["resolved_qty"] or 0), 2),
                                 proven=True)
-                 for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? AND resolved_kind IN"
-                                      " ('expiry','assignment','exercise')", (sid,))]
+                 for lg in leg_rows if lg["resolved_kind"] in ("expiry", "assignment", "exercise")]
         ml = float(s["max_loss_usd"]) or None
         if reason is None:
-            base = _hc.pnl_live_equiv(execs, setts, max_loss=ml, max_quote_age_s=self.max_quote_age_s)
-            stress = _hc.pnl_live_equiv(execs, setts, max_loss=ml, stress=True, max_quote_age_s=self.max_quote_age_s)
-            pnl, spnl, reason, fees = base.pnl, stress.pnl, base.reason, base.fees
+            try:
+                base = _hc.pnl_live_equiv(execs, setts, max_loss=ml, max_quote_age_s=self.max_quote_age_s)
+                stress = _hc.pnl_live_equiv(execs, setts, max_loss=ml, stress=True,
+                                            max_quote_age_s=self.max_quote_age_s)
+                pnl, spnl, reason, fees = base.pnl, stress.pnl, base.reason, base.fees
+            except ValueError as e:  # the model refuses inconsistent evidence (e.g. close exceeds open)
+                pnl = spnl = fees = None
+                reason = f"{e}"
         else:
             pnl = spnl = fees = None
         self._touch(c, sid, pnl_live_equiv_usd=None if pnl is None else round(pnl, 2),
@@ -756,23 +751,58 @@ class OptionsLedger:
                     haircut_model=HAIRCUT_MODEL)
 
     @staticmethod
-    def _single_leg_exec(o: Mapping[str, Any], leg_rows: Sequence[Mapping[str, Any]]) -> Any:
-        """A one-leg structure's order is its leg: the order's signed nets are the
-        leg's price and quote (mid, and natural = the side paid), so it scores
-        without per-leg fills.  None when any of avg/mid/natural is missing, or
-        the structure has more legs (then per-leg data is required)."""
-        if len(leg_rows) != 1 or any(o[k] is None for k in ("avg_net", "mid_net", "natural_net")):
-            return None
-        lg = leg_rows[0]
-        buy = (lg["open_side"] == "buy") == (o["purpose"] == "open")
-        mid, nat = abs(float(o["mid_net"])), abs(float(o["natural_net"]))
-        bid, ask = (2 * mid - nat, nat) if buy else (nat, 2 * mid - nat)
-        ts = _dt(o["prepared_at"])
-        return _hc.Execution(
-            kind="open" if o["purpose"] == "open" else "close", at=_dt(o["terminal_at"]) or ts,
-            units=int(o["filled_qty"]), grade=o["quote_grade"], actual_fees=o["actual_fees_usd"],
-            legs=[_hc.LegFill(symbol=lg["contract"], side="buy" if buy else "sell", ratio=int(lg["ratio"]),
-                              price=abs(float(o["avg_net"])), quote=_hc.LegQuote(bid, ask, ts))])
+    def _order_slices(c, o: Mapping[str, Any], ratio: Mapping[str, int]) -> list[Any] | str:
+        """The order's fills as proved structure-unit slices, or the reason they can't be.
+
+        Per contract the fills are taken in broker-time order and the i-th fill of every
+        leg forms slice i; each must be ``units x ratio`` of the same whole ``units``.
+        Fees are the order's, apportioned to slices by units."""
+        cid = o["client_order_id"]
+        rows = [dict(r) for r in c.execute(
+            "SELECT evidence_id, contract, qty, price, at FROM opt_fills WHERE client_order_id=?"
+            " ORDER BY at, evidence_id", (cid,)).fetchall()]
+        if not rows:
+            return f"no leg fills for {cid}"
+        by: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            try:
+                r["at_dt"] = _dt(r["at"]) if r["at"] not in (None, "", "None") else None
+            except ValueError:
+                r["at_dt"] = None
+            if r["at_dt"] is None:
+                return f"fill {r['evidence_id']} on {cid} has no broker time"
+            if r["contract"] not in ratio:
+                return f"fill on {cid} for {r['contract']} is not a leg of the structure"
+            by.setdefault(r["contract"], []).append(r)
+        counts = {len(v) for v in by.values()}
+        if len(counts) != 1:
+            return f"leg fills on {cid} do not pair into slices"
+        quotes = json.loads(o["leg_quotes_json"] or "{}")
+        kind = "open" if o["purpose"] == "open" else "close"
+        slices: list[tuple[datetime, int, list[Any]]] = []
+        for i in range(counts.pop()):
+            units = set()
+            legs = []
+            for k, fs in by.items():
+                f = fs[i]
+                q, r_ = abs(int(f["qty"])), ratio[k]
+                if q == 0 or q % r_:
+                    return f"{k} fill of {q} on {cid} is not a whole number of {r_}-lots"
+                units.add(q // r_)
+                qt = quotes.get(k)
+                legs.append(_hc.LegFill(symbol=k, side="buy" if int(f["qty"]) > 0 else "sell", ratio=r_,
+                                        price=float(f["price"]),
+                                        quote=None if qt is None else _hc.LegQuote(qt[0], qt[1], _dt(qt[2]))))
+            if len(units) != 1:
+                return f"leg fills of slice {i + 1} on {cid} break the lot ratio"
+            slices.append((max(fs[i]["at_dt"] for fs in by.values()), units.pop(), legs))
+        total = sum(u for _, u, _ in slices)
+        if total != int(o["filled_qty"]):
+            return f"leg fills on {cid} prove {total} of {o['filled_qty']} filled units"
+        fees = o["actual_fees_usd"]
+        return [_hc.Execution(kind=kind, at=at, units=u, grade=o["quote_grade"], legs=legs,
+                              actual_fees=None if fees is None else float(fees) * u / total)
+                for at, u, legs in slices]
 
     # ---------------------------------------------------------- activities
     def record_activity(self, activity: Mapping[str, Any], *, underlying_price: float | None = None) -> bool:
@@ -1036,6 +1066,15 @@ class OptionsLedger:
             fam = d.get("family") or FAMILY_OF_LEGACY.get(d.get("strategy") or "unknown", "custom")
             src = d.get("idea_source") or ("legacy_adopted" if d.get("source") == "adopted" else d.get("source") or "scan")
             ml_now = float(d["max_loss"]) if d.get("max_loss") is not None else 0.0
+            # R6 denominator: B's certified loss at admission, never rewritten.  Without one
+            # (legacy/adopted) the loss is pinned when the structure first opens.
+            cert = d.get("certified_max_loss")
+            if cert is not None:
+                ml_cert = float(cert)
+            elif old is None or old["state"] == "pending":
+                ml_cert = ml_now
+            else:
+                ml_cert = float(old["max_loss_usd"])
             res = d.get("reservation") or {}
             exps = sorted(str(lg["expiry"]) for lg in legs)
             opened = d.get("opened_at") or (old or {}).get("opened_at") or (now if st != "pending" else None)
@@ -1051,7 +1090,7 @@ class OptionsLedger:
                     " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (sid, d["underlying"], fam, d.get("view") or d.get("direction"), src, d.get("idea_id"),
                      d.get("thesis_id"), d.get("story_id"), d.get("conviction"), st, q_init, q_open, q_closed,
-                     exps[0], exps[-1], d.get("limit_debit"), entry, exit_net, d.get("width"), ml_now,
+                     exps[0], exps[-1], d.get("limit_debit"), entry, exit_net, d.get("width"), ml_cert,
                      ml_now if q_open else 0.0, d.get("max_profit"),
                      float(res.get("cash", ml_now)) if st == "pending" else 0.0,
                      d.get("stage_at_entry") or "active", d.get("quote_grade") or "indicative", d.get("roll_of"),
@@ -1067,7 +1106,7 @@ class OptionsLedger:
                 self._touch(c, sid, state=st, qty_initial=max(old["qty_initial"], q_init), qty_open=q_open,
                             qty_closed=q_closed, entry_net=entry, exit_net=exit_net,
                             max_loss_open_usd=ml_now if q_open else 0.0,
-                            max_loss_usd=max(float(old["max_loss_usd"]), ml_now),
+                            max_loss_usd=ml_cert,
                             cash_reserved_usd=float(res.get("cash", ml_now)) if st == "pending" else 0.0,
                             exit_reason=d.get("exit_reason"), realised_usd=float(realised or 0.0),
                             opened_at=opened, closed_at=closed_at)

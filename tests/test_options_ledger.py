@@ -401,22 +401,25 @@ def test_brake_round_trip_and_events_idempotent(led):
         led.save_brake(state, [("open", "x", {})])
 
 
-def test_single_leg_order_scores_from_its_own_nets_and_strips_sub_mid_fills(tmp_path):
-    """DEFECT-D-01 (slice L): a one-leg structure scores from the order's mid/natural
-    with J's grade lambda; an impossible sub-mid paper fill is fully stripped.
-    Multi-leg orders without per-leg fills stay unscorable (NULL), never paper."""
+def test_single_leg_sub_mid_fill_is_stripped_and_no_order_level_fallback(tmp_path):
+    """DEFECT-D-01 (slice L) under the R6 slice rule: a proved sub-mid paper fill is
+    scored at J's model price, and an order with only order-level nets (no leg fill,
+    no broker time) is unscorable rather than scored from its average."""
     store, ledger = make_store(tmp_path / "s.sqlite3")
-    sid = open_filled(ledger, "long_call", fill_net=3.90)  # mid 4.00, natural 4.10, indicative -> 4.05
-    cid = ledger.prepare_order(sid, "close", -5.00, {}, quote_grade="realtime", mid_net=-5.00, natural_net=-4.90,
-                               reason="tp")
-    ledger.order_terminal(cid, "filled", 1, -5.00)  # realtime lambda 0.25 -> -4.975
+    spec, order, sig = spec_for("long_call")
+    (c,) = (lg.contract for lg in spec.legs)
+    sid = ledger.open_structure(spec, order, sig)
+    ocid = ledger.orders(sid)[0]["client_order_id"]
+    ledger.record_fill(leg_fill(ocid, c, 1, 3.90, 0))  # under the 4.00 mid; indicative lambda .5 -> 4.025
+    ledger.order_terminal(ocid, "filled", 1, 3.90, [], leg_quotes={c: (3.95, 4.05, T0)})
+    cid = ledger.prepare_order(sid, "close", -5.00, {}, quote_grade="realtime", mid_net=-5.00, natural_net=-4.90)
+    ledger.record_fill(leg_fill(cid, c, -1, 5.00, 0))  # realtime lambda .25 -> 4.9875
+    ledger.order_terminal(cid, "filled", 1, -5.00, [], leg_quotes={c: (4.95, 5.05, T0)})
     row = ledger.get(sid)
     assert row["realised_usd"] == pytest.approx(110.0)
-    assert row["pnl_live_equiv_usd"] is not None and 85.0 < row["pnl_live_equiv_usd"] <= 92.5
-    assert row["pnl_live_equiv_stress_usd"] < row["pnl_live_equiv_usd"]
-    sid2 = open_filled(ledger, "call_debit_spread")
-    cid2 = ledger.prepare_order(sid2, "close", -3.0, {}, quote_grade="realtime", mid_net=-3.0, natural_net=-2.9,
-                                reason="tp")
-    ledger.order_terminal(cid2, "filled", 1, -3.0)
+    assert row["pnl_live_equiv_usd"] == pytest.approx((4.9875 - 4.025) * 100 - 1.30)  # fee floor 2 x $0.65
+    sid2 = open_filled(ledger, "long_call", fill_net=3.90)
+    cid2 = ledger.prepare_order(sid2, "close", -5.0, {}, quote_grade="realtime", mid_net=-5.0, natural_net=-4.9)
+    ledger.order_terminal(cid2, "filled", 1, -5.0)
     row2 = ledger.get(sid2)
     assert row2["pnl_live_equiv_usd"] is None and "no leg fills" in row2["live_equiv_reason"]

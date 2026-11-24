@@ -1066,6 +1066,8 @@ class FamilyScorecardRow:
     size_up_allowed: bool
     effective_stage_recommendation: str
     plain_reason: str
+    # closed trades with no live-equivalent score (R6): never counted toward a verdict
+    unscorable_structure_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1093,6 +1095,7 @@ class FamilyScorecardRow:
             "size_up_allowed": self.size_up_allowed,
             "effective_stage_recommendation": self.effective_stage_recommendation,
             "plain_reason": self.plain_reason,
+            "unscorable_structure_ids": list(self.unscorable_structure_ids),
         }
 
 
@@ -1167,6 +1170,8 @@ def evaluate_family_verdict_r6(
     losses: list[float] = []
     scorable: list[tuple[float, tuple[int, int], datetime | None]] = []
     breach_ids: list[str] = []
+    unscorable_ids: list[str] = []
+    n_live = 0
 
     for r in fam_rows:
         sid = str(r.get("structure_id") or r.get("id") or "?")
@@ -1178,20 +1183,26 @@ def evaluate_family_verdict_r6(
         live_eq = r.get("pnl_live_equiv_usd")
         if live_eq is None:
             live_eq = r.get("pnl_live_equiv")
-        live_val = float(live_eq) if live_eq is not None else raw_val
-
         total_paper_raw += raw_val
+        ml_raw = r.get("max_loss_usd")
+        if ml_raw is None:
+            ml_raw = r.get("max_loss")
+        ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
+        if live_eq is None:
+            # R6: unscorable (missing quote / unproved fill slice) is listed, never scored
+            # with paper P&L; the raw loss still trips the max-loss bug check
+            unscorable_ids.append(sid)
+            if ml is not None and raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
+                breach_ids.append(sid)
+            continue
+        live_val = float(live_eq)
+        n_live += 1
         total_live_equiv += live_val
 
         if live_val > 0:
             wins.append(live_val)
         elif live_val < 0:
             losses.append(live_val)
-
-        ml_raw = r.get("max_loss_usd")
-        if ml_raw is None:
-            ml_raw = r.get("max_loss")
-        ml = float(ml_raw) if ml_raw is not None and float(ml_raw) > 0 else None
 
         if ml is not None:
             if live_val < -R6_MAX_LOSS_BREACH_MULT * ml or raw_val < -R6_MAX_LOSS_BREACH_MULT * ml:
@@ -1204,10 +1215,10 @@ def evaluate_family_verdict_r6(
 
     n_closed = len(fam_rows)
     n_scorable = len(scorable)
-    win_rate = (len(wins) / n_closed) if n_closed > 0 else None
+    win_rate = (len(wins) / n_live) if n_live > 0 else None
     avg_win = (sum(wins) / len(wins)) if wins else None
     avg_loss = (sum(losses) / len(losses)) if losses else None
-    expectancy_usd = (total_live_equiv / n_closed) if n_closed > 0 else None
+    expectancy_usd = (total_live_equiv / n_live) if n_live > 0 else None
     expectancy_r = (sum(x[0] for x in scorable) / n_scorable) if n_scorable > 0 else None
 
     # Span in calendar days from first scorable close
@@ -1231,6 +1242,7 @@ def evaluate_family_verdict_r6(
     if has_breach:
         return FamilyScorecardRow(
             family=fam,
+            unscorable_structure_ids=tuple(unscorable_ids),
             label=meta.label,
             is_hedge=meta.is_hedge,
             current_stage=stage_in,
@@ -1334,6 +1346,7 @@ def evaluate_family_verdict_r6(
 
         return FamilyScorecardRow(
             family=fam,
+            unscorable_structure_ids=tuple(unscorable_ids),
             label=meta.label,
             is_hedge=True,
             current_stage=stage_in,
@@ -1365,6 +1378,7 @@ def evaluate_family_verdict_r6(
         if last_8_mean <= R6_PAUSE_MEAN_R:
             return FamilyScorecardRow(
                 family=fam,
+                unscorable_structure_ids=tuple(unscorable_ids),
                 label=meta.label,
                 is_hedge=False,
                 current_stage=stage_in,
@@ -1398,6 +1412,7 @@ def evaluate_family_verdict_r6(
         if last_15_mean < 0.0:
             return FamilyScorecardRow(
                 family=fam,
+                unscorable_structure_ids=tuple(unscorable_ids),
                 label=meta.label,
                 is_hedge=False,
                 current_stage=stage_in,
@@ -1447,6 +1462,7 @@ def evaluate_family_verdict_r6(
         )
         return FamilyScorecardRow(
             family=fam,
+            unscorable_structure_ids=tuple(unscorable_ids),
             label=meta.label,
             is_hedge=False,
             current_stage=stage_in,
@@ -1489,6 +1505,7 @@ def evaluate_family_verdict_r6(
 
     return FamilyScorecardRow(
         family=fam,
+        unscorable_structure_ids=tuple(unscorable_ids),
         label=meta.label,
         is_hedge=False,
         current_stage=stage_in,
@@ -2337,6 +2354,9 @@ def render_weekly_options_scorecard(
                 f"(paper {_fmt_usd(fc.pnl_paper_raw_usd, signed=True, decimals=0)})"
             )
         entry_line = f"**{fc.label}** — {v_badge}\n  {stats_str}\n  ↳ {fc.plain_reason}"
+        if fc.unscorable_structure_ids:
+            entry_line += (f"\n  Unscorable, not counted: {len(fc.unscorable_structure_ids)} "
+                           f"({', '.join(fc.unscorable_structure_ids)})")
         if fc.is_hedge:
             hedge_lines.append(entry_line)
         else:

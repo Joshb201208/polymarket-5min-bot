@@ -885,14 +885,19 @@ def test_r2_r6_ledger_live_equiv_unscorable_on_missing_quotes_and_clamps_sub_mid
             ledger_mod.SignalSnapshot(quote_grade="indicative", spot=100.0, entry_mid=2.00, entry_natural=2.20),
         )
         open_cid2 = led.orders(sid_clamped)[0]["client_order_id"]
-        led.order_terminal(open_cid2, "filled", 1, 1.90)  # impossible sub-mid paper fill
+        # R6 slice rule (state_ledger_engineer): scoring needs the proved broker leg fill and
+        # its quote; an order-level average alone is unscorable
+        led.record_fill(ledger_mod.FillEvidence("ev-o2", open_cid2, c100, 1, 1.90, NOW_UTC))
+        led.order_terminal(open_cid2, "filled", 1, 1.90,  # impossible sub-mid paper fill
+                           leg_quotes={c100: (1.80, 2.20, NOW_UTC)})
         close_cid2 = led.prepare_order(
             sid_clamped, "close", -3.00, {}, quote_grade="indicative", mid_net=-3.00, natural_net=-2.80, reason="tp"
         )
-        led.order_terminal(close_cid2, "filled", 1, -3.00)
+        led.record_fill(ledger_mod.FillEvidence("ev-c2", close_cid2, c100, -1, 3.00, NOW_UTC))
+        led.order_terminal(close_cid2, "filled", 1, -3.00, leg_quotes={c100: (2.80, 3.20, NOW_UTC)})
         row_clamped = next(r for r in led.closed() if r["structure_id"] == sid_clamped)
         assert row_clamped["pnl_live_equiv_usd"] is not None
-        assert row_clamped["pnl_live_equiv_usd"] <= 78.70, (
+        assert row_clamped["pnl_live_equiv_usd"] <= 78.70 + 1e-9, (
             f"Sub-mid paper fill leaked into pnl_live_equiv_usd={row_clamped['pnl_live_equiv_usd']} (expected <= 78.70)"
         )
     finally:
