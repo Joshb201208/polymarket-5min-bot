@@ -565,8 +565,9 @@ def test_daily_summary_separates_options_pnl_and_ignores_last_equity(
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("recovery_note", [None, "session close missed, gap booked on 2026-11-27"])
 def test_scheduler_morning_brief_and_friday_summary_emit_weekly_scorecard(
-    world: FakeWorld, tmp_path: Path
+    world: FakeWorld, tmp_path: Path, recovery_note: str | None,
 ) -> None:
     async def _run() -> None:
         # Friday Nov 27, 2026 at 16:10 ET -> _send_morning_brief + _send_daily_summary post daily + weekly scorecard
@@ -577,6 +578,10 @@ def test_scheduler_morning_brief_and_friday_summary_emit_weekly_scorecard(
         cfg.TELEGRAM_BOT_TOKEN = ""
         cfg.TELEGRAM_CHAT_ID = ""
         sched = StockAgentScheduler(cfg)
+        if recovery_note is not None:
+            sched._desk_provider = SimpleNamespace(
+                context=SimpleNamespace(last_recovery_line=lambda: recovery_note),
+            )
         sched.store.open()
         try:
             await sched._send_morning_brief()
@@ -585,6 +590,7 @@ def test_scheduler_morning_brief_and_friday_summary_emit_weekly_scorecard(
             assert "Morning Brief" in texts
             assert "Daily Close Summary" in texts
             assert "Weekly Paper-Test Scorecard" in texts
+            assert texts.count("session close missed, gap booked on") == (2 if recovery_note else 0)
         finally:
             await sched.http.aclose()
             sched.store.close()

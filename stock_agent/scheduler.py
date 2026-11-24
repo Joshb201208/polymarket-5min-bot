@@ -123,6 +123,23 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _options_recovery_line(scheduler) -> str | None:
+    provider = getattr(scheduler, "_desk_provider", None)
+    get_line = getattr(getattr(provider, "context", None), "last_recovery_line", None)
+    if get_line is None:
+        return None
+    prefix = "session close missed, gap booked on "
+    try:
+        line = get_line()
+        if isinstance(line, str) and line.startswith(prefix):
+            stamp = line.removeprefix(prefix)
+            if len(stamp) == 10 and date.fromisoformat(stamp).isoformat() == stamp:
+                return line
+    except Exception as exc:
+        logger.debug("Desk close recovery note unavailable: %s", type(exc).__name__)
+    return None
+
+
 class StockAgentScheduler:
     def __init__(self, config: Config | None = None, *, services: SimpleNamespace | None = None):
         self.config = config if config is not None else Config()
@@ -842,6 +859,13 @@ class StockAgentScheduler:
         async with asyncio.timeout(15):
             await refresh(reason="broker_stock_fill", now=_now_utc())
 
+    async def _recover_missed_options_close(self, recover, snapshot) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await recover(_now_utc(), snapshot=snapshot)
+        except Exception as exc:
+            logger.warning("Options startup close recovery incomplete: %s", type(exc).__name__)
+
     async def startup(self) -> None:
         """Prepare the single-writer ledger and resume broker lifecycle before any orders."""
         if self._state_ready or self._shutdown:
@@ -891,10 +915,11 @@ class StockAgentScheduler:
                                   key="order-resume")
         if not self._shutdown and self._engine_resumed:
             await self._reconcile_scheduler("startup")
+        option_report = None
         if not self._shutdown and self._last_reconcile_at is not None and isinstance(self.options, OptionsManager):
             try:
                 async with asyncio.timeout(8):
-                    await self.options.reconcile(_now_utc())
+                    option_report = await self.options.reconcile(_now_utc())
             except Exception as exc:
                 await self._alert("warning", "Option startup reconcile pending", type(exc).__name__,
                                   key="options-startup")
@@ -909,6 +934,14 @@ class StockAgentScheduler:
             self._job_tasks["options-provider-startup"] = asyncio.create_task(
                 provider.probe(), name="stock-agent:options-provider-startup",
             )
+            if self._reconciled and option_report is not None and option_report.clean and not option_report.deliveries:
+                recover = getattr(getattr(provider, "context", None), "recover_missed_close", None)
+                snapshot = self.ledger.last_snapshot()
+                if recover is not None and snapshot is not None:
+                    self._job_tasks["options-missed-close-startup"] = asyncio.create_task(
+                        self._recover_missed_options_close(recover, snapshot),
+                        name="stock-agent:options-missed-close-startup",
+                    )
         notify_systemd("READY=1\nSTATUS=Scheduler running; entry gates checked separately")
         await self._alert("info", "Stock agent started",
                           f"{mode}; broker reconciled: {self._reconciled}; entries enabled: {self._entries_enabled()}")
@@ -2153,6 +2186,7 @@ class StockAgentScheduler:
                 options_ledger=getattr(self, "options_ledger", None),
                 calendar=getattr(self, "calendar", None),
                 research_store=getattr(self, "research_store", None),
+                options_recovery_line=_options_recovery_line(self),
                 clock=_now_utc,
             )
 
@@ -2537,6 +2571,7 @@ class StockAgentScheduler:
                 options_ledger=getattr(self, "options_ledger", None),
                 calendar=getattr(self, "calendar", None),
                 research_store=getattr(self, "research_store", None),
+                options_recovery_line=_options_recovery_line(self),
                 clock=_now_utc,
             )
 

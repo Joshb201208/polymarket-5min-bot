@@ -458,6 +458,7 @@ class ReportBuilder:
         research_store: Any | None = None,
         benchmark_tracker: BenchmarkTracker | None = None,
         clock: Any | None = None,
+        options_recovery_line: str | None = None,
     ) -> None:
         self.config = config or Config()
         self.ledger = ledger
@@ -470,6 +471,7 @@ class ReportBuilder:
         self.research_store = research_store
         self.benchmark = benchmark_tracker or BenchmarkTracker(price_service)
         self._clock = clock or _default_now
+        self._options_recovery_line = options_recovery_line
 
     # ------------------------------------------------------- margin (A13j)
     def _interest_series(self, marks: Sequence[EquityMark]) -> InterestSeries | None:
@@ -1012,9 +1014,14 @@ class ReportBuilder:
                 f"({max_loss_pct:.1f}% of account vs {self._option_total_limit_pct():.1f}% limit"
                 + (", excluding unknown" if unknown_risk else "") + ")"
             )
+            if self._options_recovery_line:
+                opt_lines.append(self._options_recovery_line)
             pos_fields.append({"name": "Options Sleeve (Separate from Stocks)", "value": "\n".join(opt_lines), "inline": False})
         else:
-            pos_fields.append({"name": "Options Sleeve", "value": "No open option structures.", "inline": False})
+            value = "No open option structures."
+            if self._options_recovery_line:
+                value += f"\n{self._options_recovery_line}"
+            pos_fields.append({"name": "Options Sleeve", "value": value, "inline": False})
 
         embeds.append(
             {
@@ -1347,6 +1354,7 @@ class ReportBuilder:
                 "value": (
                     f"Value {_fmt_money(opt_mv)} | Open Max Risk {self._fmt_option_risk(opt_open_max_loss, opt_unknown_risk)} | "
                     f"Closed Today {_fmt_money(opt_realized_today, signed=True)}"
+                    + (f"\n{self._options_recovery_line}" if self._options_recovery_line else "")
                 ),
                 "inline": True,
             },
