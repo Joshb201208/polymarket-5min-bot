@@ -1,5 +1,5 @@
-"""Interactive Brokers adapter (BROKER=ibkr). Imports nothing from ib_async at import
-time; stock_agent.ibkr.ib_async_port is the only module that does (lazily)."""
+"""Interactive Brokers adapter (BROKER=ibkr). Importing this package does not import
+ib_async; IbkrClient talks to a narrow IbApi (ib_api.py), real = ib_async.IB built lazily."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ IBKR_CAPABILITIES = BrokerCapabilities(
 
 def __getattr__(name: str):
     if name == "IbkrClient":
-        from stock_agent.ibkr.client import IbkrClient
+        from stock_agent.ibkr.client import IbkrClient  # ibkr_equity_broker_engineer (feat/ibkr-equity)
 
         return IbkrClient
     raise AttributeError(name)

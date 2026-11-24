@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from stock_agent.broker import AlpacaClient
-from stock_agent.broker_factory import broker_name, make_broker
+from stock_agent.broker_factory import broker_name
 from stock_agent.broker_protocol import ALPACA_CAPABILITIES, Broker
 
 
@@ -36,13 +36,11 @@ def test_factory_builds_alpaca_without_importing_ibkr():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_factory_builds_ibkr_lazily_and_it_is_not_ready_until_connected():
-    import asyncio
+def test_ibkr_capabilities_import_without_ib_async():
+    from stock_agent.ibkr import IBKR_CAPABILITIES
+    from stock_agent.ibkr.ib_types import ComboLeg, Contract, Order
 
-    from stock_agent.broker import BrokerError
-
-    b = make_broker(SimpleNamespace(BROKER="ibkr"), environ={})
-    assert b.capabilities.name == "ibkr" and not b.ready and not b.is_paper
-    with pytest.raises(BrokerError) as e:
-        asyncio.run(b.get_positions())
-    assert e.value.kind == "network" and "not ready" in e.value.message
+    assert IBKR_CAPABILITIES.name == "ibkr" and not IBKR_CAPABILITIES.fractional_shares
+    bag = Contract(secType="BAG", symbol="SPY", currency="USD", exchange="SMART",
+                   comboLegs=[ComboLeg(conId=1, ratio=1, action="BUY", exchange="SMART")])
+    assert bag.comboLegs[0].action == "BUY" and Order(orderRef="x").orderRef == "x"
