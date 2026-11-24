@@ -1,0 +1,150 @@
+"""OCC option symbols <-> IBKR contracts (INTERFACES §7, §11).
+
+Equity/ETF options: OPT on SMART, multiplier 100, USD; the underlying is STK.
+Cash-settled European index options (I13): the underlying is IND on CBOE and the
+option is filtered to its PM-settled trading class (XSP first).
+
+Sources:
+- Contract fields and localSymbol: https://www.interactivebrokers.com/docs/tws-api/ref/contract
+- BAG / combo legs: https://www.interactivebrokers.com/docs/tws-api/contracts/combos-spreads
+- XSP (European, cash-settled, PM): https://www.cboe.com/tradable-products/sp-500/xsp-options/
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from stock_agent.ibkr.ib_types import ComboLeg, Contract
+
+OCC_RE = re.compile(r"^([A-Z][A-Z0-9.]{0,5})(\d{6})([CP])(\d{8})$")
+
+
+@dataclass(frozen=True)
+class OccParts:
+    root: str
+    expiry: date
+    right: str  # "C" | "P"
+    strike: Decimal
+
+    @property
+    def ymd(self) -> str:
+        return self.expiry.strftime("%Y%m%d")
+
+
+@dataclass(frozen=True)
+class IndexOptionSpec:
+    root: str
+    underlying_sec_type: str
+    underlying_exchange: str
+    trading_class: str
+    style: str
+    settlement: str
+    multiplier: int
+    deliverable_shares: int
+
+
+# Cash-settled European index options usable on a small account (I13). MRUT/XND are
+# pending assessment (data fees) and are deliberately absent.
+INDEX_OPTIONS: dict[str, IndexOptionSpec] = {
+    "XSP": IndexOptionSpec(root="XSP", underlying_sec_type="IND", underlying_exchange="CBOE",
+                           trading_class="XSP", style="european", settlement="cash",
+                           multiplier=100, deliverable_shares=0),
+}
+
+
+class ContractError(ValueError):
+    pass
+
+
+def parse_occ(symbol: str) -> OccParts:
+    m = OCC_RE.match(symbol or "")
+    if not m:
+        raise ContractError(f"not an OCC option symbol: {symbol!r}")
+    root, ymd, cp, strike = m.groups()
+    exp = date(2000 + int(ymd[:2]), int(ymd[2:4]), int(ymd[4:6]))
+    return OccParts(root=root, expiry=exp, right=cp, strike=Decimal(strike) / Decimal(1000))
+
+
+def format_occ(root: str, expiry: date, right: str, strike: Decimal | float) -> str:
+    k = int((Decimal(str(strike)) * 1000).to_integral_value())
+    return f"{root}{expiry:%y%m%d}{right[0].upper()}{k:08d}"
+
+
+def occ_from_local_symbol(local_symbol: str) -> str:
+    """IBKR's US option localSymbol is the OCC symbol padded with spaces."""
+    return (local_symbol or "").replace(" ", "")
+
+
+def index_option_spec(root: str) -> IndexOptionSpec | None:
+    return INDEX_OPTIONS.get(root)
+
+
+def is_cash_settled(symbol: str) -> bool:
+    try:
+        return parse_occ(symbol).root in INDEX_OPTIONS
+    except ContractError:
+        return False
+
+
+def underlying_contract(root: str) -> Any:
+    spec = INDEX_OPTIONS.get(root)
+    if spec is not None:
+        return Contract(secType=spec.underlying_sec_type, symbol=root, exchange=spec.underlying_exchange,
+                        currency="USD")
+    return Contract(secType="STK", symbol=root, exchange="SMART", currency="USD")
+
+
+def option_contract(symbol: str) -> Any:
+    p = parse_occ(symbol)
+    spec = INDEX_OPTIONS.get(p.root)
+    c = Contract(secType="OPT", symbol=p.root, lastTradeDateOrContractMonth=p.ymd, strike=float(p.strike),
+                 right=p.right, multiplier="100", exchange="SMART", currency="USD")
+    if spec is not None:
+        c.tradingClass = spec.trading_class
+    return c
+
+
+def bag_contract(underlying: str, legs: list[tuple[int, int, str]]) -> Any:
+    """legs: (conId, ratio, "BUY"|"SELL"). All legs route SMART."""
+    if not legs:
+        raise ContractError("a combo needs legs")
+    return Contract(secType="BAG", symbol=underlying, exchange="SMART", currency="USD",
+                    comboLegs=[ComboLeg(conId=c, ratio=r, action=a, exchange="SMART") for c, r, a in legs])
+
+
+class ConIdCache:
+    """OCC symbol -> conId. Filled only from qualified contracts whose localSymbol
+    (normalised) equals the OCC symbol we asked for, so a wrong match never caches."""
+
+    def __init__(self) -> None:
+        self._by_occ: dict[str, int] = {}
+
+    def get(self, occ: str) -> int | None:
+        return self._by_occ.get(occ)
+
+    def put(self, occ: str, con_id: int) -> None:
+        if con_id <= 0:
+            raise ContractError(f"bad conId for {occ}")
+        self._by_occ[occ] = con_id
+
+    async def resolve(self, ib: Any, symbols: list[str]) -> dict[str, int]:
+        missing = [s for s in dict.fromkeys(symbols) if s not in self._by_occ]
+        if missing:
+            wanted = [option_contract(s) for s in missing]
+            got = await ib.qualifyContractsAsync(*wanted)
+            for sym, c in zip(missing, got or [], strict=False):
+                if c is None or not getattr(c, "conId", 0):
+                    continue
+                local = occ_from_local_symbol(getattr(c, "localSymbol", ""))
+                if local and local != sym:
+                    raise ContractError(f"IBKR qualified {sym} as {local}")
+                self.put(sym, int(c.conId))
+        out = {s: self._by_occ[s] for s in symbols if s in self._by_occ}
+        unresolved = [s for s in symbols if s not in out]
+        if unresolved:
+            raise ContractError(f"no IBKR contract for {', '.join(unresolved)}")
+        return out

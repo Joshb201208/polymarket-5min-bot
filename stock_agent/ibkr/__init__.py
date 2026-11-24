@@ -22,6 +22,7 @@ IBKR_CAPABILITIES = BrokerCapabilities(
     activities_history_days=0,
     market_orders_for_options=False,  # live money: every option order is a capped limit
     min_commission_per_option_leg=Decimal("1.00"),
+    session_recovery=True,
 )
 
 

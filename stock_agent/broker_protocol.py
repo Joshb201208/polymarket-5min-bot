@@ -35,6 +35,7 @@ class BrokerCapabilities:
     activities_history_days: int | None = None  # None: unbounded re-read of fills
     market_orders_for_options: bool = True
     min_commission_per_option_leg: Decimal | None = None
+    session_recovery: bool = False  # adapter reconnects itself and exposes connection_generation
 
 
 ALPACA_CAPABILITIES = BrokerCapabilities(name="alpaca")
