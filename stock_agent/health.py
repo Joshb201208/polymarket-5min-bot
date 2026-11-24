@@ -62,6 +62,7 @@ class InputHealthStatus:
     blocked_until: datetime | None = None
     row_count: int | None = None
     age_days: float | None = None
+    tier: str | None = None
 
     @property
     def key(self) -> str:
@@ -84,6 +85,8 @@ class InputHealthStatus:
             payload["row_count"] = self.row_count
         if self.age_days is not None:
             payload["age_days"] = round(float(self.age_days), 3)
+        if self.tier is not None:
+            payload["tier"] = self.tier
         return payload
 
 
@@ -162,6 +165,10 @@ class ProviderHealthRegistry:
         finnhub_configured = bool(getattr(self.config, "FINNHUB_API_KEY", ""))
         fmp_configured = bool(getattr(self.config, "FMP_API_KEY", ""))
         tipranks_enabled = bool(getattr(self.config, "TIPRANKS_ENABLED", True))
+        orats_enabled = bool(getattr(self.config, "ORATS_ENABLED", False)) and bool(
+            getattr(self.config, "ORATS_API_TOKEN", "")
+            or getattr(self.config, "STOCK_AGENT_CREDENTIAL_PROXY", False)
+        )
         llm_configured = any(
             bool(getattr(self.config, attr, ""))
             for attr in ("PERPLEXITY_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
@@ -183,6 +190,10 @@ class ProviderHealthRegistry:
             ("fmp", "screener", False, fmp_configured),
             ("sec", "edgar", False, True),
             ("tipranks", "screener", False, tipranks_enabled),
+            ("orats", "tier", False, orats_enabled),
+            ("orats", "quotes_greeks", False, orats_enabled),
+            ("orats", "vol_surface", False, orats_enabled),
+            ("orats", "eod_history", False, orats_enabled),
         ]
         for provider, capability, required, enabled in defaults:
             if (provider, capability) == ("tipranks", "screener"):
@@ -251,6 +262,7 @@ class ProviderHealthRegistry:
                 blocked_until=blocked_until,
                 row_count=int(item["row_count"]) if item.get("row_count") is not None else None,
                 age_days=float(item["age_days"]) if item.get("age_days") is not None else None,
+                tier=str(item["tier"]) if item.get("tier") is not None else None,
             )
 
         sym_blocks = raw.get("symbol_blocks", {})
@@ -426,6 +438,43 @@ class ProviderHealthRegistry:
         )
         self._statuses[key] = updated
         if prev_state != resolved_state:
+            self._persist()
+        self._emit_if_changed(prev_state, updated)
+        return updated
+
+    def record_orats_tier(
+        self,
+        tier: str,
+        *,
+        state: HealthState = HealthState.HEALTHY,
+        summary: str = "",
+        status_code: int | None = None,
+        blocked_until: datetime | None = None,
+        at: datetime | None = None,
+    ) -> InputHealthStatus:
+        """Record latched ORATS plan tier (`live_opra`, `live_derived`, `delayed`, `unavailable`)."""
+        self._ensure_loaded()
+        ts = utc_datetime(at or self._now())
+        key = ("orats", "tier")
+        prev = self._statuses.get(key)
+        prev_state = prev.state if prev else HealthState.UNKNOWN
+        clean_summary = scrub_secrets(summary)[:240] if summary else None
+        is_ok = state in (HealthState.HEALTHY, HealthState.OK, HealthState.DEGRADED)
+        updated = InputHealthStatus(
+            provider="orats",
+            capability="tier",
+            state=state,
+            required_for_trading=False,
+            last_ok_at=ts if is_ok else (prev.last_ok_at if prev else None),
+            last_error_at=None if is_ok else ts,
+            consecutive_failures=0 if is_ok else ((prev.consecutive_failures if prev else 0) + 1),
+            last_status_code=200 if is_ok and status_code is None else status_code,
+            last_error_summary=clean_summary,
+            blocked_until=blocked_until,
+            tier=str(tier),
+        )
+        self._statuses[key] = updated
+        if prev_state != state or (prev and prev.tier != str(tier)):
             self._persist()
         self._emit_if_changed(prev_state, updated)
         return updated

@@ -19,7 +19,7 @@ from tests.fakes.alpaca import FakeAlpaca
 from tests.fakes.base import FakeInternet, RecordedRequest
 from tests.fakes.clock import SimClock
 from tests.fakes.providers import (
-    FakeAnthropic, FakeDiscord, FakeFinnhub, FakeFMP, FakeOpenAI, FakePerplexity, FakeSEC, FakeTelegram,
+    FakeAnthropic, FakeDiscord, FakeFinnhub, FakeFMP, FakeOpenAI, FakeOrats, FakePerplexity, FakeSEC, FakeTelegram,
     FakeTipRanks,
 )
 
@@ -45,13 +45,14 @@ class FakeWorld:
         self.finnhub = FakeFinnhub(self.clock)
         self.sec = FakeSEC(self.clock)
         self.tipranks = FakeTipRanks(self.clock)
+        self.orats = FakeOrats(self.clock)
         self.openai = FakeOpenAI(self.clock)
         self.perplexity = FakePerplexity(self.clock)
         self.anthropic = FakeAnthropic(self.clock)
         self.discord = FakeDiscord(self.clock)
         self.telegram = FakeTelegram(self.clock)
         self.net = FakeInternet([
-            self.alpaca, self.fmp, self.finnhub, self.sec, self.tipranks, self.openai, self.perplexity,
+            self.alpaca, self.fmp, self.finnhub, self.sec, self.tipranks, self.orats, self.openai, self.perplexity,
             self.anthropic, self.discord, self.telegram,
         ])
 

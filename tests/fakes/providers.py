@@ -467,5 +467,478 @@ class FakeTelegram(CannedService):
         return [m.get("text", "") for m in self.messages]
 
 
+class FakeOrats(CannedService):
+    """Synthetic ORATS Data API v2 + S3 redirect fake (hand-written round numbers only)."""
+
+    name = "orats"
+    hosts = ("api.orats.io", "s3.amazonaws.com", "synth-orats.s3.amazonaws.com")
+
+    def __init__(self, clock=None):
+        self.tier: str = "live_opra"  # "live_opra" | "live_derived" | "delayed" | "unauthorized"
+        self.expected_token: str | None = None
+        self.ivrank_rows: dict[str, dict[str, Any]] = {}
+        self.summary_rows: dict[str, dict[str, Any]] = {}
+        self.core_rows: dict[str, dict[str, Any]] = {}
+        self.monies_implied_rows: dict[str, list[dict[str, Any]]] = {}
+        self.monies_forecast_rows: dict[str, list[dict[str, Any]]] = {}
+        self.wham_rows: dict[str, dict[str, Any]] = {}
+        self.strike_rows: dict[str, list[dict[str, Any]]] = {}
+        self.option_rows: dict[str, dict[str, Any]] = {}
+        self.earnings_rows: dict[str, list[dict[str, Any]]] = {}
+        self.s3_blobs: dict[str, Any] = {}
+        super().__init__(clock)
+
+    def _ts_iso(self) -> str:
+        now = self.now()
+        return now.strftime("%Y-%m-%dT%H:%M:%SZ") if now else "2026-11-23T14:30:00Z"
+
+    def _date_iso(self) -> str:
+        now = self.now()
+        return now.strftime("%Y-%m-%d") if now else "2026-11-23"
+
+    def seed_synthetic_symbol(self, symbol: str = "SPY", *, spot: float = 500.0) -> None:
+        sym = symbol.upper()
+        ts = self._ts_iso()
+        td = self._date_iso()
+        self.ivrank_rows[sym] = {
+            "ticker": sym,
+            "tradeDate": td,
+            "iv": 20.0,
+            "ivRank1m": 40.0,
+            "ivPct1m": 45.0,
+            "ivRank1y": 55.0,
+            "ivPct1y": 60.0,
+            "updatedAt": ts,
+        }
+        self.summary_rows[sym] = {
+            "ticker": sym,
+            "tradeDate": td,
+            "quoteDate": ts,
+            "updatedAt": ts,
+            "stockPrice": spot,
+            "iv10d": 0.18,
+            "iv20d": 0.19,
+            "iv30d": 0.20,
+            "iv60d": 0.22,
+            "iv90d": 0.23,
+            "iv6m": 0.24,
+            "iv1y": 0.25,
+            "exErnIv10d": 0.17,
+            "exErnIv20d": 0.18,
+            "exErnIv30d": 0.19,
+            "exErnIv60d": 0.21,
+            "exErnIv90d": 0.22,
+            "exErnIv6m": 0.23,
+            "exErnIv1y": 0.24,
+            "contango": 0.10,
+            "fwd30_20": 0.21,
+            "fwd60_30": 0.23,
+            "fwd90_30": 0.24,
+            "fwd90_60": 0.25,
+            "fexErn30_20": 0.20,
+            "fexErn60_30": 0.22,
+            "skewing": -0.15,
+            "rSlp30": -0.12,
+            "rDrv30": 0.04,
+            "dlt5Iv30d": 0.16,
+            "dlt25Iv30d": 0.18,
+            "dlt75Iv30d": 0.23,
+            "dlt95Iv30d": 0.28,
+            "exErnDlt25Iv30d": 0.17,
+            "exErnDlt75Iv30d": 0.22,
+            "rVol30": 0.20,
+            "ffwd30_20": 0.20,
+            "ffwd60_30": 0.21,
+            "fbfwd30_20": 0.95,
+            "fbfwd60_30": 0.92,
+            "impliedMove": 0.025,
+            "impliedEarningsMove": 0.04,
+            "ieeEarnEffect": 1.25,
+            "riskFree30": 0.045,
+            "borrow30": 0.005,
+            "confidence": 95.0,
+        }
+        self.core_rows[sym] = {
+            "ticker": sym,
+            "tradeDate": td,
+            "updatedAt": ts,
+            "pxAtmIv": spot,
+            "nextErn": "2027-01-28",
+            "nextErnTod": 3,
+            "wksNextErn": 9.0,
+            "impErnMv": 4.0,
+            "absAvgErnMv": 5.0,
+            "ernMvStdv": 2.0,
+            "impliedEe": 125.0,
+            "ernDate1": "2026-10-25",
+            "ernMv1": 6.0,
+            "ernStraPct1": 5.0,
+            "ernEffct1": 120.0,
+            "ernDate2": "2026-07-25",
+            "ernMv2": -4.0,
+            "ernStraPct2": 4.5,
+            "ernEffct2": 90.0,
+            "iv20d": 19.0,
+            "iv30d": 20.0,
+            "iv60d": 22.0,
+            "exErnIv20d": 18.0,
+            "exErnIv30d": 19.0,
+            "exErnIv60d": 21.0,
+            "orIvXern20d": 18.5,
+            "orFcst20d": 16.0,
+            "orIvFcst20d": 17.0,
+            "orFcstInf": 19.0,
+            "atmIvM1": 19.0,
+            "atmFcstIvM1": 16.0,
+            "dtExM1": 20,
+            "atmIvM2": 21.0,
+            "atmFcstIvM2": 18.0,
+            "dtExM2": 50,
+            "fcstR2": 0.40,
+            "orHv10d": 14.0,
+            "orHv20d": 15.0,
+            "orHv60d": 17.0,
+            "orHvXern20d": 14.5,
+            "clsHv20d": 15.5,
+            "ivHvXernRatio": 1.28,
+            "ivPctile1m": 45.0,
+            "ivPctile1y": 60.0,
+            "slope": -0.12,
+            "slopepctile": 70.0,
+            "contango": 0.10,
+            "divDate": "2026-12-18",
+            "divAmt": 1.50,
+            "avgOptVolu20d": 250000.0,
+            "cOi": 500000,
+            "pOi": 600000,
+            "confidence": 95.0,
+        }
+        strike = round(spot)
+        call_occ = f"{sym}261218C{strike * 1000:08d}"
+        put_occ = f"{sym}261218P{strike * 1000:08d}"
+        self.strike_rows[sym] = [
+            {
+                "ticker": sym,
+                "tradeDate": td,
+                "expirDate": "2026-12-18",
+                "dte": 25,
+                "strike": float(strike),
+                "stockPrice": spot,
+                "callVolume": 1000,
+                "callOpenInterest": 5000,
+                "callBidSize": 20,
+                "callAskSize": 20,
+                "callBidPrice": 10.0,
+                "callValue": 10.2,
+                "callAskPrice": 10.4,
+                "callBidIv": 0.195,
+                "callMidIv": 0.20,
+                "callAskIv": 0.205,
+                "putVolume": 1200,
+                "putOpenInterest": 6000,
+                "putBidSize": 25,
+                "putAskSize": 25,
+                "putBidPrice": 9.8,
+                "putValue": 10.0,
+                "putAskPrice": 10.2,
+                "putBidIv": 0.195,
+                "putMidIv": 0.20,
+                "putAskIv": 0.205,
+                "smvVol": 0.20,
+                "delta": 0.52,  # ORATS call-delta convention on paired row
+                "gamma": 0.015,
+                "theta": -0.18,
+                "vega": 0.45,
+                "rho": 0.12,
+                "driftlessTheta": -0.17,
+                "quoteDate": ts,
+                "updatedAt": ts,
+            }
+        ]
+        self.option_rows[call_occ] = {
+            "ticker": sym,
+            "optionSymbol": call_occ,
+            "tradeDate": td,
+            "expirDate": "2026-12-18",
+            "dte": 25,
+            "strike": float(strike),
+            "optionType": "Call",
+            "stockPrice": spot,
+            "volume": 1000,
+            "openInterest": 5000,
+            "bidSize": 20,
+            "askSize": 20,
+            "bidPrice": 10.0,
+            "optValue": 10.2,
+            "askPrice": 10.4,
+            "bidIv": 0.195,
+            "midIv": 0.20,
+            "askIv": 0.205,
+            "smvVol": 0.20,
+            "delta": 0.52,
+            "gamma": 0.015,
+            "theta": -0.18,
+            "vega": 0.45,
+            "rho": 0.12,
+            "driftlessTheta": -0.17,
+            "quoteDate": ts,
+            "updatedAt": ts,
+        }
+        self.option_rows[put_occ] = {
+            "ticker": sym,
+            "optionSymbol": put_occ,
+            "tradeDate": td,
+            "expirDate": "2026-12-18",
+            "dte": 25,
+            "strike": float(strike),
+            "optionType": "Put",
+            "stockPrice": spot,
+            "volume": 1200,
+            "openInterest": 6000,
+            "bidSize": 25,
+            "askSize": 25,
+            "bidPrice": 9.8,
+            "optValue": 10.0,
+            "askPrice": 10.2,
+            "bidIv": 0.195,
+            "midIv": 0.20,
+            "askIv": 0.205,
+            "smvVol": 0.20,
+            "delta": 0.52,  # Positive call BSM delta emitted on Put row by ORATS
+            "gamma": 0.015,
+            "theta": -0.18,
+            "vega": 0.45,
+            "rho": 0.12,
+            "driftlessTheta": -0.17,
+            "quoteDate": ts,
+            "updatedAt": ts,
+        }
+
+    def _check_auth_and_batch(self, request: httpx.Request, *, param_name: str = "ticker") -> httpx.Response | None:
+        tok = request.url.params.get("token", "")
+        if not tok or (self.expected_token is not None and tok != self.expected_token):
+            return json_response({"message": "Invalid or missing token"}, 401)
+        if self.tier == "unauthorized":
+            return json_response({"message": "Unauthorized token"}, 401)
+        raw_csv = request.url.params.get(param_name, "")
+        if raw_csv and len([x for x in raw_csv.split(",") if x.strip()]) > 10:
+            return json_response({"message": "Maximum 10 tickers per request"}, 400)
+        return None
+
+    @staticmethod
+    def _strip_live_opra_fields(row: dict[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        for k in (
+            "callVolume",
+            "putVolume",
+            "callBidSize",
+            "callAskSize",
+            "putBidSize",
+            "putAskSize",
+            "callBidPrice",
+            "callAskPrice",
+            "putBidPrice",
+            "putAskPrice",
+            "volume",
+            "bidSize",
+            "askSize",
+            "bidPrice",
+            "askPrice",
+        ):
+            if k in out:
+                out[k] = None
+        return out
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host in ("s3.amazonaws.com", "synth-orats.s3.amazonaws.com"):
+            if "authorization" in {k.lower() for k in request.headers.keys()}:
+                return json_response({"message": "S3 rejects forwarded Authorization header"}, 400)
+            if "token" in request.url.params:
+                return json_response({"message": "S3 URL must not carry ORATS token"}, 400)
+            blob = self.s3_blobs.get(request.url.path)
+            if blob is None:
+                return json_response({"message": "not found"}, 404)
+            return json_response(blob, 200)
+        return super().handle(request)
+
+    def defaults(self) -> None:
+        self.seed_synthetic_symbol("SPY", spot=500.0)
+        self.on("GET", "/datav2/ivrank", self._handle_ivrank)
+        self.on("GET", "/datav2/summaries", self._handle_delayed_summaries)
+        self.on("GET", "/datav2/live/summaries", self._handle_live_summaries)
+        self.on("GET", "/datav2/live/derived/summaries", self._handle_derived_summaries)
+        self.on("GET", "/datav2/cores", self._handle_cores)
+        self.on("GET", "/datav2/wham", self._handle_wham)
+        self.on("GET", "/datav2/monies/implied", self._handle_monies_implied)
+        self.on("GET", "/datav2/monies/forecast", self._handle_monies_forecast)
+        self.on("GET", "/datav2/live/monies/implied", self._handle_live_monies_implied)
+        self.on("GET", "/datav2/live/monies/forecast", self._handle_live_monies_forecast)
+        self.on("GET", "/datav2/live/derived/monies/implied", self._handle_derived_monies_implied)
+        self.on("GET", "/datav2/live/derived/monies/forecast", self._handle_derived_monies_forecast)
+        self.on("GET", "/datav2/strikes", self._handle_delayed_strikes)
+        self.on("GET", "/datav2/live/strikes", self._handle_live_strikes)
+        self.on("GET", "/datav2/live/strikes/monthly", self._handle_live_strikes)
+        self.on("GET", "/datav2/live/derived/strikes", self._handle_derived_strikes)
+        self.on("GET", "/datav2/live/derived/strikes/monthly", self._handle_derived_strikes)
+        self.on("GET", "/datav2/strikes/options", self._handle_delayed_options)
+        self.on("GET", "/datav2/live/strikes/options", self._handle_live_options)
+        self.on("GET", "/datav2/live/derived/strikes/options", self._handle_derived_options)
+        self.on("GET", "/datav2/hist/*", self._handle_hist)
+        self.on("GET", "/datav2/hist/earnings", self._handle_hist_earnings)
+
+    def _syms(self, request: httpx.Request, key: str = "ticker") -> list[str]:
+        raw = request.url.params.get(key, "")
+        return [s.strip().upper() for s in raw.split(",") if s.strip()]
+
+    def _handle_ivrank(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        return {"data": [self.ivrank_rows[s] for s in self._syms(request) if s in self.ivrank_rows]}
+
+    def _handle_delayed_summaries(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        return {"data": [self.summary_rows[s] for s in self._syms(request) if s in self.summary_rows]}
+
+    def _handle_live_summaries(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        if self.tier != "live_opra":
+            return json_response({"message": "OPRA agreement not signed or live plan required"}, 403)
+        return {"data": [self.summary_rows[s] for s in self._syms(request) if s in self.summary_rows]}
+
+    def _handle_derived_summaries(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        if self.tier not in ("live_opra", "live_derived"):
+            return json_response({"message": "Live plan required"}, 403)
+        return {"data": [self.summary_rows[s] for s in self._syms(request) if s in self.summary_rows]}
+
+    def _handle_cores(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        return {"data": [self.core_rows[s] for s in self._syms(request) if s in self.core_rows]}
+
+    def _handle_wham(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        return {"data": [self.wham_rows[s] for s in self._syms(request) if s in self.wham_rows]}
+
+    def _handle_monies_implied(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        rows = [r for s in self._syms(request) for r in self.monies_implied_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_monies_forecast(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        rows = [r for s in self._syms(request) for r in self.monies_forecast_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_live_monies_implied(self, request: httpx.Request):
+        if self.tier != "live_opra":
+            return json_response({"message": "Live OPRA required"}, 403)
+        return self._handle_monies_implied(request)
+
+    def _handle_live_monies_forecast(self, request: httpx.Request):
+        if self.tier != "live_opra":
+            return json_response({"message": "Live OPRA required"}, 403)
+        return self._handle_monies_forecast(request)
+
+    def _handle_derived_monies_implied(self, request: httpx.Request):
+        if self.tier not in ("live_opra", "live_derived"):
+            return json_response({"message": "Live plan required"}, 403)
+        return self._handle_monies_implied(request)
+
+    def _handle_derived_monies_forecast(self, request: httpx.Request):
+        if self.tier not in ("live_opra", "live_derived"):
+            return json_response({"message": "Live plan required"}, 403)
+        return self._handle_monies_forecast(request)
+
+    def _handle_delayed_strikes(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        rows = [r for s in self._syms(request) for r in self.strike_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_live_strikes(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        if self.tier != "live_opra":
+            return json_response({"message": "OPRA agreement is not signed"}, 403)
+        rows = [r for s in self._syms(request) for r in self.strike_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_derived_strikes(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        if self.tier not in ("live_opra", "live_derived"):
+            return json_response({"message": "Live plan required"}, 403)
+        rows = [self._strip_live_opra_fields(r) for s in self._syms(request) for r in self.strike_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_delayed_options(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request, param_name="tickers")
+        if err:
+            return err
+        return {"data": [self.option_rows[s] for s in self._syms(request, "tickers") if s in self.option_rows]}
+
+    def _handle_live_options(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request, param_name="tickers")
+        if err:
+            return err
+        if self.tier != "live_opra":
+            return json_response({"message": "OPRA agreement is not signed"}, 403)
+        return {"data": [self.option_rows[s] for s in self._syms(request, "tickers") if s in self.option_rows]}
+
+    def _handle_derived_options(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request, param_name="tickers")
+        if err:
+            return err
+        if self.tier not in ("live_opra", "live_derived"):
+            return json_response({"message": "Live plan required"}, 403)
+        return {
+            "data": [
+                self._strip_live_opra_fields(self.option_rows[s])
+                for s in self._syms(request, "tickers")
+                if s in self.option_rows
+            ]
+        }
+
+    def _handle_hist_earnings(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        rows = [r for s in self._syms(request) for r in self.earnings_rows.get(s, ())]
+        return {"data": rows}
+
+    def _handle_hist(self, request: httpx.Request):
+        err = self._check_auth_and_batch(request)
+        if err:
+            return err
+        tail = request.url.path.rsplit("/", 1)[-1]
+        if tail == "cores":
+            return {"data": [self.core_rows[s] for s in self._syms(request) if s in self.core_rows]}
+        if tail == "summaries":
+            return {"data": [self.summary_rows[s] for s in self._syms(request) if s in self.summary_rows]}
+        if tail == "ivrank":
+            return {"data": [self.ivrank_rows[s] for s in self._syms(request) if s in self.ivrank_rows]}
+        if tail == "strikes":
+            return {"data": [r for s in self._syms(request) for r in self.strike_rows.get(s, ())]}
+        return {"data": []}
+
+
 ALL_PROVIDERS = (FakeOpenAI, FakePerplexity, FakeAnthropic, FakeFMP, FakeFinnhub, FakeSEC, FakeTipRanks,
-                 FakeDiscord, FakeTelegram)
+                 FakeDiscord, FakeTelegram, FakeOrats)
