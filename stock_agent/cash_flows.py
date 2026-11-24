@@ -105,21 +105,41 @@ def _new_operator_flows(store: Any) -> list[tuple[str, Decimal]]:
     return [(str(r[0]), Decimal(str(r[1]))) for r in rows if str(r[0]) not in applied]
 
 
+def accrued_total(values: Any) -> Decimal | None:
+    """AccruedCash + AccruedDividend (USD) from ``client.accrued_usd()``; None if either is
+    unknown (an unknown accrual never explains anything).  A posting moves these into
+    TotalCashValue: https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+    if not isinstance(values, dict):
+        return None
+    parts = [_d(values.get("AccruedCash")), _d(values.get("AccruedDividend"))]
+    return None if any(x is None for x in parts) else sum(parts, ZERO)
+
+
 def check_cash_jump(ledger: Any, prev_cash: Decimal | None, cash: Decimal, equity: Decimal,
-                    new_acts: Sequence[dict]) -> dict | None:
+                    new_acts: Sequence[dict], accrued: Decimal | None = None) -> dict | None:
     """Run once per reconcile on a real-money epoch. Returns the hold record when attribution
     is (still) held, else None. Never blocks trading.
 
     residual += (cash - prev_cash) - explained; late fills or fees that arrive on a later
     refresh pull it back. A jump is |residual| > threshold on two consecutive refreshes."""
     store = ledger.store
-    if prev_cash is None:
+    if prev_cash is None:          # first look: only the accrual baseline
+        w0 = store.kv_get(WATCH_KEY, {}) or {}
+        store.kv_set(WATCH_KEY, {**w0, "residual": w0.get("residual", "0"), "strikes": w0.get("strikes", 0),
+                                 "accrued": str(accrued) if accrued is not None else None})
         return store.kv_get(HOLD_KEY, None)
     explained, no_fee = _explained_by_activities(new_acts)
     flows = _new_operator_flows(store)
     explained += sum((a for _, a in flows), ZERO)
     w = store.kv_get(WATCH_KEY, {}) or {}
-    residual = (_d(w.get("residual")) or ZERO) + (cash - prev_cash) - explained
+    # compare cash + accruals (interest/dividend postings move accruals into cash, with no
+    # activity row on IBKR); when accrual knowledge changes, only this step's accrual move
+    # is unknown, so the step is measured on cash alone
+    prev_acc = _d(w.get("accrued"))
+    step = cash - prev_cash
+    if accrued is not None and prev_acc is not None:
+        step += accrued - prev_acc
+    residual = (_d(w.get("residual")) or ZERO) + step - explained
     limit = threshold(equity)
     over = abs(residual) > limit
     strikes = (int(w.get("strikes", 0)) + 1) if over else 0
@@ -128,7 +148,8 @@ def check_cash_jump(ledger: Any, prev_cash: Decimal | None, cash: Decimal, equit
         store.kv_set(APPLIED_KEY, sorted(set(store.kv_get(APPLIED_KEY, []) or []) | {a for a, _ in flows})[-2000:])
         ledger.journal.append("state_event", event="operator_cash_flow_applied",
                               flows=[{"activity_id": a, "amount": str(x)} for a, x in flows])
-    store.kv_set(WATCH_KEY, {"residual": str(residual), "strikes": strikes, "at": now, "fills_without_fee": no_fee})
+    store.kv_set(WATCH_KEY, {"residual": str(residual), "strikes": strikes, "at": now, "fills_without_fee": no_fee,
+                             "accrued": str(accrued) if accrued is not None else None})
     hold = store.kv_get(HOLD_KEY, None)
     if strikes >= 2 and hold is None:
         hold = {"since": now, "residual": str(residual), "threshold": str(limit),

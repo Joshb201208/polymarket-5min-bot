@@ -78,4 +78,22 @@ def test_alpaca_book_has_no_detector(tmp_path):
     sb.cash += 5000
     run(led.refresh("a"))
     run(led.refresh("b"))
-    assert led.store.kv_get(cash_flows.WATCH_KEY, None) is None and _hold(led) is None
+    assert led.store.kv_get(cash_flows.WATCH_KEY, None) is None and _hold(led) is None   # real-money only
+
+
+def test_interest_posting_moves_accrual_into_cash_without_a_jump(tmp_path):
+    br = AccountBroker()
+    br.acc = {"AccruedCash": "-150", "AccruedDividend": "120"}
+    br.accrued_usd = lambda: br.acc
+    led = live_ledger(tmp_path, br)
+    run(led.refresh("first"))
+    br.cash += 120 - 150                                           # postings: dividend paid, interest charged
+    br.acc = {"AccruedCash": "0", "AccruedDividend": "0"}
+    run(led.refresh("posted"))
+    run(led.refresh("again"))
+    assert Decimal(led.store.kv_get(cash_flows.WATCH_KEY)["residual"]) == 0 and _hold(led) is None
+    br.acc = {"AccruedCash": None, "AccruedDividend": "0"}         # unknown accrual explains nothing
+    br.cash += 400
+    run(led.refresh("unknown 1"))
+    run(led.refresh("unknown 2"))
+    assert _hold(led) is not None

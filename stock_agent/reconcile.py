@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -922,8 +923,14 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
     if watch_foreign:
         # I27: an unexplained cash move holds performance attribution (never trading)
         try:
+            acc_fn = getattr(broker, "accrued_usd", None)
+            acc = None
+            if callable(acc_fn):
+                acc = acc_fn()
+                if inspect.isawaitable(acc):
+                    acc = await acc
             cash_flows.check_cash_jump(ledger, Decimal(str(pc)) if pc is not None else None, cash, equity,
-                                       new_acts)
+                                       new_acts, accrued=cash_flows.accrued_total(acc))
         except Exception as e:      # the detector must never break a reconcile
             journal.append("state_event", event="cash_jump_check_failed", error_class=type(e).__name__)
     for sym in prev_book.get("blocked", []):
