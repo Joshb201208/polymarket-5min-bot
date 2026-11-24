@@ -660,7 +660,7 @@ def test_r5_universal_t_minus_2_exit_across_all_wave1_families() -> None:
         assert reason is ExitReason.TIME_EXIT, f"R5 violation: {fname} failed to fire TIME_EXIT at T-2"
 
 
-def test_r6_r7_scheduler_nomination_sources_accepted_by_options_funnel(tmp_path) -> None:
+def test_r6_r7_scheduler_nomination_sources_accepted_by_options_funnel(tmp_path, monkeypatch) -> None:
     """R6/R7: scheduled scans, market-move rescans, and research ideas must reach OptionsFunnel._load."""
     import asyncio
     from copy import deepcopy
@@ -676,6 +676,8 @@ def test_r6_r7_scheduler_nomination_sources_accepted_by_options_funnel(tmp_path)
     et = ZoneInfo("America/New_York")
     start_et = datetime(2026, 11, 24, 10, 0, tzinfo=et)
     end_et = datetime(2026, 11, 24, 15, 50, tzinfo=et)
+    monkeypatch.setattr(scheduler, "_now_et", lambda: start_et)
+    monkeypatch.setattr(scheduler, "_now_utc", lambda: start_et.astimezone(timezone.utc))
 
     class _MemState:
         def __init__(self):
@@ -740,4 +742,5 @@ def test_r6_r7_scheduler_nomination_sources_accepted_by_options_funnel(tmp_path)
     assert any(sym == "AAA" for _, sym in seen_loads), (
         "Research OptionIdea nomination failed to reach OptionsFunnel._load (nomination.source mismatch)"
     )
+    sched.options.scan.assert_not_awaited()
 
