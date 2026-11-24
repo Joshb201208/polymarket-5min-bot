@@ -31,8 +31,10 @@ def test_todays_sale_proceeds_are_unsettled_net_of_known_fee(tmp_path):
     old = br.fill("OLD", "sell", 10, 20, ts="2026-11-17T15:00:00Z")      # settled last week
     old["commission"], old["commission_currency"] = "1.00", "USD"
     a = br.fill("BOT", "sell", 10, 50, ts="2026-11-24T15:00:00Z")
+    a["currency"] = "USD"
     a["commission"], a["commission_currency"] = "1.00", "USD"
     b = br.fill("BUY", "buy", 2, 100, ts="2026-11-24T15:30:00Z")
+    b["currency"] = "USD"
     b["commission"], b["commission_currency"] = None, None
     led = _led(tmp_path, br)
     run(led.refresh("first"))
@@ -63,7 +65,7 @@ def test_fails_closed_when_the_journal_cannot_be_trusted(tmp_path):
     a["currency"] = "SGD"
     led4 = _led(tmp_path / "d", br4)
     run(led4.refresh("x"))
-    assert "not in USD" in unsettled_usd_debits(led4.store, NOW).reason
+    assert "not known to be USD" in unsettled_usd_debits(led4.store, NOW).reason
 
 
 def test_implicit_alpaca_book_is_not_evidence(tmp_path):
@@ -100,6 +102,7 @@ def test_reconcile_applies_evidence_to_the_snapshot_capacity_when_known_complete
     cap = _Cap()
     br.account_extra["margin_capacity"] = cap
     f = br.fill("BOT", "sell", 10, 50, ts="2026-11-24T15:00:00Z")
+    f["currency"] = "USD"
     f["commission"], f["commission_currency"] = "1.00", "USD"
     led = _led(tmp_path, br)                       # explicitly known complete: epoch 30 days old
     snap = run(led.refresh("first"))
@@ -122,3 +125,18 @@ def test_reconcile_without_capacity_or_hook_is_unchanged(tmp_path):
     br.account_extra["margin_capacity"] = object()
     snap = run(_led(tmp_path, br).refresh("first"))
     assert type(snap.margin_capacity) is object
+
+
+def test_bank_holidays_delay_settlement_and_unknown_currency_fails_closed(tmp_path):
+    nxt = lambda d: d + timedelta(days=3 if d.weekday() == 4 else 1)   # noqa: E731  a fake NYSE calendar
+    from datetime import date
+    assert settle_date(date(2026, 11, 10), nxt) == date(2026, 11, 12)    # settles past Veterans Day (Wed)
+    assert settle_date(date(2026, 11, 11), nxt) == date(2026, 11, 13)    # traded on it: one more day
+    assert settle_date(date(2026, 10, 9), nxt) == date(2026, 10, 13)     # Fri before Columbus Day
+    assert settle_date(date(2026, 10, 9)) == date(2026, 10, 13)          # 2-weekday fallback is never earlier
+    br = AccountBroker()
+    br.fill("BOT", "sell", 10, 50, ts="2026-11-24T15:00:00Z")           # no currency: pre-migration row
+    led = _led(tmp_path, br)
+    run(led.refresh("first"))
+    ev = unsettled_usd_debits(led.store, NOW)
+    assert not ev.complete and "not known to be USD" in ev.reason

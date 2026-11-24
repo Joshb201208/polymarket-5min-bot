@@ -83,8 +83,42 @@ def _plus_weekdays(d: date, n: int) -> date:
     return d
 
 
+def bank_holiday(d: date) -> bool:
+    """US bank holidays on which NYSE is open, so nothing settles (no proceeds release).
+
+    Columbus Day (2nd Monday of October) and Veterans Day (11 Nov; Monday when it falls on
+    Sunday; the Federal Reserve does not move a Saturday holiday). IBKR: bank holidays delay
+    settlement, https://portal.interactivebrokers.com/en/pricing/pricing-calculations-int.php ;
+    holiday schedule https://www.frbservices.org/about/holiday-schedules ."""
+    if d.month == 10 and d.weekday() == 0 and 8 <= d.day <= 14:
+        return True
+    if d.month == 11:
+        if d.day == 11 and d.weekday() < 5:
+            return True
+        if d.day == 12 and d.weekday() == 0:
+            return True
+    return False
+
+
+def _business(d: date) -> bool:
+    return d.weekday() < 5 and not bank_holiday(d)
+
+
 def settle_date(trade_day: date, next_session: Callable[[date], Any] | None = None) -> date:
-    """T+1 on the market calendar; 2 weekdays later without one (fail-safe)."""
+    """T+1 settlement date, never earlier than the true one (fail-safe).
+
+    T+1 on the market calendar, or 2 weekdays later without one. A trade on a bank holiday
+    gets one more day, and a settle date that falls on a weekend or bank holiday rolls to
+    the next business day."""
+    d = _calendar_t1(trade_day, next_session)
+    if bank_holiday(trade_day):
+        d = _plus_weekdays(d, 1)
+    while not _business(d):
+        d += timedelta(days=1)
+    return d
+
+
+def _calendar_t1(trade_day: date, next_session: Callable[[date], Any] | None) -> date:
     if next_session is not None:
         try:
             s = next_session(trade_day)
@@ -151,12 +185,12 @@ def unsettled_usd_debits(store: Any, now: datetime, *, max_age: timedelta = time
         q, px = _d(a.get("qty")), _d(a.get("price"))
         if t is None or q is None or px is None:
             return _fail(now, f"fill {a.get('id')} missing time/qty/price", start)
-        if str(a.get("currency") or "USD").upper() != "USD":
-            return _fail(now, f"fill {a.get('id')} not in USD", start)
         n += 1
         s = settle_date(t.astimezone(NY).date(), next_session)
         if s <= today:
             continue
+        if str(a.get("currency") or "").upper() != "USD":       # None (pre-migration row) fails closed
+            return _fail(now, f"unsettled fill {a.get('id')} not known to be USD", start)
         sym = str(a.get("symbol") or "")
         mult = Decimal(100) if len(sym) > 10 and sym[-9] in "CP" and sym[-8:].isdigit() else Decimal(1)
         gross = abs(q) * px * mult
