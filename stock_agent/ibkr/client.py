@@ -125,6 +125,12 @@ class IbkrClient:
 
     # ------------------------------------------------------------ lifecycle (INTERFACES §5)
 
+    async def _started(self) -> None:
+        """Lazy first connect for callers that never call connect() (CLI tools, the broker
+        contract suite). Bounded and never raises; later calls are a cheap check."""
+        if not self.session.started or (self.session.connected() and not self.session.ready):
+            await self.session.connect()  # also runs a pending resync inline (bounded)
+
     async def connect(self) -> bool:
         return await self.session.connect()
 
@@ -309,6 +315,7 @@ class IbkrClient:
     async def get_account(self):
         """One coherent reqAccountUpdates capture (completes at accountDownloadEnd), then
         `at` from gateway time: https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        await self._started()
         self.session.require_read("account")
         await self._req(lambda: self.ib.reqAccountUpdatesAsync(self.account), "reqAccountUpdates")
         at = await self._req(self.ib.reqCurrentTimeAsync, "reqCurrentTime")
@@ -351,6 +358,7 @@ class IbkrClient:
     # ------------------------------------------------------------ positions
 
     async def get_positions(self) -> list[BrokerPosition]:
+        await self._started()
         self.session.require_read("positions")
         positions = await self._req(self.ib.reqPositionsAsync, "reqPositions")
         open_trades = await self._refresh_open()
@@ -388,6 +396,7 @@ class IbkrClient:
         """Open = server re-read now. Closed = today's completed orders plus this
         session's done trades (IBKR keeps completed orders for the current day only:
         https://www.interactivebrokers.com/docs/tws-api/doc/order-management/completed-orders)."""
+        await self._started()
         self.session.require_read("orders")
         open_trades = await self._refresh_open()
         open_ids = {order_id_of(t.order, t.orderStatus) for t in open_trades}
@@ -409,6 +418,7 @@ class IbkrClient:
         return out[:limit]
 
     async def get_order(self, order_id: str) -> BrokerOrder:
+        await self._started()
         self.session.require_read("order")
         trade = self._find(order_id)
         if trade is not None and locally_cancelled_after_error(trade) and not order_id.startswith("pending:"):
@@ -421,6 +431,7 @@ class IbkrClient:
     async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
         """Id map -> open/session trades -> completed orders -> executions by orderRef.
         None only when none of them knows the id (INTERFACES §8)."""
+        await self._started()
         self.session.require_read("order_by_client_id")
         rec = self.orders.lookup(client_order_id)
         cands = [t for t in self._all_trades()
@@ -481,10 +492,12 @@ class IbkrClient:
                                   path="ibkr:placeOrder")
             self.session.require_write("submit")
             return await self.options.submit_order(req)
+        await self._started()
         gen = self.session.require_write("submit")
         fields = stock_order_fields(req, account=self.account)
         if not skip_guard:
             await self._guard(req)
+        await self._started()
         self.session.require_read("submit")
         existing = await self.get_order_by_client_id(req.client_order_id)
         if existing is not None:
@@ -562,6 +575,7 @@ class IbkrClient:
     async def cancel_order(self, order_id: str) -> None:
         """Returns once sent; wait_terminal confirms. Only the placing clientId can
         cancel: https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order"""
+        await self._started()
         gen = self.session.require_write("cancel")
         trade = self._own_trade(order_id, "cancel")
         if self._view(trade).is_terminal and not locally_cancelled_after_error(trade):
@@ -573,6 +587,7 @@ class IbkrClient:
         """Modify in place: placeOrder with the same orderId; only qty/limit/stop change.
         The order keeps its id (IBKR has no replacement child):
         https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order"""
+        await self._started()
         gen = self.session.require_write("replace")
         trade = self._own_trade(order_id, "replace")
         allowed = {"qty", "limit_price", "stop_price"}
@@ -618,6 +633,7 @@ class IbkrClient:
 
     async def verify_stops(self, expected: list[StopExpectation]) -> list[StopProof]:
         """One proof per expectation, after a fresh server re-read in this generation."""
+        await self._started()
         self.session.require_read("verify_stops")
         open_trades = await self._refresh_open()
         gen = self.session.connection_generation
@@ -669,10 +685,31 @@ class IbkrClient:
                              order_id: str | None = None) -> list[dict]:
         """FILL rows from the execution journal, newest first. The TWS API reports no
         other activity types (deposits, interest, NTA): IBKR_BRIEF I27."""
+        await self._started()
         self.session.require_read("activities")
         if activity_types is not None and "FILL" not in activity_types:
             return []
-        return self.fills.activities(after=after, order_id=order_id)
+        # Re-read today's executions (all clients, incl. TWS/mobile) so a missed event never
+        # hides a fill; the journal dedupes by execId. Earlier days come from the journal only.
+        # https://interactivebrokers.github.io/tws-api/executions_commissions.html
+        for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
+            self._journal(fill)
+        return [self._classify(a) for a in self.fills.activities(after=after, order_id=order_id)]
+
+    def _classify(self, act: dict) -> dict:
+        """The persisted id map, not an orderRef prefix, decides what is ours (lead ruling 6;
+        anyone can type any orderRef in TWS)."""
+        ref = act.get("client_order_id") or ""
+        rec = self.orders.lookup(ref) if ref else None
+        try:
+            perm = int(act.get("order_id") or 0)
+        except ValueError:
+            perm = 0
+        own = rec is not None and perm > 0 and (not rec.perm_id or rec.perm_id == perm)
+        out = dict(act, foreign=not own)
+        if not own and ref.startswith("sa-"):
+            out["client_order_id"] = f"foreign:{ref}"
+        return out
 
     # ------------------------------------------------------------ options (delegated)
 
@@ -684,16 +721,19 @@ class IbkrClient:
 
     async def submit_raw_order(self, body: dict[str, Any]) -> BrokerOrder:
         fn = self._need_options("submit_raw_order")
+        await self._started()
         self.session.require_write("submit_raw_order")
         return await fn(body)
 
     async def exercise(self, symbol: str) -> None:
         fn = self._need_options("exercise")
+        await self._started()
         self.session.require_write("exercise")
         await fn(symbol)
 
     async def do_not_exercise(self, symbol: str) -> None:
         fn = self._need_options("do_not_exercise")
+        await self._started()
         self.session.require_write("do_not_exercise")
         await fn(symbol)
 

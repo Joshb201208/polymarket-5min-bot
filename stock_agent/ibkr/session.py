@@ -263,8 +263,21 @@ class IbkrSession:
             await self._resync()
         return self.ready
 
+    @property
+    def started(self) -> bool:
+        """True once connect() ran on the current event loop (or aclose() was called)."""
+        if self._closed:
+            return True
+        sup = self._supervisor
+        if sup is None or sup.done():
+            return False
+        try:
+            return sup.get_loop() is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
     def _ensure_supervisor(self) -> None:
-        if self._supervisor is None or self._supervisor.done():
+        if not self.started:
             self._wake = asyncio.Event()
             self._supervisor = asyncio.get_running_loop().create_task(self._supervise(), name="ibkr-supervisor")
 

@@ -14,7 +14,7 @@ from stock_agent.ibkr.ib_types import Contract
 from stock_agent.ibkr.mapping import StopExpectation, correction_key
 from stock_agent.ibkr.ports import MemoryOrderStore
 from stock_agent.ibkr.session import IbkrSettings
-from tests.ibkr_mini_fake import AccountValue, MiniIB, Position
+from tests.ibkr_mini_fake import AccountValue, Execution, Fill, MiniIB, Position
 
 LIVE = "U0000001"
 PAPER = "DU0000001"
@@ -419,4 +419,20 @@ def test_clock_and_liquid_hours_cross_check():
         await c.aclose()
         with pytest.raises(BrokerError):
             await c.get_clock()
+    run(go())
+
+
+def test_manual_fill_with_our_prefix_is_foreign_and_seen_without_an_event():
+    """Origin comes from the id map, never an orderRef prefix; a fill that arrived with no
+    execDetails event (TWS/mobile, missed event) is still found by get_activities, and the
+    first call connects lazily."""
+    async def go():
+        ib, c = make()
+        ex = Execution(execId="0009.01", acctNumber=LIVE, shares=2, price=10.0, permId=777,
+                       clientId=0, orderId=0, orderRef="sa-typed-in-tws")
+        ib.executions.append(Fill(stock("ZZZ"), ex))
+        acts = await c.get_activities()  # no connect() awaited first
+        assert len(acts) == 1 and acts[0]["foreign"]
+        assert acts[0]["client_order_id"] == "foreign:sa-typed-in-tws"
+        await c.aclose()
     run(go())
