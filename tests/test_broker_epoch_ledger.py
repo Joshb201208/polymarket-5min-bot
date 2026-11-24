@@ -5,6 +5,7 @@ All data are hand-written synthetic shapes (round numbers, made-up ids); no vend
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -325,3 +326,106 @@ def test_ibkr_epoch_refuses_state_paths_outside_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("JOURNAL_DIR", str(d / "journal"))         # inside DATA_DIR is fine
     b = prepare_ledger(build_ledger(d, clock=Clock(T0)), d, broker_name="ibkr")
     assert b.epoch_block is None
+
+
+# ------------------------------------------------------------------ managed qty (lead ruling 3)
+def _own(br, sym, side, qty, px, n, ts="2026-11-02T15:00:00Z"):
+    a = br.fill(sym, side, qty, px, ts=ts)
+    a["client_order_id"] = f"sa-{n:024d}"
+    return a
+
+
+def test_manual_add_to_bot_symbol_is_a_watch_only_excess(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    _own(br, "BOT", "buy", 10, 50, 11)
+    led = live_ledger(tmp_path, br)
+    h = run(led.refresh("first")).holding("BOT")
+    assert h.managed_qty == 10 and h.manageable_qty == 10 and h.foreign_qty == 0
+    br.fill("BOT", "buy", 5, 52, ts="2026-11-03T15:00:00Z")        # Josh adds 5 by hand
+    br.pos("BOT", 15, 50.67)
+    h = run(led.refresh("after add")).holding("BOT")
+    assert not h.watch_only and h.qty == 15
+    assert h.managed_qty == 10 and h.manageable_qty == 10 and h.foreign_qty == 5
+
+
+def test_manual_sell_below_journal_is_an_operator_close_alerted_once(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    _own(br, "BOT", "buy", 10, 50, 12)
+    alerts: list = []
+    led = live_ledger(tmp_path, br, alerts=alerts)
+    run(led.refresh("first"))
+    br.fill("BOT", "sell", 4, 55, ts="2026-11-03T15:00:00Z")       # Josh sells 4 bot shares
+    br.pos("BOT", 6, 50)
+    snap = run(led.refresh("after sell"))
+    h = snap.holding("BOT")
+    assert h.managed_qty == 6 and h.manageable_qty == 6 and h.foreign_qty == 0
+    d = [x for x in snap.diffs if x.kind == DiffKind.MANAGED_QTY_REDUCED]
+    assert len(d) == 1 and "at 55" in d[0].explanation
+    closes = h.meta.notes["manual_closes"]
+    assert len(closes) == 1 and Decimal(closes[0]["qty"]) == 4 and Decimal(closes[0]["price"]) == 55
+    assert len([x for x in alerts if "sold outside the bot" in x[2]]) == 1
+    snap = run(led.refresh("again"))                                # no double booking
+    assert snap.holding("BOT").managed_qty == 6
+    assert not [x for x in snap.diffs if x.kind == DiffKind.MANAGED_QTY_REDUCED]
+    assert len([x for x in alerts if "sold outside the bot" in x[2]]) == 1
+    _own(br, "BOT", "sell", 6, 56, 13, ts="2026-11-04T15:00:00Z")   # the bot exits the rest
+    br.positions.pop("BOT")
+    snap = run(led.refresh("flat"))
+    assert snap.holding("BOT") is None
+
+
+def test_manual_sell_without_visible_execution_books_no_price(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    _own(br, "BOT", "buy", 10, 50, 14)
+    led = live_ledger(tmp_path, br)
+    run(led.refresh("first"))
+    br.pos("BOT", 3, 50)                                            # execution not visible yet
+    h = run(led.refresh("short")).holding("BOT")
+    assert h.manageable_qty == 3 and h.meta.notes["manual_closes"][0]["price"] is None
+
+
+def test_mixed_manual_add_and_sell_caps_managed_at_broker_qty(tmp_path):
+    br = AccountBroker()
+    br.pos("BOT", 10, 50)
+    _own(br, "BOT", "buy", 10, 50, 15)
+    led = live_ledger(tmp_path, br)
+    run(led.refresh("first"))
+    br.fill("BOT", "buy", 5, 50, ts="2026-11-03T15:00:00Z")         # manual add 5
+    br.fill("BOT", "sell", 12, 51, ts="2026-11-03T16:00:00Z")       # manual sell 12
+    br.pos("BOT", 3, 50)
+    h = run(led.refresh("after")).holding("BOT")
+    # ruling 3: below the journal quantity -> managed drops to the broker position (never short)
+    assert h.managed_qty == 3 and not h.watch_only and h.manageable_qty == 3 and h.foreign_qty == 0
+    closes = h.meta.notes["manual_closes"]
+    assert Decimal(closes[0]["qty"]) == 7 and Decimal(closes[0]["price"]) == 51
+
+
+def test_implicit_alpaca_book_does_not_track_managed_qty(tmp_path):
+    sb = StubBroker(cash=10000.0)
+    sb.pos("AAA", 10, 100)
+    sb.fill("AAA", "buy", 10, 100)
+    led = make_ledger(tmp_path, broker=sb)
+    h = run(led.refresh("first")).holding("AAA")
+    assert h.managed_qty is None and h.manageable_qty == 10
+
+
+def test_option_contracts_closed_outside_the_bot_cap_manageable_qty(tmp_path):
+    from stock_agent.options_ledger import OptionsLedger
+    from tests.options_ledger_support import T0 as OT0
+    from tests.options_ledger_support import WAVE1, open_filled
+    br = AccountBroker()
+    led = live_ledger(tmp_path, br, clock=Clock(OT0))
+    book = OptionsLedger(led.store, lambda: OT0)
+    led.store.open()
+    open_filled(book, "call_debit_spread", qty=3)
+    long_k, short_k = (x.contract for x in WAVE1["call_debit_spread"][2])
+    br.pos(long_k, 3, 3.0)
+    br.pos(short_k, -1, 1.0)                    # Josh bought back 2 of the 3 short calls
+    snap = run(led.refresh("first"))
+    by = {x.occ_symbol: x for x in snap.legs}
+    assert by[long_k].managed_qty == 3 and by[long_k].manageable_qty == 3
+    assert by[short_k].managed_qty == -3 and by[short_k].manageable_qty == -1
+    assert [d for d in snap.diffs if d.kind == DiffKind.MANAGED_QTY_REDUCED and d.symbol == short_k]

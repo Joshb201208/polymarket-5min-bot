@@ -84,6 +84,7 @@ class DiffKind(StrEnum):
     UNEXPLAINED = "unexplained"
     MASS_CLOSE = "mass_close"
     ENTRY_DATE_CORRECTED = "entry_date_corrected"   # migrated/unknown entry date replaced from broker fills
+    MANAGED_QTY_REDUCED = "managed_qty_reduced"     # live: operator sold bot shares/contracts (manual close)
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,26 @@ class Holding:
     meta: PositionMeta | None = None
     # live: not opened by the bot -> counted in account risk, never stopped/sold/resized
     watch_only: bool = False
+    # live (lead ruling 3): the bot's journal quantity. None = not tracked, the whole
+    # position is the bot's (implicit Alpaca book, or a desk/assignment lot).
+    managed_qty: Decimal | None = None
+
+    @property
+    def manageable_qty(self) -> Decimal:
+        """What the bot may stop, sell or resize: never more than the broker holds, never
+        the watch-only excess.  Stops and exits must be sized to this, not to ``qty``."""
+        if self.watch_only:
+            return Decimal(0)
+        if self.managed_qty is None:
+            return self.qty
+        if self.qty > 0:
+            return max(Decimal(0), min(self.managed_qty, self.qty))
+        return Decimal(0)
+
+    @property
+    def foreign_qty(self) -> Decimal:
+        """Shares on this symbol the bot did not buy (watch-only lot); counted in account risk."""
+        return self.qty if self.watch_only else self.qty - self.manageable_qty
 
     @property
     def is_short(self) -> bool:
@@ -159,6 +180,23 @@ class OptionLeg:
     market_value_malformed: bool = False
     # live: not opened by the bot -> counted in account risk, never closed/rolled/resized
     watch_only: bool = False
+    # live (lead ruling 3): contracts the options book holds (signed, like qty). None = not tracked.
+    managed_qty: Decimal | None = None
+
+    @property
+    def manageable_qty(self) -> Decimal:
+        """Signed contracts the desk may close/roll: the book quantity capped by the broker's."""
+        if self.watch_only:
+            return Decimal(0)
+        if self.managed_qty is None:
+            return self.qty
+        if self.qty == 0 or (self.qty > 0) != (self.managed_qty > 0):
+            return Decimal(0)
+        return self.qty if abs(self.qty) < abs(self.managed_qty) else self.managed_qty
+
+    @property
+    def foreign_qty(self) -> Decimal:
+        return self.qty if self.watch_only else self.qty - self.manageable_qty
 
     @property
     def side(self) -> str:

@@ -510,6 +510,83 @@ def _is_foreign(c, symbol: str, option: bool, open_activity: dict | None) -> boo
     return True
 
 
+def _own_fill(c, a: dict) -> bool:
+    """A fill of one of the bot's own orders: "sa-" client id on the fill, or the order id
+    belongs to an "sa-" intent."""
+    if str(a.get("client_order_id") or "").startswith("sa-"):
+        return True
+    oid = a.get("order_id")
+    return bool(oid) and c.execute("SELECT 1 FROM order_intents WHERE broker_order_id=? AND client_order_id"
+                                   " LIKE 'sa-%' LIMIT 1", (str(oid),)).fetchone() is not None
+
+
+def _managed_stock(ledger: Ledger, c, sym: str, meta: PositionMeta, qty: Decimal,
+                   ) -> tuple[Decimal | None, dict | None, dict]:
+    """Lead ruling 3 (live): the bot manages its journal quantity only.
+
+    journal = own fills since the position opened - operator closes already booked.  When
+    the broker holds less, the shortfall is booked as an operator close of bot shares (at
+    the visible manual sell price, else None) and the managed quantity drops to the broker
+    position.  Returns (managed, new_close or None, notes)."""
+    notes = dict(meta.notes)
+    acts = _symbol_activities(ledger, sym)
+    aid = notes.get("open_activity_id")
+    start = next((i for i, a in enumerate(acts) if str(a.get("id")) == aid), None) if aid else None
+    if start is None:
+        if meta.opened_at is None:
+            return None, None, notes
+        since = meta.opened_at.isoformat()
+        start = next((i for i, a in enumerate(acts) if str(_activity_ts(a) or "") >= since), len(acts))
+    span = acts[start:]
+    if any(a.get("activity_type") in SPLIT_TYPES for a in span):
+        return None, None, notes          # a split re-bases counts; the whole position stays the bot's
+    own_fills = [a for a in span if a.get("activity_type") == "FILL" and _own_fill(c, a)]
+    if not own_fills and meta.opened_source != "bot":
+        return None, None, notes          # not the bot's lot (e.g. desk assignment): untracked
+    own = sum((_signed_qty(a) for a in own_fills), ZERO)
+    closes = list(notes.get("manual_closes", []))
+    managed = max(ZERO, own - sum((Decimal(str(x["qty"])) for x in closes), ZERO))
+    held = max(qty, ZERO)
+    new_close = None
+    if held < managed:
+        short = managed - held
+        used = set(notes.get("manual_close_fills", []))
+        sells = [a for a in span if a.get("activity_type") == "FILL" and _signed_qty(a) < 0
+                 and not _own_fill(c, a) and str(a.get("id")) not in used]
+        take, notional, ids = ZERO, ZERO, []
+        for a in reversed(sells):          # the newest manual sells explain the shortfall
+            if take >= short:
+                break
+            q = min(abs(_signed_qty(a)), short - take)
+            px = _dec(a.get("price"))
+            if px is None:
+                continue
+            take += q
+            notional += q * px
+            ids.append(str(a.get("id")))
+        price = (notional / take) if take == short and take > 0 else None
+        new_close = {"qty": str(short), "price": str(price) if price is not None else None,
+                     "at": ledger.store.now().isoformat(), "fills": ids}
+        notes["manual_closes"] = closes + [new_close]
+        notes["manual_close_fills"] = sorted(used | set(ids))
+        managed = held
+    notes["managed_qty"] = str(managed)
+    return managed, new_close, notes
+
+
+def _managed_option(c, contract: str) -> Decimal | None:
+    """Signed contracts the options book holds open on this contract (None: not in the book)."""
+    try:
+        rows = c.execute("SELECT s.qty_open, l.ratio, l.open_side FROM opt_legs l JOIN opt_structures s"
+                         " ON s.structure_id=l.structure_id WHERE l.contract=? AND l.resolved_kind IS NULL",
+                         (contract,)).fetchall()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    return sum((Decimal(int(r[0]) * int(r[1])) * (1 if r[2] == "buy" else -1) for r in rows), ZERO)
+
+
 def _new_meta(c, symbol: str, asset_class: str, opened_at: datetime | None, source: str,
               sector: str | None = None, open_activity_id: str | None = None) -> str:
     pid = new_id("pos")
@@ -629,6 +706,8 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
     watch_foreign = broker_epoch.watch_only_foreign(store)
     known_pids = {m.position_id for m in open_meta.values()}
     new_foreign: list[tuple[str, str, Decimal]] = []
+    manual_stock_closes: list[tuple[str, str, dict, Decimal | None]] = []
+    manual_option_short: list[tuple[str, Decimal, Decimal]] = []
     with store.transaction() as c:
         # metadata follows a name change before anything else
         aliases = ledger.store.kv_get("symbol_aliases", {}) or {}
@@ -730,6 +809,24 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                     meta = PositionMeta(**{**meta.__dict__, "notes": notes})
                     open_meta[sym] = meta
                     new_foreign.append((sym, meta.position_id, qty))
+            managed: Decimal | None = None
+            if watch_foreign and not meta.notes.get("watch_only"):
+                if option:
+                    managed = _managed_option(c, sym)
+                    if managed is not None and abs(qty) < abs(managed) and (qty > 0) == (managed > 0):
+                        manual_option_short.append((sym, managed, qty))
+                elif meta.opened_source in ("bot", "import"):
+                    managed, closed, notes = _managed_stock(ledger, c, sym, meta, qty)
+                    if notes != dict(meta.notes):
+                        if managed is not None and managed == 0:
+                            notes["watch_only"] = True
+                            notes["watch_reason"] = "bot shares all closed by the operator"
+                        c.execute("UPDATE positions_meta SET notes_json=? WHERE position_id=?",
+                                  (json.dumps(notes, default=str), meta.position_id))
+                        meta = PositionMeta(**{**meta.__dict__, "notes": notes})
+                        open_meta[sym] = meta
+                    if closed is not None:
+                        manual_stock_closes.append((sym, meta.position_id, closed, managed))
             seen_meta.add(sym)
             pq = prev_qty.get(sym)
             if pq is not None and Decimal(str(pq)) != qty:
@@ -752,7 +849,7 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
                                       market_value_reported=_dec(_g(p, "market_value")) is not None,
                                       market_value_malformed=(_g(p, "market_value") not in (None, "")
                                                               and _dec(_g(p, "market_value")) is None),
-                                      watch_only=bool(meta.notes.get("watch_only"))))
+                                      watch_only=bool(meta.notes.get("watch_only")), managed_qty=managed))
                 continue
             if qty < 0:
                 blocked.add(sym)
@@ -768,7 +865,8 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
             holdings.append(Holding(symbol=sym, qty=qty, qty_available=_dec(_g(p, "qty_available")) or ZERO,
                                     avg_cost=avg, price=price, price_ok=ok, market_value=mv,
                                     lastday_price=_dec(_g(p, "lastday_price")), asset_id=_g(p, "asset_id"),
-                                    meta=meta, watch_only=bool(meta.notes.get("watch_only"))))
+                                    meta=meta, watch_only=bool(meta.notes.get("watch_only")),
+                                    managed_qty=managed))
 
         for sym, meta in list(open_meta.items()):
             if sym in seen_meta:
@@ -818,6 +916,29 @@ async def reconcile(ledger: Ledger, *, reason: str, rebuild: bool = False) -> Bo
         ledger._raise_alert(Severity.WARNING, f"{sym}: a position I did not open",
                             f"I see a position I did not open ({sym}, qty {qty}); I am leaving it alone. "
                             "It counts toward account risk, margin and cash.", key=f"state:foreign_position:{pid}")
+    for sym, pid, cl, managed in manual_stock_closes:
+        # lead ruling 3: booked as an operator close; the stop must never sell more than is held
+        n = len(open_meta[sym].notes.get("manual_closes", [])) if sym in open_meta else 1
+        px = cl["price"]
+        diffs.append(Diff(DiffKind.MANAGED_QTY_REDUCED, sym, Severity.WARNING,
+                          ledger=str(Decimal(cl["qty"]) + (managed or ZERO)), broker=str(managed),
+                          explanation=f"operator sold {cl['qty']} bot shares" + (f" at {px}" if px else
+                                                                                   " (price not visible)"),
+                          action=f"managed qty now {managed}; stop/exits resized to it, never short"))
+        ledger.journal.append("state_event", event="operator_close", symbol=sym, position_id=pid,
+                              qty=cl["qty"], price=px, fills=cl["fills"], managed_after=str(managed))
+        ledger._raise_alert(Severity.WARNING, f"{sym}: shares I bought were sold outside the bot",
+                            f"{cl['qty']} of my {sym} shares were sold outside the bot"
+                            + (f" at {px}" if px else "") + f". I now manage {managed}; my stop and exits "
+                            "are sized to that and will never sell more than is held.",
+                            key=f"state:manual_close:{pid}:{n}")
+    for sym, managed, qty in manual_option_short:
+        diffs.append(Diff(DiffKind.MANAGED_QTY_REDUCED, sym, Severity.WARNING, ledger=str(managed),
+                          broker=str(qty), explanation="the broker holds fewer contracts than the options book",
+                          action="desk closes/rolls only what is held (OptionLeg.manageable_qty)"))
+        ledger._raise_alert(Severity.WARNING, f"{sym}: contracts I hold were closed outside the bot",
+                            f"The options book has {managed} of {sym} but the broker holds {qty}. I will only "
+                            "act on what is held.", key=f"state:manual_option_close:{sym}:{qty}")
     if foreign_orders:
         seen_foreign = set(store.kv_get("foreign_orders_seen", []) or [])
         fresh = sorted(foreign_orders - seen_foreign)
