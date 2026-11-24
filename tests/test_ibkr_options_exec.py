@@ -128,3 +128,21 @@ def test_factory_attaches_options_to_the_ibkr_client(tmp_path, world):
     b = make_broker(cfg, environ={"BROKER": "ibkr", "IBKR_ACCOUNT": ACCT, "IBKR_ALLOW_LIVE": "true"}, ib=FakeIbkr(gw))
     assert b.options is not None and b.options.store is b.orders and b.options.journal is b.fills
     assert b.orders.persistent and b.fills.persistent
+
+
+def test_final_gate_carries_risk_reducing_and_a_refusal_leaves_no_intent(world):
+    gw, ib, opts = world
+    calls = []
+
+    def gate(op, *, risk_reducing=False):
+        calls.append((op, risk_reducing))
+        if not risk_reducing:
+            raise BrokerError("ibkr_read_only", "stale marker", path="ibkr")
+
+    opts.require_write = gate
+    with pytest.raises(BrokerError):
+        run(opts.submit_raw_order(body(OPEN_CREDIT, -1.05, "sa-gate-1")))
+    assert opts.store.lookup("sa-gate-1") is None and not gw.orders  # retry is not "already sent"
+    run(opts.submit_raw_order(body(CLOSE_CREDIT, 1.00, "sa-gate-2"), risk_reducing=True))
+    assert calls == [("submit_raw_order", False), ("submit_raw_order", True)]
+    assert opts.store.lookup("sa-gate-2").qty == 1.0

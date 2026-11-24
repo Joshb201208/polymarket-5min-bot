@@ -42,7 +42,9 @@ def _dec(v: Any) -> Decimal | None:
 class IbkrOptions:
     def __init__(self, ib: Any, *, account: str | Callable[[], str], client_id: int, store: SqliteOrderStore, journal: FillJournal,
                  cache: ConIdCache | None = None, quotes: QuoteSource | None = None,
-                 to_order: Callable[[Any], Any] | None = None, clock: Callable[[], datetime] | None = None) -> None:
+                 to_order: Callable[[Any], Any] | None = None, clock: Callable[[], datetime] | None = None,
+                 require_write: Callable[..., None] | None = None,
+                 await_ack: Callable[[Any, str], Awaitable[Any]] | None = None) -> None:
         self.ib = ib
         self._account = account
         self.client_id = int(client_id)
@@ -53,6 +55,10 @@ class IbkrOptions:
         self.to_order = to_order or (lambda trade: trade)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.data: Any = None
+        # the client's session gate, re-checked right at send (no await in between)
+        self.require_write = require_write
+        # the client's ack wait: learns the permId into the shared id map (B4)
+        self.await_ack = await_ack
 
     async def get_option_contracts(self, underlying: str, **kw: Any) -> list[dict]:
         if self.data is None:
@@ -78,7 +84,7 @@ class IbkrOptions:
         except Exception:  # the guard refuses when it needs quotes it cannot get
             return None
 
-    async def submit_raw_order(self, body: dict[str, Any]) -> Any:
+    async def submit_raw_order(self, body: dict[str, Any], *, risk_reducing: bool = False) -> Any:
         cid = str(body.get("client_order_id") or "")
         if not cid:
             raise ValueError("client_order_id is required")
@@ -87,7 +93,10 @@ class IbkrOptions:
                               method="submit_raw_order", path="ibkr")
         contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
                                                    quotes=await self._quotes_for(body))
-        self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock())  # write-ahead
+        if self.require_write is not None:  # final gate: nothing awaited between here and the send
+            self.require_write("submit_raw_order", risk_reducing=risk_reducing)
+        self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock(),  # write-ahead
+                                 qty=float(order.totalQuantity))
         try:
             trade = self.ib.placeOrder(contract, order)
         except Exception as e:
@@ -95,6 +104,8 @@ class IbkrOptions:
                               method="submit_raw_order", path="ibkr") from e
         o = getattr(trade, "order", order)
         self.store.record_ids(cid, order_id=getattr(o, "orderId", 0) or None, perm_id=getattr(o, "permId", 0) or None)
+        if self.await_ack is not None:
+            return await self.await_ack(trade, cid)
         return self.to_order(trade)
 
     async def _long_qty(self, symbol: str) -> int:
@@ -148,7 +159,8 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
     Option data (contracts/snapshots) comes from news_data's IbkrOptionsData when
     installed; until then those two calls refuse plainly."""
     opts = IbkrOptions(client.ib, account=lambda: client.account, client_id=client.settings.client_id,
-                       store=client.orders, journal=client.fills, to_order=client._view)
+                       store=client.orders, journal=client.fills, to_order=client._view,
+                       require_write=client.session.require_write, await_ack=getattr(client, "_await_ack", None))
     try:  # news_data's neutral factory (notes/ibkr/options_data.md)
         from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]
     except ImportError:

@@ -26,3 +26,20 @@ def test_write_ahead_survives_restart_and_fills_ids(tmp_path):
 
 def test_memory_stores_are_not_persistent():
     assert not SqliteOrderStore().persistent and not FillJournal().persistent
+
+
+def test_ordered_qty_persists_and_old_maps_migrate(tmp_path):
+    import sqlite3
+
+    p = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(p)
+    db.execute("CREATE TABLE orders (client_order_id TEXT PRIMARY KEY, client_id INTEGER NOT NULL,"
+               " submitted_at TEXT NOT NULL, order_id INTEGER NOT NULL DEFAULT 0, perm_id INTEGER NOT NULL DEFAULT 0)")
+    db.execute("INSERT INTO orders VALUES ('sa-old', 17, '2026-11-23T15:00:00+00:00', 1, 100)")
+    db.commit()
+    db.close()
+    s = SqliteOrderStore(p)
+    assert s.lookup("sa-old").qty is None
+    s.record_intent("sa-new", client_id=17, submitted_at=datetime(2026, 11, 23, 15, tzinfo=UTC), qty=3)
+    s.close()
+    assert SqliteOrderStore(p).lookup("sa-new").qty == 3.0

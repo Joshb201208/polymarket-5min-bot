@@ -35,6 +35,7 @@ class OrderRecord:
     submitted_at: datetime
     order_id: int = 0
     perm_id: int = 0
+    qty: float | None = None   # ordered quantity (restart: a partial is not mistaken for the whole)
 
 
 class SqliteOrderStore:
@@ -46,18 +47,23 @@ class SqliteOrderStore:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(_SCHEMA)
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(orders)")}
+        if "qty" not in cols:  # forward migration of an existing id map
+            self._db.execute("ALTER TABLE orders ADD COLUMN qty REAL")
         self._lock = threading.Lock()
 
     def close(self) -> None:
         self._db.close()
 
-    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime) -> None:
+    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
+                      qty: float | None = None) -> None:
         if not client_order_id:
             raise ValueError("client_order_id is required")
         at = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
         with self._lock:
-            self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at) VALUES (?,?,?)",
-                             (client_order_id, int(client_id), at.isoformat()))
+            self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty)"
+                             " VALUES (?,?,?,?)", (client_order_id, int(client_id), at.isoformat(),
+                                                   None if qty is None else float(qty)))
 
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
         with self._lock:
@@ -67,11 +73,12 @@ class SqliteOrderStore:
                 self._db.execute("UPDATE orders SET perm_id=? WHERE client_order_id=?", (int(perm_id), client_order_id))
 
     def _row(self, where: str, arg: object) -> OrderRecord | None:
-        r = self._db.execute(f"SELECT client_order_id, client_id, submitted_at, order_id, perm_id FROM orders"
+        r = self._db.execute(f"SELECT client_order_id, client_id, submitted_at, order_id, perm_id, qty FROM orders"
                              f" WHERE {where}=?", (arg,)).fetchone()
         if r is None:
             return None
-        return OrderRecord(r[0], int(r[1]), datetime.fromisoformat(r[2]), int(r[3]), int(r[4]))
+        return OrderRecord(r[0], int(r[1]), datetime.fromisoformat(r[2]), int(r[3]), int(r[4]),
+                           None if r[5] is None else float(r[5]))
 
     def lookup(self, client_order_id: str) -> OrderRecord | None:
         return self._row("client_order_id", client_order_id)
