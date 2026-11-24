@@ -4,6 +4,7 @@ import logging
 import math
 import sqlite3
 from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from itertools import islice
@@ -11,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from stock_agent import close_trust, config as config_helpers, market_move
+from stock_agent import broker_epoch, close_trust, config as config_helpers, market_move
 from stock_agent.alerts import AlertService
 from stock_agent.analyst import Analyst
 from stock_agent.asset_registry import AssetRegistry, SymbolRenameEvent
@@ -169,7 +170,8 @@ class StockAgentScheduler:
         ))
         self.health = service("health", lambda: ProviderHealthRegistry(
             self.config, store=self.store, defer_load=True, now=_now_utc,
-            on_transition=getattr(self.alerts, "handle_health_transition", None),
+            on_transition=self._health_transition,
+            active_broker=self._broker_health_name(), broker_configured=True if self._session_broker() else None,
         ))
         self.assets = service("assets", lambda: AssetRegistry(
             self.http, config=self.config, store=self.store, report=self._provider_health, now=_now_utc,
@@ -261,6 +263,16 @@ class StockAgentScheduler:
         self._engine_resumed = False
         self._state_ready = False
         self._reconciled = False
+        self._reconciled_broker_generation: int | None = None
+        self._broker_epoch_generation: int | None = None
+        self._stock_broker_generation: int | None = None
+        self._recovered_orders_generation: int | None = None
+        self._broker_recovery_task: asyncio.Task | None = None
+        self._broker_recovery_generation: int | None = None
+        self._broker_session_notice: str | None = None
+        self._stock_data_notice = False
+        self._broker_protection_key: tuple[int, date] | None = None
+        self._broker_entry_generation: ContextVar[int | None] = ContextVar("broker_entry_generation", default=None)
         self._needs_rebuild = False
         self._last_news_at: datetime | None = None
         self._last_reconcile_at: datetime | None = None
@@ -341,6 +353,8 @@ class StockAgentScheduler:
         if self._shutdown:
             return {"shutdown": ("service shutdown", "the service restarts and reaches readiness")}
         locks = {}
+        if self._session_broker() and (reason := self._broker_session_block(require_app_sync=True)):
+            locks["broker_session"] = (reason, "the broker restores writable access and reconciliation is clean")
         if not self._normalised:
             locks["first_run_normalise"] = (
                 "first-run account cleanup incomplete",
@@ -573,6 +587,13 @@ class StockAgentScheduler:
         if report is not None:
             report(provider, capability, ok, error)
 
+    def _health_transition(self, status, previous) -> None:
+        if self._session_broker() and (status.provider, status.capability) == (self._broker_health_name(), "broker"):
+            return  # Generic data alerts incorrectly promise exits still work.
+        handler = getattr(self.alerts, "handle_health_transition", None)
+        if handler is not None:
+            handler(status, previous)
+
     async def _on_asset_rename(self, event: SymbolRenameEvent) -> None:
         self.ledger.register_symbol_alias(event.old_symbol, event.new_symbol, source="asset_registry",
                                           effective=event.process_date)
@@ -611,14 +632,36 @@ class StockAgentScheduler:
         if isinstance(self.assets, AssetRegistry) and not (
             self.config.ALPACA_API_KEY and self.config.ALPACA_SECRET_KEY
         ):
+            if self._session_broker():
+                await self._notify_stock_data_gap()
             return JobOutcome(JobStatus.SKIPPED, detail={"reason": "assets_credentials_missing"})
         async with self._asset_lock:
             symbols = (*self._tracked_symbols(), *(m.symbol for m in self.ledger.all_open_meta()
                                                    if m.asset_class == "us_equity"))
             await self.assets.refresh(tuple(dict.fromkeys(symbols)), force=force)
-        if not self.assets.active_symbols():
+        if not self.assets.active_symbols() or (self._session_broker() and not self._stock_research_data_ready()):
+            if self._session_broker():
+                await self._notify_stock_data_gap()
             return JobOutcome(JobStatus.FAILED, detail={"reason": "active_assets_unavailable"})
+        self._stock_data_notice = False
         return None
+
+    def _stock_research_data_ready(self) -> bool:
+        """Phase-one universe coverage uses the existing stock research source."""
+        if not isinstance(self.assets, AssetRegistry):
+            return True
+        if not (self.config.ALPACA_API_KEY and self.config.ALPACA_SECRET_KEY):
+            return False
+        status = getattr(self.health, "status", None)
+        return status is not None and getattr(status("alpaca", "assets"), "state", None) == "healthy"
+
+    async def _notify_stock_data_gap(self) -> None:
+        if self._stock_data_notice:
+            return
+        self._stock_data_notice = True
+        await self._alert("warning", "Stock research data unavailable",
+                          "New stock buys are paused until the equity universe data is available. "
+                          "This does not pause stock exits, stops or IBKR options.")
 
     async def _universe_price_ok(self, symbols: tuple[str, ...]) -> set[str]:
         if not symbols:
@@ -748,19 +791,51 @@ class StockAgentScheduler:
         held = (position.symbol for position in current.holdings) if current else ()
         # Baseline (pre-TipRanks) composition only: TipRanks never adds, removes or displaces option names.
         candidates = self._baseline_universe_symbols or self.assets.active_symbols()[:self.config.UNIVERSE_SIZE]
-        return self._resolve_symbols((*held, *self._pollable_focus(), *self.config.PRIORITY_SYMBOLS, *candidates))
+        equities = self._resolve_symbols((*held, *self._pollable_focus(), *self.config.PRIORITY_SYMBOLS, *candidates))
+        if self._native_option_data():
+            # The options-only cash index must not pass through the equity asset resolver.
+            return tuple(dict.fromkeys(("XSP", *equities)))
+        return equities
+
+    def _native_option_data(self) -> bool:
+        return getattr(getattr(getattr(self, "broker", None), "capabilities", None), "native_vol_history", False) is True
+
+    def _options_report_quote_grade(self) -> str:
+        provider = getattr(self, "_desk_provider", None)
+        if self._native_option_data():
+            read_grade = getattr(provider, "option_quote_grade", None)
+            grade = read_grade(now=_now_utc()) if read_grade is not None else None
+            return grade if grade in {"realtime", "delayed", "indicative"} else "unavailable"
+        return "realtime" if provider is not None and provider.alpaca_feed() == "opra" else "indicative"
 
     async def market_gate(self, purpose: str, *, rule: str | None = None) -> GateDecision:
         if purpose != "protection" and self._shutdown:
             return GateDecision(False, "shutdown in progress")
+        session_broker = self._session_broker()
+        generation = self._broker_read_generation() if session_broker else None
+        if session_broker and purpose != "entry":
+            self._broker_entry_generation.set(None)
+        if self._session_broker() and (reason := self._broker_session_block(require_app_sync=purpose == "entry")):
+            return GateDecision(False, reason)
+        stock_open = self._session_broker() and purpose == "entry" and rule != "options_entry"
+        if stock_open and not self._stock_research_data_ready():
+            return GateDecision(False, "stock research data unavailable")
         if purpose == "entry" and (locks := self._entry_safety_locks()):
             return GateDecision(False, "; ".join(locks))
         decision = await self.calendar.market_gate(purpose, rule=rule)
+        if self._session_broker() and (reason := self._broker_session_block(require_app_sync=purpose == "entry")):
+            return GateDecision(False, reason)
+        if stock_open and not self._stock_research_data_ready():
+            return GateDecision(False, "stock research data unavailable")
         # A signal or pause can arrive while awaiting the fresh market clock.
         if purpose == "entry" and (locks := self._entry_safety_locks()):
             return GateDecision(False, "; ".join(locks))
         if purpose != "protection" and self._shutdown:
             return GateDecision(False, "shutdown in progress")
+        if decision.allowed and session_broker and purpose == "entry":
+            if generation != self._broker_read_generation():
+                return GateDecision(False, "IBKR connection changed during the entry check")
+            self._broker_entry_generation.set(generation)
         return decision
 
     def _desk_enabled(self) -> bool:
@@ -786,10 +861,13 @@ class StockAgentScheduler:
         if purpose == "exit" and self._desk_enabled():
             return await self.market_gate(purpose, rule="options_regular_exit")
         if purpose != "entry" or not self._desk_enabled():
+            if purpose == "entry" and self._session_broker():
+                return await self.market_gate(purpose, rule="options_entry")
             return await self.market_gate(purpose)
         if not self._desk_entry_open(_now_et()):
             return GateDecision(False, "options entry freeze, pause, mode, or outside_options_window")
-        decision = await self.market_gate(purpose)
+        decision = (await self.market_gate(purpose, rule="options_entry") if self._session_broker()
+                    else await self.market_gate(purpose))
         if decision.allowed and not self._desk_entry_open(_now_et()):
             return GateDecision(False, "options entry freeze, pause, mode, or outside_options_window")
         return decision
@@ -804,14 +882,167 @@ class StockAgentScheduler:
             if self._engine_resumed and self._reconciled:
                 self._normalised = self.engine.normalised
             self._last_reconcile_at = _now_utc()
-            self._provider_health("alpaca", "broker", True, None)
+            if not self._session_broker():
+                self._provider_health(self._broker_health_name(), "broker", True, None)
         except Exception as exc:
             self._reconciled = False
-            self._provider_health("alpaca", "broker", False, type(exc).__name__)
+            if self._session_broker() and self._broker_read_generation() is None:
+                return False  # The session notice describes transient transport loss.
+            self._provider_health(self._broker_health_name(), "broker", False, type(exc).__name__)
             await self._alert("critical", "Broker reconciliation unavailable",
                               f"{reason}: {type(exc).__name__}. New entries are blocked.",
                               key="reconcile-unavailable")
         return self._reconciled
+
+    def _session_broker(self) -> bool:
+        return getattr(getattr(getattr(self, "broker", None), "capabilities", None), "session_recovery", False) is True
+
+    def _broker_health_name(self) -> str:
+        return self.broker.capabilities.name if self._session_broker() else "alpaca"
+
+    def _broker_read_generation(self) -> int | None:
+        if getattr(self.broker, "ready", False) is not True:
+            return None
+        generation = getattr(self.broker, "connection_generation", None)
+        return generation if type(generation) is int and generation >= 0 else None
+
+    def _broker_session_block(self, *, require_app_sync: bool) -> str | None:
+        generation = self._broker_read_generation()
+        if generation is None:
+            return "IBKR Gateway is disconnected or still synchronizing"
+        if getattr(self.broker, "writable", False) is not True:
+            return "IBKR is read-only"
+        if generation != self._broker_epoch_generation:
+            return "IBKR account has not been verified against this trading book"
+        if require_app_sync and (self._reconciled_broker_generation != generation or not self._reconciled):
+            return "IBKR is connected; fresh position and order reconciliation is pending"
+        return None
+
+    def _broker_write_admission(self) -> str | None:
+        # Adapter calls this immediately before sending, even if an earlier gate
+        # already ran before contract qualification or other awaited work.
+        if reason := self._broker_session_block(require_app_sync=False):
+            return reason
+        generation = self._broker_read_generation()
+        if (generation == self._broker_recovery_generation
+                and asyncio.current_task() is self._broker_recovery_task):
+            # Execution resume may cancel a recovered working order or protect
+            # a proved fill. Its own broker reads are already generation-guarded.
+            return None
+        if generation != self._stock_broker_generation:
+            return "IBKR account and orders have not reconciled since reconnect"
+        admitted = self._broker_entry_generation.get()
+        if admitted is not None and (
+            generation != admitted or generation != self._reconciled_broker_generation or not self._reconciled
+        ):
+            return "IBKR entry conditions changed; a new order check is required"
+        return None
+
+    async def _broker_session_notices(self) -> None:
+        generation = self._broker_read_generation()
+        snapshots = self.ledger.last_snapshot()
+        watch_only = getattr(snapshots, "watch_only_symbols", ())
+        owned = any(meta.symbol not in watch_only and meta.opened_source != "import"
+                    for meta in self.ledger.all_open_meta()) or bool(self.options is not None and self.options.live())
+        if generation is None:
+            state = "offline"
+        elif getattr(self.broker, "writable", False) is not True:
+            state = "read-only-exposed" if owned else "read-only"
+        elif generation != self._broker_epoch_generation:
+            state = "account-unverified"
+        elif self._reconciled and generation == self._reconciled_broker_generation:
+            state = "reconciled"
+        else:
+            state = "syncing"
+        old = self._broker_session_notice
+        if old == state or (old == "offline" and state == "syncing"):
+            return
+        self._broker_session_notice = state
+        if state != "reconciled":
+            # The plain alert below distinguishes read-only access from transport loss.
+            failure = getattr(self.health, "record_failure", None)
+            if failure is not None:
+                failure(self._broker_health_name(), "broker", summary=f"IBKR {state}", required=True,
+                        force_unhealthy=True)
+        if state == "offline":
+            await self._alert(
+                "warning", "IBKR Gateway is unavailable",
+                "New trades are paused. The bot cannot submit exits or change stops while disconnected. "
+                "It will retry. If Gateway asks you to sign in, approve it in the private Gateway console.",
+            )
+        elif state == "read-only-exposed":
+            await self._alert("critical", "IBKR is read-only with open bot positions",
+                              "Automated exits and stop changes cannot submit. Check existing broker orders privately.")
+        elif state == "read-only":
+            logger.info("IBKR is read-only. Stock normalization and order monitoring will not submit orders.")
+        elif state == "account-unverified":
+            await self._alert(
+                "critical" if owned else "warning", "IBKR account does not match this trading book",
+                "No orders can be sent while the account for this trading book is unverified. "
+                "Check the account and state directory privately.",
+            )
+        elif state == "reconciled" and old in {
+            "offline", "syncing", "read-only", "read-only-exposed", "account-unverified",
+        }:
+            await self._alert("info", "IBKR Gateway recovered",
+                              "The bot reconciled current positions and orders. Normal entry and risk rules still apply.")
+
+    async def _sync_session_broker(self, reason: str):
+        """Prove both books against one Gateway generation before admitting opens."""
+        generation = self._broker_read_generation()
+        if generation is None:
+            self._reconciled = False
+            self._reconciled_broker_generation = None
+            self._broker_epoch_generation = None
+            self._stock_broker_generation = None
+            await self._broker_session_notices()
+            return None
+        writable = getattr(self.broker, "writable", False) is True
+        self._reconciled_broker_generation = None
+        preflight = broker_epoch.broker_preflight(self.store, self.broker)
+        if not preflight.ok or not preflight.bound:
+            self._reconciled = False
+            self._broker_epoch_generation = self._stock_broker_generation = None
+            await self._broker_session_notices()
+            return None
+        self._broker_epoch_generation = generation
+        if writable and self.engine is not None and self._recovered_orders_generation != generation:
+            if self._recovered_orders_generation is None:
+                boot_options_ledger(self.options_ledger)
+                self.ledger.mark_submitting_ambiguous()
+            self._broker_recovery_task = asyncio.current_task()
+            self._broker_recovery_generation = generation
+            try:
+                await self._resume_execution()
+            except Exception:
+                self._reconciled = False
+                await self._broker_session_notices()
+                return None
+            finally:
+                self._broker_recovery_task = None
+                self._broker_recovery_generation = None
+            self._recovered_orders_generation = generation
+        if not await self._reconcile_scheduler(reason):
+            self._stock_broker_generation = None
+            await self._broker_session_notices()
+            return None
+        self._stock_broker_generation = generation if self._broker_read_generation() == generation else None
+        option_report = None
+        if self.options is not None:
+            try:
+                async with asyncio.timeout(MONITOR_TIMEOUT):
+                    option_report = await self.options.reconcile(_now_utc())
+            except Exception:
+                self._reconciled = False
+            else:
+                self._reconciled = bool(option_report.clean and not option_report.deliveries)
+        if self._broker_read_generation() != generation:
+            self._reconciled = False
+        self._reconciled_broker_generation = generation if self._reconciled else None
+        if self._reconciled and writable:
+            self._provider_health(self._broker_health_name(), "broker", True, None)
+        await self._broker_session_notices()
+        return option_report if self._reconciled else None
 
     def _publish_runtime(self):
         desk_fields = {}
@@ -886,9 +1117,14 @@ class StockAgentScheduler:
             "PAPER": "https://paper-api.alpaca.markets",
             "LIVE": "https://api.alpaca.markets",
         }.get(mode)
-        if expected is None or self.config.ALPACA_BASE_URL.rstrip("/") != expected:
+        if not self._session_broker() and (expected is None or self.config.ALPACA_BASE_URL.rstrip("/") != expected):
             raise ValueError("trading mode does not match broker host")
-        boot = prepare_ledger(self.ledger, self.config.DATA_DIR, options_importer=import_legacy_options)
+        boot = prepare_ledger(
+            self.ledger, self.config.DATA_DIR, options_importer=import_legacy_options,
+            broker_name=getattr(self.config, "BROKER", None) or self._broker_health_name(),
+        )
+        if boot.epoch_block:
+            raise ValueError("Trading book mismatch; select the correct broker state directory or run the cut-over")
         self._needs_rebuild = boot.needs_rebuild
         if isinstance(self.health, ProviderHealthRegistry):
             self.health.load_state()
@@ -899,12 +1135,23 @@ class StockAgentScheduler:
         if isinstance(self.macro, MacroMonitor):
             self.macro.load_state()
         if isinstance(self.options, OptionsManager):
-            boot_options_ledger(self.options_ledger)  # first switch-on only; no-op with the flag off
+            if not self._session_broker():
+                boot_options_ledger(self.options_ledger)  # first switch-on only; no-op with the flag off
             self.options.load_state()
         if not boot.health.ok:
             await self._alert("critical", "State needs broker rebuild",
                               "The previous state was quarantined; new entries stay blocked until recovery.")
-        self.ledger.mark_submitting_ambiguous()
+        if not self._session_broker():
+            self.ledger.mark_submitting_ambiguous()
+        if self._session_broker():
+            if set_write_admission := getattr(self.broker, "set_write_admission", None):
+                set_write_admission(self._broker_write_admission)
+            try:
+                async with asyncio.timeout(8):
+                    await self.broker.connect()
+            except Exception:
+                # The adapter supervisor owns retries even when the first attempt fails.
+                logger.info("IBKR Gateway startup handshake is pending")
         await self.calendar.refresh()
         # Resolve aliases for yesterday's book before reconcile can archive an old ticker.
         if not self._shutdown and self.ledger.all_open_meta():
@@ -914,7 +1161,7 @@ class StockAgentScheduler:
             except Exception as exc:
                 await self._alert("warning", "Startup asset refresh pending", type(exc).__name__,
                                   key="assets-startup")
-        if not self._shutdown and self.engine is not None:
+        if not self._session_broker() and not self._shutdown and self.engine is not None:
             try:
                 # Bind lost HTTP replies to broker order IDs before a reconcile
                 # can record one of our own fills as an unexplained import.
@@ -923,10 +1170,12 @@ class StockAgentScheduler:
                 await self._alert("warning", "Order recovery is still pending",
                                   "The scheduler will keep retrying; new entries are blocked.",
                                   key="order-resume")
-        if not self._shutdown and self._engine_resumed:
+        if not self._session_broker() and not self._shutdown and self._engine_resumed:
             await self._reconcile_scheduler("startup")
         option_report = None
-        if not self._shutdown and self._last_reconcile_at is not None and isinstance(self.options, OptionsManager):
+        if not self._shutdown and self._session_broker():
+            option_report = await self._sync_session_broker("startup")
+        elif not self._shutdown and self._last_reconcile_at is not None and isinstance(self.options, OptionsManager):
             try:
                 async with asyncio.timeout(8):
                     option_report = await self.options.reconcile(_now_utc())
@@ -955,7 +1204,8 @@ class StockAgentScheduler:
         notify_systemd("READY=1\nSTATUS=Scheduler running; entry gates checked separately")
         await self._alert("info", "Stock agent started",
                           f"{mode}; broker reconciled: {self._reconciled}; entries enabled: {self._entries_enabled()}")
-        await self._alert_entry_locks()
+        if not self._session_broker() or self._broker_session_block(require_app_sync=False) is None:
+            await self._alert_entry_locks()
 
     async def run(self):
         """Validate and recover before scheduling money work; exit promptly on SIGTERM."""
@@ -1011,7 +1261,8 @@ class StockAgentScheduler:
                 await self.alerts.flush(max_budget_sec=7)
         except Exception as exc:
             logger.warning("Alert delivery deferred: %s", type(exc).__name__)
-        if (provider := getattr(self, "_desk_provider", None)) is not None and resolve_mode(self.config).may_manage:
+        if ((provider := getattr(self, "_desk_provider", None)) is not None
+                and not self._native_option_data() and resolve_mode(self.config).may_manage):
             try:
                 await provider.refresh_alpaca_feed()
             except Exception as exc:
@@ -1039,14 +1290,21 @@ class StockAgentScheduler:
         await self.calendar.refresh()
         if self._shutdown:
             return
-        if not self._engine_resumed and self._last_reconcile_at is None:
+        session_broker = self._session_broker()
+        due = self._last_reconcile_at is None or _now_utc() - self._last_reconcile_at >= timedelta(seconds=90)
+        if session_broker:
+            generation = self._broker_read_generation()
+            recover = getattr(self.broker, "writable", False) and generation != self._recovered_orders_generation
+            if generation is None or generation != self._reconciled_broker_generation or not self._reconciled or due or recover:
+                await self._sync_session_broker("scheduler tick")
+            else:
+                await self._broker_session_notices()
+        elif not self._engine_resumed and self._last_reconcile_at is None:
             try:
                 await self._resume_execution()
             except TimeoutError:
                 return
-        if not self._reconciled or self._last_reconcile_at is None or (
-            _now_utc() - self._last_reconcile_at >= timedelta(seconds=90)
-        ):
+        if not session_broker and (not self._reconciled or due):
             await self._reconcile_scheduler("scheduler tick")
         await self._collect_finished_jobs()
         if self._shutdown:
@@ -1064,7 +1322,8 @@ class StockAgentScheduler:
         if self._desk_enabled():
             self._drive_desk_stress(snapshot)
         if self._is_market_open(now_et):
-            await self._evaluate_margin_guard(snapshot, now_et)
+            if not session_broker or self._broker_session_block(require_app_sync=False) is None:
+                await self._evaluate_margin_guard(snapshot, now_et)
         else:
             # Check the first fresh post-close broker read, without waiting for
             # report cut-off. The later close job rechecks from its own book.
@@ -1072,7 +1331,8 @@ class StockAgentScheduler:
             session = self.calendar.session_on(now_et.date())
             if (market.source is MarketSource.LIVE and market.status is MarketStatus.CLOSED
                     and session is not None and session.closes_at <= now_et < session.closes_at + timedelta(minutes=5)
-                    and snapshot is not None and snapshot.as_of >= session.closes_at):
+                    and snapshot is not None and snapshot.as_of >= session.closes_at
+                    and (not session_broker or self._broker_session_block(require_app_sync=False) is None)):
                 await self._evaluate_margin_guard(snapshot, now_et, at_close=True)
         await self._drive_order_lane(now_et)
         try:
@@ -1548,6 +1808,16 @@ class StockAgentScheduler:
                                       type(task.exception()).__name__, key=f"job-write:{name}")
 
     async def _drive_order_lane(self, now: datetime):
+        if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:
+            return
+        if self._session_broker():
+            generation = self._broker_read_generation()
+            session = self.calendar.session_on(now.date())
+            if generation is not None and session is not None and session.opens_at <= now < session.closes_at:
+                key = generation, session.date
+                if key != self._broker_protection_key and generation == self._stock_broker_generation:
+                    self._broker_protection_key = key
+                    self._last_monitor_time = None
         if self._order_task is not None:
             if not self._order_task.done():
                 return
@@ -1677,7 +1947,8 @@ class StockAgentScheduler:
             event = scan.nominations[0] if scan.nominations else None
             source = event.source if event else "orats_scan"
             key = event.key if event else scan.key
-            candidates = tuple(Nomination(f"{key}:{s}", source, s) for s in symbols)
+            candidates = tuple(Nomination(f"{key}:{s}", "rescan" if self._native_option_data() and s == "XSP"
+                                          else source, s) for s in symbols)
         evaluated = 0
         reasons: dict[str, int] = {}
         for nomination in candidates:
@@ -1780,6 +2051,8 @@ class StockAgentScheduler:
         self._schedule_job("options", window, self._run_options_job, timeout=180)
 
     async def _drive_options_monitor(self, now: datetime):
+        if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:
+            return
         if self._options_task is not None:
             if not self._options_task.done():
                 return
@@ -2364,8 +2637,7 @@ class StockAgentScheduler:
             logger.warning("Daily options brief unavailable: %s", type(exc).__name__)
         if week_end:
             try:
-                provider = getattr(self, "_desk_provider", None)
-                grade = "realtime" if provider is not None and provider.alpaca_feed() == "opra" else "indicative"
+                grade = self._options_report_quote_grade()
                 async with asyncio.timeout(8):
                     embeds, _ = await builder.build_weekly_options_scorecard(as_of_date=day, quote_grade=grade)
                 if embeds:

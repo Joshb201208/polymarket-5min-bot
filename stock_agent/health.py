@@ -124,7 +124,6 @@ class SymbolFreshness:
 TransitionCallback = Callable[[InputHealthStatus, HealthState], Any]
 
 _REQUIRED_CAPABILITIES: set[tuple[str, str]] = {
-    ("alpaca", "broker"),
     ("prices", "quotes"),
     ("news", "poll"),
     ("llm", "research"),
@@ -155,9 +154,13 @@ class ProviderHealthRegistry:
         news_max_age_s: float = DEFAULT_NEWS_MAX_AGE_S,
         on_transition: TransitionCallback | None = None,
         llm_route_healthy: Callable[[datetime], bool] | None = None,
+        active_broker: str = "alpaca",
+        broker_configured: bool | None = None,
     ) -> None:
         self.config = config
         self.store = store
+        self._active_broker = active_broker
+        self._broker_configured = broker_configured
         self._now = now or (lambda: datetime.now(UTC))
         self.plan_block_ttl = plan_block_ttl
         self.quote_max_age_s = float(quote_max_age_s)
@@ -186,6 +189,7 @@ class ProviderHealthRegistry:
         alpaca_configured = bool(
             getattr(self.config, "ALPACA_API_KEY", "") and getattr(self.config, "ALPACA_SECRET_KEY", "")
         )
+        native_configured = self._broker_configured is True
         finnhub_configured = bool(getattr(self.config, "FINNHUB_API_KEY", ""))
         fmp_configured = bool(getattr(self.config, "FMP_API_KEY", ""))
         tipranks_enabled = bool(getattr(self.config, "TIPRANKS_ENABLED", True))
@@ -206,11 +210,12 @@ class ProviderHealthRegistry:
         )
 
         defaults: list[tuple[str, str, bool, bool]] = [
-            ("alpaca", "broker", True, alpaca_configured),
-            ("alpaca", "quotes", True, alpaca_configured),
+            (self._active_broker, "broker", True,
+             alpaca_configured if self._broker_configured is None else self._broker_configured),
+            ("alpaca", "quotes", not native_configured, alpaca_configured),
             ("alpaca", "bars", False, alpaca_configured),
-            ("alpaca", "news", True, alpaca_configured),
-            ("prices", "quotes", True, alpaca_configured or finnhub_configured or fmp_configured),
+            ("alpaca", "news", not native_configured, alpaca_configured),
+            ("prices", "quotes", True, native_configured or alpaca_configured or finnhub_configured or fmp_configured),
             ("news", "poll", True, alpaca_configured or finnhub_configured),
             ("llm", "research", True, llm_configured),
             ("finnhub", "company_news", False, finnhub_configured),
@@ -335,6 +340,8 @@ class ProviderHealthRegistry:
             capability = str(item.get("capability", "")).strip()
             if not provider or not capability:
                 continue
+            if capability == "broker" and provider != self._active_broker:
+                continue  # Never reuse health from another broker's epoch.
             blocked_until = _parse_iso(item.get("blocked_until"))
             state_raw = str(item.get("state", HealthState.UNKNOWN.value))
             try:
@@ -350,7 +357,7 @@ class ProviderHealthRegistry:
                     "required_for_trading",
                     existing.required_for_trading
                     if existing
-                    else (provider, capability) in _REQUIRED_CAPABILITIES,
+                    else self._required_by_default(provider, capability),
                 )
             )
             if existing and existing.state is HealthState.DISABLED:
@@ -454,7 +461,12 @@ class ProviderHealthRegistry:
         existing = self._statuses.get((provider, capability))
         if existing is not None:
             return existing.required_for_trading
-        return (provider, capability) in _REQUIRED_CAPABILITIES
+        return self._required_by_default(provider, capability)
+
+    def _required_by_default(self, provider: str, capability: str) -> bool:
+        return (provider, capability) == (self._active_broker, "broker") or (
+            provider, capability
+        ) in _REQUIRED_CAPABILITIES
 
     def is_blocked(
         self,
@@ -505,7 +517,7 @@ class ProviderHealthRegistry:
         prev = self._statuses.get(key)
         prev_state = prev.state if prev else HealthState.UNKNOWN
         req = prev.required_for_trading if (prev and required is None) else bool(
-            required if required is not None else key in _REQUIRED_CAPABILITIES
+            required if required is not None else self._required_by_default(provider, capability)
         )
         updated = InputHealthStatus(
             provider=provider,
@@ -786,7 +798,7 @@ class ProviderHealthRegistry:
         prev = self._statuses.get(key)
         prev_state = prev.state if prev else HealthState.UNKNOWN
         req = prev.required_for_trading if (prev and required is None) else bool(
-            required if required is not None else key in _REQUIRED_CAPABILITIES
+            required if required is not None else self._required_by_default(provider, capability)
         )
         clean_summary = scrub_secrets(summary)[:240] if summary else (
             f"HTTP {status_code}" if status_code is not None else "provider error"
@@ -931,7 +943,7 @@ class ProviderHealthRegistry:
             self._news[sym] = SymbolFreshness(symbol=sym, as_of=poll_ts, source=source, fresh=True)
 
     def record_broker_ok(self, *, at: datetime | None = None) -> InputHealthStatus:
-        return self.record_ok("alpaca", "broker", required=True, at=at)
+        return self.record_ok(self._active_broker, "broker", required=True, at=at)
 
     def record_broker_failure(
         self,
@@ -941,7 +953,7 @@ class ProviderHealthRegistry:
         at: datetime | None = None,
     ) -> InputHealthStatus:
         return self.record_failure(
-            "alpaca",
+            self._active_broker,
             "broker",
             status_code=status_code,
             summary=summary,
@@ -1371,7 +1383,7 @@ class ProviderHealthRegistry:
         """Return A12 entry blockers for `symbol` at `now` (empty tuple = healthy).
 
         Required inputs for a NEW ENTRY (Decision A12):
-        1. Verified healthy broker (`alpaca:broker` observed OK)
+        1. Verified healthy active broker
         2. Fresh positive quote for `symbol`
         3. Fresh healthy news poll explicitly covering `symbol`
         4. At least one healthy configured LLM route
@@ -1383,7 +1395,7 @@ class ProviderHealthRegistry:
         max_n_age = self.news_max_age_s if news_max_age_s is None else float(news_max_age_s)
         blockers: list[str] = []
 
-        broker = self._expire_if_due(("alpaca", "broker"), now_utc)
+        broker = self._expire_if_due((self._active_broker, "broker"), now_utc)
         if broker is None or broker.state is not HealthState.HEALTHY:
             blockers.append("broker_unhealthy")
 
