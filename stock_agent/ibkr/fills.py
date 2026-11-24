@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS execs (
   liquidation INTEGER NOT NULL DEFAULT 0,
   commission REAL,
   commission_currency TEXT,
-  received_at TEXT NOT NULL
+  received_at TEXT NOT NULL,
+  currency TEXT
 );
 CREATE INDEX IF NOT EXISTS execs_perm ON execs(perm_id);
 CREATE INDEX IF NOT EXISTS execs_ref ON execs(order_ref);
@@ -98,6 +99,8 @@ class FillJournal:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(_SCHEMA)
+        if "currency" not in {r[1] for r in self._db.execute("PRAGMA table_info(execs)")}:
+            self._db.execute("ALTER TABLE execs ADD COLUMN currency TEXT")  # journals made before currency
         self._lock = threading.Lock()
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -121,14 +124,16 @@ class FillJournal:
                int(getattr(execution, "clientId", 0) or 0), str(getattr(execution, "orderRef", "") or ""),
                int(getattr(contract, "conId", 0) or 0), str(contract.secType), sym, side, float(execution.shares),
                float(execution.price), _num(getattr(execution, "cumQty", None)), _aware(execution.time).isoformat(),
-               1 if int(getattr(execution, "liquidation", 0) or 0) else 0, self._clock().isoformat())
+               1 if int(getattr(execution, "liquidation", 0) or 0) else 0, self._clock().isoformat(),
+               str(getattr(contract, "currency", "") or "").upper() or None)
         with self._lock:
             self._db.execute(
                 "INSERT INTO execs (exec_id, correction_key, rank, perm_id, api_order_id, client_id, order_ref,"
-                " con_id, sec_type, symbol, side, shares, price, cum_qty, exec_time, liquidation, received_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exec_id) DO UPDATE SET"
+                " con_id, sec_type, symbol, side, shares, price, cum_qty, exec_time, liquidation, received_at,"
+                " currency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exec_id) DO UPDATE SET"
                 " perm_id=excluded.perm_id, shares=excluded.shares, price=excluded.price,"
-                " cum_qty=excluded.cum_qty, exec_time=excluded.exec_time, liquidation=excluded.liquidation",
+                " cum_qty=excluded.cum_qty, exec_time=excluded.exec_time, liquidation=excluded.liquidation,"
+                " currency=COALESCE(excluded.currency, currency)",
                 row)
         return True
 
@@ -177,6 +182,7 @@ class FillJournal:
                 "correction_key": r["correction_key"], "source": "ibkr_execution",
                 "foreign": r["perm_id"] == 0 or not ours, "liquidation": bool(r["liquidation"]),
                 "asset_class": "us_option" if r["sec_type"] == "OPT" else "us_equity",
+                "currency": r["currency"],   # Contract.currency (None on rows journalled before this column)
             })
         return out
 

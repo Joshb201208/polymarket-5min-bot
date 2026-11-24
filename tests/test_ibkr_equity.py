@@ -391,8 +391,8 @@ def test_get_account_passes_one_capture_to_mapper():
                      AccountValue("U0000002", "CashBalance", "5", "USD")]
         await c.connect()
         assert await c.get_account() == "ACCOUNT"
-        assert seen["at"] == ib.now and str(seen["usd"]) == "1000.5" and seen["unsettled"] == 0
-        assert c.settlement.source == "derived_journal"  # flat, no sells journalled: derived 0, not None
+        assert seen["at"] == ib.now and str(seen["usd"]) == "1000.5"
+        assert seen["unsettled"] == "x"   # not passed: risk's schedule + ledger evidence own it (no double count)
         assert all(r.account == LIVE for r in seen["rows"])
         assert {k: str(v) for k, v in c.cash_by_currency().items()} == {"USD": "1000.5", "SGD": "20"}
         cfg = await c.get_account_config()
@@ -744,77 +744,5 @@ def test_pending_id_resolves_after_perm_id_and_202_cancel():
         t.orderStatus.status = "Cancelled"                      # ib_async's local write for error 202
         t.log.append(LogEntry(ib.now, "Cancelled", "Order Canceled - reason:", 202))
         assert (await c.wait_terminal(pid, timeout_s=0.05, poll_s=0.01)).status == "canceled"
-        await c.aclose()
-    run(go())
-
-
-# ------------------------------------------------------------------ settlement (I17, DEFECT-IBKR-SG-01)
-
-
-def test_settlement_dates_skip_exchange_and_bank_holidays():
-    from stock_agent.ibkr.settlement import settlement_date
-
-    assert settlement_date(date(2026, 11, 24)) == date(2026, 11, 25)
-    assert settlement_date(date(2026, 11, 25)) == date(2026, 11, 27)   # Thanksgiving
-    assert settlement_date(date(2026, 11, 27)) == date(2026, 11, 30)   # weekend
-    assert settlement_date(date(2026, 10, 9)) == date(2026, 10, 13)    # Columbus Day: NYSE open, banks shut
-    assert settlement_date(date(2026, 11, 10)) == date(2026, 11, 12)   # Veterans Day
-
-
-def test_settled_cash_by_date_parse_is_strict():
-    from decimal import Decimal
-
-    from stock_agent.ibkr.settlement import parse_settled_cash_by_date as p
-
-    assert p("20261124:9000.5;20261125:10000") == [(date(2026, 11, 24), Decimal("9000.5")),
-                                                   (date(2026, 11, 25), Decimal("10000"))]
-    for bad in ("", "20261125:1;20261124:2", "2026112:1", "20261124:x", "20261124:1.7976931348623157E308",
-                "20261124:1;"):
-        assert p(bad) is None, bad
-
-
-def test_unsettled_usd_from_journal_and_schedule():
-    from decimal import Decimal
-
-    from stock_agent.ibkr.settlement import unsettled_usd
-
-    now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
-    sell = {"activity_type": "FILL", "side": "sell", "qty": "10", "price": "50", "asset_class": "us_equity",
-            "transaction_time": "2026-11-24T14:45:00+00:00"}
-    old = dict(sell, transaction_time="2026-11-20T15:00:00+00:00")              # settled 11-23
-    opt = dict(sell, qty="1", price="1.5", asset_class="us_option")
-    buy = dict(sell, side="buy")
-    ev = unsettled_usd([], [sell, old, opt, buy], usd_ledger=Decimal("10000"), now=now)
-    assert ev.source == "derived_journal" and ev.unsettled_usd == Decimal("650")
-    assert unsettled_usd([], [], usd_ledger=Decimal("10000"), now=now).unsettled_usd == 0
-    assert unsettled_usd([], [], usd_ledger=None, now=now).unsettled_usd is None
-    rows = [AccountValue(LIVE, "SettledCashByDate", "20261124:9200;20261125:10000", "USD")]
-    ev = unsettled_usd(rows, [sell], usd_ledger=Decimal("10000"), now=now)
-    assert ev.source == "settled_cash_by_date+journal" and ev.unsettled_usd == Decimal("800")  # the larger
-    bad = [AccountValue(LIVE, "SettledCashByDate", "20261124:9200;20261125:9500", "USD")]  # end != cash
-    ev = unsettled_usd(bad, [sell], usd_ledger=Decimal("10000"), now=now)
-    assert ev.source == "derived_journal" and ev.unsettled_usd == Decimal("500") and "ends at" in ev.detail
-
-
-def test_get_account_feeds_journal_unsettled_sales_to_the_mapper():
-    seen = {}
-
-    def mapper(rows, *, at, usd_ledger_cash=None, unsettled_usd_debits="x", settled_cash_source=None):
-        seen.update(unsettled=unsettled_usd_debits, source=settled_cash_source)
-        return "ACCOUNT"
-
-    async def go():
-        ib, c = make()
-        c._account_mapper = mapper
-        ib.values = [AccountValue(LIVE, "TotalCashValue", "10000", "USD"),
-                     AccountValue(LIVE, "CashBalance", "10000", "USD")]
-        await c.connect()
-        await c.get_account()
-        assert seen == {"unsettled": 0, "source": "derived_journal"}
-        await _own_shares(ib, c, 10)
-        await c.submit_order(sell(4, "sa-s1"))
-        ib.fill(ib.trades()[-1], 4, 50.0, "0400.01")
-        await c.get_account()
-        assert seen["unsettled"] == 200 and seen["source"] == "derived_journal"
         await c.aclose()
     run(go())

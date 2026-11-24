@@ -83,3 +83,19 @@ def test_manual_fill_with_a_typed_sa_ref_is_shown_foreign_not_held():
     j.record_execution(OPT2, e)
     (a,) = j.activities()
     assert a["foreign"] is True and a["client_order_id"] == "sa-typed"
+
+
+def test_fill_carries_contract_currency_and_old_journal_migrates(tmp_path):
+    import sqlite3
+
+    from stock_agent.ibkr import fills
+
+    p = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(p)                                   # a journal made before the currency column
+    db.executescript(fills._SCHEMA.replace(",\n  currency TEXT", ""))
+    db.close()
+    j = FillJournal(p)
+    j.record_execution(NS(OPT.__dict__ | {"currency": "usd"}), ex("0009.aa.01.01"))
+    j.record_execution(NS(secType="STK", conId=3, symbol="BBB", currency="SGD"), ex("0009.ab.01.01", perm=501))
+    j.record_execution(NS(secType="STK", conId=4, symbol="CCC"), ex("0009.ac.01.01", perm=502))
+    assert [a["currency"] for a in j.activities()] == ["USD", "SGD", None]
