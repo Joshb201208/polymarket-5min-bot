@@ -9,7 +9,7 @@ from datetime import date
 
 import pytest
 
-from stock_agent.ibkr.ib_types import UNSET_DOUBLE, Contract, ExecutionFilter, Order
+from stock_agent.ibkr.ib_types import UNSET_DOUBLE, Contract, ExecutionFilter, Order, is_unset
 from tests.fakes.clock import SimClock
 from tests.fakes.ibkr import FakeGateway, FakeIbkr, IbkrBehaviour, bag, limit_order, stop_order
 
@@ -367,3 +367,96 @@ def test_read_only_connection_refuses_orders(gw):
     ib = connect(gw, readonly=True)
     tr = ib.placeOrder(gw.stock("AAA"), limit_order("BUY", 1, 50.05, ref="ro"))
     assert ib.errors[-1][1] == 321 and tr.orderStatus.status == "Cancelled"
+
+
+# ------------------------------------------------ options permission (lead ruling)
+# The attested options level is the primary proof; a what-if preview can only take
+# permission away (permission-type 201), never grant it. The fake models the account's
+# real level and IBKR's strategy -> level table (options-level FAQ).
+
+def _families(gw):
+    c = {(k, r): gw.option("AAA", EXP, k, r) for k in (45, 50, 55) for r in ("C", "P")}
+    return {
+        "long_option": (c[(50, "C")], limit_order("BUY", 1, 1.00)),
+        "debit_vertical": (bag("AAA", [(c[(45, "C")], 1, "BUY"), (c[(50, "C")], 1, "SELL")]),
+                           limit_order("BUY", 1, 2.00)),
+        "credit_vertical": (bag("AAA", [(c[(50, "P")], 1, "SELL"), (c[(45, "P")], 1, "BUY")]),
+                            limit_order("BUY", 1, -1.05)),
+        "short_iron_condor": (bag("AAA", [(c[(45, "P")], 1, "BUY"), (c[(50, "P")], 1, "SELL"),
+                                          (c[(50, "C")], 1, "SELL"), (c[(55, "C")], 1, "BUY")]),
+                              limit_order("BUY", 1, -1.50)),
+        "long_straddle_strangle": (bag("AAA", [(c[(50, "C")], 1, "BUY"), (c[(50, "P")], 1, "BUY")]),
+                                   limit_order("BUY", 1, 3.00)),
+    }
+
+
+def test_strategy_levels_follow_the_ibkr_options_level_table(gw):
+    want = {"long_option": 2, "debit_vertical": 2, "credit_vertical": 3, "short_iron_condor": 3,
+            "long_straddle_strangle": 2}
+    for fam, (con, order) in _families(gw).items():
+        assert gw.option_strategy(con, order) == (fam, want[fam])
+    short_put = gw.option("AAA", EXP, 45, "P")
+    assert gw.option_strategy(short_put, limit_order("SELL", 1, 0.8)) == ("short_put", 3)
+    gw.seed_position(short_put, -1, 0.8)
+    assert gw.option_strategy(short_put, limit_order("BUY", 1, 0.9))[0] == "closing"  # closes need no level
+
+
+def test_what_if_at_a_permitted_level_returns_a_margin_preview_and_transmits_nothing(gw):
+    ib = connect(gw)
+    for _fam, (con, order) in _families(gw).items():
+        st = run(ib.whatIfOrderAsync(con, order))
+        assert st.status == "PreSubmitted" and not is_unset(float(st.initMarginChange))
+    assert all(r["whatIf"] is True for r in gw.what_if_requests) and len(gw.what_if_requests) == 5
+    assert gw.orders == {} and gw.positions == {}
+    assert order.whatIf is False                                   # the caller's order is not modified
+
+
+def test_what_if_above_the_account_level_is_a_permission_201_and_ends_empty(gw):
+    gw.behaviour.options_level = 2
+    ib = connect(gw)
+    fam = _families(gw)
+    assert run(ib.whatIfOrderAsync(*fam["debit_vertical"])).status == "PreSubmitted"
+    res = run(ib.whatIfOrderAsync(*fam["credit_vertical"]))
+    assert res == []                                               # ib_async: failed request ends empty
+    req = gw.what_if_requests[-1]["req_id"]
+    assert [(r, c) for r, c, _m in ib.errors][-1] == (req, 201)
+    assert "trading permissions" in ib.errors[-1][2]
+    assert gw.orders == {}
+
+
+def test_what_if_permission_error_raises_when_request_errors_are_raised(gw):
+    from tests.fakes.ibkr import RequestError
+
+    gw.behaviour.options_level = None                              # no option permission at all
+    ib = connect(gw)
+    ib.RaiseRequestErrors = True
+    with pytest.raises(RequestError) as e:
+        run(ib.whatIfOrderAsync(*_families(gw)["long_option"]))
+    assert e.value.code == 201
+
+
+def test_ambiguous_what_if_timeout_and_other_error(gw):
+    gw.behaviour.what_if_fault = {"short_iron_condor": "timeout", "long_straddle_strangle": "error"}
+    ib = connect(gw)
+    fam = _families(gw)
+
+    async def bounded():
+        return await asyncio.wait_for(ib.whatIfOrderAsync(*fam["short_iron_condor"]), 0.05)
+    with pytest.raises(asyncio.TimeoutError):
+        run(bounded())
+    assert run(ib.whatIfOrderAsync(*fam["long_straddle_strangle"])) == []
+    assert ib.errors[-1][1] == 322                                 # not a permission code
+    assert gw.orders == {}
+
+
+def test_real_order_after_the_level_drops_is_rejected_201_before_any_fill(gw):
+    ib = connect(gw)
+    con, order = _families(gw)["credit_vertical"]
+    assert run(ib.whatIfOrderAsync(con, order)).status == "PreSubmitted"
+    gw.behaviour.options_level = 2                                 # permission removed later
+    order.orderRef = "sa-perm-1"
+    tr = ib.placeOrder(con, order)
+    gw.pump()
+    assert tr.orderStatus.status == "Cancelled" and tr.fills == []
+    assert tr.log[-1].errorCode == 201 and "trading permissions" in tr.log[-1].message
+    assert gw.positions == {}

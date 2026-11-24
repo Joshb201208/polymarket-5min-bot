@@ -160,6 +160,27 @@ class IbkrBehaviour:
     # A rejected order (201) ends as this status on the client Trade (ib_async marks
     # an active trade Cancelled on an order error).
     rejected_status: str = "Cancelled"
+    # Options trading permission level of the account (1-4, None = no option permission).
+    # Strategy -> minimum level per IBKR's options-level FAQ:
+    # https://www.interactivebrokers.com/lib/cstools/faq/content/1421263358
+    # Default 3 (limited risk) so the desk's credit verticals trade unless a test lowers it.
+    options_level: int | None = 3
+    # Error 201 is "Order rejected - Reason:" + text (message_codes). The permission text
+    # is IBKR's FAQ wording; the exact live text is a first-contact check (ASSUMPTIONS FK-14).
+    # https://www.interactivebrokers.com/support/faq/articles/94311224
+    permission_reject_text: str = "Order rejected - reason:Account does not have trading permissions for this product"
+    # what-if faults per strategy family (option_strategy()[0]): "timeout" = no answer
+    # ever; "error" = a non-permission request error (322) so the preview is ambiguous.
+    what_if_fault: dict = field(default_factory=dict)
+
+
+try:  # ib_async's request error when IB.RaiseRequestErrors is set
+    from ib_async import RequestError
+except ImportError:  # pragma: no cover - mirror with the same constructor
+    class RequestError(Exception):  # type: ignore[no-redef]
+        def __init__(self, reqId: int, code: int, message: str):
+            super().__init__(f"API error: {code}: {message}")
+            self.reqId, self.code, self.message = reqId, code, message
 
 
 def _f(x: float) -> str:
@@ -253,6 +274,7 @@ class FakeGateway:
         self.max_order_id: dict[int, int] = defaultdict(int)
         self.executions: list[tuple[Fill, tuple[int, int] | None]] = []
         self.exercise_requests: list[dict] = []
+        self.what_if_requests: list[dict] = []  # previews asked; never transmitted orders
         self.clients: list[FakeIbkr] = []
         self.upstream_ok = True
         self.accepting_connections = True
@@ -530,9 +552,74 @@ class FakeGateway:
                     o.action == "SELL" and lmt > 0 and nat_ask is not None and nat_ask < 0)
                 if riskless:
                     return 201, "Order rejected - reason:Riskless combination orders are not allowed."
+        perm = self._permission_problem(rec)
+        if perm:
+            return perm
         if self._opens(rec) and self._pdt_blocked():
             return 201, ("Order rejected - reason:This order would result in a potential pattern day trader "
                          "violation; day trades remaining 0")
+        return None
+
+    # ------------------------------------------------- options permissions
+    def option_strategy(self, contract: Contract, order: Order) -> tuple[str, int]:
+        """(family, minimum IBKR options level) of an order, from the options-level FAQ
+        (https://www.interactivebrokers.com/lib/cstools/faq/content/1421263358). Closing
+        orders and non-option orders need no options level (0)."""
+        rec = _OrderRec(0, contract, order)
+        legs = [(cid, act) for cid, _r, act in self._leg_actions(rec)]
+        opts = [(cid, act) for cid, act in legs if self.instruments.get(cid) is not None
+                and self.instruments[cid].contract.secType == "OPT"]
+        if not opts:
+            return "stock", 0
+        if not self._opens(rec):
+            return "closing", 0
+        con = {cid: self.instruments[cid].contract for cid, _a in opts}
+        if len(opts) == 1:
+            cid, act = opts[0]
+            c = con[cid]
+            if act == "BUY":
+                return "long_option", 2
+            if c.right == "C":
+                und = self.instruments[cid].underlying_con_id
+                shares = self.position(und) if und else 0.0
+                need = float(order.totalQuantity) * self._mult(cid)
+                return ("covered_call", 1) if shares >= need else ("naked_call", 4)
+            return "short_put", 3
+        rights = {con[cid].right for cid, _a in opts}
+        acts = [a for _c, a in opts]
+        if len(opts) == 2 and len(rights) == 1:
+            (c1, a1), (c2, a2) = opts
+            if a1 == a2:
+                return "other", 4
+            buy, sell = (c1, c2) if a1 == "BUY" else (c2, c1)
+            kb, ks = con[buy].strike, con[sell].strike
+            debit = kb < ks if con[buy].right == "C" else kb > ks
+            return ("debit_vertical", 2) if debit else ("credit_vertical", 3)
+        if len(opts) == 2 and rights == {"C", "P"}:
+            if acts == ["BUY", "BUY"]:
+                return "long_straddle_strangle", 2
+            if acts == ["SELL", "SELL"]:
+                return "short_straddle_strangle", 4
+            return "other", 4
+        if len(opts) == 4 and rights == {"C", "P"}:
+            # iron condor: the inner (closer to the money) strikes decide long vs short
+            by_right: dict[str, list] = {"C": [], "P": []}
+            for cid, act in opts:
+                by_right[con[cid].right].append((con[cid].strike, act))
+            calls, puts = sorted(by_right["C"]), sorted(by_right["P"])
+            if len(calls) == 2 and len(puts) == 2:
+                inner = (calls[0][1], puts[1][1])
+                if inner == ("SELL", "SELL"):
+                    return "short_iron_condor", 3
+                if inner == ("BUY", "BUY"):
+                    return "long_iron_condor", 2
+        return "other", 4
+
+    def _permission_problem(self, rec: _OrderRec) -> tuple[int, str] | None:
+        _family, need = self.option_strategy(rec.contract, rec.order)
+        have = self.behaviour.options_level
+        if need and (have is None or have < need):
+            return 201, self.behaviour.permission_reject_text
         return None
 
     def _pdt_blocked(self) -> bool:
@@ -1206,9 +1293,35 @@ class FakeIbkr:
         self._require()
         self.gateway.cancel(self, order.orderId)
 
-    async def whatIfOrderAsync(self, contract: Contract, order: Order) -> OrderState:
+    RaiseRequestErrors: bool = False  # ib_async default: a failed request resolves empty
+
+    async def whatIfOrderAsync(self, contract: Contract, order: Order) -> OrderState | list:
+        """ib_async 2.1.0: copies the order, sets whatIf=True and sends it under a fresh
+        reqId; the answer is the OrderState from openOrder. On an error for that reqId the
+        request ends empty ([]) unless RaiseRequestErrors, and the error is on errorEvent.
+        Nothing is ever transmitted (no order record on the gateway)."""
         await self._io()
-        return self.gateway.what_if(contract, order)
+        gw = self.gateway
+        wi = copy.copy(order)
+        wi.whatIf = True
+        self._req_seq = getattr(self, "_req_seq", 10_000) + 1
+        req_id = self._req_seq
+        family, _need = gw.option_strategy(contract, wi)
+        gw.what_if_requests.append({"req_id": req_id, "family": family, "whatIf": wi.whatIf,
+                                    "account": wi.account, "contract": copy.deepcopy(contract)})
+        fault = gw.behaviour.what_if_fault.get(family)
+        if fault == "timeout":
+            await asyncio.Event().wait()   # never answered; the caller's timeout decides
+        problem = (322, "Error processing request: what-if preview unavailable") if fault == "error" else None
+        if problem is None:
+            problem = gw._permission_problem(_OrderRec(self.client_id, contract, wi))
+        if problem is not None:
+            code, msg = problem
+            gw.error(req_id, code, msg, contract, client_ids={self.client_id})
+            if self.RaiseRequestErrors:
+                raise RequestError(req_id, code, msg)
+            return []
+        return gw.what_if(contract, wi)
 
     def trades(self) -> list[Trade]:
         self._require()
