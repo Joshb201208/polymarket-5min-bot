@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from stock_agent import options_haircut as _hc
+
 MULTIPLIER = 100
 FLAG = "OPTIONS_DESK_LEDGER"
 OWNER = "options"
@@ -112,6 +114,9 @@ CREATE TABLE IF NOT EXISTS opt_structures (
     exit_reason TEXT,
     realised_usd REAL NOT NULL DEFAULT 0,
     pnl_live_equiv_usd REAL,
+    pnl_live_equiv_stress_usd REAL,
+    live_equiv_reason TEXT,
+    fees_usd REAL,
     haircut_model TEXT,
     created_at TEXT NOT NULL,
     opened_at TEXT,
@@ -134,6 +139,7 @@ CREATE TABLE IF NOT EXISTS opt_legs (
     ratio INTEGER NOT NULL DEFAULT 1 CHECK (ratio > 0),
     resolved_kind TEXT,
     resolved_net REAL,
+    resolved_qty INTEGER,
     resolved_at TEXT,
     PRIMARY KEY (structure_id, leg_no)
 );
@@ -151,6 +157,8 @@ CREATE TABLE IF NOT EXISTS opt_orders (
     natural_net REAL,
     quote_grade TEXT NOT NULL CHECK (quote_grade IN ('realtime','delayed','indicative')),
     reason TEXT,
+    leg_quotes_json TEXT NOT NULL DEFAULT '{}',
+    actual_fees_usd REAL,
     body_json TEXT NOT NULL DEFAULT '{}',
     broker_order_id TEXT,
     filled_qty INTEGER NOT NULL DEFAULT 0,
@@ -242,7 +250,8 @@ CREATE VIEW IF NOT EXISTS v_opt_closed AS
 SELECT s.structure_id, s.underlying, s.family, s.family_rev, s.direction, s.idea_source, s.idea_ref,
        s.thesis_id, s.story_id, s.stage_at_entry, s.quote_grade, s.budget_bucket, s.qty_initial,
        s.first_expiry, s.entry_limit_net, s.entry_net, s.exit_net, s.width, s.max_loss_usd,
-       s.max_profit_usd, s.exit_reason, s.realised_usd, s.pnl_live_equiv_usd, s.haircut_model,
+       s.max_profit_usd, s.exit_reason, s.realised_usd, s.pnl_live_equiv_usd,
+       s.pnl_live_equiv_stress_usd, s.live_equiv_reason, s.fees_usd, s.haircut_model,
        s.opened_at, s.closed_at,
        julianday(s.closed_at) - julianday(s.opened_at) AS held_days,
        CASE WHEN s.max_loss_usd > 0 THEN s.pnl_live_equiv_usd / s.max_loss_usd END AS r_multiple,
@@ -307,6 +316,8 @@ class OrderSpec:
     natural_net: float | None = None
     qty: int | None = None
     reason: str | None = None
+    # {occ: (bid, ask, quote time)} at submit; order_terminal may replace them with fill-time quotes
+    leg_quotes: Mapping[str, tuple[float | None, float | None, datetime | str | None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -353,27 +364,9 @@ class FillEvidence:
 
 
 # -------------------------------------------------------- live-equivalent P&L
-@dataclass(frozen=True)
-class LiveEquivModel:
-    """R2 haircut: each filled order is moved ``haircut`` of the way from its fill
-    toward natural, plus a per-contract fee per side.  Placeholder numbers until
-    test_harness / strategy_analyst publish the model; ``name`` is stored on
-    every row so a later model can re-score history."""
-
-    name: str = "toward_natural_h50_fee065_v0"
-    haircut: float = 0.5
-    fee_per_contract: float = 0.65
-
-    def cost(self, orders: Iterable[Mapping[str, Any]], legs_per_unit: int) -> float:
-        usd = 0.0
-        for o in orders:
-            q = int(o["filled_qty"] or 0)
-            if q <= 0 or o["avg_net"] is None:
-                continue
-            if o["natural_net"] is not None:
-                usd += self.haircut * max(0.0, float(o["natural_net"]) - float(o["avg_net"])) * MULTIPLIER * q
-            usd += self.fee_per_contract * legs_per_unit * q
-        return round(usd, 2)
+# R2/R6: scored by slice J's model (stock_agent/options_haircut.py, v1 agreed with
+# strategy_analyst); the ledger only assembles its inputs and never re-implements it.
+HAIRCUT_MODEL = f"options_haircut/{_hc.HAIRCUT_MODEL_VERSION}"
 
 
 # ------------------------------------------------------------------ helpers
@@ -400,6 +393,17 @@ def _as_leg(leg: LegRow | tuple) -> LegRow:
     return leg if isinstance(leg, LegRow) else LegRow(*leg)
 
 
+def _quotes_json(q: Mapping[str, Sequence[Any]] | None) -> str:
+    return _canon({k: [v[0], v[1], _iso(v[2])] for k, v in (q or {}).items()})
+
+
+def _dt(v: str | None) -> datetime | None:
+    if not v:
+        return None
+    d = datetime.fromisoformat(v)
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
 def _canon(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
 
@@ -414,10 +418,10 @@ class OptionsLedger:
     ``store.apply_migrations()`` after) so the ``options`` v1 migration runs."""
 
     def __init__(self, store: Any, clock: Callable[[], datetime] | None = None, *,
-                 live_equiv: LiveEquivModel | None = None, register: bool = True):
+                 max_quote_age_s: float = _hc.DEFAULT_MAX_QUOTE_AGE_S, register: bool = True):
         self.store = store
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self.live_equiv = live_equiv or LiveEquivModel()
+        self.max_quote_age_s = max_quote_age_s
         if register:
             store.register_migration(1, OWNER, migrate_v1)
             if getattr(store, "_conn", None) is not None:
@@ -525,12 +529,13 @@ class OptionsLedger:
     def prepare_order(self, structure_id: str, purpose: str, limit_net: float, body: Mapping[str, Any],
                       *, quote_grade: str = "indicative", mid_net: float | None = None,
                       natural_net: float | None = None, qty: int | None = None,
-                      reason: str | None = None) -> str:
+                      reason: str | None = None, leg_quotes: Mapping[str, Sequence[Any]] | None = None) -> str:
         if purpose not in PURPOSES:
             raise LedgerError(f"bad purpose {purpose!r}")
         with self._txn() as c:
             cid = self._prepare(c, structure_id, purpose,
-                                OrderSpec(limit_net, quote_grade, body, mid_net, natural_net, qty, reason))
+                                OrderSpec(limit_net, quote_grade, body, mid_net, natural_net, qty, reason,
+                                          leg_quotes))
             self._write_mirror(c)
         return cid
 
@@ -554,10 +559,10 @@ class OptionsLedger:
                       (sid, purpose))["n"] + 1
         cid = _cid(purpose, sid, n)
         c.execute("INSERT INTO opt_orders(client_order_id, structure_id, purpose, attempt, qty, status, limit_net,"
-                  " mid_net, natural_net, quote_grade, reason, body_json, prepared_at)"
-                  " VALUES (?,?,?,?,?,'prepared',?,?,?,?,?,?,?)",
+                  " mid_net, natural_net, quote_grade, reason, leg_quotes_json, body_json, prepared_at)"
+                  " VALUES (?,?,?,?,?,'prepared',?,?,?,?,?,?,?,?)",
                   (cid, sid, purpose, n, qty, o.limit_net, o.mid_net, o.natural_net, o.quote_grade, o.reason,
-                   _canon(dict(o.body or {})), self._now()))
+                   _quotes_json(o.leg_quotes), _canon(dict(o.body or {})), self._now()))
         if purpose != "open":
             self._touch(c, sid, state="closing" if purpose == "close" else s["state"],
                         exit_reason=o.reason or s["exit_reason"])
@@ -571,9 +576,12 @@ class OptionsLedger:
             self._write_mirror(c)
 
     def order_terminal(self, cid: str, status: str, filled_qty: int, avg_net: float | None,
-                       evidence_ids: Sequence[str] = ()) -> bool:
+                       evidence_ids: Sequence[str] = (), *,
+                       leg_quotes: Mapping[str, Sequence[Any]] | None = None,
+                       actual_fees_usd: float | None = None) -> bool:
         """Final state of an order.  ``avg_net`` is the cumulative signed average
-        per unit.  Replays are no-ops (returns False)."""
+        per unit.  ``leg_quotes`` ({occ: (bid, ask, time)} valid at the fill)
+        replace the submit-time quotes for scoring.  Replays are no-ops (False)."""
         if status not in TERMINAL_ORDER:
             raise LedgerError(f"bad terminal status {status!r}")
         with self._txn() as c:
@@ -582,6 +590,11 @@ class OptionsLedger:
                 raise LedgerError(f"unknown order {cid}")
             if o["status"] in TERMINAL_ORDER:
                 return False
+            if leg_quotes is not None or actual_fees_usd is not None:
+                c.execute("UPDATE opt_orders SET leg_quotes_json=COALESCE(?, leg_quotes_json),"
+                          " actual_fees_usd=COALESCE(?, actual_fees_usd) WHERE client_order_id=?",
+                          (None if leg_quotes is None else _quotes_json(leg_quotes), actual_fees_usd, cid))
+                o = self._one(c, "SELECT * FROM opt_orders WHERE client_order_id=?", (cid,))
             self._progress(c, o, int(filled_qty), avg_net, list(evidence_ids))
             c.execute("UPDATE opt_orders SET status=?, terminal_at=? WHERE client_order_id=?",
                       (status, self._now(), cid))
@@ -594,6 +607,8 @@ class OptionsLedger:
                 self._touch(c, s["structure_id"], cash_reserved_usd=0)
             elif s["state"] == "closing":  # close ended with contracts still open
                 self._touch(c, s["structure_id"], state="open")
+            if s["state"] == "closed":  # re-score with the fill-time quotes and fees just recorded
+                self._score(c, s["structure_id"])
             self._write_mirror(c)
         return True
 
@@ -686,12 +701,51 @@ class OptionsLedger:
             self._score(c, sid)
 
     def _score(self, c, sid: str) -> None:
+        """pnl_live_equiv via slice J's model.  Every filled order becomes one
+        Execution from its per-leg fills (opt_fills) and the leg quotes stored on
+        the order; resolved legs become proven Settlements.  Anything missing
+        leaves pnl NULL with the model's reason: never the paper number."""
         s = self._struct(c, sid)
-        orders = self._q(c, "SELECT * FROM opt_orders WHERE structure_id=?", (sid,))
-        legs = self._q(c, "SELECT ratio FROM opt_legs WHERE structure_id=?", (sid,))
-        cost = self.live_equiv.cost(orders, sum(int(x["ratio"]) for x in legs))
-        self._touch(c, sid, pnl_live_equiv_usd=round(float(s["realised_usd"]) - cost, 2),
-                    haircut_model=self.live_equiv.name)
+        ratio = {lg["contract"]: int(lg["ratio"]) for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=?",
+                                                                    (sid,))}
+        execs: list[Any] = []
+        reason = None
+        for o in self._q(c, "SELECT * FROM opt_orders WHERE structure_id=? AND filled_qty > 0 ORDER BY prepared_at,"
+                            " attempt", (sid,)):
+            fills = self._q(c, "SELECT contract, SUM(qty) AS q, SUM(qty * price) AS v, MAX(at) AS at FROM opt_fills"
+                               " WHERE client_order_id=? GROUP BY contract", (o["client_order_id"],))
+            if not fills:
+                reason = reason or f"no leg fills for {o['client_order_id']}"
+                continue
+            quotes = json.loads(o["leg_quotes_json"] or "{}")
+            at = _dt(max(f["at"] for f in fills)) or _dt(o["terminal_at"])
+            legs = []
+            for f in fills:
+                q = quotes.get(f["contract"])
+                legs.append(_hc.LegFill(
+                    symbol=f["contract"], side="buy" if int(f["q"]) > 0 else "sell",
+                    ratio=ratio.get(f["contract"], 1), price=float(f["v"]) / int(f["q"]),
+                    quote=None if q is None else _hc.LegQuote(q[0], q[1], _dt(q[2]))))
+            execs.append(_hc.Execution(kind="open" if o["purpose"] == "open" else "close", at=at,
+                                       units=int(o["filled_qty"]), grade=o["quote_grade"], legs=legs,
+                                       actual_fees=o["actual_fees_usd"]))
+        setts = [_hc.Settlement(kind=lg["resolved_kind"], symbol=lg["contract"],
+                                contracts=int(lg["ratio"]) * int(lg["resolved_qty"] or 0),
+                                cashflow=round(-float(lg["resolved_net"]) * MULTIPLIER * int(lg["resolved_qty"] or 0), 2),
+                                proven=True)
+                 for lg in self._q(c, "SELECT * FROM opt_legs WHERE structure_id=? AND resolved_kind IS NOT NULL",
+                                   (sid,))]
+        ml = float(s["max_loss_usd"]) or None
+        if reason is None:
+            base = _hc.pnl_live_equiv(execs, setts, max_loss=ml, max_quote_age_s=self.max_quote_age_s)
+            stress = _hc.pnl_live_equiv(execs, setts, max_loss=ml, stress=True, max_quote_age_s=self.max_quote_age_s)
+            pnl, spnl, reason, fees = base.pnl, stress.pnl, base.reason, base.fees
+        else:
+            pnl = spnl = fees = None
+        self._touch(c, sid, pnl_live_equiv_usd=None if pnl is None else round(pnl, 2),
+                    pnl_live_equiv_stress_usd=None if spnl is None else round(spnl, 2),
+                    fees_usd=None if fees is None else round(fees, 2), live_equiv_reason=reason,
+                    haircut_model=HAIRCUT_MODEL)
 
     # ---------------------------------------------------------- activities
     def record_activity(self, activity: Mapping[str, Any], *, underlying_price: float | None = None) -> bool:
@@ -732,8 +786,9 @@ class OptionsLedger:
             # value per structure unit, signed as an order net to dispose of the leg
             sign = 1 if row["open_side"] == "buy" else -1
             resolved = -sign * float(intrinsic) * int(row["ratio"])
-            c.execute("UPDATE opt_legs SET resolved_kind=?, resolved_net=?, resolved_at=? WHERE structure_id=? AND"
-                      " leg_no=?", (ek, round(resolved, 4), self._now(), sid, row["leg_no"]))
+            c.execute("UPDATE opt_legs SET resolved_kind=?, resolved_net=?, resolved_qty=?, resolved_at=?"
+                      " WHERE structure_id=? AND leg_no=?",
+                      (ek, round(resolved, 4), int(row["qty_open"]), self._now(), sid, row["leg_no"]))
             s = self._struct(c, sid)
             left = self._unresolved_legs(c, sid)
             if not left:

@@ -129,24 +129,66 @@ def test_leg_fills_partial_open_then_terminal(led):
     assert [e["kind"] for e in led.events(sid)] == ["partial_open", "open"]
 
 
-def test_debit_close_realises_and_scores(led):
-    sid = open_filled(led, "call_debit_spread", fill_net=2.00)
+def _fill_legs(led, cid, fills, quotes):
+    """Per-leg fills [(contract, signed qty, price)], then the terminal with fill-time quotes."""
+    for n, (sym, q, px) in enumerate(fills):
+        led.record_fill(leg_fill(cid, sym, q, px, n))
+    units = min(abs(q) for _s, q, _p in fills)
+    o = next(o for o in led.store.conn.execute("SELECT avg_net FROM opt_orders WHERE client_order_id=?", (cid,)))
+    led.order_terminal(cid, "filled", units, o[0], [], leg_quotes={k: (*v, T0) for k, v in quotes.items()})
+
+
+def test_debit_close_realises_and_scores_with_the_j_model(led):
+    spec, order, sig = spec_for("call_debit_spread")
+    c100, c105 = (lg.contract for lg in spec.legs)
+    sid = led.open_structure(spec, order, sig)
+    ocid = led.orders(sid)[0]["client_order_id"]
+    _fill_legs(led, ocid, [(c100, 1, 3.00), (c105, -1, 1.00)], {c100: (2.90, 3.10), c105: (0.90, 1.10)})
+    assert led.get(sid)["entry_net"] == 2.00
     cid = led.prepare_order(sid, "close", -3.00, {"order_class": "mleg"}, quote_grade="indicative",
                             mid_net=-3.00, natural_net=-2.80, reason="profit_target")
     assert led.get(sid)["state"] == "closing"
     assert _book(led)[0].close_client_id == cid
     led.order_submitted(cid, "bo-c")
-    led.order_terminal(cid, "filled", 1, -3.00, ["c1"])
+    _fill_legs(led, cid, [(c100, -1, 4.00), (c105, 1, 1.00)], {c100: (3.90, 4.10), c105: (0.90, 1.10)})
     s = led.get(sid)
     assert s["state"] == "closed" and s["realised_usd"] == 100.0 and s["exit_net"] == -3.00
-    # haircut 0.5 * (natural - fill) both sides: open 0.5*0.10*100=5, close 0.5*0.20*100=10; fees 0.65*2*2
-    assert s["pnl_live_equiv_usd"] == pytest.approx(100 - 5 - 10 - 2.60)
+    # J v1, indicative lambda 0.5: open net -2.10 (vs paper -2.00), close +2.90 (vs 3.00),
+    # fees at the $0.65 floor x 2 contracts x 2 sides; stress lambda 1 and fees doubled
+    assert s["pnl_live_equiv_usd"] == pytest.approx(290 - 210 - 2.60)
+    assert s["pnl_live_equiv_stress_usd"] == pytest.approx(280 - 220 - 5.20)
+    assert s["fees_usd"] == pytest.approx(2.60) and s["live_equiv_reason"] is None
     (row,) = led.closed()
     assert row["r_multiple_raw"] == pytest.approx(0.5)
-    assert row["r_multiple"] == pytest.approx((100 - 17.60) / 200)
-    assert row["haircut_model"] == led.live_equiv.name
+    assert row["r_multiple"] == pytest.approx(77.40 / 200)
+    assert row["haircut_model"] == "options_haircut/v1"
     b = _book(led)[0]
     assert b.st is StructState.CLOSED and b.realized_pnl == 100.0 and b.exit_credit == 3.00
+
+
+def test_unscorable_never_falls_back_to_paper(led):
+    sid = open_filled(led, "long_call", fill_net=4.00)  # order-level fill only: no leg evidence
+    cid = led.prepare_order(sid, "close", -5.0, {})
+    led.order_terminal(cid, "filled", 1, -5.0, [])
+    s = led.get(sid)
+    assert s["realised_usd"] == 100.0
+    assert s["pnl_live_equiv_usd"] is None and s["live_equiv_reason"].startswith("no leg fills")
+    (row,) = led.closed()
+    assert row["r_multiple"] is None
+
+
+def test_stale_quote_is_unscorable(led):
+    spec, order, sig = spec_for("long_put")
+    (p100,) = (lg.contract for lg in spec.legs)
+    sid = led.open_structure(spec, order, sig)
+    ocid = led.orders(sid)[0]["client_order_id"]
+    led.record_fill(leg_fill(ocid, p100, 1, 4.00, 0))
+    led.order_terminal(ocid, "filled", 1, 4.00, [], leg_quotes={p100: (3.90, 4.10, T0 - timedelta(minutes=10))})
+    cid = led.prepare_order(sid, "close", -4.0, {})
+    led.record_fill(leg_fill(cid, p100, -1, 4.00, 0))
+    led.order_terminal(cid, "filled", 1, -4.0, [], leg_quotes={p100: (3.90, 4.10, T0)})
+    s = led.get(sid)
+    assert s["pnl_live_equiv_usd"] is None and "stale" in s["live_equiv_reason"]
 
 
 def test_credit_spread_sign(led):
