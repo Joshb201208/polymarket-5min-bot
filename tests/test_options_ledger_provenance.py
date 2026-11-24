@@ -258,3 +258,20 @@ def test_rows_without_fill_proof_are_unscorable_for_every_route():
     v = evaluate_family_verdict_r6("put_credit_spread", [proved])
     assert v.verdict == "PAUSE" and v.max_loss_breach
     assert (v.activity_trades, v.order_record_trades, v.unscorable_structure_ids) == (0, 0, (proved["structure_id"],))
+
+
+def test_hedge_promotion_span_is_dated_from_the_hedges_with_a_benefit_measurement():
+    nov = datetime(2026, 11, 1, 14, 30, tzinfo=timezone.utc)
+    early = {**_hedges(1, "activity", 0.15)[0], "structure_id": "early", "stress_benefit_pct": None}
+    rows = [early] + [{**r, "closed_at": (nov + timedelta(hours=8 * i)).isoformat(),
+                       "opened_at": (nov + timedelta(hours=8 * i - 1)).isoformat()}
+                      for i, r in enumerate(_hedges(30, "activity", 0.15))]
+    v = evaluate_family_verdict_r6("index_put_hedge", rows, quote_grade="realtime",
+                                   as_of=datetime(2026, 11, 11, tzinfo=timezone.utc))
+    assert v.verdict != "PROMOTE"  # ten days of measured hedges, not the Sep 1 one
+
+
+def test_buckets_and_unscorable_add_up_to_closed():
+    bad = {**_rows(1, "activity", 50.0)[0], "max_loss_usd": 0.0}
+    v = evaluate_family_verdict_r6("put_credit_spread", [bad])
+    assert (v.activity_trades, v.order_record_trades, len(v.unscorable_structure_ids), v.closed_trades) == (0, 0, 1, 1)

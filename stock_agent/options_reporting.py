@@ -1151,11 +1151,12 @@ def evaluate_family_verdict_r6(
     row = _evaluate_family_verdict_r6(family, closed_rows, **kw)
     fam = canonical_family(family)
     act = rec = 0
+    unscored = set(row.unscorable_structure_ids)
     for r in closed_rows:
         if canonical_family(r.get("family") or r.get("strategy")) != fam or _is_adopted_row(r):
             continue
-        if r.get("pnl_live_equiv_usd", r.get("pnl_live_equiv")) is None:
-            continue
+        if str(r.get("structure_id") or r.get("id") or "?") in unscored:
+            continue  # the verdict's own eligibility: buckets + unscorable == closed
         prov = r.get("fill_provenance")
         act += prov == "activity"
         rec += prov == "order_record"
@@ -1327,6 +1328,7 @@ def _evaluate_family_verdict_r6(
     if meta.is_hedge:
         stress_benefits: list[float] = []
         promo_benefits: list[float] = []  # activity-proved hedges only
+        promo_dates: list[date] = []  # their close dates: the promotion cohort's span
         unscored = set(unscorable_ids)
         for r in fam_rows:
             if str(r.get("structure_id") or r.get("id") or "?") in unscored:
@@ -1340,11 +1342,27 @@ def _evaluate_family_verdict_r6(
                 except Exception:
                     sb = None
             if sb is not None:
-                val_sb = float(sb)
+                try:
+                    val_sb = float(sb)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(val_sb):
+                    continue
                 # Normalise percentage e.g. 12.0 -> 0.12 if given in percent points > 1.5
                 stress_benefits.append(val_sb / 100.0 if abs(val_sb) > 1.5 else val_sb)
                 if r.get("fill_provenance") == "activity":
                     promo_benefits.append(stress_benefits[-1])
+                    cd = _parse_iso_dt(r.get("closed_at") or r.get("updated_at"))
+                    if cd is not None:
+                        promo_dates.append(cd.astimezone(ET).date())
+        hedge_span = 0
+        if promo_dates:
+            ref_h = max(promo_dates)
+            if isinstance(as_of, datetime):
+                ref_h = max(ref_h, as_of.astimezone(ET).date())
+            elif isinstance(as_of, date):
+                ref_h = max(ref_h, as_of)
+            hedge_span = max(0, (ref_h - min(promo_dates)).days)
 
         def _median(vals: Sequence[float]) -> float:
             s = sorted(vals)
@@ -1375,9 +1393,8 @@ def _evaluate_family_verdict_r6(
             rec_stage = "probation"
             reason_txt = f"Last {R6_CUT_MIN_TRADES} hedges had {med15:.1%} median crash-stress reduction (< 10%) — cut to 1-lot probation."
         elif (
-            n_promo >= R6_PROMOTE_MIN_TRADES
-            and promo_span >= R6_PROMOTE_MIN_DAYS
-            and len(promo_benefits) >= R6_PROMOTE_MIN_TRADES
+            len(promo_benefits) >= R6_PROMOTE_MIN_TRADES
+            and hedge_span >= R6_PROMOTE_MIN_DAYS
             and _median(promo_benefits[-R6_PROMOTE_WINDOW_CAP:]) >= 0.10
         ):
             # promotion is judged on activity-proved hedges alone; CUT/PAUSE above use both labels
@@ -1386,7 +1403,7 @@ def _evaluate_family_verdict_r6(
             size_up_ok = q_grade == "realtime"
             rec_stage = "active" if size_up_ok else "probation"
             reason_txt = (
-                f"Hedge passed R6 ({n_promo} broker-proved closes over {promo_span}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
+                f"Hedge passed R6 ({len(promo_benefits)} broker-proved closes over {hedge_span}d, {med_all:.1%} median stress reduction ≥ 10%, within budget)."
                 if size_up_ok
                 else (
                     f"Hedge passed R6 ({med_all:.1%} median stress reduction ≥ 10%). "
