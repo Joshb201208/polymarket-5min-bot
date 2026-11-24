@@ -19,12 +19,14 @@ class OrderRecord:
     submitted_at: datetime
     order_id: int = 0
     perm_id: int = 0
+    qty: float | None = None  # ordered quantity (lets a post-midnight lookup say "filled")
 
 
 class OrderStore(Protocol):
     persistent: bool
 
-    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime) -> None: ...
+    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
+                      qty: float | None = None) -> None: ...
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None: ...
     def lookup(self, client_order_id: str) -> OrderRecord | None: ...
 
@@ -43,8 +45,9 @@ class MemoryOrderStore:
     def __init__(self) -> None:
         self.rows: dict[str, OrderRecord] = {}
 
-    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime) -> None:
-        self.rows.setdefault(client_order_id, OrderRecord(client_order_id, client_id, submitted_at))
+    def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
+                      qty: float | None = None) -> None:
+        self.rows.setdefault(client_order_id, OrderRecord(client_order_id, client_id, submitted_at, qty=qty))
 
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
         rec = self.rows.get(client_order_id)

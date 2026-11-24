@@ -31,6 +31,8 @@ from stock_agent.ibkr.mapping import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
 logger = logging.getLogger(__name__)
 
 LOCALHOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# marker states in which risk-reducing writes stay allowed after a latch (lead rulings)
+_REDUCING_OK = frozenset({"degraded", "unverified"})
 HEALTH_CLIENT_ID = 90  # reserved by gateway ops for the health probe
 _TRUE = frozenset({"1", "true", "yes", "on"})
 
@@ -188,7 +190,7 @@ class IbkrSession:
         if self._blocks:
             return "; ".join(self._blocks[k] for k in sorted(self._blocks))
         marker = self.marker()
-        if not marker.ok and not (marker.kind == "degraded"
+        if not marker.ok and not (marker.kind in _REDUCING_OK
                                   and self.marker_latched_generation == self.connection_generation):
             return marker.reason or marker.kind
         if not self.ready:
@@ -241,7 +243,7 @@ class IbkrSession:
             st = MarkerState("invalid", f"gateway health marker check failed ({type(e).__name__})")
         if st.ok and self.ready:
             self.marker_latched_generation = self.connection_generation
-            self._marker_alerted.discard("degraded")
+            self._marker_alerted.difference_update({"degraded", "unverified"})
         return st
 
     def _say(self, level: str, title: str, body: str, key: str) -> None:
@@ -266,15 +268,19 @@ class IbkrSession:
         m = self.marker()
         if not m.ok:
             latched = self.marker_latched_generation == self.connection_generation
-            if not (risk_reducing and m.kind == "degraded" and latched and self.ready):
+            if not (risk_reducing and m.kind in _REDUCING_OK and latched and self.ready):
                 if risk_reducing:
                     self._say("critical", "IBKR exits cannot submit",
                               f"A protective/closing order was refused: {m.reason}. Positions are "
                               "not being managed by the bot until this clears.", "exits_blocked")
                 raise BrokerError("guard", f"IBKR read-only: {m.reason}", path=f"ibkr:{op}")
-            self._say("critical", "IBKR gateway health check is not reporting",
-                      f"{m.reason}. New positions are blocked; exits and stops still go through.",
-                      "degraded")
+            if m.kind == "unverified":
+                self._say("critical", "IBKR gateway settings no longer verified",
+                          "Gateway settings no longer verified: new trades blocked, exits still attempted.",
+                          "unverified")
+            else:
+                self._say("critical", "IBKR gateway health check is not reporting",
+                          f"{m.reason}. New trades blocked; exits and stops still attempted.", "degraded")
         else:
             self._marker_alerted.discard("exits_blocked")
         if not self.ready:

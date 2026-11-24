@@ -291,7 +291,35 @@ def to_broker_order(trade: Any, *, origin: str, client_order_id: str | None = No
         canceled_at=times[-1] if status == "canceled" and times else None,
         failed_at=times[-1] if status == "rejected" and times else None,
         source=None if origin == OWN else origin,
+        legs=_combo_legs(trade, status, total) if contract.secType == "BAG" else [],
     )
+
+
+def _combo_legs(trade: Any, status: str, units: float) -> list[BrokerOrder]:
+    """Per-leg views of a BAG order from its leg executions. ib_async matches every leg
+    execution to the combo's Trade by orderId, so trade.fills holds the BAG summary rows
+    plus one row per leg fill (leg contract):
+    https://github.com/ib-api-reloaded/ib_async/blob/main/ib_async/wrapper.py (execDetails).
+    Leg ratio comes from contract.comboLegs. Legs that have not filled yet are listed only
+    when an execution named them (comboLegs carry a conId, not the OCC symbol)."""
+    ratios = {int(getattr(cl, "conId", 0) or 0): float(getattr(cl, "ratio", 1) or 1)
+              for cl in getattr(trade.contract, "comboLegs", None) or []}
+    by_leg: dict[int, list[Any]] = {}
+    for f in getattr(trade, "fills", []) or []:
+        if getattr(f.contract, "secType", "") == "BAG":
+            continue
+        by_leg.setdefault(int(getattr(f.contract, "conId", 0) or 0), []).append(f)
+    out = []
+    for con_id, fills in by_leg.items():
+        shares = sum(float(f.execution.shares) for f in fills)
+        px = sum(float(f.execution.shares) * float(f.execution.price) for f in fills) / shares if shares else None
+        ratio = ratios.get(con_id, 1.0)
+        out.append(BrokerOrder(
+            id=f"{order_id_of(trade.order, trade.orderStatus)}:{con_id}", symbol=bot_symbol(fills[0].contract),
+            asset_class=asset_class(fills[0].contract), side="buy" if fills[0].execution.side == "BOT" else "sell",
+            type="limit", order_class="mleg", status=status, qty=ratio * units, filled_qty=shares,
+            filled_avg_price=px, ratio_qty=ratio))
+    return out
 
 
 # ----------------------------------------------------------------- positions

@@ -30,7 +30,6 @@ MAX_AGE_S = 180.0
 _FUTURE_SLACK_S = 5.0
 _EXPECT = {"status": "ready\n", "mode": "write_enabled\n", "settings": "verified_by_operator\n"}
 _MAX_BYTES = 64
-_NEGATIVE = {"mode": ("read_only\n",), "settings": ("unverified\n",)}
 
 
 def _health_uid() -> int | None:
@@ -44,8 +43,9 @@ def _health_uid() -> int | None:
 
 @dataclass(frozen=True)
 class MarkerState:
-    """kind: "ok" | "stop" (fresh, well-formed negative value: the operator said stop) |
-    "degraded" (stale or missing: the health check is not reporting) | "invalid"
+    """kind: "ok" | "stop" (fresh mode=read_only: the operator said stop) | "unverified"
+    (fresh settings=unverified: attestation lapsed, not an instruction) | "degraded"
+    (stale or missing: the health check is not reporting) | "invalid"
     (wrong owner/mode, symlink, unreadable, malformed, future-dated: fail closed)."""
 
     kind: str
@@ -71,7 +71,7 @@ def marker_state(mode_file: Path | str | None, *, strict: bool | None = None,
     for name, want in _EXPECT.items():
         p = mode_path if name == "mode" else mode_path.with_name(name)
         found[name] = _one(p, name, want, strict=strict, uid=uid, t=t, max_age_s=max_age_s)
-    for kind in ("invalid", "stop", "degraded"):
+    for kind in ("invalid", "stop", "unverified", "degraded"):
         bad = [m.reason for m in found.values() if m.kind == kind]
         if bad:
             return MarkerState(kind, "; ".join(r for r in bad if r))
@@ -105,8 +105,10 @@ def _one(p: Path, name: str, want: str, *, strict: bool, uid: int | None, t: flo
         return MarkerState("invalid", f"gateway health {name} file unreadable ({type(e).__name__})")
     if text == want:
         return MarkerState("ok")
-    if text in _NEGATIVE.get(name, ()):
-        return MarkerState("stop", f"gateway health {name} is {text.strip()!r}")
+    if name == "mode" and text == "read_only\n":
+        return MarkerState("stop", "gateway health mode is 'read_only' (operator stop)")
+    if name == "settings" and text == "unverified\n":
+        return MarkerState("unverified", "gateway settings no longer verified")
     return MarkerState("invalid", f"gateway health {name} file is malformed")
 
 

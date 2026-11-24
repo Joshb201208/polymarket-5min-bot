@@ -458,9 +458,13 @@ class IbkrClient:
         if acts:
             qty = sum(float(a["qty"]) for a in acts)
             px = sum(float(a["qty"]) * float(a["price"]) for a in acts) / qty if qty else None
+            ordered = getattr(rec, "qty", None) if rec is not None else None
+            done = ordered is None or qty + 1e-9 >= float(ordered)
+            # Partially filled and past midnight: IBKR no longer serves the order, so the rest
+            # is reported as still working (never as cancelled) until a server read says so.
             return BrokerOrder(id=acts[0]["order_id"], client_order_id=client_order_id, symbol=acts[0]["symbol"],
-                               side=acts[0]["side"], status="filled" if rec is None else "partially_filled",
-                               qty=qty, filled_qty=qty, filled_avg_price=px)
+                               side=acts[0]["side"], status="filled" if done else "partially_filled",
+                               qty=float(ordered) if ordered is not None else qty, filled_qty=qty, filled_avg_price=px)
         if rec is not None:
             raise BrokerError("server", f"order {client_order_id} is in the id map but not visible at IBKR today",
                               uncertain=True, path="ibkr:order_by_client_id")
@@ -516,7 +520,7 @@ class IbkrClient:
         contract = await self._stock_contract(req.symbol)
         order = Order(**fields)
         cid = req.client_order_id
-        self.orders.record_intent(cid, client_id=self.settings.client_id, submitted_at=datetime.now(timezone.utc))
+        self._record_intent(cid, float(order.totalQuantity))
         self._final_admission(gen, "submit", risk_reducing=reducing)
         trade = self.ib.placeOrder(contract, order)
         self.orders.record_ids(cid, order_id=trade.order.orderId)
@@ -610,6 +614,15 @@ class IbkrClient:
                     and self._origin(t.order) == OWN and (t.order.orderRef or "") != req.client_order_id:
                 working += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
         return 0 < float(req.qty) <= await self.own_held_qty(req.symbol) - working + 1e-9
+
+    def _record_intent(self, cid: str, qty: float) -> None:
+        kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": datetime.now(timezone.utc)}
+        try:
+            if "qty" in inspect.signature(self.orders.record_intent).parameters:
+                kw["qty"] = qty
+        except (TypeError, ValueError):
+            pass
+        self.orders.record_intent(cid, **kw)
 
     def _own_trade(self, order_id: str, op: str) -> Any:
         trade = self._find(order_id)

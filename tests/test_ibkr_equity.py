@@ -467,7 +467,7 @@ def test_gateway_health_marker_states(tmp_path):
     path = write_marker(tmp_path)
     assert marker_problem(path, strict=False) is None and marker_state(path, strict=False).ok
     assert marker_state(write_marker(tmp_path, mode="read_only\n"), strict=False).kind == "stop"
-    assert marker_state(write_marker(tmp_path, settings="unverified\n"), strict=False).kind == "stop"
+    assert marker_state(write_marker(tmp_path, settings="unverified\n"), strict=False).kind == "unverified"
     assert marker_state(write_marker(tmp_path, mode="write_enabled \n"), strict=False).kind == "invalid"
     assert marker_state(write_marker(tmp_path, mode="write_enabled"), strict=False).kind == "invalid"
     write_marker(tmp_path)
@@ -589,5 +589,68 @@ def test_marker_split_invalid_blocks_exits(tmp_path):
         (tmp_path / "mode").chmod(0o666)
         with pytest.raises(BrokerError):
             await c.submit_order(sell(2, cid="sa-exit-inv"))
+        await c.aclose()
+    run(go())
+
+
+def test_marker_split_unverified_after_latch_allows_exits_only(tmp_path):
+    """Lead ruling: settings=unverified is not an operator stop. After a valid latch it
+    blocks opens, still lets exits go, and alerts once; with no latch it blocks all."""
+    async def go():
+        ib, c = make()
+        alerts = []
+        c.session.alert = lambda *a: alerts.append(a)
+        await c.connect()
+        await _own_shares(ib, c, 2)
+        write_marker(tmp_path, settings="unverified\n")
+        assert not c.writable and c.exits_writable
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(qty=1, client_order_id="sa-open-u"))
+        o = await c.submit_order(sell(2, cid="sa-exit-u"))
+        assert o.client_order_id == "sa-exit-u"
+        assert len(alerts) == 1 and "no longer verified" in alerts[0][2]
+        ib.disconnect()
+        await c.connect()                         # new generation, still unverified: no latch
+        assert not c.exits_writable
+        with pytest.raises(BrokerError):
+            await c.submit_order(sell(1, cid="sa-exit-u2"))
+        await c.aclose()
+    run(go())
+
+
+def test_combo_order_view_carries_leg_fills():
+    """A terminal mleg view lists each leg's fills (options read_fill needs order.legs)."""
+    from stock_agent.ibkr.ib_types import ComboLeg, Order
+    from stock_agent.ibkr.mapping import OWN, to_broker_order
+    from tests.ibkr_mini_fake import OrderStatus, Trade
+
+    bag = Contract(secType="BAG", symbol="SPYX", comboLegs=[ComboLeg(conId=11, ratio=1), ComboLeg(conId=12, ratio=1)])
+    leg1 = Contract(secType="OPT", symbol="SPYX", localSymbol="SPYX  261218C00050000", conId=11)
+    leg2 = Contract(secType="OPT", symbol="SPYX", localSymbol="SPYX  261218C00055000", conId=12)
+    o = Order(action="BUY", totalQuantity=2, orderType="LMT", lmtPrice=1.0, orderRef="sa-mleg-1", permId=55,
+              clientId=17, orderId=9)
+    t = Trade(bag, o, OrderStatus(status="Filled", filled=2, permId=55))
+    t.fills = [Fill(bag, Execution(execId="1.1", side="BOT", shares=2, price=1.0)),
+               Fill(leg1, Execution(execId="1.2", side="BOT", shares=2, price=3.0)),
+               Fill(leg2, Execution(execId="1.3", side="SLD", shares=1, price=2.0)),
+               Fill(leg2, Execution(execId="1.4", side="SLD", shares=1, price=2.2))]
+    v = to_broker_order(t, origin=OWN)
+    legs = {lg.ratio_qty and lg.side: lg for lg in v.legs}
+    assert v.order_class == "mleg" and len(v.legs) == 2
+    assert legs["buy"].filled_qty == 2 and legs["buy"].filled_avg_price == 3.0
+    assert legs["sell"].filled_qty == 2 and abs(legs["sell"].filled_avg_price - 2.1) < 1e-9
+
+
+def test_lookup_after_midnight_uses_the_recorded_qty():
+    async def go():
+        ib, c = make()
+        await c.connect()
+        await c.submit_order(req(qty=3, client_order_id="sa-mid-1"))
+        t = ib._trades[-1]
+        ib.fill(t, 3, 50.0, "0200.01")
+        ib._trades.clear()                    # gateway no longer serves the order
+        ib.executions.clear()
+        o = await c.get_order_by_client_id("sa-mid-1")
+        assert o.status == "filled" and o.qty == 3 and o.filled_qty == 3
         await c.aclose()
     run(go())
