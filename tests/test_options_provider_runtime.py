@@ -1,0 +1,134 @@
+"""Offline coverage for optional desk provider bootstrap and scheduler ownership."""
+
+import asyncio
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from stock_agent import config as config_helpers
+from stock_agent import scheduler
+from stock_agent.config import Config
+from stock_agent.health import HealthState
+from stock_agent.market_calendar import GateDecision
+from stock_agent.options_desk_schedule import DeskSchedule, Nomination
+
+ET = ZoneInfo("America/New_York")
+START = datetime(2026, 11, 27, 9, 45, tzinfo=ET)
+END = START.replace(hour=12, minute=50)
+
+
+def config(tmp_path, *, desk, engine):
+    conf = Config(DATA_DIR=tmp_path)
+    conf.OPTIONS_DESK_ENABLED = desk
+    conf.OPTIONS_ENGINE_V2 = engine
+    return conf
+
+
+@pytest.mark.parametrize(("desk", "engine"), [(False, False), (False, True), (True, False)])
+def test_bootstrap_does_not_build_providers_unless_both_flags_are_on(tmp_path, desk, engine):
+    factory = Mock()
+    sched = scheduler.StockAgentScheduler(config(tmp_path, desk=desk, engine=engine), services=SimpleNamespace(
+        options_snapshot_factory=factory, options_context_factory=factory,
+    ))
+    factory.assert_not_called()
+    assert sched._desk_provider is None
+    assert sched._desk_ideas is None
+
+
+def test_bootstrap_wires_funnel_and_hook_owners_without_transport_until_probe(tmp_path, monkeypatch):
+    asyncio.run(check_bootstrap_and_probe(tmp_path, monkeypatch))
+
+
+async def check_bootstrap_and_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "_now_utc", lambda: START)
+    conf = config(tmp_path, desk=True, engine=True)
+    conf.UNUSUAL_WHALES_ENABLED = True
+    conf.UNUSUAL_WHALES_API_KEY = "-".join(("synthetic", "uw"))
+    conf.OPENAI_API_KEY = ""
+    health = SimpleNamespace(record_options_health=Mock())
+    requests = []
+
+    def handle(req):
+        requests.append(req)
+        return httpx.Response(200, json={"data": []})
+
+    snapshot = SimpleNamespace(load=AsyncMock(return_value=None), options_vol=AsyncMock(), earnings=AsyncMock(),
+                               poll=AsyncMock())
+    context = SimpleNamespace(context=Mock(), prepare=AsyncMock())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as raw:
+        services = SimpleNamespace(options_snapshot_factory=Mock(return_value=snapshot),
+                                   options_context_factory=Mock(return_value=context), options_uw_http=raw,
+                                   health=health)
+        sched = scheduler.StockAgentScheduler(conf, services=services)
+        provider = sched._desk_provider
+        assert requests == []
+        assert provider.orats.http is sched.http
+        assert services.options_snapshot_factory.call_args.kwargs["options"] is sched.options
+        assert services.options_context_factory.call_args.kwargs["options"]() is sched.options
+        assert sched.options._desk.context is context.context
+        assert sched.options._desk.vol is snapshot.options_vol
+        assert sched.options._desk.earnings is snapshot.earnings
+        nomination = Nomination("scan:AAA", "orats_scan", "AAA")
+        deadline = START + timedelta(seconds=5)
+        assert await sched._desk_ideas(nomination, deadline=deadline) == ()
+        snapshot.load.assert_awaited_once_with(nomination, deadline=deadline)
+        assert requests == []
+        await provider.probe()
+        assert len(requests) == 1
+        assert requests[0].url.host == "api.unusualwhales.com"
+        assert requests[0].headers.get("authorization", "").split()[0] == "Bearer"
+        assert health.record_options_health.call_args_list[-1].args == (
+            "unusual_whales", "flow", HealthState.HEALTHY,
+        )
+        await provider.aclose()
+        assert not raw.is_closed
+
+
+def test_provider_poll_is_durable_and_cannot_enqueue_after_pause(tmp_path, monkeypatch):
+    asyncio.run(check_poll_and_pause(tmp_path, monkeypatch))
+
+
+async def check_poll_and_pause(tmp_path, monkeypatch):
+    sched = scheduler.StockAgentScheduler.__new__(scheduler.StockAgentScheduler)
+    sched.config = SimpleNamespace(OPTIONS_DESK_ENABLED=True, OPTIONS_MODE="defined_risk", DATA_DIR=tmp_path)
+    sched._shutdown = False
+    sched._job_tasks = {}
+    sched.options = object()
+    sched._option_universe = lambda: ("AAA",)
+    sched._options_window = lambda now: (START, END)
+    sched._options_window_open = lambda now: START <= now < END
+    sched._entries_enabled = lambda: True
+    sched.market_gate = AsyncMock(return_value=GateDecision(True, "open"))
+    state = {}
+    sched._desk_schedule = DeskSchedule(SimpleNamespace(
+        risk_state_get=lambda key, default: state.get(key, default), risk_state_set=state.__setitem__,
+    ))
+    paused = False
+    monkeypatch.setattr(config_helpers, "is_options_paused", lambda conf: paused, raising=False)
+    now = START + timedelta(minutes=2)
+    monkeypatch.setattr(scheduler, "_now_utc", lambda: now)
+    monkeypatch.setattr(scheduler, "_now_et", lambda: now)
+    nomination = Nomination("flow:1", "uw_flow", "AAA")
+    sched._desk_provider = SimpleNamespace(poll=AsyncMock(return_value=(nomination,)))
+    sched._schedule_job = Mock()
+    sched._drive_desk_provider_poll(now)
+    args, kwargs = sched._schedule_job.call_args
+    assert args[:2] == ("options-provider-poll", "2026-11-27:0")
+    assert not kwargs["replay"]
+    await args[2]()
+    assert sched._desk_schedule.claim(now, START, END).nominations == (nomination,)
+
+    async def pause_during_poll(**kwargs):
+        nonlocal paused
+        paused = True
+        return (Nomination("flow:2", "uw_flow", "AAA"),)
+
+    sched._desk_provider.poll = pause_during_poll
+    await sched._run_desk_provider_poll()
+    assert sched._desk_schedule.claim(now, START, END) is None
+    assert not (await sched._option_order_gate("entry")).allowed
+    assert (await sched._option_order_gate("exit")).allowed
