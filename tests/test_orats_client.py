@@ -815,3 +815,128 @@ def test_remaining_endpoints_ivrank_monies_wham_earnings_and_vol_inputs_bundle(w
     assert bundle_confirmed.data["SPY"].next_earn == date(2027, 1, 28)
     assert bundle_confirmed.data["SPY"].next_earn_tod == "amc"
 
+
+def test_enabled_flag_with_missing_token_latches_missing_key_once_and_preserves_equity(world, caplog):
+    cfg = make_cfg(ORATS_ENABLED=True, ORATS_API_TOKEN="")
+    transitions: list[tuple[str, str, HealthState, HealthState]] = []
+    health = ProviderHealthRegistry(
+        cfg,
+        now=world.clock.now,
+        on_transition=lambda updated, prev: transitions.append(
+            (updated.provider, updated.capability, prev, updated.state)
+        ),
+    )
+    # Must seed UNKNOWN (never silently DISABLED) when ORATS_ENABLED=True and token is blank
+    assert health.status("orats", "options_data").state is HealthState.UNKNOWN  # type: ignore[union-attr]
+    assert health.status("orats", "quotes_greeks").state is HealthState.UNKNOWN  # type: ignore[union-attr]
+
+    now = world.clock.now()
+    health.record_broker_ok(at=now)
+    health.record_llm_ok("perplexity", at=now)
+    health.record_quote("SPY", now, source="alpaca")
+    health.record_news_poll(["SPY"], now, source="alpaca")
+
+    client = OratsClient(cfg, health=health, now=world.clock.now)
+    assert client.flag_enabled is True
+    assert client.enabled is False
+
+    with caplog.at_level(logging.WARNING, logger="stock_agent.orats_client"):
+        assert run(client.probe_and_latch_tier()) is OratsTier.UNAVAILABLE
+        # Subsequent generic key-probe + runtime calls emit zero extra warnings or transitions
+        health.probe_options_provider_keys(at=now)
+        assert run(client.probe_and_latch_tier()) is OratsTier.UNAVAILABLE
+        assert run(client.get_summaries(["SPY"])).label is StalenessLabel.ABSENT
+
+    assert world.net.requests(service="orats") == []
+    orats_transitions = [t for t in transitions if t[0] == "orats"]
+    assert len(orats_transitions) == 1
+    assert orats_transitions[0] == ("orats", "options_data", HealthState.UNKNOWN, HealthState.ABSENT)
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+    assert health.status("orats", "options_data").latched_reason == "missing_key"  # type: ignore[union-attr]
+    assert health.status("orats", "quotes_greeks").state is HealthState.ABSENT  # type: ignore[union-attr]
+    assert health.status("orats", "quotes_greeks").latched_reason == "missing_key"  # type: ignore[union-attr]
+    assert health.status("orats", "tier").tier == "unavailable"  # type: ignore[union-attr]
+    assert health.is_options_signal_available("orats", now=now) is False
+    assert health.research_entry_blockers("SPY", now=now) == ()
+
+
+def test_rejected_key_startup_and_concurrent_runtime_converge_to_single_warning_and_transition(
+    world,
+    tmp_path,
+    caplog,
+):
+    # Case A: Startup 401 rejection -> 1 HTTP call, 1 ORATS transition, 1 warning, 0 subsequent calls
+    world.orats.tier = "unauthorized"
+    store = StateStore(tmp_path / "rej.db")
+    store.open()
+    try:
+        cfg = make_cfg()
+        transitions: list[tuple[str, str, HealthState, HealthState]] = []
+        health = ProviderHealthRegistry(
+            cfg,
+            store=store,
+            now=world.clock.now,
+            on_transition=lambda updated, prev: transitions.append(
+                (updated.provider, updated.capability, prev, updated.state)
+            ),
+        )
+        client = OratsClient(cfg, health=health, store=store, now=world.clock.now)
+        with caplog.at_level(logging.WARNING, logger="stock_agent.orats_client"):
+            assert run(client.probe_and_latch_tier()) is OratsTier.UNAVAILABLE
+            calls_after_probe = len(world.net.requests(service="orats"))
+            assert calls_after_probe == 1
+            assert run(client.get_summaries(["SPY"])).label is StalenessLabel.ABSENT
+            assert run(client.get_vol_inputs_bundle(["SPY"])).label is StalenessLabel.ABSENT
+            assert len(world.net.requests(service="orats")) == calls_after_probe
+
+        orats_transitions = [t for t in transitions if t[0] == "orats"]
+        assert len(orats_transitions) == 1
+        assert orats_transitions[0] == ("orats", "options_data", HealthState.UNKNOWN, HealthState.PLAN_BLOCKED)
+        assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+        assert health.status("orats", "options_data").latched_reason == "rejected_key"  # type: ignore[union-attr]
+        assert health.status("orats", "quotes_greeks").state is HealthState.UNHEALTHY  # type: ignore[union-attr]
+        assert health.is_options_signal_available("orats") is False
+    finally:
+        store.close()
+
+    # Case B: Healthy DELAYED startup (steps 1 & 2 get 403 silently) -> mid-session concurrent 401 revocation
+    caplog.clear()
+    world.orats.tier = "delayed"
+    transitions2: list[tuple[str, str, HealthState, HealthState]] = []
+    cfg2 = make_cfg()
+    health2 = ProviderHealthRegistry(
+        cfg2,
+        now=world.clock.now,
+        on_transition=lambda updated, prev: transitions2.append(
+            (updated.provider, updated.capability, prev, updated.state)
+        ),
+    )
+    client2 = OratsClient(cfg2, health=health2, now=world.clock.now)
+    with caplog.at_level(logging.WARNING, logger="stock_agent.orats_client"):
+        assert run(client2.probe_and_latch_tier()) is OratsTier.DELAYED
+        # DELAYED startup must emit only 1 UNKNOWN -> HEALTHY transition and 0 warnings
+        assert [t for t in transitions2 if t[0] == "orats"] == [
+            ("orats", "options_data", HealthState.UNKNOWN, HealthState.HEALTHY)
+        ]
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+        # Revoke token mid-session before concurrent 3-endpoint bundle fetch (cores + summaries + ivrank)
+        world.orats.tier = "unauthorized"
+        with pytest.raises(SafeHttpError):
+            run(client2.get_vol_inputs_bundle(["SPY"]))
+
+        calls_after_revocation = len(world.net.requests(service="orats"))
+        assert client2.latched_tier is OratsTier.UNAVAILABLE
+        # Subsequent desk_vol_hook / fetches short-circuit with 0 HTTP calls and 0 new warnings
+        assert run(client2.get_summaries(["SPY"])).label is StalenessLabel.ABSENT
+        assert len(world.net.requests(service="orats")) == calls_after_revocation
+
+    orats_transitions2 = [t for t in transitions2 if t[0] == "orats"]
+    assert orats_transitions2 == [
+        ("orats", "options_data", HealthState.UNKNOWN, HealthState.HEALTHY),
+        ("orats", "options_data", HealthState.HEALTHY, HealthState.PLAN_BLOCKED),
+    ]
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+
+

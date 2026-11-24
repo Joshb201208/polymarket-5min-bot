@@ -1773,20 +1773,25 @@ class OratsClient:
         self.max_retries = max(0, int(max_retries))
 
         self._latched_tier: OratsTier | None = None
+        self._missing_key_latched: bool = False
+        self._rejected_latched: bool = False
+        self._warning_emitted: bool = False
         self.budget = OratsRequestBudget(tier=OratsTier.DELAYED, store=store, now=self._now)
         self._cache = _BoundedTtlCache(max_entries=512)
 
     @property
-    def enabled(self) -> bool:
+    def flag_enabled(self) -> bool:
         env = os.environ if self._environ is None else self._environ
         cfg_val = getattr(self.config, "ORATS_ENABLED", None)
         if isinstance(cfg_val, bool):
-            flag_on = cfg_val
-        elif cfg_val is not None:
-            flag_on = str(cfg_val).strip().lower() in {"1", "true", "yes", "on"}
-        else:
-            flag_on = env.get("ORATS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
-        if not flag_on:
+            return cfg_val
+        if cfg_val is not None:
+            return str(cfg_val).strip().lower() in {"1", "true", "yes", "on"}
+        return env.get("ORATS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def enabled(self) -> bool:
+        if not self.flag_enabled:
             return False
         has_token = bool(resolve_orats_token(self.config, self._environ))
         has_proxy = is_credential_proxy_mode(self.config, self._environ)
@@ -1794,9 +1799,14 @@ class OratsClient:
 
     @property
     def latched_tier(self) -> OratsTier:
-        if not self.enabled:
+        if not self.enabled or self._missing_key_latched or self._rejected_latched:
             return OratsTier.UNAVAILABLE
         return self._latched_tier or OratsTier.UNAVAILABLE
+
+    def _warn_once(self, msg: str, *args: Any) -> None:
+        if not self._warning_emitted:
+            self._warning_emitted = True
+            logger.warning(msg, *args)
 
     async def aclose(self) -> None:
         if self._owns_http:
@@ -1813,14 +1823,47 @@ class OratsClient:
         """Detect subscribed ORATS tier once at startup, latch it, and update budget + health."""
         async with self._probe_lock:
             now_utc = utc_datetime(self._now())
-            if not self.enabled:
+            if not self.flag_enabled:
+                self._missing_key_latched = False
+                self._rejected_latched = False
                 self._apply_tier_latch(
                     OratsTier.UNAVAILABLE,
                     now_utc=now_utc,
-                    summary="ORATS disabled or token unconfigured",
+                    summary="ORATS disabled",
                     persist=False,
                     disabled=True,
                 )
+                return OratsTier.UNAVAILABLE
+
+            if not self.enabled:
+                self._missing_key_latched = True
+                self._latched_tier = OratsTier.UNAVAILABLE
+                self.budget.set_tier(OratsTier.UNAVAILABLE)
+                already_latched = False
+                if self.health is not None:
+                    status_fn = getattr(self.health, "status", None)
+                    prev_opt = status_fn("orats", "options_data") if callable(status_fn) else None
+                    already_latched = bool(prev_opt and getattr(prev_opt, "latched_reason", None) == "missing_key")
+                    latch_fn = getattr(self.health, "latch_missing_key", None)
+                    if callable(latch_fn):
+                        latch_fn("orats", "options_data", at=now_utc)
+                    else:
+                        rec_opt = getattr(self.health, "record_options_health", None)
+                        if callable(rec_opt) and not self._warning_emitted:
+                            rec_opt("orats", "options_data", HealthState.ABSENT, tier="unavailable", summary="missing_key")
+                if not already_latched:
+                    self._warn_once(
+                        "ORATS_ENABLED is true but ORATS_API_TOKEN is not configured; latching ORATS unavailable"
+                    )
+                else:
+                    self._warning_emitted = True
+                return OratsTier.UNAVAILABLE
+
+            self._missing_key_latched = False
+            if force:
+                self._rejected_latched = False
+
+            if not force and self._rejected_latched:
                 return OratsTier.UNAVAILABLE
 
             if not force and self._latched_tier is not None:
@@ -1835,10 +1878,16 @@ class OratsClient:
                         if exp is not None and exp > now_utc:
                             try:
                                 restored = OratsTier(tier_raw)
+                                saved_status = saved.get("status_code")
+                                code_int = int(saved_status) if isinstance(saved_status, int) else None
+                                if saved.get("latched_reason") == "rejected_key":
+                                    self._rejected_latched = True
+                                    self._warning_emitted = True
                                 self._apply_tier_latch(
                                     restored,
                                     now_utc=now_utc,
                                     summary=str(saved.get("summary", f"latched:{restored.value}")),
+                                    status_code=code_int,
                                     persist=False,
                                 )
                                 return restored
@@ -1926,7 +1975,7 @@ class OratsClient:
                     params={"ticker": sym, "fields": "ticker,iv30d,quoteDate,updatedAt"},
                     capability="tier",
                     priority=BudgetPriority.P0_CRITICAL,
-                    record_health_on_403=True,
+                    record_health_on_403=False,
                 )
                 if rows is not None:
                     self._apply_tier_latch(
@@ -1951,6 +2000,66 @@ class OratsClient:
             )
             return OratsTier.UNAVAILABLE
 
+    def _latch_rejection(
+        self,
+        *,
+        status_code: int,
+        summary: str,
+        now_utc: datetime,
+        persist: bool = True,
+    ) -> None:
+        self._rejected_latched = True
+        self._latched_tier = OratsTier.UNAVAILABLE
+        self.budget.set_tier(OratsTier.UNAVAILABLE)
+        if persist and self.store is not None:
+            try:
+                self.store.kv_set(
+                    _KV_TIER_LATCH,
+                    {
+                        "tier": OratsTier.UNAVAILABLE.value,
+                        "summary": summary,
+                        "status_code": status_code,
+                        "latched_reason": "rejected_key",
+                        "latched_at": now_utc.isoformat(),
+                        "expires_at": (now_utc + TIER_LATCH_TTL).isoformat(),
+                    },
+                )
+            except StateUnavailable:
+                pass
+        already_latched = False
+        if self.health is not None:
+            status_fn = getattr(self.health, "status", None)
+            prev_opt = status_fn("orats", "options_data") if callable(status_fn) else None
+            already_latched = bool(prev_opt and getattr(prev_opt, "latched_reason", None) == "rejected_key")
+            latch_fn = getattr(self.health, "latch_rejected_key", None)
+            if callable(latch_fn):
+                latch_fn("orats", "options_data", status_code=status_code, summary=summary, at=now_utc)
+            else:
+                rec_tier = getattr(self.health, "record_orats_tier", None)
+                if callable(rec_tier) and not self._warning_emitted:
+                    rec_tier(
+                        OratsTier.UNAVAILABLE.value,
+                        state=HealthState.PLAN_BLOCKED if status_code in (402, 403) else HealthState.UNHEALTHY,
+                        summary=summary,
+                        status_code=status_code,
+                        at=now_utc,
+                    )
+                else:
+                    rec_opt = getattr(self.health, "record_options_health", None)
+                    if callable(rec_opt) and not self._warning_emitted:
+                        rec_opt(
+                            "orats",
+                            "options_data",
+                            HealthState.PLAN_BLOCKED if status_code in (402, 403) else HealthState.UNHEALTHY,
+                            tier="unavailable",
+                            status_code=status_code,
+                            summary=summary,
+                        )
+        if not already_latched:
+            self._warn_once("ORATS credential/plan rejected (HTTP %s); latching unavailable", status_code)
+        else:
+            self._warning_emitted = True
+
     def _apply_tier_latch(
         self,
         tier: OratsTier,
@@ -1961,6 +2070,15 @@ class OratsClient:
         persist: bool = True,
         disabled: bool = False,
     ) -> None:
+        if not disabled and tier is OratsTier.UNAVAILABLE and status_code in (401, 402, 403):
+            self._latch_rejection(
+                status_code=status_code,
+                summary=summary,
+                now_utc=now_utc,
+                persist=persist,
+            )
+            return
+
         self._latched_tier = None if disabled else tier
         self.budget.set_tier(tier)
 
@@ -1980,64 +2098,44 @@ class OratsClient:
 
         if self.health is None:
             return
+        rec_tier = getattr(self.health, "record_orats_tier", None)
         if disabled:
-            self.health.record_orats_tier(
-                OratsTier.UNAVAILABLE.value,
-                state=HealthState.DISABLED,
-                summary=summary,
-                at=now_utc,
-            )
+            if callable(rec_tier):
+                rec_tier(
+                    OratsTier.UNAVAILABLE.value,
+                    state=HealthState.DISABLED,
+                    summary=summary,
+                    at=now_utc,
+                )
             return
 
-        if tier is OratsTier.LIVE_OPRA:
-            self.health.record_orats_tier(tier.value, state=HealthState.HEALTHY, summary=summary, at=now_utc)
-            self.health.record_ok("orats", "quotes_greeks", at=now_utc)
-            self.health.record_ok("orats", "vol_surface", at=now_utc)
+        if tier in (OratsTier.LIVE_OPRA, OratsTier.DELAYED):
+            state = HealthState.HEALTHY
         elif tier is OratsTier.LIVE_DERIVED:
-            self.health.record_orats_tier(tier.value, state=HealthState.DEGRADED, summary=summary, at=now_utc)
-            self.health.record_ok("orats", "vol_surface", at=now_utc)
-            # Greeks/IV are live, so quotes_greeks stays DEGRADED (not UNHEALTHY), signalling no OPRA bid/ask
-            self.health.record_failure(
-                "orats",
-                "quotes_greeks",
-                summary="live_derived: greeks live, OPRA bid/ask null",
-                at=now_utc,
-            )
-        elif tier is OratsTier.DELAYED:
-            self.health.record_orats_tier(tier.value, state=HealthState.HEALTHY, summary=summary, at=now_utc)
-            self.health.record_ok("orats", "quotes_greeks", at=now_utc)
-            self.health.record_ok("orats", "vol_surface", at=now_utc)
+            state = HealthState.DEGRADED
         else:
-            state = HealthState.PLAN_BLOCKED if status_code in (402, 403) else HealthState.UNHEALTHY
-            blocked_until = (now_utc + timedelta(hours=24)) if state is HealthState.PLAN_BLOCKED else None
-            self.health.record_orats_tier(
+            state = HealthState.UNHEALTHY
+
+        if callable(rec_tier):
+            rec_tier(
                 tier.value,
                 state=state,
                 summary=summary,
                 status_code=status_code,
-                blocked_until=blocked_until,
                 at=now_utc,
             )
-            self.health.record_failure(
-                "orats",
-                "quotes_greeks",
-                status_code=status_code,
-                summary=summary,
-                force_unhealthy=(status_code == 401 or status_code is None),
-                at=now_utc,
-            )
-            self.health.record_failure(
-                "orats",
-                "vol_surface",
-                status_code=status_code,
-                summary=summary,
-                force_unhealthy=(status_code == 401 or status_code is None),
-                at=now_utc,
-            )
+        else:
+            rec_opt = getattr(self.health, "record_options_health", None)
+            if callable(rec_opt):
+                rec_opt("orats", "options_data", state, tier=tier.value, status_code=status_code, summary=summary)
 
     async def _ensure_tier(self) -> OratsTier:
-        if not self.enabled:
+        if not self.flag_enabled:
             return OratsTier.UNAVAILABLE
+        if self._missing_key_latched or self._rejected_latched:
+            return OratsTier.UNAVAILABLE
+        if not self.enabled:
+            return await self.probe_and_latch_tier()
         if self._latched_tier is None:
             return await self.probe_and_latch_tier()
         return self._latched_tier
@@ -2056,9 +2154,20 @@ class OratsClient:
         max_bytes: int = 5 * 1024 * 1024,
     ) -> tuple[list[dict[str, Any]], bool]:
         now_utc = utc_datetime(self._now())
-        if self.health is not None and capability != "tier":
-            if self.health.is_blocked("orats", capability, now=now_utc):
-                raise SafeHttpError("orats", 403, f"orats:{capability} is plan-blocked or disabled")
+        if capability != "tier":
+            if self._rejected_latched or self._missing_key_latched:
+                raise SafeHttpError(
+                    "orats",
+                    401 if self._rejected_latched else None,
+                    "orats latched unavailable",
+                )
+            if self.health is not None:
+                is_blocked_fn = getattr(self.health, "is_blocked", None)
+                if callable(is_blocked_fn) and (
+                    is_blocked_fn("orats", capability, now=now_utc)
+                    or is_blocked_fn("orats", "options_data", now=now_utc)
+                ):
+                    raise SafeHttpError("orats", 403, f"orats:{capability} is plan-blocked or disabled")
 
         # Reserve budget BEFORE network dispatch (unless probing tier before latch)
         if capability != "tier":
@@ -2101,7 +2210,9 @@ class OratsClient:
                     )
 
                 if self.health is not None and capability != "tier":
-                    self.health.record_ok("orats", capability, at=utc_datetime(self._now()))
+                    rec_ok = getattr(self.health, "record_ok", None)
+                    if callable(rec_ok):
+                        rec_ok("orats", capability, at=utc_datetime(self._now()))
                 return dict_rows, truncated
 
             except SafeHttpError as exc:
@@ -2109,16 +2220,25 @@ class OratsClient:
                 status = exc.status_code
                 retryable = status in {429, 500, 502, 503, 504} or status is None
                 if status in {400, 401, 402, 403, 404} or not retryable or attempt >= self.max_retries:
-                    if self.health is not None and capability != "tier":
-                        if not (status in {402, 403} and not record_health_on_403):
-                            self.health.record_failure(
-                                "orats",
-                                capability,
-                                status_code=status,
+                    if capability != "tier":
+                        err_at = utc_datetime(self._now())
+                        if status in {401, 402} or (status == 403 and record_health_on_403):
+                            self._latch_rejection(
+                                status_code=int(status),
                                 summary=exc.safe_message,
-                                force_unhealthy=(status == 401),
-                                at=utc_datetime(self._now()),
+                                now_utc=err_at,
                             )
+                        elif self.health is not None and not (status in {402, 403} and not record_health_on_403):
+                            rec_fail = getattr(self.health, "record_failure", None)
+                            if callable(rec_fail):
+                                rec_fail(
+                                    "orats",
+                                    capability,
+                                    status_code=status,
+                                    summary=exc.safe_message,
+                                    force_unhealthy=(status == 401),
+                                    at=err_at,
+                                )
                     raise
                 if status == 429:
                     delay = max(5.0, exc.retry_after_s or 5.0)

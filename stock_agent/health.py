@@ -189,10 +189,6 @@ class ProviderHealthRegistry:
         fmp_configured = bool(getattr(self.config, "FMP_API_KEY", ""))
         tipranks_enabled = bool(getattr(self.config, "TIPRANKS_ENABLED", True))
         orats_flag = bool(getattr(self.config, "ORATS_ENABLED", False))
-        orats_enabled = orats_flag and bool(
-            getattr(self.config, "ORATS_API_TOKEN", "")
-            or getattr(self.config, "STOCK_AGENT_CREDENTIAL_PROXY", False)
-        )
         uw_flag = bool(getattr(self.config, "UNUSUAL_WHALES_ENABLED", False))
         llm_configured = any(
             bool(getattr(self.config, attr, ""))
@@ -215,10 +211,10 @@ class ProviderHealthRegistry:
             ("fmp", "screener", False, fmp_configured),
             ("sec", "edgar", False, True),
             ("tipranks", "screener", False, tipranks_enabled),
-            ("orats", "tier", False, orats_enabled),
-            ("orats", "quotes_greeks", False, orats_enabled),
-            ("orats", "vol_surface", False, orats_enabled),
-            ("orats", "eod_history", False, orats_enabled),
+            ("orats", "tier", False, orats_flag),
+            ("orats", "quotes_greeks", False, orats_flag),
+            ("orats", "vol_surface", False, orats_flag),
+            ("orats", "eod_history", False, orats_flag),
             ("orats", "options_data", False, orats_flag),
             ("unusual_whales", "flow", False, uw_flag),
         ]
@@ -245,11 +241,13 @@ class ProviderHealthRegistry:
             getattr(self.config, "ALPACA_API_KEY", "") and getattr(self.config, "ALPACA_SECRET_KEY", "")
         )
         orats_configured = bool(
-            getattr(self.config, "ORATS_API_TOKEN", "")
+            getattr(self.config, "ORATS_ENABLED", False)
+            or getattr(self.config, "ORATS_API_TOKEN", "")
             or getattr(self.config, "ORATS_API_KEY", "")
         )
         uw_configured = bool(
-            getattr(self.config, "UW_API_TOKEN", "")
+            getattr(self.config, "UNUSUAL_WHALES_ENABLED", False)
+            or getattr(self.config, "UW_API_TOKEN", "")
             or getattr(self.config, "UNUSUAL_WHALES_API_KEY", "")
         )
         opt_defaults: tuple[tuple[str, str, bool], ...] = (
@@ -576,6 +574,41 @@ class ProviderHealthRegistry:
         self._emit_if_changed(prev_state, updated)
         return updated
 
+    def _quiet_set_orats_capability(
+        self,
+        capability: str,
+        *,
+        state: HealthState,
+        ts: datetime,
+        tier: str | None = None,
+        quote_grade: str | None = None,
+        summary: str | None = None,
+        status_code: int | None = None,
+        blocked_until: datetime | None = None,
+        latched_reason: str | None = None,
+    ) -> tuple[HealthState, InputHealthStatus]:
+        key = ("orats", capability)
+        prev = self._statuses.get(key)
+        prev_state = prev.state if prev else HealthState.UNKNOWN
+        is_ok = state in (HealthState.HEALTHY, HealthState.OK)
+        updated = InputHealthStatus(
+            provider="orats",
+            capability=capability,
+            state=state,
+            required_for_trading=False,
+            last_ok_at=ts if is_ok else (prev.last_ok_at if prev else None),
+            last_error_at=None if is_ok or state is HealthState.DISABLED else ts,
+            consecutive_failures=0 if is_ok or state is HealthState.DISABLED else ((prev.consecutive_failures if prev else 0) + 1),
+            last_status_code=status_code if status_code is not None else (200 if is_ok else None),
+            last_error_summary=summary,
+            blocked_until=blocked_until,
+            quote_grade=quote_grade if quote_grade is not None else (prev.quote_grade if prev else None),
+            tier=tier if tier is not None else (prev.tier if prev else None),
+            latched_reason=latched_reason,
+        )
+        self._statuses[key] = updated
+        return prev_state, updated
+
     def record_orats_tier(
         self,
         tier: str,
@@ -586,32 +619,98 @@ class ProviderHealthRegistry:
         blocked_until: datetime | None = None,
         at: datetime | None = None,
     ) -> InputHealthStatus:
-        """Record latched ORATS plan tier (`live_opra`, `live_derived`, `delayed`, `unavailable`)."""
+        """Record latched ORATS plan tier and converge subordinate ORATS rows with at most 1 transition."""
         self._ensure_loaded()
         ts = utc_datetime(at or self._now())
-        key = ("orats", "tier")
-        prev = self._statuses.get(key)
-        prev_state = prev.state if prev else HealthState.UNKNOWN
+        tier_str = str(tier).strip() or "unavailable"
+        if tier_str == "unavailable" and state is not HealthState.DISABLED and status_code in (401, 402, 403):
+            self.latch_rejected_key("orats", "options_data", status_code=status_code, summary=summary, at=ts)
+            return self._statuses[("orats", "tier")]
+
         clean_summary = scrub_secrets(summary)[:240] if summary else None
-        is_ok = state in (HealthState.HEALTHY, HealthState.OK, HealthState.DEGRADED)
-        updated = InputHealthStatus(
-            provider="orats",
-            capability="tier",
+        prev_tier_obj = self._statuses.get(("orats", "tier"))
+
+        prev_tier_state, updated_tier = self._quiet_set_orats_capability(
+            "tier",
             state=state,
-            required_for_trading=False,
-            last_ok_at=ts if is_ok else (prev.last_ok_at if prev else None),
-            last_error_at=None if is_ok else ts,
-            consecutive_failures=0 if is_ok else ((prev.consecutive_failures if prev else 0) + 1),
-            last_status_code=200 if is_ok and status_code is None else status_code,
-            last_error_summary=clean_summary,
+            ts=ts,
+            tier=tier_str,
+            summary=None if state in (HealthState.HEALTHY, HealthState.OK) else clean_summary,
+            status_code=status_code,
             blocked_until=blocked_until,
-            tier=str(tier),
         )
-        self._statuses[key] = updated
-        if prev_state != state or (prev and prev.tier != str(tier)):
+
+        if state is HealthState.DISABLED:
+            opt_prev, opt_updated = self._quiet_set_orats_capability(
+                "options_data", state=HealthState.DISABLED, ts=ts, tier=tier_str, summary=clean_summary
+            )
+            self._quiet_set_orats_capability("quotes_greeks", state=HealthState.DISABLED, ts=ts, tier=tier_str, summary=clean_summary)
+            self._quiet_set_orats_capability("vol_surface", state=HealthState.DISABLED, ts=ts, tier=tier_str, summary=clean_summary)
+            self._quiet_set_orats_capability("eod_history", state=HealthState.DISABLED, ts=ts, tier=tier_str, summary=clean_summary)
+        elif tier_str == "live_opra":
+            opt_prev, opt_updated = self._quiet_set_orats_capability(
+                "options_data", state=HealthState.HEALTHY, ts=ts, tier=tier_str, quote_grade="realtime"
+            )
+            self._quiet_set_orats_capability("quotes_greeks", state=HealthState.HEALTHY, ts=ts, tier=tier_str, quote_grade="realtime")
+            self._quiet_set_orats_capability("vol_surface", state=HealthState.HEALTHY, ts=ts, tier=tier_str)
+        elif tier_str == "live_derived":
+            opt_prev, opt_updated = self._quiet_set_orats_capability(
+                "options_data", state=HealthState.HEALTHY, ts=ts, tier=tier_str
+            )
+            self._quiet_set_orats_capability(
+                "quotes_greeks",
+                state=HealthState.DEGRADED,
+                ts=ts,
+                tier=tier_str,
+                summary="live_derived: greeks live, OPRA bid/ask null",
+            )
+            self._quiet_set_orats_capability("vol_surface", state=HealthState.HEALTHY, ts=ts, tier=tier_str)
+        elif tier_str == "delayed":
+            opt_prev, opt_updated = self._quiet_set_orats_capability(
+                "options_data", state=HealthState.HEALTHY, ts=ts, tier=tier_str, quote_grade="delayed"
+            )
+            self._quiet_set_orats_capability("quotes_greeks", state=HealthState.HEALTHY, ts=ts, tier=tier_str, quote_grade="delayed")
+            self._quiet_set_orats_capability("vol_surface", state=HealthState.HEALTHY, ts=ts, tier=tier_str)
+        else:
+            opt_prev, opt_updated = self._quiet_set_orats_capability(
+                "options_data",
+                state=state,
+                ts=ts,
+                tier=tier_str,
+                summary=clean_summary,
+                status_code=status_code,
+                blocked_until=blocked_until,
+            )
+            self._quiet_set_orats_capability(
+                "quotes_greeks",
+                state=state,
+                ts=ts,
+                tier=tier_str,
+                summary=clean_summary,
+                status_code=status_code,
+                blocked_until=blocked_until,
+            )
+            self._quiet_set_orats_capability(
+                "vol_surface",
+                state=state,
+                ts=ts,
+                tier=tier_str,
+                summary=clean_summary,
+                status_code=status_code,
+                blocked_until=blocked_until,
+            )
+
+        if (
+            prev_tier_state != state
+            or opt_prev != opt_updated.state
+            or (prev_tier_obj and prev_tier_obj.tier != tier_str)
+        ):
             self._persist()
-        self._emit_if_changed(prev_state, updated)
-        return updated
+        if opt_prev != opt_updated.state:
+            self._emit_if_changed(opt_prev, opt_updated)
+        elif prev_tier_state != updated_tier.state:
+            self._emit_if_changed(prev_tier_state, updated_tier)
+        return updated_tier
 
     def record_failure(
         self,
@@ -840,6 +939,7 @@ class ProviderHealthRegistry:
         if prev is not None and prev.latched_reason == "missing_key":
             return prev
         prev_state = prev.state if prev else HealthState.UNKNOWN
+        summary_msg = f"{provider} credential not configured; options signal disabled until restart"
         updated = InputHealthStatus(
             provider=provider,
             capability=cap,
@@ -849,12 +949,24 @@ class ProviderHealthRegistry:
             last_error_at=ts,
             consecutive_failures=(prev.consecutive_failures if prev else 0) + 1,
             last_status_code=None,
-            last_error_summary=f"{provider} credential not configured; options signal disabled until restart",
+            last_error_summary=summary_msg,
             blocked_until=None,
-            tier=prev.tier if prev else None,
+            tier="unavailable" if provider == "orats" else (prev.tier if prev else None),
             latched_reason="missing_key",
         )
         self._statuses[key] = updated
+        if provider == "orats":
+            for sub_cap in ("tier", "quotes_greeks", "vol_surface", "eod_history", "options_data"):
+                if sub_cap == cap:
+                    continue
+                self._quiet_set_orats_capability(
+                    sub_cap,
+                    state=HealthState.ABSENT,
+                    ts=ts,
+                    tier="unavailable",
+                    summary=summary_msg,
+                    latched_reason="missing_key",
+                )
         self._persist()
         self._emit_if_changed(prev_state, updated)
         return updated
@@ -874,7 +986,7 @@ class ProviderHealthRegistry:
         cap = capability or self._OPTIONS_DEFAULT_CAPABILITY.get(provider, "options_data")
         key = (provider, cap)
         prev = self._statuses.get(key)
-        if prev is not None and prev.latched_reason == "rejected_key" and prev.last_status_code == status_code:
+        if prev is not None and prev.latched_reason == "rejected_key":
             return prev
         prev_state = prev.state if prev else HealthState.UNKNOWN
         clean_summary = (
@@ -895,10 +1007,26 @@ class ProviderHealthRegistry:
             last_status_code=status_code,
             last_error_summary=clean_summary,
             blocked_until=blocked_until,
-            tier=prev.tier if prev else None,
+            tier="unavailable" if provider == "orats" else (prev.tier if prev else None),
             latched_reason="rejected_key",
         )
         self._statuses[key] = updated
+        if provider == "orats":
+            sub_state = HealthState.PLAN_BLOCKED if status_code in (402, 403) else HealthState.UNHEALTHY
+            sub_blocked = blocked_until if sub_state is HealthState.PLAN_BLOCKED else None
+            for sub_cap in ("tier", "quotes_greeks", "vol_surface", "options_data"):
+                if sub_cap == cap:
+                    continue
+                self._quiet_set_orats_capability(
+                    sub_cap,
+                    state=sub_state,
+                    ts=ts,
+                    tier="unavailable",
+                    summary=clean_summary,
+                    status_code=status_code,
+                    blocked_until=sub_blocked,
+                    latched_reason="rejected_key",
+                )
         self._persist()
         self._emit_if_changed(prev_state, updated)
         return updated
