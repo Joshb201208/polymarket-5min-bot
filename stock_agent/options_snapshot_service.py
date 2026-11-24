@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from stock_agent.broker import BrokerError
 from stock_agent.fundamentals_service import release_time
 from stock_agent.http_safety import SafeHttpError
 from stock_agent.options_families import Family, Role, View
@@ -23,6 +24,7 @@ from stock_agent.options_funnel import (
     VolFacts, cheap_forecast_meta, event_facts_from_orats, nominate_flow,
 )
 from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind
+from stock_agent.options_native_vol import NATIVE_VOL_MODEL, NativeVolProof
 from stock_agent.options_registry import REGISTRY
 from stock_agent.options_select import Selection
 from stock_agent.options_tables import CONDOR_ETFS, FEE_PER_CONTRACT
@@ -88,10 +90,11 @@ def _wham_hazard(rows, *, now: datetime, through: date) -> bool | None:
 
 class OptionsSnapshotService:
     def __init__(self, *, config, orats, uw, options, ledger, prices, research_store,
-                 clock: Callable[[], datetime], http, short_vol_brake=None):
+                 clock: Callable[[], datetime], http, short_vol_brake=None, native=None):
         self.config, self.orats, self.uw, self.options, self.ledger = config, orats, uw, options, ledger
         self.http, self.clock = http, clock
         self.prices, self._short_vol_brake = prices, short_vol_brake
+        self.native = native
         self._calendar: dict[str, _Earnings | None] = {}
         self._calendar_at: datetime | None = None
         self._calendar_lock = asyncio.Lock()
@@ -243,6 +246,10 @@ class OptionsSnapshotService:
                     return decision
         except SafeHttpError:
             pass
+        return self._official_macro_hazard(now, through)
+
+    @staticmethod
+    def _official_macro_hazard(now: datetime, through: date) -> bool | None:
         try:
             from stock_agent import macro_calendar
         except ImportError:
@@ -253,6 +260,73 @@ class OptionsSnapshotService:
                 for event in macro_calendar.next_events(now - _MACRO_BUFFER, through=through)
             )
         return None
+
+    async def _native_probes(
+        self, symbol: str, now: datetime, expiry: datetime, *, credit: bool, cheap: bool,
+    ) -> tuple[NativeVolProof, EvidenceRef, EvidenceRef, float | None] | None:
+        if self.native is None or not (credit or cheap):
+            return None
+        today = now.astimezone(_ET).date()
+        index = symbol == "XSP"
+        hold = self._sessions_forward(today, 12 if cheap else 7)
+        if hold is None:
+            return None
+        calendar_id = ""
+        macro = None
+        release = None
+        cal_expiry = expiry
+        cal_at = now
+        if index:
+            if self._official_macro_hazard(now, hold) is not False:
+                return None
+            macro = hold
+            calendar_id = f"official-macro:{today}:{hold}"
+        elif cheap and symbol in CONDOR_ETFS:
+            calendar_id = f"qualified-etf-no-issuer-release:{symbol}:{today}"
+        if not index and symbol not in CONDOR_ETFS:
+            if not await self._update_calendar() or self._calendar_at is None:
+                return None
+            listed = self._calendar.get(symbol)
+            if (listed is None or listed.timing not in ("amc", "bmo") or listed.conflicting_date
+                    or self.options.calendar.session_on(listed.day) is None):
+                return None
+            distance = self.options.calendar.trading_days_between(today, listed.day)
+            if distance is None or distance <= (12 if cheap else 9):
+                return None
+            release = listed.day
+            finnhub = f"finnhub:{symbol}:{release}:{listed.timing}"
+            calendar_id = f"{finnhub}+{calendar_id}" if calendar_id else finnhub
+            cal_at = self._calendar_at
+            cal_expiry = min(expiry, cal_at + _CALENDAR_TTL)
+        if not calendar_id:
+            return None
+        try:
+            bundle = await self.native.vol_bundle(symbol, now)
+        except (BrokerError, SafeHttpError, TimeoutError):
+            return None
+        now = self.clock()
+        previous = self.options.calendar.previous_session(today)
+        if (bundle is None or bundle.symbol != symbol or bundle.series_source_symbol != symbol
+                or bundle.policy_version != NATIVE_VOL_MODEL or bundle.sec_type != ("IND" if index else "STK")
+                or bundle.iv_window_sessions != 252 or previous is None or bundle.latest_completed_session != previous.date
+                or bundle.spot.symbol != symbol or bundle.spot.sec_type != bundle.sec_type
+                or bundle.spot.market_data_type != 1 or bundle.spot.grade != "realtime"
+                or bundle.spot.connection_epoch != getattr(self.options.broker, "connection_generation", None)
+                or bundle.spot.quote_clock_source != "ibkr_gateway" or (index and bundle.spot.exchange != "CBOE")
+                or not bundle.spot.gateway_observed_at <= bundle.fetched_at <= now
+                or not bundle.iv30_gateway_observed_at <= bundle.fetched_at):
+            return None
+        end = min(expiry, cal_expiry, bundle.expires_at, bundle.spot.gateway_observed_at + timedelta(seconds=30),
+                  bundle.iv30_gateway_observed_at + timedelta(seconds=30))
+        if now >= end:
+            return None
+        ref = EvidenceRef(f"{NATIVE_VOL_MODEL}:{symbol}:{bundle.iv30_gateway_observed_at.isoformat()}",
+                          bundle.iv30_gateway_observed_at, bundle.fetched_at, end)
+        calendar = EvidenceRef(calendar_id, cal_at, cal_at, end)
+        proof = NativeVolProof(symbol, bundle.iv30, bundle.rv30_proxy, bundle.iv_pct_1y, bundle.iv_sample_count,
+                               bundle.rv_return_count, ref.observed_at, end, calendar_id, release,
+                               macro, underlier_id=bundle.spot.con_id, connection_epoch=bundle.spot.connection_epoch)
+        return proof, ref, calendar, bundle.ma20
 
     def _sessions_forward(self, today: date, count: int) -> date | None:
         day = today
@@ -393,7 +467,7 @@ class OptionsSnapshotService:
         event, reason = None, "no_verified_setup"
         long_vol = tuple(f for f in _LONG_VOL if f.value in families)
         provider_nomination = nomination.source not in {"news", "uw_flow"}
-        if long_vol and provider_nomination:
+        if long_vol and provider_nomination and symbol != "XSP":
             event, reason = await self._event(symbol, now)
         self._reason(nomination, reason)
         probes: list[tuple[Family, View, DeskIdea]] = []
@@ -404,7 +478,7 @@ class OptionsSnapshotService:
                 probes.append((family, View.LONG_VOL, self._event_preview(symbol, family, event, now, event_expiry)))
         # News is not reclassified as research, and UW always requires F's
         # independent active thesis plus a current exact alert ID.
-        thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" else None
+        thesis = self._thesis(symbol, now, expiry) if nomination.source != "news" and symbol != "XSP" else None
         direction_match = (thesis and thesis.gate_ok and (nomination.direction is None or nomination.source == "uw_flow"
                            or nomination.direction.lower() in {
                                thesis.view, "buy" if thesis.view == "bullish" else "bearish",
@@ -425,10 +499,17 @@ class OptionsSnapshotService:
                 probes.append((family, view, DeskIdea(nomination.key, IdeaSource(nomination.source), symbol,
                                                       Role.DIRECTIONAL, proof, 0, now, expiry, family_hint=family)))
         rich, rich_facts, cheap = None, None, None
+        native_cap = bool(getattr(getattr(getattr(self.options, "broker", None), "capabilities", None),
+                                  "native_vol_history", False))
         credit = tuple((family, view) for family, view in _RICH.items() if family.value in families
-                       and (family is not Family.IRON_CONDOR or symbol in CONDOR_ETFS))
+                       and (family is not Family.IRON_CONDOR or symbol in ({"XSP"} if native_cap else CONDOR_ETFS))
+                       and not (native_cap and symbol in CONDOR_ETFS))
+        native_probes: dict[Family, tuple[NativeVolProof, EvidenceRef, EvidenceRef, float | None]] = {}
         if (credit or long_vol) and provider_nomination:
-            surface, surface_reason = await self._surface(symbol, expiry)
+            surface, surface_reason = (
+                (None, "native_index_evidence_required") if native_cap and symbol == "XSP"
+                else await self._surface(symbol, expiry)
+            )
             if surface is None and not probes:
                 self._reason(nomination, surface_reason)
             if surface is not None and credit:
@@ -439,6 +520,39 @@ class OptionsSnapshotService:
                 cheap, cheap_reason = self._cheap_vol(surface, now)
                 if cheap is None and not probes and (not credit or cheap_reason != "no_verified_setup"):
                     self._reason(nomination, cheap_reason)
+            if surface is None and native_cap:
+                if self.native is None and not probes:
+                    self._reason(nomination, "native_vol_adapter_unavailable")
+                for is_credit, paths in (
+                    (True, credit), (False, tuple((f, View.LONG_VOL) for f in long_vol if symbol != "XSP")),
+                ):
+                    if not paths or self.clock() >= expiry:
+                        continue
+                    if is_credit:
+                        book = self.ledger.last_snapshot()
+                        if (self._short_vol_brake is None or book is None
+                                or await self._short_vol_brake(now=self.clock(), snapshot=book) is not False):
+                            continue
+                    candidate = await self._native_probes(symbol, self.clock(), expiry, credit=is_credit,
+                                                          cheap=not is_credit)
+                    if candidate is None:
+                        if not probes and self.native is not None:
+                            self._reason(nomination, "native_vol_evidence_unavailable")
+                        continue
+                    n, ref, cal, _ = candidate
+                    for family, view in paths:
+                        t = self.clock()
+                        if not n.allows(family, t):
+                            continue
+                        kind = ProofKind.VOL_RICH if is_credit else ProofKind.VOL_CHEAP
+                        role = Role.INCOME if is_credit else Role.VOLATILITY
+                        proof = EntryProof(kind, 1, symbol, view, (family,), {}, (ref.key, cal.key),
+                                           max(ref.observed_at, cal.observed_at), n.expires_at, native_vol=n)
+                        probes.append((family, view, DeskIdea(
+                            nomination.key, IdeaSource(nomination.source), symbol, role, proof, 0, t, n.expires_at,
+                            family_hint=family,
+                        )))
+                        native_probes[family] = candidate
             if cheap is not None:
                 ref = cheap.evidence
                 for family in long_vol:
@@ -465,6 +579,13 @@ class OptionsSnapshotService:
                 continue
             result = await self.options.preview(symbol, family, view, idea=probe)
             if isinstance(result, Selection):
+                native_probe = native_probes.get(family) if probe.proof.native_vol is not None else None
+                if native_probe is not None:
+                    template = self._template(nomination, result, None, thesis, probe.expires_at,
+                                              kind=probe.proof.kind, native=native_probe)
+                    if template:
+                        templates.append(template)
+                    continue
                 if family in _RICH:
                     assert rich is not None
                     if (rich.next_earnings is not None and rich.next_earnings <= result.expiry
@@ -507,7 +628,8 @@ class OptionsSnapshotService:
 
     def _template(self, nomination: NominationLike, sel: Selection, event: EventFacts | None, thesis: ThesisFacts | None,
                   expiry: datetime, *, kind: ProofKind, cheap: VolFacts | None = None,
-                  rich: VolFacts | None = None, credit: _RichVol | None = None) \
+                  rich: VolFacts | None = None, credit: _RichVol | None = None,
+                  native: tuple[NativeVolProof, EvidenceRef, EvidenceRef, float | None] | None = None) \
             -> TemplateFacts | None:
         now, snapshot = self.clock(), self.ledger.last_snapshot()
         if (now >= expiry or not snapshot or not timedelta(0) <= now - snapshot.as_of < _OBSERVATION_LIMIT
@@ -527,7 +649,8 @@ class OptionsSnapshotService:
         buffer = (self.options.calendar.trading_days_between(event.event_at.astimezone(_ET).date(), sel.expiry)
                   if event and is_event else 0)
         debit_fraction = ((sel.ladder_ps[-1] + FEE_PER_CONTRACT * sum(l.ratio for l in sel.legs) / 100) / sel.spot
-                          if is_event else sel.ladder_ps[-1] / sel.spot if cheap else None)
+                          if is_event else sel.ladder_ps[-1] / sel.spot if cheap or native and kind == ProofKind.VOL_CHEAP
+                          else None)
         # In-policy edge starts at .75; additional margin to the cap improves
         # rank. Hard source/quote/conflict gates are independent of these scores.
         edge = 0.0
@@ -541,15 +664,24 @@ class OptionsSnapshotService:
             condor = sel.family is Family.IRON_CONDOR
             threshold = max(rich.forecast * (1.15 if condor else 1.12), rich.forecast + (.04 if condor else .03))
             edge = max(0.0, min(1.0, .75 + (rich.implied - threshold) / threshold))
+        elif native is not None:
+            evidence = native[0]
+            if kind == ProofKind.VOL_CHEAP:
+                threshold = max(evidence.iv30 * 1.10, evidence.iv30 + .02)
+                edge = min(1.0, .75 + (evidence.rv30 - threshold) / threshold)
+            else:
+                condor = sel.family is Family.IRON_CONDOR
+                threshold = max(evidence.rv30 * (1.15 if condor else 1.12), evidence.rv30 + (.04 if condor else .03))
+                edge = min(1.0, .75 + (evidence.iv30 - threshold) / threshold)
         elif thesis is not None:
             edge = thesis.effective_conviction / 10
-        evidence_quality = (.9 if (is_event and event and not event.verified_delay_seconds
+        evidence_quality = (.9 if (native is not None or is_event and event and not event.verified_delay_seconds
                                     or any(x is not None and not x.verified_delay_seconds for x in (cheap, rich))) else
                             .8 if is_event or thesis is not None or rich is not None or cheap is not None else 0.0)
         return TemplateFacts(
             family=sel.family.value, evidence=EvidenceRef(f"preview:{nomination.key}:{sel.family}", now, now, expiry),
             standard_tradable_contracts=sel.payoff.bounded, quote_checks_passed=True, risk_book_fresh=True,
-            orats_greeks=REGISTRY[sel.family].needs_greeks, economics_after_cost_passed=True,
+            orats_greeks=native is None and REGISTRY[sel.family].needs_greeks, economics_after_cost_passed=True,
             # Legacy families use a validated directional template; R1 does
             # not add a Greek requirement to their existing authority.
             delta_agrees_with_research=not is_event or delta is not None and abs(delta) <= .15,
@@ -566,5 +698,9 @@ class OptionsSnapshotService:
             credit_earnings_date=credit.next_earnings if credit else None,
             credit_event_exit_at=credit.event_exit_at if credit else None,
             credit_earnings_sessions=credit.earnings_sessions if credit else None,
-            long_vol_track="event" if is_event else "cheap" if cheap is not None else None,
+            long_vol_track="event" if is_event else "cheap" if kind is ProofKind.VOL_CHEAP else None,
+            native_vol=native[0] if native else None,
+            native_ref=native[1] if native else None,
+            native_calendar_ref=native[2] if native else None,
+            native_trend_vs_ma20=sel.spot / native[3] - 1 if native and native[3] else None,
         )

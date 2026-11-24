@@ -3,7 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -30,6 +30,7 @@ from stock_agent.options_funnel import (
     robust_flow_z,
     ticker_flow_window,
 )
+from stock_agent.options_native_vol import NativeVolProof
 from stock_agent.options_strategist import OpenAIStrategist
 from stock_agent.state_store import StateStore
 from stock_agent.uw_client import FlowAlert, PremiumTick
@@ -102,6 +103,30 @@ def test_credit_eligibility_ignores_optional_flow_but_rejects_missing_required_i
     assert not check(s, family="iron_condor")
     assert check(replace(s, symbol="SPY"), replace(ORDINARY, symbol="SPY"), family="iron_condor")
     assert not check(replace(s, condor_ranking=CondorRanking(REF, ("ZZZ",))), family="iron_condor", abs_net_delta=.121)
+
+
+def test_native_credit_uses_distinct_proof_and_never_r10():
+    cal = replace(REF, key="finnhub:ZZZ:2030-02-18:amc")
+    native = NativeVolProof("ZZZ", .34, .24, 75, 202, 21, OLD, NOW + timedelta(seconds=15),
+                            cal.key, date(2030, 2, 18), None)
+    params = dict(family="put_credit_spread", native_vol=native, native_ref=REF,
+                  native_calendar_ref=cal, native_trend_vs_ma20=.01, orats_greeks=False)
+    out = check(snapshot(), **params)
+    assert out.kind == "vol_rich" and "ex_earnings_iv_pair" not in out.predicates
+    assert not check(snapshot(vol=RICH), **(params | {"native_vol": replace(native, iv_history_count=199)}))
+    assert not check(snapshot(), **(params | {"native_calendar_ref": None}))
+    assert not check(snapshot(thesis=replace(THESIS, view="bearish")), **params)
+
+
+def test_native_cheap_cannot_use_an_orats_or_event_fallback():
+    cal = replace(REF, key="finnhub:ZZZ:2030-02-18:bmo")
+    native = NativeVolProof("ZZZ", .20, .25, 35, 200, 21, OLD, NOW + timedelta(seconds=15),
+                            cal.key, date(2030, 2, 18), None)
+    params = dict(family="long_straddle", long_vol_track="cheap", native_vol=native, native_ref=REF,
+                  native_calendar_ref=cal, worst_debit_fraction_of_spot=.045)
+    assert check(snapshot(), **params).kind == "vol_cheap"
+    assert not check(snapshot(vol=CHEAP), **(params | {"worst_debit_fraction_of_spot": .06}))
+    assert not check(snapshot(), **(params | {"long_vol_track": "event"}))
 
 
 def test_r10_funnel_requires_post_seventh_session_cutoff_and_matched_pair():

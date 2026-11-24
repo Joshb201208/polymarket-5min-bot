@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -14,7 +15,7 @@ from stock_agent.options_policy import (
 )
 from stock_agent.options_registry import REGISTRY, classify, openable, spec
 from stock_agent.options_select import (
-    REASONS, ChainView, Selection, SelectionRequest, SelectReject, VolInputs, legacy_ladder, select,
+    REASONS, ChainView, Selection, SelectionRequest, SelectReject, VolInputs, legacy_ladder, planned_stop_loss, select,
 )
 from stock_agent.options_settings import OptionsSettings
 from stock_agent.options_structs import LegSpec, QuoteGrade
@@ -188,6 +189,64 @@ def test_credit_needs_orats_greeks_no_local_fallback():
     out = select(req(Family.PUT_CREDIT_SPREAD, View.BULLISH, make_chain(greeks="alpaca")))
     assert isinstance(out, SelectReject) and out.reason == "needs_greeks"
     assert select(req(Family.PUT_CREDIT_SPREAD, View.BULLISH, make_chain(greeks=None))).reason == "needs_greeks"
+
+
+def _native_quotes(quotes):
+    return {k: replace(q, source="ibkr_opra", greeks_source="ibkr_model", quote_clock_source="ibkr_gateway",
+                       market_data_type=1, connection_epoch=1, subscription_epoch=11, initial_cache_cleared=True,
+                       bid_gateway_observed_at=q.quote_at, ask_gateway_observed_at=q.quote_at,
+                       underlying_gateway_observed_at=q.quote_at, greeks_gateway_observed_at=q.quote_at,
+                       gamma=.02, theta=-.03, vega=.14)
+            for k, q in quotes.items()}
+
+
+def test_native_credit_requires_explicit_realtime_model_and_all_in_fees():
+    chain = _native_quotes(_pair("put", 2.20, 2.21, 1.00, 1.01))
+    template = req(Family.PUT_CREDIT_SPREAD, View.BULLISH, chain)
+    assert select(template).reason == "needs_greeks"
+    native = replace(template, greeks_authority="ibkr_model", realtime_only=True)
+    assert select(native).reason == "fees_unavailable"
+    native = replace(native, fee_per_leg=Decimal("1.20"))
+    priced = select(native)
+    assert isinstance(priced, Selection) and priced.expected_friction_usd == pytest.approx(6.8)
+    assert planned_stop_loss(priced, 1, Decimal("4.80")) == Decimal("123.80")
+    assert planned_stop_loss(priced, 1, Decimal("4.80"), rung=-2.51) is None
+    assert select(replace(native, fee_per_leg=Decimal("4"))).reason == "entry_friction"
+    assert select(replace(native, expiry_before=priced.expiry)).reason == "no_expiry"
+    assert select(replace(native, connection_epoch=2)).reason == "realtime_quotes_required"
+    for update in ({"grade": "delayed"}, {"quote_at": NOW + timedelta(seconds=1)}, {"quote_at": None},
+                   {"market_data_type": 2}, {"ask_gateway_observed_at": None}, {"initial_cache_cleared": False}):
+        unverified = {k: replace(q, **update) for k, q in chain.items()}
+        assert select(replace(native, chain=replace(template.chain, quotes=unverified))).reason == \
+            "realtime_quotes_required"
+    mislabeled = {k: replace(q, greeks_source="orats") for k, q in chain.items()}
+    assert select(replace(native, chain=replace(template.chain, quotes=mislabeled))).reason == "needs_greeks"
+
+
+def test_native_xsp_condor_uses_only_verified_cash_pm_legs():
+    chain = {}
+    for key, q in make_chain(und="XSP", strikes=(90, 95, 105, 110)).items():
+        if q.type != ("put" if q.strike < 100 else "call"):
+            continue
+        is_short = q.strike in (95, 105)
+        bid = 1.50 if is_short else .50
+        delta = (.17 if is_short else .08) * (-1 if q.type == "put" else 1)
+        chain[key] = replace(q, bid=bid, ask=bid + .01, delta=delta, xsp_settlement_verified=True)
+    native = req(Family.IRON_CONDOR, View.RANGE, _native_quotes(chain))
+    native = replace(native, greeks_authority="ibkr_model", realtime_only=True, fee_per_leg=Decimal("1.20"),
+                     cash_settled_index="XSP")
+    assert select(native).reason == "realtime_quotes_required"
+    verified = frozenset(native.chain.quotes)
+    out = select(replace(native, chain=replace(native.chain, verified_pm_cash_legs=verified)))
+    assert isinstance(out, Selection) and out.underlying == "XSP"
+    costly = replace(native, fee_per_leg=Decimal("2"), chain=replace(native.chain, verified_pm_cash_legs=verified))
+    assert select(costly).reason == "entry_friction"
+    assert isinstance(select(replace(costly, max_friction_fraction=Decimal(".25"))), Selection)
+    unproved = {k: replace(q, xsp_settlement_verified=False) for k, q in native.chain.quotes.items()}
+    assert select(replace(native, chain=replace(native.chain, verified_pm_cash_legs=verified,
+                                                quotes=unproved))).reason == "realtime_quotes_required"
+    spy = req(Family.IRON_CONDOR, View.RANGE, _native_quotes(make_chain(und="SPY")))
+    assert select(replace(native, chain=spy.chain)).reason == "condor_universe"
 
 
 def _pair(kind: str, short_mid_bid: float, short_ask: float, wing_bid: float, wing_ask: float):

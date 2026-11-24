@@ -14,7 +14,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import ROUND_FLOOR, Decimal
 
@@ -27,7 +27,7 @@ from stock_agent.options_registry import REGISTRY, FamilySpec
 from stock_agent.options_settings import OptionsSettings
 from stock_agent.options_structs import LegSpec, QuoteGrade, weakest
 from stock_agent.options_tables import (
-    CONDOR_ETFS, CONDOR_MAX_LEG_SPREAD, CROSS_LEG_SKEW_S, FEE_PER_CONTRACT, FRICTION_MAX_FRAC,
+    CONDOR_ETFS, CONDOR_MAX_LEG_SPREAD, CROSS_LEG_SKEW_S, EXITS, FEE_PER_CONTRACT, FRICTION_MAX_FRAC,
     MIN_HOLD_SESSIONS_BEYOND_EXIT, SelectionRule,
 )
 
@@ -60,6 +60,7 @@ class ChainView:
     today: date
     quotes: Mapping[str, ContractQuote]  # OCC -> quote
     vol: VolInputs | None = None
+    verified_pm_cash_legs: frozenset[str] = frozenset()
 
     @property
     def expiries(self) -> tuple[date, ...]:
@@ -83,6 +84,14 @@ class SelectionRequest:
     event_move: float | None = None  # event track: H, median historical abs move as a fraction of spot
     vol_forecast: float | None = None  # cheap desk track: matched 20-session ex-earnings forecast
     require_matched_forecast: bool = False  # desk proof must never fall back to the chain's generic forecast
+    greeks_authority: str = "orats"  # broker-native models require an explicit typed authority
+    realtime_only: bool = False
+    fee_per_leg: Decimal | None = None  # dated all-in USD upper bound, per leg per side
+    expiry_before: date | None = None  # strict single-calendar cutoff for the actual selected legs
+    cash_settled_index: str | None = None  # verified broker capability; not a user-supplied symbol
+    rv30_proxy: float | None = None  # distinct native RV authority; never an ORATS forecast
+    max_friction_fraction: Decimal | None = None  # session-anchored broker risk profile, otherwise standard
+    connection_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +127,7 @@ REASONS = frozenset({
     "not_registered", "not_wave1", "legacy_rejected", "no_spot", "no_expiry", "illiquid", "wide_leg",
     "needs_greeks", "no_strikes", "credit_floor", "max_debit", "reward_risk", "net_delta", "entry_friction",
     "condor_universe", "index_only", "unbounded", "max_loss_cap", "quote_skew", "no_event", "vol_unavailable", "event_move_unavailable",
+    "fees_unavailable", "realtime_quotes_required", "native_authority_required", "risk_tier_unavailable",
     "breakeven_beyond_move",
     "strangle_not_cheaper", "no_shares", "debit_vs_notional", "view_mismatch",
 })
@@ -182,6 +192,8 @@ def _legacy(req: SelectionRequest) -> Selection | SelectReject:
         s=req.settings, trading_days=req.trading_days, shapes=(shape,))
     if isinstance(out, Rejection):
         return _rej(req, "legacy_rejected", out.reason)
+    if req.realtime_only and not _skew_ok([req.chain.quotes[leg.symbol] for leg in out.legs], gateway=True):
+        return _rej(req, "quote_skew")
     return legacy_selection(out, req.chain.quotes, req.settings)
 
 
@@ -216,13 +228,22 @@ def _leg_ok(q: ContractQuote, req: SelectionRequest, *, short_or_wing: bool) -> 
     return None
 
 
-def _has_greeks(q: ContractQuote, spec: FamilySpec) -> bool:
+def _has_greeks(q: ContractQuote, spec: FamilySpec, req: SelectionRequest) -> bool:
     if q.delta is None:
         return False
-    return not spec.needs_greeks or q.greeks_source == "orats"
+    if req.greeks_authority != "orats" and (
+            not math.isfinite(q.delta) or not -1 <= q.delta <= 1 or q.iv is None or not math.isfinite(q.iv) or q.iv <= 0
+            or any(v is None or not math.isfinite(v) for v in (q.gamma, q.theta, q.vega))):
+        return False
+    return not spec.needs_greeks or q.greeks_source == req.greeks_authority
 
 
-def _skew_ok(qs: Sequence[ContractQuote]) -> bool:
+def _skew_ok(qs: Sequence[ContractQuote], *, gateway: bool = False) -> bool:
+    if gateway:
+        if not qs or len({q.connection_epoch for q in qs}) != 1:
+            return False
+        times = [at for q in qs for at in (q.bid_gateway_observed_at, q.ask_gateway_observed_at) if at is not None]
+        return len(times) == 2 * len(qs) and (max(times) - min(times)).total_seconds() <= CROSS_LEG_SKEW_S
     ts = [q.quote_at for q in qs if q.quote_at is not None]
     return len(ts) == len(qs) and (max(ts) - min(ts)).total_seconds() <= CROSS_LEG_SKEW_S
 
@@ -249,10 +270,13 @@ def _leg(q: ContractQuote, side: str) -> LegSpec:
     return LegSpec(q.symbol, side, q.type, q.strike, q.expiry)
 
 
-def _friction(pairs: Sequence[tuple[LegSpec, ContractQuote]]) -> float:
+def _friction(pairs: Sequence[tuple[LegSpec, ContractQuote]], fee_per_leg: Decimal | None = None) -> float:
     half = sum(leg.ratio * (q.ask - q.bid) / 2 for leg, q in pairs)  # type: ignore[operator]
     contracts = sum(leg.ratio for leg, _ in pairs)
-    return round(2 * half * MULTIPLIER + 2 * FEE_PER_CONTRACT * contracts, 2)
+    if fee_per_leg is None:
+        return round(2 * half * MULTIPLIER + 2 * FEE_PER_CONTRACT * contracts, 2)
+    # Do not round an IBKR fee bound down at the friction boundary.
+    return 2 * half * MULTIPLIER + float(2 * fee_per_leg * contracts)
 
 
 def _target(rule: SelectionRule, worst: float, po: PayoffResult) -> float | None:
@@ -284,7 +308,7 @@ def _finish(req: SelectionRequest, spec: FamilySpec, rule: SelectionRule, cands:
     fails: list[str] = list(first_fail)
     for c in sorted(cands, key=lambda c: c.key):
         qs = [q for _, q in c.pairs]
-        if not _skew_ok(qs):
+        if not _skew_ok(qs, gateway=req.realtime_only):
             fails.append("quote_skew")
             continue
         legs = tuple(leg for leg, _ in c.pairs)
@@ -312,9 +336,10 @@ def _finish(req: SelectionRequest, spec: FamilySpec, rule: SelectionRule, cands:
             if worst * MULTIPLIER * max(req.protected_shares // 100, 1) > rule.max_debit_notional_frac * notional:
                 fails.append("debit_vs_notional")
                 continue
-        friction = _friction(c.pairs)
+        friction = _friction(c.pairs, req.fee_per_leg)
         target = _target(rule, worst, po)
-        if target is None or target <= 0 or friction > FRICTION_MAX_FRAC * target + 1e-9:
+        friction_frac = float(req.max_friction_fraction) if req.max_friction_fraction is not None else FRICTION_MAX_FRAC
+        if target is None or target <= 0 or friction > friction_frac * target + 1e-9:
             fails.append("entry_friction")
             continue
         return Selection(
@@ -332,7 +357,7 @@ def _credit_vertical(req, spec, rule, exp, kind, fails) -> list[_Cand]:
     spot = req.chain.spot
     out: list[_Cand] = []
     for sq in legs:
-        if not _has_greeks(sq, spec):
+        if not _has_greeks(sq, spec, req):
             fails.append("needs_greeks")
             continue
         if not rule.short.contains(sq.delta):
@@ -345,7 +370,7 @@ def _credit_vertical(req, spec, rule, exp, kind, fails) -> list[_Cand]:
             width = abs(sq.strike - wq.strike)
             if width > rule.max_width_pct * spot + 1e-9 or width > rule.max_width_abs + 1e-9:
                 continue
-            if not _has_greeks(wq, spec):
+            if not _has_greeks(wq, spec, req):
                 fails.append("needs_greeks")
                 continue
             if abs(wq.delta) > rule.wing_max_delta + 1e-9 or abs(sq.delta) - abs(wq.delta) < rule.min_delta_gap - 1e-9:
@@ -365,7 +390,7 @@ def _condor(req, spec, rule, exp, fails) -> list[_Cand]:
     spot = req.chain.spot
 
     def ok(q):
-        if not _has_greeks(q, spec):
+        if not _has_greeks(q, spec, req):
             fails.append("needs_greeks")
             return False
         if (bad := _leg_ok(q, req, short_or_wing=True)):
@@ -377,7 +402,7 @@ def _condor(req, spec, rule, exp, fails) -> list[_Cand]:
         return True
 
     def greeks_ok(q):
-        if _has_greeks(q, spec):
+        if _has_greeks(q, spec, req):
             return True
         fails.append("needs_greeks")  # missing or non-ORATS greeks are a greeks reject, not "no strikes"
         return False
@@ -412,7 +437,7 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
     spot = req.chain.spot
     out: list[_Cand] = []
     for c in calls:
-        if not _has_greeks(c, spec):
+        if not _has_greeks(c, spec, req):
             fails.append("needs_greeks")
             continue
         if not rule.long.contains(c.delta):
@@ -422,7 +447,7 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
                 continue
             if not straddle and not (p.strike < spot < c.strike):
                 continue
-            if not _has_greeks(p, spec):
+            if not _has_greeks(p, spec, req):
                 fails.append("needs_greeks")
                 continue
             if not rule.long.contains(p.delta):
@@ -434,13 +459,15 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
             pairs = ((_leg(c, "buy"), c), (_leg(p, "buy"), p))
             cap = None
             if req.track == "cheap":
-                f = req.vol_forecast
+                f = req.rv30_proxy if req.rv30_proxy is not None else req.vol_forecast
                 if f is None and not req.require_matched_forecast and req.chain.vol:
                     f = req.chain.vol.fcst_atm_iv
                 if f is None or not math.isfinite(f) or f <= 0:
                     fails.append("vol_unavailable")
                     continue
                 move = Decimal(str(spot)) * Decimal(str(f)) * (Decimal(10) / Decimal(252)).sqrt()
+                if req.rv30_proxy is not None and req.fee_per_leg is not None:
+                    move -= 2 * req.fee_per_leg / MULTIPLIER  # include both legs' opening fees in worst debit
                 cap = _floor_cent(move)
             else:
                 h = req.event_move
@@ -449,7 +476,8 @@ def _long_vol(req, spec, rule, exp, fails, *, straddle: bool) -> list[_Cand]:
                     continue
                 move = Decimal(str(spot)) * Decimal(str(h))
                 # playbook long_vol_event_v1: H >= 1.05 C, C = worst debit incl. modeled fees / spot
-                cap = _floor_cent(move / Decimal("1.05") - 2 * Decimal(str(FEE_PER_CONTRACT)) / MULTIPLIER)
+                fee = req.fee_per_leg if req.fee_per_leg is not None else Decimal(str(FEE_PER_CONTRACT))
+                cap = _floor_cent(move / Decimal("1.05") - 2 * fee / MULTIPLIER)
             # both expiry breakevens must sit inside the move: strike offset + debit <= move
             spot_d = Decimal(str(spot))
             offset = max(Decimal(str(c.strike)) - spot_d, spot_d - Decimal(str(p.strike)), Decimal(0))
@@ -528,12 +556,52 @@ def _index_hedge(req, spec, rule, exp, fails) -> list[_Cand]:
     return out
 
 
+def _fresh_gateway(at: datetime | None, now: datetime, max_age_s: float) -> bool:
+    return (at is not None and at.utcoffset() is not None and now.utcoffset() is not None
+            and 0 <= (now - at).total_seconds() <= min(max_age_s, 30))
+
+
+def realtime_leg(q: ContractQuote, now: datetime, max_age_s: float) -> bool:
+    bid, ask = q.bid_gateway_observed_at, q.ask_gateway_observed_at
+    return (
+        q.grade == QuoteGrade.REALTIME and q.market_data_type == 1 and q.quote_clock_source == "ibkr_gateway"
+        and q.initial_cache_cleared is True and q.exchange_observed_at is None
+        and type(q.connection_epoch) is int and q.connection_epoch >= 0
+        and type(q.subscription_epoch) is int and q.subscription_epoch >= 0
+        and _fresh_gateway(bid, now, max_age_s) and _fresh_gateway(ask, now, max_age_s)
+        and _fresh_gateway(q.underlying_gateway_observed_at, now, max_age_s)
+        and _fresh_gateway(q.greeks_gateway_observed_at, now, max_age_s)
+        and bid is not None and ask is not None and q.quote_at == min(bid, ask)
+        and q.bid is not None and q.ask is not None and math.isfinite(q.bid) and math.isfinite(q.ask)
+    )
+
+
 def select(req: SelectionRequest) -> Selection | SelectReject:
     spec = REGISTRY.get(req.family)
     if spec is None:
         return _rej(req, "not_registered")
     if req.chain.spot is None or req.chain.spot <= 0:
         return _rej(req, "no_spot")
+    if req.realtime_only:
+        if not isinstance(req.fee_per_leg, Decimal) or not req.fee_per_leg.is_finite() or req.fee_per_leg <= 0:
+            return _rej(req, "fees_unavailable")
+        if req.max_friction_fraction is not None and (
+            not req.max_friction_fraction.is_finite() or not 0 < req.max_friction_fraction <= Decimal(".25")
+        ):
+            return _rej(req, "entry_friction", "invalid risk-profile ceiling")
+        quotes = {
+            key: q for key, q in req.chain.quotes.items()
+            if realtime_leg(q, req.now, req.settings.max_quote_age_s)
+            and (req.connection_epoch is None or q.connection_epoch == req.connection_epoch)
+            and q.underlying == req.chain.underlying
+            and (
+                req.cash_settled_index != req.chain.underlying
+                or key in req.chain.verified_pm_cash_legs and q.xsp_settlement_verified is True
+            )
+        }
+        if not quotes:
+            return _rej(req, "realtime_quotes_required")
+        req = replace(req, chain=replace(req.chain, quotes=quotes))
     if spec.legacy:
         return _legacy(req)
     if spec.wave != 1 or spec.selection is None:
@@ -545,7 +613,10 @@ def select(req: SelectionRequest) -> Selection | SelectReject:
     und = req.chain.underlying.upper()
     if f is Family.INDEX_PUT_HEDGE and und not in INDEX_HEDGE_UNDERLYINGS:
         return _rej(req, "index_only")
-    if f is Family.IRON_CONDOR and und not in CONDOR_ETFS | (req.condor_universe or frozenset()):
+    condors = {req.cash_settled_index} if req.cash_settled_index is not None else (
+        CONDOR_ETFS | (req.condor_universe or frozenset())
+    )
+    if f is Family.IRON_CONDOR and und not in condors:
         return _rej(req, "condor_universe")
     if f is Family.PROTECTIVE_PUT and req.protected_shares < 100:
         return _rej(req, "no_shares")
@@ -559,6 +630,8 @@ def select(req: SelectionRequest) -> Selection | SelectReject:
                 return _rej(req, "no_event")
             lo, hi, target = rule.event_min_dte, rule.event_max_dte, rule.event_min_dte
     expiries = _pick_expiries(req, lo, hi, target)
+    if req.expiry_before is not None:
+        expiries = [e for e in expiries if e < req.expiry_before]
     if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE) and req.track == "event":
         need = rule.event_sessions_after or 0
         expiries = sorted(
@@ -600,3 +673,37 @@ def selection_max_loss_cap(budget_usd: float, leg_ratios: Sequence[int], *,
     n = sum(leg_ratios)
     buffer = max(2 * fee_per_contract * n, buffer_per_leg * n)
     return round(max(budget_usd - buffer, 0.0), 2)
+
+
+def planned_stop_loss(selection: Selection, lots: int, round_trip_fee: Decimal,
+                      *, rung: float | None = None, settings: OptionsSettings | None = None) -> Decimal | None:
+    """All-in planned loss at a feasible registered stop, not certified gap risk."""
+    rule = EXITS.get(selection.family)
+    legacy_frac = settings.loss_limit_frac if settings is not None and selection.family in _LEGACY_SHAPE else None
+    if lots < 1 or not round_trip_fee.is_finite() or round_trip_fee <= 0:
+        return None
+    cap: Decimal | None = None
+    amounts = selection.ladder_ps if rung is None else (rung,)
+    for px in amounts:
+        entry = Decimal(str(px)) * MULTIPLIER
+        if entry < 0 and rule is not None and rule.stop_buyback_mult is not None:
+            # The credit payoff's loss plus opening credit gives the maximum
+            # structurally feasible buyback cost of this defined-risk package.
+            if not selection.payoff.bounded:
+                return None
+            close_cap = Decimal(str(round(selection.payoff.max_loss, 8))) - (
+                Decimal(str(selection.ladder_ps[-1])) * MULTIPLIER
+            )
+            trigger = -entry * Decimal(str(rule.stop_buyback_mult))
+            if trigger > close_cap:
+                return None
+            loss = trigger + entry
+        elif entry > 0 and (stop_frac := rule.stop_frac if rule is not None else legacy_frac) is not None:
+            if not 0 < stop_frac <= 1:
+                return None
+            loss = entry * Decimal(str(stop_frac))
+        else:
+            return None
+        all_in = loss * lots + round_trip_fee
+        cap = all_in if cap is None else max(cap, all_in)
+    return cap

@@ -16,6 +16,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo
 
+from stock_agent.options_families import Family
+from stock_agent.options_native_vol import NativeVolProof
 from stock_agent.uw_client import FlowAlert, PremiumTick
 
 if TYPE_CHECKING:
@@ -199,6 +201,10 @@ class TemplateFacts:
     credit_event_exit_at: datetime | None = None
     credit_earnings_sessions: int | None = None
     long_vol_track: str | None = None
+    native_vol: NativeVolProof | None = None
+    native_ref: EvidenceRef | None = None
+    native_calendar_ref: EvidenceRef | None = None
+    native_trend_vs_ma20: float | None = None
 
 
 @dataclass(frozen=True)
@@ -478,6 +484,8 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
                 and _between(h.beta_fraction, .30, 10) and _between(h.beta_reduction, .10, .35)):
             return "hedge_beta", (h.evidence,), h.evidence.key
         return None
+    if t.native_vol is not None:
+        return _native_proof(s, t, now)
     if family in {"long_straddle", "long_strangle"} and t.long_vol_track != "cheap" and s.event:
         e = s.event
         implied_ref = _market_ref(e.implied_evidence, now, e.verified_delay_seconds)
@@ -529,6 +537,35 @@ def _proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, 
     return ("vol_rich", refs, "rich_vol") if aligned else None
 
 
+def _native_proof(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> tuple[str, tuple[EvidenceRef, ...], str] | None:
+    n, ref, cal = t.native_vol, t.native_ref, t.native_calendar_ref
+    if (n is None or ref is None or cal is None or n.symbol != s.symbol or n.calendar_id != cal.key
+            or not _fresh(ref, now) or not _fresh(cal, now) or ref.observed_at != n.realtime_at
+            or not n.allows(Family(t.family), now)):
+        return None
+    refs = (ref, cal)
+    if t.family in {"long_straddle", "long_strangle"}:
+        if t.long_vol_track == "cheap" and _between(
+            t.worst_debit_fraction_of_spot, .0001, n.rv30 * math.sqrt(10 / 252),
+        ):
+            return "vol_cheap", refs, n.model
+        return None
+    thesis = s.thesis
+    current = (thesis.view if thesis and thesis.active is True and thesis.thesis_id
+               and _fresh(thesis.evidence, now) and thesis.view in {"bullish", "bearish"} else None)
+    strong = current is not None and type(thesis.effective_conviction) is int and thesis.effective_conviction >= 8
+    if current is not None:
+        refs += (thesis.evidence,)
+    trend = t.native_trend_vs_ma20
+    if t.family == "put_credit_spread":
+        aligned = current != "bearish" and (current == "bullish" or _finite(trend) and trend >= 0)
+    elif t.family == "call_credit_spread":
+        aligned = current != "bullish" and (current == "bearish" or _finite(trend) and trend <= 0)
+    else:
+        aligned = not strong and _between(trend, -.04, .04) and _between(t.abs_net_delta, 0, .12)
+    return ("vol_rich", refs, n.model) if aligned else None
+
+
 def _credit_event_cutoff(s: CandidateSnapshot, t: TemplateFacts, now: datetime) -> bool:
     return (t.family in {"put_credit_spread", "call_credit_spread"} and s.vol is not None
             and s.vol.ex_earnings_iv_pair is True and type(t.credit_earnings_date) is date
@@ -553,7 +590,7 @@ def _check(n: NominationLike, s: CandidateSnapshot, t: TemplateFacts, now: datet
         return None
     kind, refs, trigger = verified
     predicates = ["policy_preview", "conflict_clear", "typed_authority"]
-    cutoff = kind == "vol_rich" and _credit_event_cutoff(s, t, now)
+    cutoff = t.native_vol is None and kind == "vol_rich" and _credit_event_cutoff(s, t, now)
     if cutoff:
         predicates.append("ex_earnings_iv_pair")
     if n.source == "news" or n.source == "uw_flow" and kind != "equity_thesis":
@@ -657,7 +694,7 @@ class OptionsFunnel:
         checked = [c for t in s.templates if t.family in self._families and (c := _check(n, s, t, now))]
         if not checked:
             return ()
-        from stock_agent.options_families import Family, Role, View
+        from stock_agent.options_families import Role, View
         from stock_agent.options_ideas import DeskIdea, EntryProof, IdeaSource, ProofKind, validate_proof
 
         checked.sort(key=lambda c: (-c.score, min(r.expires_at for r in c.evidence), c.candidate_id))
@@ -687,7 +724,8 @@ class OptionsFunnel:
                     "event_implied_asof": s.event.implied_evidence.observed_at.isoformat(),
                     "event_move_expires_at": expiry.isoformat(),
                 }
-            if c.kind == "vol_cheap":
+            native = next(t.native_vol for t in s.templates if t.family == c.family)
+            if c.kind == "vol_cheap" and native is None:
                 meta = cheap_forecast_meta(s.vol, expiry)
             if c.credit_earnings_date is not None and c.credit_event_exit_at is not None:
                 meta |= {
@@ -704,6 +742,7 @@ class OptionsFunnel:
                 position_id=s.hedge.position_id if c.kind == "protect_lot" else None,
                 event_at=s.event.event_at if c.kind == "event_vol" else None,
                 asof=max(r.observed_at for r in c.evidence), expires_at=expiry,
+                native_vol=native,
             )
             if validate_proof(proof, now) is None:
                 ranked.append(DeskIdea(

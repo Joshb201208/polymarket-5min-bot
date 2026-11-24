@@ -14,6 +14,7 @@ from datetime import date, datetime
 from enum import StrEnum
 
 from stock_agent.options_families import Family, Role, View
+from stock_agent.options_native_vol import NativeVolProof
 
 
 class IdeaSource(StrEnum):
@@ -75,6 +76,7 @@ class EntryProof:
     effective_conviction: int | None = None
     position_id: str | None = None
     event_at: datetime | None = None
+    native_vol: NativeVolProof | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,14 @@ def validate_proof(p: EntryProof, now: datetime) -> str | None:
         return "proof_missing_event"
     if not set(p.families) <= KIND_FAMILIES.get(p.kind, frozenset()):
         return "proof_family_not_authorised"
+    native = p.native_vol
+    if native is not None and (
+        p.kind not in (ProofKind.VOL_CHEAP, ProofKind.VOL_RICH)
+        or "ex_earnings_iv_pair" in p.predicates or native.symbol != p.underlying
+        or native.calendar_id not in p.evidence_ids or not native.realtime_at <= p.asof < p.expires_at <= native.expires_at
+        or not all(native.allows(f, now) for f in p.families)
+    ):
+        return "proof_native_vol_invalid"
     return None
 
 

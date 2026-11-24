@@ -19,7 +19,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -31,14 +31,16 @@ from stock_agent.options_exec import close_value_floor
 from stock_agent.options_exits import ExitState, exit_reason_v2
 from stock_agent.options_families import LEGACY_FAMILIES, Family, Role, Stage, View, family_of
 from stock_agent.options_ideas import DeskIdea, IdeaSource, ProofKind, validate_idea
+from stock_agent.options_native_vol import NativeVolProof
 from stock_agent.options_payoff import payoff
-from stock_agent.options_policy import MULTIPLIER, ExitReason, breaks_thesis, mark_problem
+from stock_agent.options_policy import MULTIPLIER, ContractQuote, ExitReason, breaks_thesis, mark_problem, parse_occ
 from stock_agent.options_registry import REGISTRY, FamilySpec, openable
 from stock_agent.options_select import (
-    ChainView, Selection, SelectionRequest, SelectReject, VolInputs, select, selection_max_loss_cap,
+    ChainView, Selection, SelectionRequest, SelectReject, VolInputs,
+    planned_stop_loss, realtime_leg, select, selection_max_loss_cap,
 )
 from stock_agent.options_structs import QuoteGrade, weakest
-from stock_agent.options_tables import FEE_PER_CONTRACT, HARD_CAP_BPS, PROBATION_BPS, PROMOTED_BPS
+from stock_agent.options_tables import CONDOR_ETFS, FEE_PER_CONTRACT, HARD_CAP_BPS, PROBATION_BPS, PROMOTED_BPS
 from stock_agent.risk_manager import RiskControls, TradeIntent, TradeKind
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -81,6 +83,7 @@ class DeskHooks:
     prepare: Callable[..., Any] | None = None
     alpaca_option_feed: Callable[[], str] | None = None
     alpaca_opra_denied: Callable[[], None] | None = None
+    ibkr_policy: Callable[[datetime], Any] | None = None  # B's observed current-session authority, never guessed
 
 
 # R10: stock credit verticals only; a release on or before this many sessions out is refused
@@ -98,6 +101,19 @@ async def _maybe(x: Any) -> Any:
 
 def _d(x: float) -> Decimal:
     return Decimal(str(round(x, 2)))
+
+
+def _proved_xsp_leg(row: Mapping[str, Any], underlier_id: int | None) -> bool:
+    occ = parse_occ(str(row.get("symbol", "")))
+    if occ is None or occ.underlying != "XSP":
+        return False
+    return (
+        row.get("trading_class") == "XSP" and row.get("under_sec_type") == "IND"
+        and type(row.get("under_con_id")) is int and row["under_con_id"] == underlier_id
+        and row.get("exercise_style") == "european" and row.get("settlement") == "cash"
+        and row.get("multiplier") in (100, "100") and row.get("pm_settled") is True
+        and row.get("real_expiration_date") in (occ.expiry, occ.expiry.isoformat(), occ.expiry.strftime("%Y%m%d"))
+    )
 
 
 @dataclass(frozen=True)
@@ -127,6 +143,35 @@ class DeskEngineMixin:
         s = self.settings  # type: ignore[attr-defined]
         return bool(s.engine_v2 and s.desk_enabled and self._desk is not None)
 
+    def _capability(self, name: str) -> Any:
+        return getattr(getattr(self.broker, "capabilities", None), name, None)  # type: ignore[attr-defined]
+
+    async def _broker_fee(self, sym: str, now: datetime) -> Decimal | None:
+        getter = getattr(self.broker, "option_fee_bound", None)  # type: ignore[attr-defined]
+        if getter is None:
+            return None
+        try:
+            fee = await _maybe(getter(sym, now=now))
+        except BrokerError:
+            return None
+        floor = self._capability("min_commission_per_option_leg")
+        if isinstance(fee, Decimal) and fee.is_finite() and fee > 0 and (floor is None or fee >= floor):
+            return fee
+        return None
+
+    async def _broker_policy(self, now: datetime) -> Any:
+        hook = self._desk.ibkr_policy if self._desk is not None else None
+        return await _maybe(hook(now)) if hook is not None else None
+
+    def _priced_legs_fresh(self, sel: Selection, quotes: Mapping[str, ContractQuote] | None,
+                           now: datetime) -> bool:
+        epoch = getattr(self.broker, "connection_generation", None)  # type: ignore[attr-defined]
+        return bool(quotes and all(
+            lg.symbol in quotes and quotes[lg.symbol].connection_epoch == epoch
+            and realtime_leg(quotes[lg.symbol], now, self.settings.max_quote_age_s)  # type: ignore[attr-defined]
+            for lg in sel.legs
+        ))
+
     def _stage(self, f: Family) -> Stage:
         hook = self._desk.stage_of if self._desk else None
         if hook is None:
@@ -138,7 +183,7 @@ class DeskEngineMixin:
 
     # ------------------------------------------------------------ chain
     async def _desk_chain(self, sym: str, spec: FamilySpec, spot: float, spot_at: datetime,
-                          now: datetime) -> ChainView | None:
+                          now: datetime, *, native: NativeVolProof | None = None) -> ChainView | None:
         rule = spec.selection
         today = self._today(now)  # type: ignore[attr-defined]
         lo = rule.event_min_dte if rule and rule.event_min_dte is not None else (rule.min_dte if rule else 0)
@@ -152,7 +197,7 @@ class DeskEngineMixin:
         chosen = {x["symbol"]: x for x in contracts}
         quotes = await self._quotes(sorted(chosen), chosen)  # type: ignore[attr-defined]
         vol: VolInputs | None = None
-        if self._desk and self._desk.vol is not None:
+        if self._desk and self._desk.vol is not None and not native:
             try:
                 quotes, vol = await _maybe(self._desk.vol(sym, quotes, now))
             except Exception as e:  # ORATS unavailable: credit families reject on needs_greeks
@@ -161,7 +206,9 @@ class DeskEngineMixin:
                 logger.warning("desk vol overlay unavailable for %s: %s", sym, type(e).__name__)
                 self._j("options.desk_vol_unavailable", underlying=sym,  # type: ignore[attr-defined]
                         error_class=type(e).__name__)
-        return ChainView(sym, spot, spot_at, today, dict(quotes), vol)
+        verified = (frozenset(key for key, row in chosen.items() if _proved_xsp_leg(row, native.underlier_id))
+                    if sym == "XSP" and native is not None else frozenset())
+        return ChainView(sym, spot, spot_at, today, dict(quotes), vol, verified)
 
     def _held_shares(self, snap: Any, sym: str) -> int:
         try:
@@ -199,21 +246,37 @@ class DeskEngineMixin:
         now = now or self._now()  # type: ignore[attr-defined]
         f, v = Family(family), View(view)
         sym = underlying.upper()
+        if (why := self._native_entry_error(idea, f, sym, now)) is not None:
+            return SelectReject(f, sym, "native_authority_required", why)
         spot, why = await self._spot_now(sym, now)  # type: ignore[attr-defined]
         if spot is None:
             return SelectReject(f, sym, "no_spot", why)
-        chain = await self._desk_chain(sym, REGISTRY[f], spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
+        chain = await self._desk_chain(sym, REGISTRY[f], spot, self._spot_at[sym], now,  # type: ignore[attr-defined]
+                                       native=idea.proof.native_vol if idea is not None else None)
         if chain is None:
             return SelectReject(f, sym, "no_expiry", "no listed contracts")
         snap = await _maybe(self._snapshot()) if idea is not None else None  # type: ignore[attr-defined]
-        kw = await self._selection_inputs(idea, f, sym, snap)
+        pricing_at = self._now() if self._capability("real_commissions") else now  # type: ignore[attr-defined]
+        policy = await self._broker_policy(pricing_at) if self._capability("real_commissions") else None
+        if self._capability("real_commissions") and policy is None:
+            return SelectReject(f, sym, "risk_tier_unavailable", "no verified session-start risk profile")
+        kw = await self._selection_inputs(idea, f, sym, snap, now=pricing_at, policy=policy)
         if idea is not None:
             kw["conviction"] = idea.proof.effective_conviction
-        return select(self._request(f, v, chain, now, **kw))
+        return select(self._request(f, v, chain, pricing_at, **kw))
 
-    async def _selection_inputs(self, idea: DeskIdea | None, f: Family, sym: str, snap: Any) -> dict[str, Any]:
+    async def _selection_inputs(self, idea: DeskIdea | None, f: Family, sym: str, snap: Any, *,
+                                now: datetime, policy: Any = None) -> dict[str, Any]:
         """The idea-dependent selection inputs, shared by preview and the open path."""
         kw: dict[str, Any] = {}
+        if self._capability("real_commissions"):
+            fee = await self._broker_fee(sym, now)
+            epoch = getattr(self.broker, "connection_generation", None)  # type: ignore[attr-defined]
+            kw.update(realtime_only=True, fee_per_leg=fee, connection_epoch=epoch)
+            if policy is not None:
+                kw["max_friction_fraction"] = (
+                    policy.condor_friction_max if f is Family.IRON_CONDOR and sym == "XSP" else policy.friction_max
+                )
         hooks = self._desk
         if hooks is not None and hooks.condor_universe is not None:
             try:
@@ -223,14 +286,22 @@ class DeskEngineMixin:
         if idea is None:
             return kw
         proof = idea.proof
+        native = proof.native_vol
+        if native is not None:
+            kw.update(greeks_authority="ibkr_model", expiry_before=native.expiry_before)
+            if sym == "XSP":
+                kw["cash_settled_index"] = sym
         if f in (Family.LONG_STRADDLE, Family.LONG_STRANGLE):
             kw["track"] = "event" if proof.kind == ProofKind.EVENT_VOL else "cheap"
             if proof.event_at is not None:
                 kw["event_date"] = self._today(proof.event_at)  # type: ignore[attr-defined]
-            kw["event_move"] = self._fresh_event_move(idea, self._now())  # type: ignore[attr-defined]
+            kw["event_move"] = self._fresh_event_move(idea, now)
             if proof.kind is ProofKind.VOL_CHEAP:
                 kw["require_matched_forecast"] = True
-                kw["vol_forecast"] = self._fresh_vol_forecast(idea, self._now())  # type: ignore[attr-defined]
+                if native is None:
+                    kw["vol_forecast"] = self._fresh_vol_forecast(idea, now)
+                else:
+                    kw["rv30_proxy"] = native.rv30
         if f is Family.PROTECTIVE_PUT and snap is not None:
             kw["protected_shares"] = self._lot_shares(snap, sym, proof.position_id)
         return kw
@@ -272,10 +343,38 @@ class DeskEngineMixin:
             return None
 
     def _long_vol_input_error(self, idea: DeskIdea, now: datetime) -> str | None:
+        if idea.proof.native_vol is not None:
+            return None
         if idea.proof.kind is ProofKind.EVENT_VOL and self._fresh_event_move(idea, now) is None:
             return "event_move_unavailable"
         if idea.proof.kind is ProofKind.VOL_CHEAP and self._fresh_vol_forecast(idea, now) is None:
             return "vol_forecast_unavailable"
+        return None
+
+    def _native_entry_error(self, idea: DeskIdea | None, family: Family, sym: str, now: datetime) -> str | None:
+        native = idea.proof.native_vol if idea is not None else None
+        native_cap = self._capability("native_vol_history")
+        credit = family in _R10_FAMILIES or family is Family.IRON_CONDOR
+        if native_cap and credit and (sym in CONDOR_ETFS or family is Family.IRON_CONDOR and sym != "XSP"):
+            return "benchmark credit requires verified cash-settled XSP"
+        if native_cap and sym == "XSP" and (not credit or native is None):
+            return "XSP requires independently verified index credit authority"
+        if native is None:
+            return None
+        if not native_cap or not self._capability("real_commissions") or native.symbol != sym or not native.allows(family, now):
+            return "native volatility authority missing or expired"
+        if (native.connection_epoch is None
+                or native.connection_epoch != getattr(self.broker, "connection_generation", None)):  # type: ignore[attr-defined]
+            return "native volatility authority is from an unreconciled connection"
+        if native.official_macro_through is not None:
+            sessions = self._calendar_days(self._today(now), native.official_macro_through)  # type: ignore[attr-defined]
+            if sessions is None or sessions < (7 if credit else 12):
+                return "official macro coverage is incomplete"
+        release = native.expiry_before
+        if release is not None:
+            sessions = self._calendar_days(self._today(now), release)  # type: ignore[attr-defined]
+            if sessions is None or sessions <= (9 if credit else 12):
+                return "native issuer release is too close"
         return None
 
     def _request(self, f: Family, v: View, chain: ChainView, now: datetime, **kw: Any) -> SelectionRequest:
@@ -290,6 +389,8 @@ class DeskEngineMixin:
         if not self._desk_on():
             return ScanOutcome(sym, None, "options desk disabled", final=False)
         now = self._now()  # type: ignore[attr-defined]
+        if getattr(self.broker, "writable", not self._capability("real_commissions")) is not True:  # type: ignore[attr-defined]
+            return ScanOutcome(sym, None, "broker is read-only", final=False)
         if now >= deadline:
             return ScanOutcome(sym, None, "idea deadline passed", final=False)
         why = validate_idea(idea, now)
@@ -353,6 +454,8 @@ class DeskEngineMixin:
         conflict = self._role_conflict(sym, spec.role)
         if conflict:
             return ScanOutcome(sym, None, conflict)
+        if why := self._native_entry_error(idea, f, sym, now):
+            return ScanOutcome(sym, None, why, final=False)
         probe = self._credit_probe_state(f)
         if probe == "latched":
             return ScanOutcome(sym, None, "credit families paused: mleg credit-sign probe latched", final=False)
@@ -372,21 +475,36 @@ class DeskEngineMixin:
         probation = stage is not Stage.ACTIVE
         bps = PROBATION_BPS if probation else min(PROMOTED_BPS.get(f, PROBATION_BPS), HARD_CAP_BPS)
         snap = await _maybe(self._snapshot())  # type: ignore[attr-defined]
-        chain = await self._desk_chain(sym, spec, spot, self._spot_at[sym], now)  # type: ignore[attr-defined]
+        native = idea.proof.native_vol
+        chain = await self._desk_chain(sym, spec, spot, self._spot_at[sym], now,  # type: ignore[attr-defined]
+                                       native=native)
         if chain is None:
             return ScanOutcome(sym, None, "no listed contracts in the window")
-        kw = await self._selection_inputs(idea, f, sym, snap)
+        # The quote observation clock is sampled after the chain request; a
+        # freshly received snapshot can legitimately follow the start of a scan.
+        pricing_at = self._now() if self._capability("real_commissions") else now  # type: ignore[attr-defined]
+        policy = await self._broker_policy(pricing_at) if self._capability("real_commissions") else None
+        if self._capability("real_commissions") and policy is None:
+            return ScanOutcome(sym, None, "no verified session-start option risk profile", final=False)
+        kw = await self._selection_inputs(idea, f, sym, snap, now=pricing_at, policy=policy)
+        broker_fee = kw.get("fee_per_leg")
         shares = int(kw.get("protected_shares", 0))
         ratios = (1,) * spec.legs
-        cap = selection_max_loss_cap(equity * bps / 10_000, ratios)
+        # Preview uses the current verified account equity and anchored tier;
+        # B independently uses the lower of reconciled and session-start NLV.
+        budget = equity * bps / 10_000
+        if policy is not None:
+            budget = equity * float(policy.xsp_trade if native is not None and sym == "XSP" else policy.other_trade)
+        cap = selection_max_loss_cap(budget, ratios,
+                                     fee_per_contract=float(broker_fee) if broker_fee is not None else FEE_PER_CONTRACT)
         sel = select(self._request(
-            f, idea.proof.view, chain, now, conviction=idea.proof.effective_conviction, max_loss_cap=cap, **kw))
+            f, idea.proof.view, chain, pricing_at, conviction=idea.proof.effective_conviction, max_loss_cap=cap, **kw))
         if isinstance(sel, SelectReject):
             return ScanOutcome(sym, None, f"select: {sel.reason}")
         if self._now() >= deadline:  # type: ignore[attr-defined]
             return ScanOutcome(sym, None, "idea deadline passed", final=False)
-        lots = self._lots(spec, sel, stage, equity, idea)
-        if probe == "pending":
+        lots = 1 if native is not None else self._lots(spec, sel, stage, equity, idea)
+        if probe == "pending" or native is not None:
             lots = min(lots, 1)  # first live mleg credit order is the one-lot probe
         if lots < 1:
             return ScanOutcome(sym, None, "max loss per lot above the hard cap")
@@ -398,14 +516,21 @@ class DeskEngineMixin:
                 dividends = None
         earnings_known, spanning = False, False
         cal_next: date | None = None
-        if hooks.earnings is not None:
+        if native is not None and sym == "XSP":
+            earnings_known = True  # index macro proof; not an issuer earnings lookup
+        elif hooks.earnings is not None:
             try:
                 earnings_known, cal_next = await _maybe(hooks.earnings(sym))
                 spanning = bool(earnings_known and cal_next is not None and cal_next <= sel.expiry)
             except Exception:
                 earnings_known, spanning, cal_next = False, False, None
         r10: dict[str, Any] | None = None
-        if f in _R10_FAMILIES:
+        if native is not None and sym != "XSP" and (
+            native.expiry_before is not None and native.expiry_before <= sel.expiry
+            or cal_next is not None and cal_next < (native.expiry_before or date.max)
+        ):
+            return ScanOutcome(sym, None, "native issuer release conflicts with repricing", final=False)
+        if f in _R10_FAMILIES and native is None:
             r10, why = self._r10_admission(idea, sel, now, earnings_known, cal_next)
             if why:
                 return ScanOutcome(sym, None, why)
@@ -424,10 +549,32 @@ class DeskEngineMixin:
             return ScanOutcome(sym, None, f"stress legs: {e}", final=False)
         sid = new_structure_id()
         contracts = sum(lg.ratio for lg in sel.legs) * lots
+        fee = 2 * broker_fee * contracts if broker_fee is not None else _d(FEE_PER_CONTRACT * contracts)
+        planned_loss = None
+        friction_ratio = None
+        if broker_fee is not None:
+            planned_loss = planned_stop_loss(sel, lots, fee, settings=self.settings)  # type: ignore[attr-defined]
+            if planned_loss is None:
+                return ScanOutcome(sym, None, "policy stop absent or structurally unexecutable", final=False)
+            if f not in LEGACY_FAMILIES:
+                if sel.target_profit_usd is None or sel.target_profit_usd <= 0:
+                    return ScanOutcome(sym, None, "no gross target to assess entry friction", final=False)
+                spread_cost = sum(
+                    (Decimal(str(chain.quotes[lg.symbol].ask)) - Decimal(str(chain.quotes[lg.symbol].bid)))
+                    * lg.ratio * MULTIPLIER * lots for lg in sel.legs
+                )
+                friction_ratio = (spread_cost + fee) / (Decimal(str(sel.target_profit_usd)) * lots)
 
         def intent_for(rung: float, reservation: Any = None) -> TradeIntent:
+            fee_evidence = {} if broker_fee is None else {
+                "option_planned_stop_loss": (
+                    planned_loss if reservation is None else
+                    planned_stop_loss(sel, lots, fee, rung=rung, settings=self.settings)  # type: ignore[attr-defined]
+                ),
+                "option_friction_ratio": friction_ratio,
+            }
             return TradeIntent(
-                kind=TradeKind.OPTION_OPEN, symbol=sym, qty=Decimal(lots), fee=_d(FEE_PER_CONTRACT * contracts),
+                kind=TradeKind.OPTION_OPEN, symbol=sym, qty=Decimal(lots), fee=fee,
                 raw_conviction=idea.proof.effective_conviction, effective_conviction=idea.proof.effective_conviction,
                 option_max_loss=_d(sel.payoff.max_loss * lots),
                 option_cash_debit=_d(max(rung, 0.0) * MULTIPLIER * lots),
@@ -444,6 +591,7 @@ class DeskEngineMixin:
                 option_event_exit_at=None if r10 is None else r10["cutoff"],
                 structure_id=sid, signal_at=idea.proof.asof, quote_at=self._spot_at[sym],  # type: ignore[attr-defined]
                 analysis_price=Decimal(str(spot)),
+                **fee_evidence,
             )
 
         intent = intent_for(sel.ladder_ps[0])
@@ -478,11 +626,17 @@ class DeskEngineMixin:
             if not ok:
                 return ScanOutcome(sym, None, f"market gate: {gate_why}", final=False)
             now_at_reserve = self._now()  # type: ignore[attr-defined]
+            if broker_fee is not None and not self._priced_legs_fresh(sel, chain.quotes, now_at_reserve):
+                return ScanOutcome(sym, None, "realtime option leg evidence expired", final=False)
             if r10 is not None and self._today(now_at_reserve) >= self._today(r10["cutoff"]):  # type: ignore[attr-defined]
                 return ScanOutcome(sym, None, "earnings cutoff reached before reserve", final=False)
             if long_vol_error := self._long_vol_input_error(idea, now_at_reserve):
                 return ScanOutcome(sym, None, long_vol_error, final=False)
+            if why := self._native_entry_error(idea, f, sym, now_at_reserve):
+                return ScanOutcome(sym, None, why, final=False)
             st = self._v2_structure(sid, idea, spec, sel, lots, stage, risk, now, shares=shares)
+            if planned_loss is not None:
+                st.entry_greeks["planned_stop_loss_usd"] = str(planned_loss)
             if r10 is not None:
                 st.earnings_date = r10["date"].isoformat()
                 st.earnings_cutoff_at = r10["cutoff"].astimezone(timezone.utc).isoformat()
@@ -495,7 +649,8 @@ class DeskEngineMixin:
         st.order_quotes[st.open_client_id] = self._leg_quotes(chain.quotes, sel.legs)
         st.order_grades[st.open_client_id] = sel.grade.value
         self._save()  # type: ignore[attr-defined]
-        return await self._v2_submit(st, sel, intent_for, risk, idea=idea)
+        return await self._v2_submit(st, sel, intent_for, risk, idea=idea,
+                                     broker_fee=broker_fee, priced_legs=chain.quotes)
 
     # ------------------------------------------------------------ R10 earnings
     def _session_close_before(self, d: date) -> datetime | None:
@@ -724,7 +879,8 @@ class DeskEngineMixin:
         )
 
     async def _v2_submit(self, st: Structure, sel: Selection, intent_for: Callable[..., TradeIntent],
-                         risk: Any, *, idea: DeskIdea) -> ScanOutcome:
+                         risk: Any, *, idea: DeskIdea, broker_fee: Decimal | None = None,
+                         priced_legs: Mapping[str, ContractQuote] | None = None) -> ScanOutcome:
         from stock_agent.options_manager import ScanOutcome, _cid
 
         self._j("options.open_submitted", structure_id=st.id, underlying=st.underlying,  # type: ignore[attr-defined]
@@ -747,6 +903,10 @@ class DeskEngineMixin:
                     fam = family_of(st.strategy, st.family)
                     if fam is not None and self._stage(fam).value != (st.stage_at_entry or Stage.PROBATION.value):
                         err = "family stage changed while repricing"  # R6 PAUSE/CUT landed mid-ladder
+                    if broker_fee is not None and not self._priced_legs_fresh(
+                        sel, priced_legs, self._now(),  # type: ignore[attr-defined]
+                    ):
+                        err = "realtime option leg evidence expired"
                     if err or not verdict.ok:
                         st.state = StructState.VOID.value
                         st.note("reprice refused: " + (err or "; ".join(verdict.reasons)))
@@ -763,6 +923,21 @@ class DeskEngineMixin:
                 st.note(long_vol_error)
                 self._save()  # type: ignore[attr-defined]
                 return ScanOutcome(st.underlying, None, long_vol_error, final=False)
+            if broker_fee is not None:
+                checked_fee = await self._broker_fee(st.underlying, self._now())  # type: ignore[attr-defined]
+                check_at = self._now()  # type: ignore[attr-defined]
+                why = None
+                if issue := self._native_entry_error(idea, sel.family, st.underlying, check_at):
+                    why = issue
+                elif checked_fee is None or checked_fee > broker_fee:
+                    why = "broker option fee bound unavailable or increased"
+                elif not self._priced_legs_fresh(sel, priced_legs, check_at):
+                    why = "realtime option leg evidence expired"
+                if why:
+                    st.state = StructState.VOID.value
+                    st.note(why)
+                    self._save()  # type: ignore[attr-defined]
+                    return ScanOutcome(st.underlying, None, why, final=False)
             st.limit_debit = limit
             try:
                 order = await self.broker.submit_raw_order(self._open_body(st, limit))  # type: ignore[attr-defined]

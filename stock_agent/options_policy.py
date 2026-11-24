@@ -104,6 +104,21 @@ class ContractQuote:
     source: str = "alpaca"
     greeks_source: str | None = None  # "orats" when delta/iv come from ORATS (needed by credit families)
     volume: int | None = None
+    quote_clock_source: str = "exchange"
+    market_data_type: int | None = None
+    connection_epoch: int | None = None
+    subscription_epoch: int | None = None
+    initial_cache_cleared: bool = False
+    exchange_observed_at: datetime | None = None
+    bid_gateway_observed_at: datetime | None = None
+    ask_gateway_observed_at: datetime | None = None
+    underlying_gateway_observed_at: datetime | None = None
+    greeks_gateway_observed_at: datetime | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    vega: float | None = None
+    xsp_settlement_verified: bool = False
+    xsp_settlement_reason: str | None = None
 
     @property
     def mid(self) -> float | None:
