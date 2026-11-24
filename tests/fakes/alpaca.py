@@ -48,6 +48,11 @@ OPEN_STATUSES = {
 TERMINAL_STATUSES = {"filled", "canceled", "expired", "replaced", "rejected", "done_for_day"}
 
 OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{6})([CP])(\d{8})$")
+# activities produced by option expiry, assignment and exercise (incl. the stock OPTRD)
+OPTION_EVENT_ACTIVITIES = {"OPASN", "OPEXC", "OPEXP", "OPTRD"}
+# wording unverified; the rule is documented (options-trading-overview)
+EXPIRY_DAY_OPEN_MESSAGE = "opening orders for contracts expiring today are not accepted after 3:30 pm ET"
+UNCOVERED_MLEG_MESSAGE = "uncovered short leg: all short legs must be covered within the same mleg order"
 
 
 def _f(x: float | None) -> str | None:
@@ -184,6 +189,30 @@ class AlpacaBehaviour:
     # is not checked against options buying power (docs: the buying power check
     # applies to orders that open or add to positions; unverified for mleg).
     check_closing_mleg_debits: bool = False
+    # ---- options desk (https://docs.alpaca.markets/us/docs/options-level-3-trading)
+    # "accepted only if all its legs are covered within the same MLeg order":
+    # every sell_to_open leg needs buy_to_open legs of the same type, with expiry
+    # >= the short's and total ratio >= the short's ratio (strike may differ:
+    # that is the defined-risk width). Rejection wording unverified.
+    mleg_require_covered_shorts: bool = True
+    # "MLeg orders that include an equity leg are not supported."
+    mleg_reject_equity_legs: bool = True
+    # Stop / stop-limit are single-leg options orders only (brief, Alpaca docs).
+    mleg_reject_stop_types: bool = True
+    # Buying-power charge of an opening mleg: "universal" = Alpaca's universal
+    # spread rule, cost basis = theoretical max loss (maintenance) + signed net
+    # price (credit reduces it); "debit_only" = the pre-desk check (limit x qty
+    # x 100 for debits only).
+    mleg_bp_rule: str = "universal"
+    # From 15:30 ET on expiry day Alpaca stops accepting opening orders in
+    # contracts expiring that day (options-trading-overview). None = off.
+    expiry_day_open_cutoff: time | None = time(15, 30)
+    # When OPASN / OPEXC / OPEXP and their OPTRD become visible in
+    # /v2/account/activities. "immediate" = at the event; "next_day" = 07:00 ET
+    # the next trading day (assignments are processed overnight; positions
+    # change at the close, before the activity is visible). Exact posting time
+    # unverified.
+    option_activity_timing: str = "immediate"
 
 
 @dataclass
@@ -288,6 +317,7 @@ class Order:
     next_chunk_at: datetime | None = None
     cancel_at: datetime | None = None
     group: str | None = None  # oco/bracket exit group: one fill cancels the rest
+    bp_charge: float | None = None  # mleg parent: universal-rule cost basis per unit
 
     @property
     def remaining(self) -> float:
@@ -363,6 +393,9 @@ class FakeAlpaca(FakeService):
         self.movers: dict[str, list[dict]] = {"gainers": [], "losers": []}
         self.fill_scripts: dict[str, list[list[float]]] = {}
         self.greeks: dict[str, dict] = {}
+        self.quote_grades: dict[str, str] = {}
+        self.mleg_rejections: list[tuple[str, int]] = []
+        self.mleg_unit_scripts: list[list[float]] = []
         self._processed_until: datetime = clock.now()
         clock.on_advance(self._on_advance)
 
@@ -487,6 +520,81 @@ class FakeAlpaca(FakeService):
     def script_partial_fills(self, symbol: str, chunks: list[float]) -> None:
         """The next order on `symbol` fills in these quantity chunks, one per minute."""
         self.fill_scripts.setdefault(symbol, []).append(list(chunks))
+
+    # ---- options desk hooks (INTERFACES.md §12)
+    def script_mleg_partial_units(self, units: list[float]) -> None:
+        """The next mleg order fills in these whole-unit chunks, one per minute."""
+        self.mleg_unit_scripts.append(list(units))
+
+    def reject_next_mleg(self, reason: str, code: int = 422) -> None:
+        """The next mleg submit is rejected with this message and HTTP status."""
+        self.mleg_rejections.append((reason, code))
+
+    def set_options_level(self, level: int) -> None:
+        self.options_level = level
+        self.configurations["max_options_trading_level"] = level
+
+    def set_quote_grade(self, symbol: str, grade: str) -> None:
+        """Tag only, for card/label tests; the fake does not serve it."""
+        self.quote_grades[symbol] = grade
+
+    def mleg_fill(self, order_id: str, net_ps: float, qty: int | None = None) -> None:
+        """Fill `qty` units (default: all remaining) of an open mleg order at a
+        signed net of `net_ps` per share (+debit / -credit), whatever the quotes.
+        Leg prices are the leg mids with the first leg moved to hit the net."""
+        o = self.orders[order_id]
+        if o.order_class != "mleg" or o.parent_id or not o.is_open:
+            raise ValueError(f"not an open mleg order: {order_id}")
+        legs = [self.orders[i] for i in o.leg_ids]
+        prices: dict[str, float] = {}
+        net = 0.0
+        for leg in legs:
+            q = self.quotes.get(leg.symbol)
+            px = (q.bid + q.ask) / 2 if q else 0.0
+            prices[leg.id] = px
+            net += (px if leg.side == "buy" else -px) * (leg.ratio_qty or 1)
+        first = legs[0]
+        diff = (net_ps - net) / (first.ratio_qty or 1)
+        prices[first.id] += diff if first.side == "buy" else -diff
+        if prices[first.id] < 0:
+            raise ValueError("net price not reachable with non-negative leg prices")
+        units = o.remaining if qty is None else float(qty)
+        saved, o.fill_plan, o.next_chunk_at = o.fill_plan, [units] if units < o.remaining else [], None
+        self._fill_mleg_units(o, legs, prices, net_ps, self.now())
+        o.fill_plan, o.next_chunk_at = saved, None
+
+    def expire_options(self, day: date, closes: dict[str, float]) -> list[dict]:
+        """Set the underlying closes, then settle every option position expiring
+        on `day` (OPEXP / OPASN / OPEXC + OPTRD), as at that session's close."""
+        for und, px in closes.items():
+            self.set_price(und, px)
+        s = self.calendar.session(day)
+        at = s.close if s else datetime.combine(day, time(16), ET).astimezone(timezone.utc)
+        out: list[dict] = []
+        for sym in list(self.positions):
+            p = parse_occ(sym)
+            if p and p[1] == day:
+                out.extend(self.settle_option_expiry(sym, at=at))
+        return out
+
+    def assign_short_calls_before_exdiv(self, underlying: str, dividend: float) -> list[dict]:
+        """Early assignment the night before ex-dividend: every short ITM call on
+        `underlying` whose extrinsic value (mark - intrinsic) is below the
+        dividend is assigned in full (the standard exercise-for-dividend case)."""
+        spot = self.price(underlying)
+        out: list[dict] = []
+        if spot is None:
+            return out
+        for sym, pos in list(self.positions.items()):
+            p = parse_occ(sym)
+            if not p or p[0] != underlying or p[2] != "call" or pos.qty >= 0:
+                continue
+            intrinsic = spot - p[3]
+            if intrinsic <= 0:
+                continue
+            if self._mark(sym) - intrinsic < dividend:
+                out.extend(self.assign_early(sym))
+        return out
 
     def add_news(self, symbols: list[str], headline: str, *, summary: str = "", source: str = "benzinga",
                  created_at: datetime | None = None) -> dict:
@@ -705,10 +813,14 @@ class FakeAlpaca(FakeService):
     def _options_buying_power(self) -> float:
         if self.behaviour.options_buying_power_basis == "regt":
             return self._regt_buying_power()
-        reserve = sum(
-            o.remaining * (o.limit_price or 0.0) * 100
-            for o in self.open_orders() if o.asset_class == "us_option" and o.side == "buy"
-        )
+        reserve = 0.0
+        for o in self.open_orders():
+            if o.asset_class != "us_option":
+                continue
+            if o.bp_charge is not None:
+                reserve += o.remaining * o.bp_charge
+            elif o.side == "buy":
+                reserve += o.remaining * (o.limit_price or 0.0) * 100
         return max(self.cash - reserve, 0.0)
 
     def _held_for_orders(self, symbol: str, exclude: str | None = None) -> float:
@@ -839,8 +951,14 @@ class FakeAlpaca(FakeService):
         }
         a["_at"] = at
         a["_seq"] = len(self.activities)
+        if kind in OPTION_EVENT_ACTIVITIES and self.behaviour.option_activity_timing == "next_day":
+            a["_visible_at"] = self._next_day_posting(at)
         self.activities.append(a)
         return a
+
+    def _next_day_posting(self, at: datetime) -> datetime:
+        nxt = self.calendar.next_open(at)
+        return datetime.combine(nxt.astimezone(ET).date(), time(7), ET).astimezone(timezone.utc)
 
     def _fill_activity(self, o: Order, qty: float, price: float, at: datetime) -> None:
         a = {
@@ -1045,14 +1163,32 @@ class FakeAlpaca(FakeService):
             net += (px if leg.side == "buy" else -px) * (leg.ratio_qty or 1)
         if o.type == "limit" and net > o.limit_price + 1e-9:
             return
-        qty = o.remaining
-        for leg in legs:
-            leg.qty = qty * (leg.ratio_qty or 1)
-            self._execute(leg, leg.remaining, prices[leg.id], at)
-        o.filled_qty = qty
-        o.filled_avg_price = round(net, 4)
-        o.status = "filled"
-        o.filled_at = at
+        self._fill_mleg_units(o, legs, prices, net, at)
+
+    def _fill_mleg_units(self, o: Order, legs: list[Order], prices: dict[str, float], net: float,
+                         at: datetime) -> None:
+        """Fill the parent in whole structure units. All legs move together for
+        every unit (docs: legs "fill together or not at all"); a parent may stop
+        part-way when a unit script is set (parent-quantity partials: unverified)."""
+        now = self.now()
+        while o.is_open and o.remaining > 1e-9:
+            if o.next_chunk_at is not None:
+                if o.next_chunk_at > now:
+                    return
+                at = max(at, o.next_chunk_at)
+            if o.fill_plan:
+                units = min(float(o.fill_plan.pop(0)), o.remaining)
+                o.next_chunk_at = at + timedelta(minutes=1)
+            else:
+                units = o.remaining
+            for leg in legs:
+                self._execute(leg, units * (leg.ratio_qty or 1), prices[leg.id], at)
+            prev = o.filled_qty
+            o.filled_qty = round(prev + units, 9)
+            o.filled_avg_price = round(((o.filled_avg_price or 0.0) * prev + net * units) / o.filled_qty, 4)
+            o.status = "filled" if o.remaining <= 1e-9 else "partially_filled"
+            if o.status == "filled":
+                o.filled_at = at
 
     # -------------------------------------------------------------- options
     def _expire_options_due(self, now: datetime) -> None:
@@ -1355,6 +1491,8 @@ class FakeAlpaca(FakeService):
                 if (p is None or p.qty >= 0) and self.options_level < 2:
                     return _err(403, 40310000, "account not eligible to trade long option contracts"), info
                 info["position_intent"] = "buy_to_close" if p is not None and p.qty < 0 else "buy_to_open"
+                if info["position_intent"] == "buy_to_open" and self._past_open_cutoff(sym):
+                    return _err(422, 42210000, EXPIRY_DAY_OPEN_MESSAGE), info
                 cost = qty_f * 100 * float(body.get("limit_price") or (self.quotes[sym].ask if sym in self.quotes else 0))
                 if info["position_intent"] == "buy_to_open" and cost > self._options_buying_power() + 1e-6:
                     return _err(403, 40310000, "insufficient options buying power (required: "
@@ -1370,6 +1508,8 @@ class FakeAlpaca(FakeService):
                             f"available: {_f(avail)})", available=_f(avail), existing_qty=_f(long_held),
                             held_for_orders=_f(self._held_for_orders(sym, exclude=exclude)), symbol=sym), info
             info["position_intent"] = "sell_to_open"
+            if self._past_open_cutoff(sym):
+                return _err(422, 42210000, EXPIRY_DAY_OPEN_MESSAGE), info
             if kind == "call":
                 need = qty_f * 100
                 avail = self._underlying_available(und)
@@ -1538,29 +1678,48 @@ class FakeAlpaca(FakeService):
             parent.leg_ids.append(child.id)
 
     def _submit_mleg(self, body: dict, cid: str) -> httpx.Response:
+        b = self.behaviour
+        if self.mleg_rejections:
+            reason, code = self.mleg_rejections.pop(0)
+            return _err(code, 40010001 if code == 422 else 40310000, reason)
         legs = body.get("legs") or []
         if not 2 <= len(legs) <= 4:
             return _err(422, 40010001, "mleg orders require 2 to 4 legs")
+        if b.mleg_reject_equity_legs and any(not OCC_RE.match(str(leg.get("symbol", ""))) for leg in legs):
+            return _err(422, 40010001, "MLeg orders that include an equity leg are not supported")
         if self.options_level < 3:
             return _err(403, 40310000, "account not eligible to trade spreads or uncovered contracts")
         ratios = [int(leg.get("ratio_qty", 1)) for leg in legs]
         if math.gcd(*ratios) != 1:
             return _err(422, 40010001, "leg ratio_qty must be in simplest form")
         typ = body.get("type", "market")
+        if b.mleg_reject_stop_types and typ in ("stop", "stop_limit", "trailing_stop"):
+            return _err(422, 42210000, "invalid order type for multi-leg options orders")
         if typ == "market" and not self.calendar.is_open(self.now()):
             return _err(422, 42210000, "options market orders are only allowed during market hours")
         for leg in legs:
             if leg.get("symbol") not in self.contracts:
                 return _err(422, 42210000, f'contract "{leg.get("symbol")}" not found')
+        if b.mleg_require_covered_shorts and not self._mleg_shorts_covered(legs):
+            return _err(403, 40310000, UNCOVERED_MLEG_MESSAGE)
+        opening = any(str(leg.get("position_intent", "")).endswith("_to_open") for leg in legs)
+        if opening and any(self._past_open_cutoff(leg["symbol"]) for leg in legs
+                           if str(leg.get("position_intent", "")).endswith("_to_open")):
+            return _err(422, 42210000, EXPIRY_DAY_OPEN_MESSAGE)
         qty = float(body.get("qty", 1))
         limit = float(body["limit_price"]) if body.get("limit_price") is not None else None
-        opening = any(str(leg.get("position_intent", "")).endswith("_to_open") for leg in legs)
-        if (limit is not None and limit > 0 and limit * qty * 100 > self._options_buying_power()
-                and (opening or self.behaviour.check_closing_mleg_debits)):
-            return _err(403, 40310000, "insufficient options buying power")
+        if opening or b.check_closing_mleg_debits:
+            if b.mleg_bp_rule == "universal" and opening:
+                need = self.options_bp_charge(body) * qty
+            else:
+                need = limit * qty * 100 if limit is not None and limit > 0 else 0.0
+            if need > 0 and need > self._options_buying_power() + 1e-6:
+                return _err(403, 40310000, "insufficient options buying power (required: "
+                            f"{_f(round(need, 2))}, available: {_f(round(self._options_buying_power(), 2))})")
         parent = self._new_order(symbol="", side="buy" if (limit or 0) >= 0 else "sell", type=typ,
                                  tif=body.get("time_in_force", "day"), qty=qty, asset_class="us_option",
                                  client_order_id=cid, limit_price=limit, order_class="mleg")
+        parent.bp_charge = self.options_bp_charge(body) if (opening and b.mleg_bp_rule == "universal") else None
         for leg in legs:
             child = self._new_order(symbol=leg["symbol"], side=leg["side"], type=typ, tif=parent.time_in_force,
                                     qty=qty * int(leg.get("ratio_qty", 1)), asset_class="us_option",
@@ -1570,10 +1729,77 @@ class FakeAlpaca(FakeService):
             child.parent_id = parent.id
             parent.leg_ids.append(child.id)
         self._schedule(parent)
+        if self.mleg_unit_scripts:
+            parent.fill_plan = list(self.mleg_unit_scripts.pop(0))
         for lid in parent.leg_ids:
             self.orders[lid].status = parent.status
         self._process(self.now())
         return json_response(self.order_json(parent))
+
+    def _mleg_shorts_covered(self, legs: list[dict]) -> bool:
+        """Every sell_to_open leg is covered by buy_to_open legs of the same type
+        and underlying, expiring no earlier, with at least the same total ratio."""
+        parsed = []
+        for leg in legs:
+            p = parse_occ(leg["symbol"])
+            intent = str(leg.get("position_intent") or ("buy_to_open" if leg.get("side") == "buy" else "sell_to_open"))
+            parsed.append((p, intent, int(leg.get("ratio_qty", 1))))
+        for p, intent, ratio in parsed:
+            if intent != "sell_to_open":
+                continue
+            und, exp, kind, _k = p
+            cover = sum(r for q, i, r in parsed if i == "buy_to_open" and q[0] == und and q[2] == kind and q[1] >= exp)
+            short_total = sum(r for q, i, r in parsed if i == "sell_to_open" and q[0] == und and q[2] == kind
+                              and q[1] <= exp)
+            if cover < short_total or cover < ratio:
+                return False
+        return True
+
+    def _past_open_cutoff(self, symbol: str) -> bool:
+        t = self.behaviour.expiry_day_open_cutoff
+        p = parse_occ(symbol)
+        if t is None or p is None:
+            return False
+        now_et = self.now().astimezone(ET)
+        return p[1] == now_et.date() and now_et.time() >= t
+
+    def options_bp_charge(self, body: dict) -> float:
+        """Alpaca cost basis per unit of an mleg order under the universal spread
+        rule: maintenance = theoretical max loss of the legs' payoff at the first
+        expiry (later-dated longs valued at 0, later-dated shorts unbounded ->
+        inf), plus the signed net limit x 100 (credit reduces it). Docs:
+        https://docs.alpaca.markets/us/docs/options-level-3-trading"""
+        legs = []
+        for leg in body.get("legs") or []:
+            p = parse_occ(str(leg.get("symbol", "")))
+            if p is None:
+                return math.inf
+            legs.append((p, 1 if leg.get("side") == "buy" else -1, int(leg.get("ratio_qty", 1))))
+        if not legs:
+            return 0.0
+        first = min(p[1] for p, _s, _r in legs)
+        strikes = sorted({p[3] for p, _s, _r in legs})
+
+        def value(price: float) -> float:
+            v = 0.0
+            for (und, exp, kind, k), sign, r in legs:
+                if exp > first:
+                    if sign < 0:
+                        return -math.inf
+                    continue
+                intrinsic = max(price - k, 0.0) if kind == "call" else max(k - price, 0.0)
+                v += sign * r * intrinsic * 100
+            return v
+
+        points = [0.0, *strikes, strikes[-1] * 2 + 1]
+        worst = min(value(x) for x in points)
+        # slope beyond the highest strike: net short calls -> unbounded
+        calls = sum(s * r for (u, e, kind, k), s, r in legs if kind == "call" and e == first)
+        if calls < 0:
+            worst = -math.inf
+        maint = max(-worst, 0.0)
+        limit = float(body["limit_price"]) if body.get("limit_price") is not None else 0.0
+        return max(maint + limit * 100, 0.0)
 
     def _cancel(self, o: Order) -> None:
         lat = self.behaviour.cancel_latency_seconds
@@ -1651,7 +1877,9 @@ class FakeAlpaca(FakeService):
         return json_response({}, 200)
 
     def _activities(self, types: list[str], params: dict) -> list[dict]:
-        acts = [a for a in self.activities if not types or a["activity_type"] in types]
+        now = self.now()
+        acts = [a for a in self.activities if (not types or a["activity_type"] in types)
+                and a.get("_visible_at", a["_at"]) <= now]
         if params.get("date"):
             acts = [a for a in acts if a["_at"].astimezone(ET).date().isoformat() == params["date"][:10]]
         if params.get("after"):
