@@ -1734,10 +1734,13 @@ class DeskEngineMixin:
     def _close_body_v2(self, st: Structure, value: float | None) -> dict:
         """Single leg: a positive price (we are long; wave 1 has no single shorts).
         mleg: positive limit = debit, negative = credit, so the close sends -value."""
-        if len(st.legs) == 1:
-            return self._close_body(st, value)  # type: ignore[attr-defined]
-        body = self._close_body(st, None)  # type: ignore[attr-defined]
-        if value is not None:
+        # The shared _close_body is limit-only (master 55f798d); only a paper V2 deadline
+        # close may still go at market, so the market form is built here.
+        body = self._close_body(st, 0.0 if value is None else value)  # type: ignore[attr-defined]
+        if value is None:
+            body.pop("limit_price", None)
+            body["type"] = "market"
+        elif len(st.legs) > 1:
             body.update(type="limit", limit_price=f"{-value:.2f}")
         return body
 

@@ -436,4 +436,6 @@ def test_live_v1_urgent_close_is_a_bounded_limit_never_market(world, tmp_path):
               and str(r.json.get("client_order_id", "")).startswith("sa-opt-close-")]
     assert closes and all(b["type"] == "limit" for b in closes), closes
     assert st.st is StructState.CLOSED, st.notes
-    assert any(t.startswith("Options exit bounded") for _, t, _ in m.alerts.sent)
+    # master 55f798d: the legacy close is limit-only on every account, so no market rung
+    # ever needs the bounded-exit substitute (and its alert) here
+    assert not any(t.startswith("Options exit bounded") for _, t, _ in m.alerts.sent)

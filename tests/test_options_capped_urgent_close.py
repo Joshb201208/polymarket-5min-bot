@@ -161,20 +161,23 @@ def test_scheduler_surfaces_breaches_in_health():
 
 
 # ------------------------------------------------------------------ repair
-def test_repair_of_an_intact_short_structure_is_capped(world, tmp_path):
+def test_repair_of_an_intact_short_structure_is_a_bounded_limit(world, tmp_path):
+    # master 55f798d made the legacy close limit-only: a repair goes at the natural
+    # price, never above the package's maximum value and never at market
     m, st = _opened(world, tmp_path, "iron_condor")
     st.state = StructState.REPAIR.value
     run(m._close(st, ExitReason.REPAIR, world.clock.now()))
     body = _close_bodies(world, st)[-1]
-    assert body["type"] == "limit" and float(body["limit_price"]) == pytest.approx(-close_value_floor(st.legs))
+    assert body["type"] == "limit"
+    assert 0 < float(body["limit_price"]) <= -close_value_floor(st.legs)
     assert not any("repair at market" in t for _, t, _ in m.alerts.sent)
 
 
-def test_imbalanced_repair_stays_market_and_alerts(world, tmp_path):
+def test_imbalanced_repair_is_a_limit_never_market(world, tmp_path):
     m, st = _opened(world, tmp_path, "put_credit_spread")
     long_leg = next(lg for lg in st.legs if lg.side == "buy")
     del world.alpaca.positions[long_leg.symbol]  # the wing is gone: only the short is left
     st.state = StructState.REPAIR.value
     run(m._close(st, ExitReason.REPAIR, world.clock.now()))
-    assert _close_bodies(world, st)[-1]["type"] == "market"
-    assert any(sev == "critical" and "repair at market" in t for sev, t, _ in m.alerts.sent)
+    assert all(b["type"] == "limit" for b in _close_bodies(world, st))
+    assert not any("repair at market" in t for _, t, _ in m.alerts.sent)
