@@ -10,12 +10,12 @@ import pytest
 
 from stock_agent.analyst import BEST_IDEAS_PROMPT_VERSION, THESIS_PROMPT_VERSION, Analyst
 from stock_agent.config import Config
-from stock_agent.ledger import IntentStatus, NewIntent, NewStockEntryRefused
+from stock_agent.ledger import IntentStatus, NewIntent, NewStockEntryRefused, ThesisRole
 from stock_agent.llm_client import LLMClient
 from stock_agent.market_calendar import Session
 from stock_agent.research_gate import ResearchGate
 from stock_agent.research_health import ResearchInputHealth
-from stock_agent.research_pipeline import ResearchPipeline
+from stock_agent.research_pipeline import NewsEvent, ResearchPipeline, SecurityInputs, _EntryFunnel
 from stock_agent.research_schemas import Evidence
 from stock_agent.research_sources import ResearchSources
 from stock_agent.research_store import ResearchStore
@@ -246,6 +246,109 @@ def test_indirect_symbol_cap_survives_restart_without_blocking_issuer_specific_n
     asyncio.run(go())
     assert len(calls) == 3
     assert ledger.current_thesis("ABC").payload["prompt_version"] == THESIS_PROMPT_VERSION
+
+
+@pytest.mark.parametrize(("job", "direction", "grade", "effect", "change", "context", "retain"), [
+    ("news", "BUY", 6, "neutral", "unchanged", "current", True),
+    ("news", "HOLD", 5, "neutral", "unchanged", "current", True),
+    ("market_move", "INSUFFICIENT_EVIDENCE", 4, "neutral", "unchanged", "current", True),
+    ("news", "BUY", 8, "neutral", "unchanged", "current", False),
+    ("news", "AVOID", 5, "neutral", "unchanged", "current", False),
+    ("market_move", "BEARISH", 5, "neutral", "unchanged", "current", False),
+    ("news", "HOLD", 5, "negative", "unchanged", "current", False),
+    ("news", "HOLD", 5, "neutral", "weakened", "current", False),
+    ("market_move", "HOLD", 5, "unclear", "unchanged", "current", False),
+    ("news", "HOLD", 5, None, "unchanged", "current", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "held", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "previous_day", False),
+    ("market_move", "HOLD", 5, "neutral", "unchanged", "changed_in_flight", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "uncited_claim", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "invalidation_claim", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "material_issuer_paraphrase", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "material_issuer_threshold", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "sec_citation", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "undated_sec_citation", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "old_sec_citation", True),
+    ("news", "HOLD", 5, "neutral", "unchanged", "scheduled_buy_six", True),
+])
+def test_scheduled_entry_only_survives_an_explicitly_neutral_unheld_update(
+    tmp_path, job, direction, grade, effect, change, context, retain,
+):
+    clock, ledger, _, make_pipe = rig(tmp_path)
+    session = Session(START.date(), START - timedelta(minutes=30), START + timedelta(hours=5))
+    baseline_at = START - timedelta(days=1, hours=1) if context == "previous_day" else START - timedelta(hours=1)
+    baseline = ledger.record_thesis(
+        "ABC", {"job": "prescan", "effective_conviction": 6 if context == "scheduled_buy_six" else 7,
+                "inputs_as_of": (baseline_at - timedelta(minutes=5)).isoformat(),
+                "draft": {"direction": "BUY", "thesis_break": "Reported margins revert"}},
+        ThesisRole.ENTRY_CANDIDATE, decision_id=f"prescan:{baseline_at.date()}:ABC",
+        generated_at=baseline_at, activate=True,
+    )
+    evidence_url = FILING if context == "material_issuer_paraphrase" or context.endswith("sec_citation") else SECONDARY
+    published = {
+        "sec_citation": baseline_at - timedelta(minutes=1),  # New since inputs, even if before generation.
+        "undated_sec_citation": None,
+        "old_sec_citation": baseline_at - timedelta(minutes=10),
+    }.get(context, START)
+    evidence = Evidence(evidence_id="trigger", title="Example Devices updates outlook", url=evidence_url,
+                        published_at=published, retrieved_at=START, publisher="Fixture", snippet="Fixture results")
+    security = SecurityInputs("ABC", "Example Devices", "Technology", Decimal(20), START, True,
+                              evidence=(evidence,))
+    story = NewsEvent(
+        "ABC", "story", evidence, 5 if context == "material_issuer_threshold" else 9,
+        issuer_specific=context in {"material_issuer_paraphrase", "material_issuer_threshold"},
+    ) if job == "news" else None
+    expected_scope = context not in {"held", "previous_day"}
+    scopes = []
+
+    def endpoint(request):
+        body = json.loads(request.content)
+        if openai_search_pass(body):
+            return response(body)
+        scoped = "scheduled_entry_effect" in body["text"]["format"]["schema"]["properties"]
+        scopes.append(scoped)
+        raw = response(body, direction=direction, conviction=grade, cite="trigger").json()
+        item = raw["output"][-1]["content"][0]
+        draft = json.loads(item["text"])
+        draft["thesis_change"] = change
+        if scoped and effect is not None:
+            draft["scheduled_entry_effect"] = effect
+        if context == "uncited_claim":
+            draft["claims"][0]["evidence_ids"] = []
+        if context == "invalidation_claim":
+            draft["claims"][0]["text"] = "Reported margins revert"
+        if context == "material_issuer_paraphrase":
+            draft["claims"][0]["text"] = (
+                "Issuer reports gross margin fell from 42% to 29% and cuts full-year guidance"
+            )
+        if context.endswith("sec_citation"):
+            draft["claims"][0]["evidence_ids"] = [FILING]
+        if context == "changed_in_flight":
+            ledger.record_thesis("ABC", {"draft": {"direction": "AVOID"}}, ThesisRole.ENTRY_CANDIDATE, activate=True)
+        item["text"] = json.dumps(draft)
+        return httpx.Response(200, json=raw)
+
+    async def go():
+        await ledger.refresh("fixture")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            pipe = make_pipe(http)
+            assert pipe.store.claim_work("fixture", "ABC", clock.t)
+            holding = SimpleNamespace(meta=None) if context == "held" else None
+            await pipe._review(job, "fixture", security, holding, story, session, clock.t, _EntryFunnel())
+            return pipe.store.work_state("fixture")
+
+    work = asyncio.run(go())
+    updated = ledger.get_thesis(work["thesis_id"])
+    assert ledger.current_thesis("ABC").thesis_id == (baseline if retain else updated.thesis_id)
+    assert scopes == [expected_scope]
+    assert updated.payload.get("retained_scheduled_thesis_id") == (baseline if retain else None)
+    assert updated.payload.get("scheduled_entry_effect") == (effect if expected_scope else None)
+    if job == "news":
+        reaction, = ledger.journal.read({"news_reaction"})
+        assert reaction["thesis_id"] == updated.thesis_id
+        assert reaction.get("retained_scheduled_thesis_id") == (baseline if retain else None)
+    events = [row for row in ledger.journal.read({"thesis"}) if row["thesis_id"] == updated.thesis_id]
+    assert len(events) == 1 and events[0]["activated"] is not retain
 
 
 def test_indirect_quota_is_per_symbol_and_same_story_may_retry(tmp_path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ from stock_agent.research_schemas import (
     ExitConfirmation,
     OwnerThesisDraft,
     ResearchTask,
+    ScheduledEntryUpdateDraft,
     ThesisDraft,
     ThesisRecord,
     thesis_output_limits,
@@ -24,6 +26,7 @@ from stock_agent.research_schemas import (
 from stock_agent.research_focus import FocusItem
 
 THESIS_PROMPT_VERSION = "thesis-2026-11-v2"
+SCHEDULED_ENTRY_UPDATE_PROMPT_VERSION = "thesis-scheduled-entry-update-v1"
 BEST_IDEAS_PROMPT_VERSION = "thesis-2026-11-best-ideas-v2"
 OWNER_IDEA_PROMPT_VERSION = "thesis-2026-11-owner-idea-v3"
 EXIT_PROMPT_VERSION = "exit-blind-2026-11-v1"
@@ -60,6 +63,16 @@ supplied trigger story and reference its exact evidence_id. Verify what actually
 whether the item is scheduled/speculative vs confirmed, whether it can plausibly change
 future results, and how much may already be discounted. Market news alone is not issuer
 evidence unless you can explain a specific exposure. Avoid generic claims about the sector.
+"""
+
+_SCHEDULED_ENTRY_UPDATE = """Assess scheduled_entry_effect separately from your direction and grade.
+Compare this update to the exact scheduled BUY in current_thesis, including its invalidation.
+Use negative for any material dated negative claim, observed invalidation hit, or other material
+downside that could veto that BUY, even if your direction is HOLD or BUY. Use positive for a materially improved
+case. Use unclear if evidence about impact is mixed, missing, or ambiguous. Use neutral only when
+you can affirmatively rule out a material change to the scheduled case, with thesis_change=unchanged.
+A thin update with no bearing on the scheduled case can be neutral; weak confidence alone cannot.
+Do not confuse an invalidation condition that might happen with evidence that it already did.
 """
 
 _BEST_IDEAS = """You are underwriting a possible new long US stock position for paper trading.
@@ -188,16 +201,21 @@ class Analyst:
         adjustment: int = 0, adjustment_reason: str = "", grounded: bool = True,
         best_ideas: bool = False, owner: FocusItem | None = None, single_review: bool = False,
         long_search: bool = False, primary: ModelRoute | None = None, deep_review: bool = False,
+        scheduled_entry_update: bool = False,
     ) -> ThesisEvaluation:
         _validate_inputs(data)
         held = data.holding is not None
         best_ideas = best_ideas and task is ResearchTask.THESIS and not held and not data.trigger_evidence_ids
+        scheduled_entry_update = bool(scheduled_entry_update and not (
+            held or owner or best_ideas or not data.current_thesis
+        ))
         if owner is not None and (
             held or task is not ResearchTask.THESIS or owner.symbol != data.symbol
             or owner.stance != "bullish" or owner.owner_conviction not in (7, 8, 9)
         ):
             raise ValueError("invalid owner review")
         version = (OWNER_IDEA_PROMPT_VERSION if owner else
+                   SCHEDULED_ENTRY_UPDATE_PROMPT_VERSION if scheduled_entry_update else
                    BEST_IDEAS_PROMPT_VERSION if best_ideas else THESIS_PROMPT_VERSION)
         inputs = data.payload()
         if owner:
@@ -252,7 +270,10 @@ class Analyst:
 
         prompt = (_OWNER + "\n\n" + _RUBRIC.split("\nIf evidence is weak", 1)[0] if owner else
                   _BEST_IDEAS if best_ideas else _THESIS + (_NEWS if task is ResearchTask.NEWS else "") + _RUBRIC)
-        value_type = OwnerThesisDraft if owner else ThesisDraft
+        if scheduled_entry_update:
+            prompt += "\n" + _SCHEDULED_ENTRY_UPDATE
+        value_type = (OwnerThesisDraft if owner else
+                      ScheduledEntryUpdateDraft if scheduled_entry_update else ThesisDraft)
         prompt += (
             "\nOutput limits (include every key; use null only for nullable fields):\n"
             + thesis_output_limits(value_type)
@@ -375,9 +396,10 @@ def _edgar_text(url: str) -> bool:
 
 
 def _index_evidence(data: ResearchInput, web: tuple[Evidence, ...]) -> dict[str, Evidence]:
-    known = {}
     # Provider retrieval necessarily follows input collection. Only publication
     # time controls as-of; a source without one can support background, not trade.
+    eligible = {}
+    source_urls: dict[str, set[str]] = {}
     for item in (*data.evidence, *web):
         if item.published_at is not None and (
             item.published_at > data.as_of or data.as_of - item.published_at > timedelta(days=120)
@@ -385,6 +407,22 @@ def _index_evidence(data: ResearchInput, web: tuple[Evidence, ...]) -> dict[str,
             continue
         if not item.url.startswith(("https://", "http://")):
             continue
-        known.setdefault(item.evidence_id, item)
-        known.setdefault(_source_key(item.url), item)
+        url = _source_key(item.url)
+        eligible.setdefault((item.evidence_id, url), item)
+        source_urls.setdefault(item.evidence_id, set()).add(url)
+    known = {}
+    used = set(source_urls)
+    for (evidence_id, url), item in eligible.items():
+        if len(source_urls[evidence_id]) > 1:
+            # A bare conflicting ID is never valid input. A precise URL still
+            # resolves to one source and gets a unique, stable persisted ID.
+            digest = hashlib.sha256(json.dumps((evidence_id, url)).encode()).hexdigest()[:24]
+            canonical = f"source:{digest}"
+            while canonical in used:
+                canonical += ":1"
+            used.add(canonical)
+            item = item.model_copy(update={"evidence_id": canonical})
+        elif "://" not in evidence_id:
+            known[evidence_id] = item
+        known.setdefault(url, item)
     return known

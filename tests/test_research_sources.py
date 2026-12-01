@@ -11,7 +11,7 @@ import pytest
 from stock_agent.fundamentals_service import FundamentalsService
 from stock_agent.health import ProviderHealthRegistry
 from stock_agent.news_service import NewsService
-from stock_agent.research_pipeline import ResearchPipeline, SourceUnavailable
+from stock_agent.research_pipeline import ResearchPipeline, SourceUnavailable, news_evidence_fingerprint
 from stock_agent.research_sources import ResearchSources
 from stock_agent.state_store import StateStore
 
@@ -73,6 +73,40 @@ def test_source_health_uses_explicit_symbol_coverage_and_provider_quote_time():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("correction", ["sec_filing", "issuer_alias"])
+def test_handoff_does_not_exclude_story_reclassified_as_direct_issuer(correction):
+    item = SimpleNamespace(
+        story_id="same-story", headline="Acme Devices publishes revenue figures", snippet="Fixture data",
+        url="https://example.org/news", publisher="Fixture", symbols=("ABC",), kind="news",
+        materiality_score=7, published_at=NOW - timedelta(minutes=3), retrieved_at=NOW,
+    )
+    asset = SimpleNamespace(company_name="Unrelated Holdings Inc.")
+
+    async def poll(*_args, **_kwargs):
+        return SimpleNamespace(ok=True, as_of=NOW, covered_symbols={"ABC"}, items=(item,))
+
+    async def run():
+        sources = ResearchSources(None, SimpleNamespace(poll_news=poll), list_universe=None,
+                                  asset_for=lambda _: asset)
+        after = NOW - timedelta(minutes=5)
+        original, = await sources.live_news((), (), ("ABC",), NOW)
+        assert original.issuer_specific is False
+        excluded = frozenset({news_evidence_fingerprint(original.evidence)})
+        assert not await sources.handoff_material_news("ABC", after, NOW, exclude_fingerprints=excluded)
+
+        if correction == "sec_filing":
+            item.kind = "sec_filing"
+        else:
+            asset.company_name = "Acme Devices Inc."
+        corrected, = await sources.live_news((), (), ("ABC",), NOW)
+        assert corrected.issuer_specific is True and corrected.evidence == original.evidence
+        assert await sources.handoff_material_news("ABC", after, NOW, exclude_fingerprints=excluded) == (
+            corrected.evidence,
+        )
+
+    asyncio.run(run())
+
+
 def test_owner_handoff_news_requires_fresh_issuer_catalysts_without_focus_boost():
     def item(key, headline, *, score=6, age=1, kind="news", url="https://example.org/news", symbols=("NVDA",)):
         return SimpleNamespace(
@@ -81,6 +115,7 @@ def test_owner_handoff_news_requires_fresh_issuer_catalysts_without_focus_boost(
         )
 
     items = (
+        item("reviewed_broad", "Suppliers review quarterly performance", age=1),
         # Exact F1(a) positive catalysts — each single real catalyst MUST block:
         item("cuts_guidance", "NVIDIA cuts Q4 revenue guidance"),
         item("delays_rubin", "NVIDIA delays Rubin shipments"),
@@ -123,6 +158,19 @@ def test_owner_handoff_news_requires_fresh_issuer_catalysts_without_focus_boost(
         ordinary = await source.handoff_material_news("NVDA", after, NOW)
         owner = await source.handoff_material_news("NVDA", after, NOW, owner=True)
         assert len(ordinary) == 6  # Capped at 6 newest stories with materiality_score >= 5
+        reviewed = next(ev for ev in ordinary if ev.evidence_id == "reviewed_broad")
+        excluded = frozenset({news_evidence_fingerprint(reviewed)})
+        others = await source.handoff_material_news("NVDA", after, NOW, exclude_fingerprints=excluded)
+        assert len(others) == 6 and reviewed.evidence_id not in {ev.evidence_id for ev in others}
+        assert await source.handoff_material_news("NVDA", after, NOW, owner=True, exclude_fingerprints=excluded) == owner
+
+        async def poll_revised(*_a, **_kw):
+            revised = item(reviewed.evidence_id, "NVIDIA revises the timing of its earnings announcement", age=1)
+            return SimpleNamespace(ok=True, as_of=NOW, covered_symbols={"NVDA"}, items=(revised,))
+
+        revised_source = ResearchSources(None, SimpleNamespace(poll_news=poll_revised), list_universe=None)
+        revised = await revised_source.handoff_material_news("NVDA", after, NOW, exclude_fingerprints=excluded)
+        assert [ev.evidence_id for ev in revised] == [reviewed.evidence_id]
         # Verify with plenty of room (test exact blocking set without 6-item cap hiding any noise):
         assert {ev.evidence_id for ev in owner} <= {
             "cuts_guidance",
