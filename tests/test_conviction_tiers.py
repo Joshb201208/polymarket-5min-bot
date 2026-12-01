@@ -792,3 +792,37 @@ def test_linked_partially_filled_still_working_reserves_the_full_tier(tmp_path, 
     six = buy(qty="30", raw_conviction=6, effective_conviction=6)
     controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
     assert risk.evaluate_trade(book, six, controls=controls).reasons == ("starter_exposure_cap",)
+
+
+# ------------------------------------------- re-review fix (1527870)
+def test_reviewer_repro_same_symbol_starter_with_an_unresolved_prior_commitment(risk):
+    # prior-day DDD starter durably FILLED 30, not visible/linkable; other starters 6%; a new
+    # DDD 3% starter must be refused (the identical EEE candidate hits the exposure cap)
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    controls = starters("BBB", "CCC", commitments=[("DDD", "unlinked_fill", 6)])
+    ddd = replace(buy(qty="30", raw_conviction=6, effective_conviction=6), symbol="DDD")
+    eee = replace(ddd, symbol="EEE")
+    assert risk.evaluate_trade(book, ddd, controls=controls).reasons == ("starter_prior_commitment_unresolved",)
+    assert risk.evaluate_trade(book, eee, controls=controls).reasons == ("starter_exposure_cap",)
+    alone = starters(commitments=[("DDD", "in_flight", 6)])
+    assert risk.evaluate_trade(snapshot(cash="100000"), ddd, controls=alone).reasons == (
+        "starter_prior_commitment_unresolved",)
+
+
+def test_engine_refuses_a_next_day_starter_over_an_unresolved_prior_fill(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("DDD", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    (prior,) = eng.ledger.enqueue_intents([NewIntent("DDD", "buy", "DDD:prior",
+                                                     meta={"effective_conviction": 6, "raw_conviction": 6})])
+    eng.ledger.claim_intent(prior, starter_limit=2, starter_grade=6,
+                            new_stock_session=world.clock.now_et().date() - timedelta(days=1), new_stock_limit=5)
+    eng.ledger.ack_intent(prior, IntentStatus.SUBMITTED, broker_order_id="ord-DDD-0000")
+    eng.ledger.ack_intent(prior, IntentStatus.FILLED, meta={"filled_qty": 30})
+    cand = thesis_buy(eng, "DDD", 6)
+    # the candidate's own row is excluded by intent id only; the prior DDD fill still counts
+    assert [s for s, *_ in eng.ledger.starter_commitments(now=NOW, exclude_intent_id=cand.intent_id)] == ["DDD"]
+    res = asyncio.run(eng.execute_intent(cand))
+    assert res.status == IntentStatus.SKIPPED and res.code == "starter_prior_commitment_unresolved", res
+    assert eng.ledger.get_intent(cand.intent_id).status == IntentStatus.SKIPPED
+    assert not [o for o in world.alpaca.orders.values() if o.side == "buy"]
