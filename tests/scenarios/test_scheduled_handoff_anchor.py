@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -196,7 +195,7 @@ def test_retained_scheduled_thesis_only_reanchors_for_new_material_news(world, m
         baseline = h.scheduler.ledger.current_thesis("AAPL")
         await h.advance(17, 9, 35)
         h.fresh_quote(100)
-        world.news(["AAPL"], "AAPL confirms previously announced quarterly revenue figures",
+        world.news(["AAPL"], "Semiconductor suppliers confirm previously announced quarterly revenue figures",
                    at=world.clock.now() - timedelta(minutes=5), summary="No update to results or outlook.")
 
         def responder(payload):
@@ -208,18 +207,11 @@ def test_retained_scheduled_thesis_only_reanchors_for_new_material_news(world, m
 
         world.openai.respond_with(responder)
         h.reply = Reply(direction="HOLD", conviction=5, thesis_change="unchanged")
-        # The first update reaches the news lane as non-issuer-specific noise;
-        # the handoff's separate material-news feed stays unmodified.
-        original_news = h.scheduler.research.sources.live_news
-
-        async def indirect_news(*args):
-            return tuple(replace(event, issuer_specific=False) for event in await original_news(*args))
-
-        monkeypatch.setattr(h.scheduler.research.sources, "live_news", indirect_news)
         await h.scheduler.research.run("news")
         assert h.scheduler.ledger.current_thesis("AAPL").thesis_id == baseline.thesis_id
         reactions = list(h.scheduler.ledger.journal.read({"news_reaction"}))
         assert reactions[-1]["retained_scheduled_thesis_id"] == baseline.thesis_id
+        assert reactions[-1]["issuer_specific"] is False
 
         if not new_material_story:
             calls = len(h.calls)

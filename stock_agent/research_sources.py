@@ -431,13 +431,13 @@ class ResearchSources:
                 for symbol in item.symbols:
                     if symbol not in allowed:
                         continue
-                    asset = self.asset_for(symbol)
-                    company = getattr(asset, "company_name", None)
-                    direct = getattr(item, "kind", None) == "sec_filing" or _issuer_headline(
-                        symbol, company, evidence.title,
-                    )
+                    direct = self._issuer_specific_news(item, evidence, symbol)
                     events.append(NewsEvent(symbol, item.story_id, evidence, round(score), direct))
         return tuple(events)
+
+    def _issuer_specific_news(self, item, evidence: Evidence, symbol: str) -> bool:
+        company = getattr(self.asset_for(symbol), "company_name", None)
+        return getattr(item, "kind", None) == "sec_filing" or _issuer_headline(symbol, company, evidence.title)
 
     async def background(
         self, symbols: tuple[str, ...], *, scheduled: bool = True
@@ -548,8 +548,10 @@ class ResearchSources:
                 if _owner_handoff_event(item, parsed, symbol, companies):
                     evidence.append(parsed)
             elif (_finite(item.materiality_score) or 0) >= MATERIAL_NEWS_MIN_SCORE:
-                if not exclude_fingerprints or news_evidence_fingerprint(parsed) not in exclude_fingerprints:
-                    evidence.append(parsed)
+                if (exclude_fingerprints and news_evidence_fingerprint(parsed) in exclude_fingerprints
+                        and not self._issuer_specific_news(item, parsed, symbol)):
+                    continue
+                evidence.append(parsed)
         return tuple(sorted(evidence, key=lambda row: row.published_at, reverse=True)[:6])
 
     async def completed_close(self, symbol: str, session_date: date) -> Decimal | None:

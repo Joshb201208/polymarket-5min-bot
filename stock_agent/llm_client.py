@@ -52,7 +52,7 @@ _PROVIDER_CODES = frozenset({
 _OUTPUT_CODES = frozenset({
     "response_json", "response_envelope", "answer_empty", "answer_too_large", "answer_json",
     "schema_invalid", "schema_direction", "schema_missing_field", "schema_extra_field",
-    "decision_validation", "confirmation_same_model",
+    "decision_validation", "confirmation_same_model", "ambiguous_evidence_id",
     "thesis_symbol", "thesis_direction", "thesis_exit_rule", "thesis_target_band",
     "thesis_unknown_evidence", "thesis_missing_dated_evidence", "thesis_missing_invalidation",
     "thesis_missing_trigger_evidence", "owner_stop", "owner_veto_claim", "owner_veto_text", "owner_veto_date",
@@ -525,11 +525,16 @@ class LLMClient:
                                     code=_provider_code(data.get("stop_reason")))
             text = "".join(row.get("text", "") for row in data["content"] if row["type"] == "text")
         else:
+            supplied = request.inputs.get("evidence")
+            supplied_ids = frozenset(
+                row["evidence_id"] for row in supplied
+                if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+            ) if route.provider == "perplexity" and isinstance(supplied, (list, tuple)) else frozenset()
             if observe and live:
                 # A completed search can precede a malformed or incomplete
                 # answer. Preserve its observed provenance across routes.
                 try:
-                    evidence = self._evidence(route.provider, data)
+                    evidence = self._evidence(route.provider, data, supplied_ids=supplied_ids)
                 except ProviderError as error:
                     if error.kind != "no_grounding":
                         raise
@@ -542,7 +547,7 @@ class LLMClient:
             )
             if not split_search and frozen_web is None and not (observe and live) and not (self._shadow and not live):
                 try:
-                    evidence = self._evidence(route.provider, data)
+                    evidence = self._evidence(route.provider, data, supplied_ids=supplied_ids)
                 except ProviderError as error:
                     if error.kind != "no_grounding":
                         raise
@@ -745,7 +750,9 @@ class LLMClient:
         code = _provider_code(detail.get("code"), detail.get("type")) if isinstance(detail, dict) else None
         return ProviderError(route.provider, route.model, kind, status, next(iter(sorted(quota)), code), retry)
 
-    def _evidence(self, provider: str, data: dict) -> tuple[Evidence, ...]:
+    def _evidence(
+        self, provider: str, data: dict, *, supplied_ids: frozenset[str] = frozenset(),
+    ) -> tuple[Evidence, ...]:
         rows = []
         claude_search_limit = False
         search_frame = False
@@ -797,6 +804,10 @@ class LLMClient:
                 url, result_id = row.get("url"), _result_id(row.get("id"))
                 if result_id is not None and isinstance(url, str):
                     result_urls.setdefault(result_id, set()).add(_web_url_key(url) if _public_url(url) else url)
+            if any(len(result_urls.get(key, ())) > 1 for key in supplied_ids):
+                # Replacing the web IDs would leave the conflicting bare ID
+                # resolving only to the supplied source. Reject before that loss.
+                raise ProviderError(provider, "", "invalid_output", code="ambiguous_evidence_id")
         for row, source in rows:
             url = row.get("url")
             if not isinstance(url, str) or len(url) > 500 or not _public_url(url) or _web_url_key(url) in blocked:
