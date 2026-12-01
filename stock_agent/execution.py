@@ -839,10 +839,11 @@ class ExecutionEngine:
                 and "/" in thesis.source and thesis.payload.get("legacy_v0") is not True
             )
         entry_thesis = None
-        if not add and not owner_marked and intent.thesis_ids:
-            # Bind the final gate to the ledger's thesis grades, not the staged meta copy.
-            entry_thesis = self.ledger.get_thesis(intent.thesis_ids[0]) if len(intent.thesis_ids) == 1 else None
-            if entry_thesis is None or entry_thesis.symbol != intent.symbol:
+        if not add and not owner_marked:
+            # Bind the final gate to the ledger's thesis grades, not the staged meta copy. An
+            # ordinary opening buy with no (or an unreadable) linked thesis is refused.
+            entry_thesis = self.ledger.linked_entry_thesis(intent.symbol, intent.thesis_ids)
+            if entry_thesis is None:
                 return self._skip(intent, "opening buy requires its linked thesis", "research_stale")
         if not owner_marked:
             dist = await self._stop_distance(intent.symbol, ask)
