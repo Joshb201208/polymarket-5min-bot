@@ -562,6 +562,7 @@ class ExecutionEngine:
         "intent_expired", "duplicate", "top_up_already_today", "top_up_thesis_direction",
         "new_stock_session_cap", "new_stock_issuer_already_admitted",
         "starter_session_cap", "starter_exposure_cap", "starter_exposure_unknown", "starter_no_primary_evidence",
+        "starter_prior_commitment_unresolved",
         "owner_directive_invalid", "owner_directive_vetoed", "owner_directive_used", "owner_directive_session_hold",
         "owner_directive_exited",
         "nothing_to_sell", "exit_cap", "research_inputs_pending", "other"})
@@ -765,7 +766,7 @@ class ExecutionEngine:
                              f"{res.filled_qty:g} shares at {res.avg_price or 0:.2f}{grades}", key=None)
         return res
 
-    STARTER_RISK_CODES = ("starter_exposure_cap", "starter_exposure_unknown")
+    STARTER_RISK_CODES = ("starter_exposure_cap", "starter_exposure_unknown", "starter_prior_commitment_unresolved")
 
     @classmethod
     def _starter_code(cls, reasons: Any) -> str | None:
@@ -778,7 +779,7 @@ class ExecutionEngine:
 
         try:
             return StarterBook(
-                commitments=self.ledger.starter_commitments(now=self.now()),
+                commitments=self.ledger.starter_commitments(now=self.now(), exclude_intent_id=intent.intent_id),
                 staged=self.ledger.staged_starters(
                     conviction_setting(self.config, "MIN_CONVICTION"),
                     conviction_setting(self.config, "CONVICTION_FULL_SIZE_MIN"),

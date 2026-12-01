@@ -863,12 +863,14 @@ class RiskManager:
         starters = controls.starter_book
         if starters is None:
             return "starter_exposure_unknown"
+        if any(sym.strip().upper() == symbol for sym, _state, _grade in starters.commitments):
+            # an earlier durable starter of this symbol is unresolved (the candidate's own row is
+            # excluded by intent id upstream): refuse a second opening starter rather than guess
+            return "starter_prior_commitment_unresolved"
         live: dict[str, Decimal] = {}
         reserved: dict[str, Decimal] = {}
         for sym, state, grade in starters.commitments:
-            sym = sym.strip().upper()
-            if sym == symbol:
-                continue
+            sym = sym.strip().upper()  # same symbol counts too: an unresolved earlier fill is not this buy
             tier = self.config.CONVICTION_SIZE_MAP.get(grade) if type(grade) is int else None
             if tier is None:
                 return "starter_exposure_unknown"

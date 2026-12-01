@@ -1796,6 +1796,12 @@ def _classify_risk_token(
             f"Skipped the {starter} buy of {sym} because {why}.",
         )
 
+    if norm == "starter_prior_commitment_unresolved":
+        return (
+            norm,
+            f"Skipped the {starter} buy of {sym} because an earlier {starter} buy of it is not yet resolved.",
+        )
+
     if norm == "starter_no_primary_evidence":
         return (
             norm,

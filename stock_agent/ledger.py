@@ -795,7 +795,8 @@ class Ledger:
 
     _STARTER_IN_FLIGHT = ("submitting", "submitted", "ambiguous", "partially_filled")
 
-    def starter_commitments(self, *, now: datetime) -> tuple[tuple[str, str, int | None], ...]:
+    def starter_commitments(self, *, now: datetime,
+                            exclude_intent_id: str | None = None) -> tuple[tuple[str, str, int | None], ...]:
         """Active starter commitments as ``(symbol, state, grade)``.
 
         A starter is flagged on its opening intent at claim time (``meta.starter``, grade in
@@ -815,7 +816,9 @@ class Ledger:
         by the same positive close proof, ``_starter_close_proven`` (broker fill replay from
         the entry's own buy fill onward nets to flat, nothing of the symbol open). Never by age, and never
         by absence from a snapshot. Risk values ``open`` from the live book when visible and
-        every other state at no less than its tier size.
+        every other state at no less than its tier size. ``exclude_intent_id`` drops only the
+        buy being evaluated; other commitments of the same symbol (e.g. an unresolved earlier
+        fill) still count.
         """
         del now  # resolution is by linkage/close proof, never by age
         rows = self.store.query(
@@ -823,9 +826,9 @@ class Ledger:
                       p.position_id, p.closed_at
                FROM order_intents i LEFT JOIN positions_meta p ON p.entry_intent_id=i.intent_id
                WHERE i.kind='equity' AND i.side='buy' AND i.position_id IS NULL
-                 AND json_extract(i.meta_json,'$.starter')=1
+                 AND json_extract(i.meta_json,'$.starter')=1 AND i.intent_id IS NOT ?
                  AND (i.status IN ('submitting','submitted','ambiguous','partially_filled','filled')
-                      OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)""")
+                      OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)""", (exclude_intent_id,))
         out = []
         for r in rows:
             meta = json.loads(r["meta_json"] or "{}")

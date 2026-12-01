@@ -2987,6 +2987,7 @@ class ReportBuilder:
             "starter_session_cap": f"{starter} per-session limit reached",
             "starter_exposure_cap": f"{starter} total exposure cap reached",
             "starter_exposure_unknown": "starter exposure unreadable (refused)",
+            "starter_prior_commitment_unresolved": f"{starter} refused: an earlier starter of this symbol is unresolved",
             "starter_no_primary_evidence": f"{starter} refused: no cited, dated primary evidence",
             "risk_refused": "portfolio risk cap",
             "risk_controls_unavailable": "risk controls unavailable",
