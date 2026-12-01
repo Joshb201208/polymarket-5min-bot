@@ -805,9 +805,13 @@ class Ledger:
           cancelled one with a partial fill, does not graduate it.
         - ``in_flight``: an unlinked buy that is submitting/submitted/ambiguous/partially filled.
         - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
-          with ``meta.filled_qty`` > 0). It never expires by age: it stays committed until
-          proof resolves it, i.e. a filled top-up on an open position of the symbol after the
-          fill (graduated), or a closed position of the symbol with no open one (exited).
+          with ``meta.filled_qty`` > 0). It never expires by age or by absence from a snapshot:
+          it stays committed until proof resolves it, i.e. a filled top-up on an open position
+          of the symbol after the fill (graduated), or an attributable close: a broker SELL
+          fill dated after the entry fill that explains a closed position of the symbol
+          (close_cause 'sell fill ... on <that date>' or 'flat_then_reopened', as in the owner
+          proof; never 'unexplained' or a buy-fill explanation), sell fills since the entry
+          that add up to at least its filled quantity (replay to flat), and no open position.
           Reconcile may import the holding without linking the intent, so an open unlinked
           position keeps it committed.
 
@@ -834,9 +838,19 @@ class Ledger:
                               SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
                               WHERE o.symbol=i.symbol AND o.closed_at IS NULL AND t.kind='equity'
                                 AND t.side='buy' AND t.status='filled' AND t.updated_at>=i.updated_at)
-                          AND NOT (  -- exited: closed after the fill and nothing open
-                              EXISTS (SELECT 1 FROM positions_meta c WHERE c.symbol=i.symbol
-                                      AND c.closed_at IS NOT NULL AND c.closed_at>=i.updated_at)
+                          AND NOT (  -- attributable close (owner-proof pattern): a sell fill after
+                                     -- the entry fill explains the close, sells replay it to flat
+                              EXISTS (SELECT 1 FROM positions_meta c JOIN broker_activities a ON a.symbol=c.symbol
+                                      WHERE c.symbol=i.symbol AND c.closed_at IS NOT NULL
+                                        AND a.activity_type='FILL' AND a.side LIKE 'sell%' AND a.qty>0
+                                        AND julianday(a.ts)>=julianday(i.updated_at)
+                                        AND ((c.close_cause LIKE 'sell fill %' AND substr(a.ts,1,10)=substr(c.close_cause,-10))
+                                             OR (c.close_cause='flat_then_reopened'
+                                                 AND julianday(a.ts)<=julianday(c.closed_at))))
+                              AND (SELECT COALESCE(SUM(s.qty),0) FROM broker_activities s
+                                   WHERE s.symbol=i.symbol AND s.activity_type='FILL' AND s.side LIKE 'sell%'
+                                     AND julianday(s.ts)>=julianday(i.updated_at))
+                                  >= CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)
                               AND NOT EXISTS (SELECT 1 FROM positions_meta o WHERE o.symbol=i.symbol
                                               AND o.closed_at IS NULL))))""")
         out = []
