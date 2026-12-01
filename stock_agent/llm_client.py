@@ -60,7 +60,7 @@ _SCHEMA_PATHS = frozenset({
     "$", "symbol", "direction", "conviction", "summary", "bull_case", "bear_case", "claims", "claims[]",
     "claims[].text", "claims[].evidence_ids", "claims[].evidence_ids[]", "catalysts", "catalysts[]",
     "risks", "risks[]", "thesis_break", "thesis_change", "target_price", "horizon_days", "stop_price",
-    "veto_claim_index", "verdict", "reason", "evidence_ids", "evidence_ids[]",
+    "veto_claim_index", "verdict", "reason", "evidence_ids", "evidence_ids[]", "scheduled_entry_effect",
 })
 _SCHEMA_ERROR_TYPES = frozenset({
     "validation_error", "missing", "extra_forbidden", "string_type", "string_too_long", "string_too_short",

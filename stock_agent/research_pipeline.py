@@ -187,6 +187,24 @@ def _safe_previous(thesis) -> dict | None:
     )}
 
 
+def _scheduled_entry_grade(thesis, symbol, session, now) -> int | None:
+    if thesis is None or thesis.role is not ThesisRole.ENTRY_CANDIDATE or now >= session.closes_at:
+        return None
+    job = thesis.payload.get("job")
+    draft = thesis.payload.get("draft")
+    grade = thesis.payload.get("effective_conviction")
+    generated = thesis.generated_at
+    if (isinstance(job, str) and job in _SCHEDULED and thesis.decision_id == f"{job}:{session.date}:{symbol}"
+            and not thesis.payload.get("owner_directive_added")
+            and generated is not None and generated <= now and generated.astimezone(NY).date() == session.date
+            and now.astimezone(NY).date() == session.date
+            and isinstance(draft, dict) and draft.get("direction") == Direction.BUY
+            and isinstance(draft.get("thesis_break"), str) and draft["thesis_break"].strip()
+            and type(grade) is int and 7 <= grade <= 10):
+        return grade
+    return None
+
+
 def _reconstitute(payload: dict) -> NewIntent:
     values = dict(payload)
     for key in ("expires_at", "next_attempt_at"):
@@ -727,6 +745,10 @@ class ResearchPipeline:
         entry = self.ledger.entry_thesis(position_id) if position_id else None
         baseline = self.ledger.last_filled_thesis(position_id) if position_id else None
         current = self.ledger.current_thesis(symbol)
+        scheduled_entry_grade = (
+            _scheduled_entry_grade(current, symbol, session, now)
+            if kind in {"news", "market_move"} and holding is None and owner is None and reanchor is None else None
+        )
         evidence = {
             item.evidence_id: item for item in security.evidence
             if item.retrieved_at <= now and (item.published_at is None or item.published_at <= now)
@@ -833,6 +855,7 @@ class ResearchPipeline:
             result = await self.analyst.evaluate(
                 data, task=task, grounded=bool(held_owner_option) or needs_search,
                 **({"single_review": True} if held_owner_option else {}),
+                **({"scheduled_entry_update": True} if scheduled_entry_grade is not None else {}),
                 **search_policy,
             )
         self._require_prescan_time(deadline)
@@ -931,10 +954,41 @@ class ResearchPipeline:
                 new_owner_hold = self.ledger.hold_owner_directive_for_session(
                     symbol, session.date, f"{kind}:{direction.value}",
                 )
+            preserve_scheduled = False
+            if scheduled_entry_grade is not None:
+                effect = getattr(record.draft, "scheduled_entry_effect", None)
+                payload["scheduled_entry_effect"] = effect
+                # A claim that directly states an invalidation was hit
+                # contradicts a neutral label. Conditions alone are prospective.
+                invalidations = {
+                    text.strip().casefold() for text in
+                    (current.payload["draft"]["thesis_break"], record.draft.thesis_break) if text
+                }
+                would_preserve = (
+                    effect == "neutral" and record.draft.thesis_change == "unchanged"
+                    and not record.normalization_notes.get("claims")
+                    and not any(claim.text.strip().casefold() in invalidations for claim in record.draft.claims)
+                    and (direction in {Direction.HOLD, Direction.INSUFFICIENT_EVIDENCE}
+                         or (direction is Direction.BUY and record.effective_conviction < scheduled_entry_grade))
+                )
+                if would_preserve:
+                    active = self.ledger.current_thesis(symbol)
+                    try:
+                        fresh_book = self.ledger.snapshot()
+                    except StaleBook:
+                        fresh_book = None
+                    preserve_scheduled = (
+                        fresh_book is not None and not any(h.symbol == symbol and h.qty > 0 for h in fresh_book.holdings)
+                        and active is not None and active.thesis_id == current.thesis_id
+                        and _scheduled_entry_grade(active, symbol, session, checked_at) is not None
+                    )
+                    if preserve_scheduled:
+                        payload["retained_scheduled_thesis_id"] = active.thesis_id
             thesis_id = self.ledger.record_thesis(
                 symbol, payload, role, source=f"{record.provider}/{record.model}", decision_id=key,
                 generated_at=record.generated_at,
-                activate=not (exit_pending or (waiting_owner and not holding) or protect_held_option),
+                activate=not (exit_pending or (waiting_owner and not holding) or protect_held_option
+                              or preserve_scheduled),
             )
             if option_from_held and not exit_pending and security.tradable:
                 self._qualify_owner_option(
@@ -957,6 +1011,8 @@ class ResearchPipeline:
                         "news_reaction", story_id=story.story_id, symbol=symbol, thesis_id=thesis_id,
                         direction=direction, raw_conviction=record.raw_conviction,
                         effective_conviction=record.effective_conviction,
+                        **({"retained_scheduled_thesis_id": payload["retained_scheduled_thesis_id"]}
+                           if preserve_scheduled else {}),
                     )
             elif kind == "news" and self.clock() >= session.closes_at:
                 self.store.finish_work(key, "no_action", thesis_id=thesis_id, detail={"reason": "live_session_closed"})
