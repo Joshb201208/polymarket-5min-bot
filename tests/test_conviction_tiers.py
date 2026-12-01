@@ -746,3 +746,49 @@ def test_reviewer_repro_real_refresh_closes_a_missing_linked_starter_on_its_buy_
     (row,) = eng.ledger.store.query("SELECT closed_at, close_cause FROM positions_meta WHERE symbol='DDD'")
     assert row["closed_at"] and str(row["close_cause"]).startswith("buy fill")
     assert _states(eng.ledger) == [("DDD", "closed_unproven")]
+
+
+# ------------------------------------------- re-review fix (1e1f49c)
+def test_reviewer_repro_entry_fill_not_fully_ingested_keeps_the_reservation(tmp_path, risk):
+    # FILLED 30 durably, only one entry BUY 10 ingested, SELL 10, nothing open: stays reserved
+    ledger = make_ledger(tmp_path)
+    _filled_unlinked_starter(ledger)
+    _act(ledger, 1, "buy", 10, ts="2099-01-01T14:00:00+00:00", order_id="ord-DDD-0001")
+    _act(ledger, 2, "sell", 10)
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
+    assert risk.evaluate_trade(book, six, controls=controls).reasons == ("starter_exposure_cap",)
+    _act(ledger, 3, "buy", 20, ts="2099-01-01T14:01:00+00:00", order_id="ord-DDD-0001")
+    _act(ledger, 4, "sell", 20)
+    assert _states(ledger) == []  # all 30 accounted for and replayed to flat
+
+
+def test_unknown_filled_qty_keeps_the_reservation(tmp_path):
+    ledger = make_ledger(tmp_path)
+    i = _filled_unlinked_starter(ledger)
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE order_intents SET meta_json=json_remove(meta_json,'$.filled_qty') WHERE intent_id=?", (i,))
+    _act(ledger, 1, "buy", 30, ts="2099-01-01T14:00:00+00:00", order_id="ord-DDD-0001")
+    _act(ledger, 2, "sell", 30)
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+
+
+def test_linked_partially_filled_still_working_reserves_the_full_tier(tmp_path, risk):
+    # linked PARTIALLY_FILLED 10 of 30, the working remainder absent from the orders snapshot
+    ledger = make_ledger(tmp_path)
+    (i,) = ledger.enqueue_intents([NewIntent("DDD", "buy", "DDD:part",
+                                             meta={"effective_conviction": 6, "raw_conviction": 6})])
+    ledger.claim_intent(i, starter_limit=2, starter_grade=6, new_stock_session=NOW.date(), new_stock_limit=5)
+    ledger.ack_intent(i, IntentStatus.SUBMITTED, broker_order_id="ord-DDD-0001")
+    ledger.ack_intent(i, IntentStatus.PARTIALLY_FILLED, meta={"filled_qty": 10})
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, entry_intent_id) "
+                  "VALUES ('pos-0001','DDD','2099-01-01T14:00:00+00:00',?)", (i,))
+    assert _states(ledger) == [("DDD", "in_flight")]
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"),
+                    stock("DDD", 10, "Industrials"), cash="93000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
+    assert risk.evaluate_trade(book, six, controls=controls).reasons == ("starter_exposure_cap",)

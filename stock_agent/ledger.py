@@ -803,7 +803,8 @@ class Ledger:
         grades and are not counted. States:
 
         - ``open``: linked open position.
-        - ``in_flight``: an unlinked buy that is submitting/submitted/ambiguous/partially filled.
+        - ``in_flight``: a buy (linked or not) that is submitting/submitted/ambiguous/partially
+          filled; it reserves the full tier while any quantity may still be working.
         - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
           with ``meta.filled_qty`` > 0); reconcile may import a holding without linking it.
         - ``closed_unproven``: linked, its position marked closed, but without close proof
@@ -831,7 +832,7 @@ class Ledger:
             grade = meta.get("starter_grade", meta.get("effective_conviction"))
             grade = grade if type(grade) is int else None
             symbol = r["symbol"]
-            if r["position_id"] is None and r["status"] in self._STARTER_IN_FLIGHT:
+            if r["status"] in self._STARTER_IN_FLIGHT:  # linked or not: the full tier is still working
                 out.append((symbol, "in_flight", grade))
                 continue
             if self._starter_graduated(symbol, r["updated_at"], r["position_id"]):
@@ -839,7 +840,7 @@ class Ledger:
             if r["position_id"] is not None and r["closed_at"] is None:
                 out.append((symbol, "open", grade))
                 continue
-            if self._starter_close_proven(symbol, r["broker_order_id"]):
+            if self._starter_close_proven(symbol, r["broker_order_id"], _dec(meta.get("filled_qty"))):
                 continue
             out.append((symbol, "unlinked_fill" if r["position_id"] is None else "closed_unproven", grade))
         return tuple(out)
@@ -858,25 +859,28 @@ class Ledger:
                  AND t.status='filled' AND julianday(t.updated_at)>=julianday(?) LIMIT 1""",
             (symbol, filled_at)))
 
-    def _starter_close_proven(self, symbol: str, broker_order_id: str | None) -> bool:
+    def _starter_close_proven(self, symbol: str, broker_order_id: str | None,
+                              filled_qty: Decimal | None) -> bool:
         """Positive close proof, identical for linked and unlinked starters.
 
         The entry's own broker BUY fill (matched by its broker order id) anchors the replay at
         the broker fill time, not the ledger's observation time. Released only when every
         broker fill of the symbol from that first entry fill onward (the entry's own fills,
         any intervening or later buys, and the sells), replayed in order, nets to zero or
-        below, and no position row of the symbol is open. Unknown entry fill time, a close
+        below, and no position row of the symbol is open. The entry's own BUY fills must add up
+        to at least its confirmed ``meta.filled_qty`` (a known positive number), so a fill not
+        yet ingested cannot be replayed away. Unknown entry fill time or quantity, a close
         written on absence, or a close explained by a buy fill never release it.
         """
-        if not broker_order_id:
+        if not broker_order_id or filled_qty is None or filled_qty <= 0:
             return False
         if self.store.query("SELECT 1 FROM positions_meta WHERE symbol=? AND closed_at IS NULL LIMIT 1", (symbol,)):
             return False
         entry = self.store.query(
-            """SELECT MIN(julianday(ts)) AS t FROM broker_activities
+            """SELECT MIN(julianday(ts)) AS t, SUM(qty) AS q FROM broker_activities
                WHERE activity_type='FILL' AND order_id=? AND symbol=? AND side LIKE 'buy%' AND qty>0""",
             (broker_order_id, symbol))
-        if not entry or entry[0]["t"] is None:
+        if not entry or entry[0]["t"] is None or Decimal(str(entry[0]["q"])) < filled_qty:
             return False
         fills = self.store.query(
             """SELECT qty, side FROM broker_activities
