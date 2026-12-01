@@ -793,6 +793,8 @@ class Ledger:
         thesis = self.get_thesis(tuple(thesis_ids)[0])
         return thesis if thesis is not None and thesis.symbol == symbol else None
 
+    _STARTER_IN_FLIGHT = ("submitting", "submitted", "ambiguous", "partially_filled")
+
     def starter_commitments(self, *, now: datetime) -> tuple[tuple[str, str, int | None], ...]:
         """Active starter commitments as ``(symbol, state, grade)``.
 
@@ -800,65 +802,97 @@ class Ledger:
         ``meta.starter_grade``); positions opened before the flag existed were all full-size
         grades and are not counted. States:
 
-        - ``open``: linked open position; it stops being a starter (graduates) only once a
-          top-up through the add path has FILLED. A cancelled or unfilled top-up, or a
-          cancelled one with a partial fill, does not graduate it.
+        - ``open``: linked open position.
         - ``in_flight``: an unlinked buy that is submitting/submitted/ambiguous/partially filled.
         - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
-          with ``meta.filled_qty`` > 0). It never expires by age or by absence from a snapshot:
-          it stays committed until proof resolves it, i.e. a filled top-up on an open position
-          of the symbol after the fill (graduated), or an attributable close: a broker SELL
-          fill dated after the entry fill that explains a closed position of the symbol
-          (close_cause 'sell fill ... on <that date>' or 'flat_then_reopened', as in the owner
-          proof; never 'unexplained' or a buy-fill explanation), sell fills since the entry
-          that add up to at least its filled quantity (replay to flat), and no open position.
-          Reconcile may import the holding without linking the intent, so an open unlinked
-          position keeps it committed.
+          with ``meta.filled_qty`` > 0); reconcile may import a holding without linking it.
+        - ``closed_unproven``: linked, its position marked closed, but without close proof
+          (reconcile writes closed_at on mere absence, or explains it with a buy fill).
 
-        Risk values ``open`` from the live book when visible and every other state at no less
-        than its tier size, so a commitment with missing live evidence is never worth $0.
+        A filled starter (linked or not) is released only by graduation (a top-up through
+        the add path that FILLED after it; a cancelled or unfilled top-up does not count) or
+        by the same positive close proof, ``_starter_close_proven`` (broker fill replay from
+        the entry's own buy fill onward nets to flat, nothing of the symbol open). Never by age, and never
+        by absence from a snapshot. Risk values ``open`` from the live book when visible and
+        every other state at no less than its tier size.
         """
         del now  # resolution is by linkage/close proof, never by age
         rows = self.store.query(
-            """SELECT i.symbol, 'open' AS state, i.meta_json FROM positions_meta p
-               JOIN order_intents i ON i.intent_id=p.entry_intent_id
-               WHERE p.closed_at IS NULL AND json_extract(i.meta_json,'$.starter')=1
-                 AND NOT EXISTS (SELECT 1 FROM order_intents t WHERE t.position_id=p.position_id
-                                 AND t.kind='equity' AND t.side='buy' AND t.status='filled')
-               UNION ALL
-               SELECT i.symbol, CASE WHEN i.status IN ('submitting','submitted','ambiguous','partially_filled')
-                                     THEN 'in_flight' ELSE 'unlinked_fill' END, i.meta_json
-               FROM order_intents i
+            """SELECT i.intent_id, i.symbol, i.status, i.updated_at, i.meta_json, i.broker_order_id,
+                      p.position_id, p.closed_at
+               FROM order_intents i LEFT JOIN positions_meta p ON p.entry_intent_id=i.intent_id
                WHERE i.kind='equity' AND i.side='buy' AND i.position_id IS NULL
                  AND json_extract(i.meta_json,'$.starter')=1
-                 AND NOT EXISTS (SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=i.intent_id)
-                 AND (i.status IN ('submitting','submitted','ambiguous','partially_filled')
-                      OR ((i.status='filled' OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)
-                          AND NOT EXISTS (  -- graduated: a later filled top-up on an open position
-                              SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
-                              WHERE o.symbol=i.symbol AND o.closed_at IS NULL AND t.kind='equity'
-                                AND t.side='buy' AND t.status='filled' AND t.updated_at>=i.updated_at)
-                          AND NOT (  -- attributable close (owner-proof pattern): a sell fill after
-                                     -- the entry fill explains the close, sells replay it to flat
-                              EXISTS (SELECT 1 FROM positions_meta c JOIN broker_activities a ON a.symbol=c.symbol
-                                      WHERE c.symbol=i.symbol AND c.closed_at IS NOT NULL
-                                        AND a.activity_type='FILL' AND a.side LIKE 'sell%' AND a.qty>0
-                                        AND julianday(a.ts)>=julianday(i.updated_at)
-                                        AND ((c.close_cause LIKE 'sell fill %' AND substr(a.ts,1,10)=substr(c.close_cause,-10))
-                                             OR (c.close_cause='flat_then_reopened'
-                                                 AND julianday(a.ts)<=julianday(c.closed_at))))
-                              AND (SELECT COALESCE(SUM(s.qty),0) FROM broker_activities s
-                                   WHERE s.symbol=i.symbol AND s.activity_type='FILL' AND s.side LIKE 'sell%'
-                                     AND julianday(s.ts)>=julianday(i.updated_at))
-                                  >= CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)
-                              AND NOT EXISTS (SELECT 1 FROM positions_meta o WHERE o.symbol=i.symbol
-                                              AND o.closed_at IS NULL))))""")
+                 AND (i.status IN ('submitting','submitted','ambiguous','partially_filled','filled')
+                      OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)""")
         out = []
         for r in rows:
             meta = json.loads(r["meta_json"] or "{}")
             grade = meta.get("starter_grade", meta.get("effective_conviction"))
-            out.append((r["symbol"], r["state"], grade if type(grade) is int else None))
+            grade = grade if type(grade) is int else None
+            symbol = r["symbol"]
+            if r["position_id"] is None and r["status"] in self._STARTER_IN_FLIGHT:
+                out.append((symbol, "in_flight", grade))
+                continue
+            if self._starter_graduated(symbol, r["updated_at"], r["position_id"]):
+                continue
+            if r["position_id"] is not None and r["closed_at"] is None:
+                out.append((symbol, "open", grade))
+                continue
+            if self._starter_close_proven(symbol, r["broker_order_id"]):
+                continue
+            out.append((symbol, "unlinked_fill" if r["position_id"] is None else "closed_unproven", grade))
         return tuple(out)
+
+    def _starter_graduated(self, symbol: str, filled_at: str, position_id: str | None) -> bool:
+        """A top-up buy FILLED on the starter's open position (or, unlinked, on an open
+        position of the symbol after the starter's fill)."""
+        if position_id is not None:
+            return bool(self.store.query(
+                """SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
+                   WHERE o.position_id=? AND o.closed_at IS NULL AND t.kind='equity' AND t.side='buy'
+                     AND t.status='filled' LIMIT 1""", (position_id,)))
+        return bool(self.store.query(
+            """SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
+               WHERE o.symbol=? AND o.closed_at IS NULL AND t.kind='equity' AND t.side='buy'
+                 AND t.status='filled' AND julianday(t.updated_at)>=julianday(?) LIMIT 1""",
+            (symbol, filled_at)))
+
+    def _starter_close_proven(self, symbol: str, broker_order_id: str | None) -> bool:
+        """Positive close proof, identical for linked and unlinked starters.
+
+        The entry's own broker BUY fill (matched by its broker order id) anchors the replay at
+        the broker fill time, not the ledger's observation time. Released only when every
+        broker fill of the symbol from that first entry fill onward (the entry's own fills,
+        any intervening or later buys, and the sells), replayed in order, nets to zero or
+        below, and no position row of the symbol is open. Unknown entry fill time, a close
+        written on absence, or a close explained by a buy fill never release it.
+        """
+        if not broker_order_id:
+            return False
+        if self.store.query("SELECT 1 FROM positions_meta WHERE symbol=? AND closed_at IS NULL LIMIT 1", (symbol,)):
+            return False
+        entry = self.store.query(
+            """SELECT MIN(julianday(ts)) AS t FROM broker_activities
+               WHERE activity_type='FILL' AND order_id=? AND symbol=? AND side LIKE 'buy%' AND qty>0""",
+            (broker_order_id, symbol))
+        if not entry or entry[0]["t"] is None:
+            return False
+        fills = self.store.query(
+            """SELECT qty, side FROM broker_activities
+               WHERE symbol=? AND activity_type='FILL' AND qty>0 AND julianday(ts)>=?
+               ORDER BY julianday(ts), activity_id""", (symbol, entry[0]["t"]))
+        net = Decimal(0)
+        for f in fills:
+            side = str(f["side"] or "")
+            q = Decimal(str(f["qty"]))
+            if side.startswith("sell"):
+                net -= q
+            elif side.startswith("buy"):
+                net += q
+            else:
+                return False  # unknown side: cannot replay
+        return net <= 0
 
     def staged_starters(self, low: int, full_min: int, *, now: datetime,
                         exclude_intent_id: str | None = None) -> dict[str, int]:

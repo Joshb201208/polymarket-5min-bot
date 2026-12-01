@@ -320,7 +320,7 @@ class StarterBook:
     """Starter (below full-size conviction) stock exposure already committed.
 
     ``commitments``: ``(symbol, state, grade)`` from ``Ledger.starter_commitments``; state is
-    ``open``, ``in_flight`` or ``unlinked_fill``. ``staged``: queued or handoff-waiting starter
+    ``open``, ``in_flight``, ``unlinked_fill`` or ``closed_unproven``. ``staged``: queued or handoff-waiting starter
     buys, symbol -> grade, valued at their size tier.
     """
     commitments: tuple[tuple[str, str, int | None], ...] = ()

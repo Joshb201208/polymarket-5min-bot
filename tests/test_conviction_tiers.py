@@ -536,7 +536,7 @@ def _filled_unlinked_starter(ledger, symbol="DDD"):
     (i,) = ledger.enqueue_intents([NewIntent(symbol, "buy", f"{symbol}:fill",
                                              meta={"effective_conviction": 6, "raw_conviction": 6})])
     ledger.claim_intent(i, starter_limit=2, starter_grade=6, new_stock_session=NOW.date(), new_stock_limit=5)
-    ledger.ack_intent(i, IntentStatus.SUBMITTED)
+    ledger.ack_intent(i, IntentStatus.SUBMITTED, broker_order_id=f"ord-{symbol}-0001")
     ledger.ack_intent(i, IntentStatus.FILLED, meta={"filled_qty": 30})
     return i
 
@@ -552,38 +552,23 @@ def test_unlinked_filled_starter_never_expires_by_age(tmp_path):
         assert ("DDD", "unlinked_fill") in _states_at(ledger, NOW + timedelta(days=days)), days
 
 
-def test_unlinked_filled_starter_needs_an_attributable_sell_to_flat(tmp_path):
+def test_unlinked_filled_starter_needs_a_broker_replay_to_flat(tmp_path):
     ledger = make_ledger(tmp_path)
     _filled_unlinked_starter(ledger)  # FILLED 30 shares, no link
-    later = "2099-01-01T15:00:00+00:00"  # after the entry fill
-
-    def close(cause):
-        with ledger.store.transaction() as c:
-            c.execute("DELETE FROM positions_meta")
-            c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at, close_cause) "
-                      "VALUES ('pos-0001','DDD',?,?,?)", ("2026-11-23T15:00:00+00:00", later, cause))
-
-    def sell(n, qty):
-        with ledger.store.transaction() as c:
-            c.execute("INSERT INTO broker_activities(activity_id, activity_type, ts, symbol, qty, side, raw_json) "
-                      "VALUES (?, 'FILL', ?, 'DDD', ?, 'sell', '{}')", (f"act-000{n}", later, qty))
-
-    close("unexplained")  # reconcile's close of a merely missing position is not proof
-    assert _states(ledger) == [("DDD", "unlinked_fill")]
-    close("buy fill 30 @ 100 on 2099-01-01")  # a buy-fill explanation is not a sale
-    assert _states(ledger) == [("DDD", "unlinked_fill")]
-    close("sell fill 10 @ 100 on 2099-01-01")
-    assert _states(ledger) == [("DDD", "unlinked_fill")]  # explained close, but no sell fill recorded
-    sell(1, 10)
-    assert _states(ledger) == [("DDD", "unlinked_fill")]  # 10 of 30 sold: not replayed to flat
-    sell(2, 20)
-    assert _states(ledger) == []  # sells after the entry replay it to flat + explained close
-    close("unexplained")
-    assert _states(ledger) == [("DDD", "unlinked_fill")]  # sell fills without an attributable close
     with ledger.store.transaction() as c:
-        c.execute("UPDATE positions_meta SET close_cause='sell fill 30 @ 100 on 2099-01-01'")
-        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at) VALUES ('pos-0002','DDD',?)",
-                  (later,))
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at, close_cause) "
+                  "VALUES ('pos-0001','DDD','2099-01-01T14:00:00+00:00','2099-01-02T15:00:00+00:00',"
+                  "'unexplained')")
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # closed on absence, no entry fill known
+    _act(ledger, 1, "buy", 30, ts="2099-01-01T14:00:00+00:00", order_id="ord-DDD-0001")
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # entry fill alone: +30
+    _act(ledger, 2, "sell", 10)
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # +20
+    _act(ledger, 3, "sell", 20)
+    assert _states(ledger) == []  # replayed to flat from the entry's own fill
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at) VALUES ('pos-0002','DDD',"
+                  "'2099-01-03T15:00:00+00:00')")
     assert _states(ledger) == [("DDD", "unlinked_fill")]  # something is open again
 
 
@@ -665,3 +650,99 @@ def test_reviewer_repro_filled_starter_missing_from_a_fresh_snapshot(tmp_path, r
     visible = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"),
                        stock("DDD", 30, "Industrials"), cash="91000")
     assert risk.evaluate_trade(visible, six, controls=controls).reasons == ("starter_exposure_cap",)
+
+
+# ------------------------------------------- re-review fix (7eb8655): linked starters
+def _filled_linked_starter(ledger, symbol="DDD"):
+    i = _filled_unlinked_starter(ledger, symbol)
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, entry_intent_id) "
+                  "VALUES ('pos-0001', ?, ?, ?)", (symbol, "2099-01-01T14:00:00+00:00", i))
+    return i
+
+
+def _act(ledger, n, side, qty, ts="2099-01-01T15:00:00+00:00", symbol="DDD", order_id=None):
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO broker_activities(activity_id, activity_type, ts, symbol, qty, side, order_id, "
+                  "raw_json) VALUES (?, 'FILL', ?, ?, ?, ?, ?, '{}')",
+                  (f"act-{n:04d}", ts, symbol, qty, side, order_id))
+
+
+def _close_pos(ledger, cause, position_id="pos-0001", closed_at="2099-01-02T15:00:00+00:00"):
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE positions_meta SET closed_at=?, close_cause=? WHERE position_id=?",
+                  (closed_at, cause, position_id))
+
+
+def test_reviewer_repro_linked_starter_closed_on_a_buy_fill_explanation(tmp_path, risk):
+    # SQLite linked 30-share DDD starter, two other visible 3% starters, DDD missing from the
+    # snapshot; reconcile closes DDD with a BUY-fill explanation and no sell at all
+    ledger = make_ledger(tmp_path)
+    _filled_linked_starter(ledger)
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+
+    def reasons():
+        controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
+        return risk.evaluate_trade(book, six, controls=controls).reasons
+
+    assert reasons() == ("starter_exposure_cap",)
+    _act(ledger, 1, "buy", 30, ts="2099-01-01T14:00:00+00:00", order_id="ord-DDD-0001")
+    _close_pos(ledger, "buy fill 30 @ 100 on 2099-01-01")
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    assert reasons() == ("starter_exposure_cap",)
+    _close_pos(ledger, "unexplained")  # closed on mere absence
+    assert reasons() == ("starter_exposure_cap",)
+    _act(ledger, 2, "sell", 30)
+    assert _states(ledger) == [] and reasons() == ()  # same proof as unlinked: replay to flat
+
+
+def test_reviewer_repro_old_close_and_intervening_buy_do_not_retire_a_new_fill(tmp_path):
+    # an OLD sell-fill close at T-15min, the new entry fill at T, +30 buy at T+1min, sell 30 at
+    # T+2min: net +30, so the starter stays reserved
+    ledger = make_ledger(tmp_path)
+    _filled_unlinked_starter(ledger)
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at, close_cause) "
+                  "VALUES ('pos-0000','DDD','2099-01-01T13:00:00+00:00','2099-01-01T14:45:00+00:00',"
+                  "'sell fill 30 @ 100 on 2099-01-01')")
+    _act(ledger, 0, "sell", 30, ts="2099-01-01T14:44:00+00:00")  # before the entry: never counted
+    _act(ledger, 1, "buy", 30, ts="2099-01-01T15:00:00+00:00", order_id="ord-DDD-0001")
+    _act(ledger, 2, "buy", 30, ts="2099-01-01T15:01:00+00:00")
+    _act(ledger, 3, "sell", 30, ts="2099-01-01T15:02:00+00:00")
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+    _act(ledger, 4, "sell", 30, ts="2099-01-01T15:03:00+00:00", symbol="EEE")  # other symbol
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+    _act(ledger, 5, "sell", 30, ts="2099-01-01T15:04:00+00:00")
+    assert _states(ledger) == []
+
+
+def test_entry_is_anchored_on_the_broker_fill_time_not_the_ledger_update(tmp_path):
+    # the ledger observes FILLED (updated_at) after the broker fill and after the sale; a
+    # legitimate sell between them still counts. With no entry broker fill, it stays reserved.
+    ledger = make_ledger(tmp_path)
+    i = _filled_linked_starter(ledger)
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE order_intents SET updated_at='2099-01-05T15:00:00+00:00' WHERE intent_id=?", (i,))
+    _close_pos(ledger, "sell fill 30 @ 100 on 2099-01-01")
+    _act(ledger, 2, "sell", 30, ts="2099-01-01T15:00:00+00:00")
+    assert _states(ledger) == [("DDD", "closed_unproven")]  # entry broker fill unknown
+    _act(ledger, 1, "buy", 30, ts="2099-01-01T14:00:00+00:00", order_id="ord-DDD-0001")
+    assert _states(ledger) == []
+
+
+def test_reviewer_repro_real_refresh_closes_a_missing_linked_starter_on_its_buy_fill(world, tmp_path, monkeypatch):
+    # real Ledger.refresh on the stub broker: the starter fills, then the broker omits DDD;
+    # reconcile closes the row with an INFO "buy fill" cause, but no sale exists, so it stays reserved
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("DDD", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    res = asyncio.run(eng.execute_intent(thesis_buy(eng, "DDD", 6)))
+    assert res.status == IntentStatus.FILLED
+    asyncio.run(eng.ledger.refresh("fixture"))
+    assert _states(eng.ledger) == [("DDD", "open")]
+    del world.alpaca.positions["DDD"]
+    asyncio.run(eng.ledger.refresh("fixture"))
+    (row,) = eng.ledger.store.query("SELECT closed_at, close_cause FROM positions_meta WHERE symbol='DDD'")
+    assert row["closed_at"] and str(row["close_cause"]).startswith("buy fill")
+    assert _states(eng.ledger) == [("DDD", "closed_unproven")]
