@@ -103,3 +103,47 @@ def test_debit_close_still_reserves_its_cash():
         verdict = risk.evaluate_trade(book, buy())
         assert verdict.ok
         assert risk.evaluate_trade(snapshot(), buy()).after.free_cash - verdict.after.free_cash == D(150)
+
+
+# Exactly what Alpaca returns for the 27 Nov GS close on GET /v2/orders?nested=true (read-only
+# check by the lead): the parent has no intent, symbol or asset class; only the legs say "close".
+_GS_CLOSE_AS_RETURNED = {
+    "id": "gs-close-live", "client_order_id": "os-0a90240b8079", "order_class": "mleg", "symbol": "",
+    "asset_class": "", "side": "", "type": "limit", "limit_price": "0", "position_intent": None,
+    "qty": "1", "filled_qty": "0", "status": "new", "time_in_force": "day",
+    "legs": [
+        {"id": "leg-1", "symbol": GS_LONG, "side": "sell", "position_intent": "sell_to_close",
+         "ratio_qty": "1", "asset_class": "us_option", "status": "new"},
+        {"id": "leg-2", "symbol": GS_SHORT, "side": "buy", "position_intent": "buy_to_close",
+         "ratio_qty": "1", "asset_class": "us_option", "status": "new"},
+    ],
+}
+_JPM_CLOSE_AS_RETURNED = {
+    "id": "jpm-close-live", "order_class": "simple", "asset_class": "us_option", "symbol": "JPM261127C00345000",
+    "side": "sell", "type": "limit", "limit_price": "0.01", "position_intent": "sell_to_close", "qty": "1",
+    "filled_qty": "0", "status": "new", "time_in_force": "day",
+}
+
+
+def _as_snapshot_row(payload):
+    from stock_agent.broker import BrokerOrder
+    from stock_agent.reconcile import _order
+    return _order(BrokerOrder.model_validate(payload))
+
+
+def test_alpaca_nested_zero_close_payload_maps_leg_intents_and_does_not_poison_a_buy():
+    row = _as_snapshot_row(_GS_CLOSE_AS_RETURNED)
+    assert row.order_class == "mleg" and row.position_intent is None and row.limit_price == 0
+    assert [leg.position_intent for leg in row.legs] == ["sell_to_close", "buy_to_close"]
+    for risk, book in _books(row, _as_snapshot_row(_JPM_CLOSE_AS_RETURNED)):
+        verdict = risk.evaluate_trade(book, buy())
+        assert verdict.ok, verdict.reasons
+        assert verdict.after.free_cash == risk.evaluate_trade(snapshot(), buy()).after.free_cash
+        assert risk.propose_equity_qty(book, buy(qty="1")) > 0
+
+
+def test_alpaca_payload_without_leg_intents_still_fails_closed():
+    bare = _GS_CLOSE_AS_RETURNED | {"legs": [leg | {"position_intent": None}
+                                             for leg in _GS_CLOSE_AS_RETURNED["legs"]]}
+    for risk, book in _books(_as_snapshot_row(bare)):
+        assert risk.evaluate_trade(book, buy()).reasons == ("invalid_risk_input",)
