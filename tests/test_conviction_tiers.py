@@ -1,6 +1,7 @@
 """Release 15 conviction tiers: a conviction-6 starter, config-driven floors, starter caps."""
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -64,8 +65,9 @@ def test_options_settings_read_the_config_floors():
 
 
 # ---------------------------------------------------------- stock risk gate
-def starters(*symbols, **staged):
-    return RiskControls(starter_book=StarterBook(frozenset(symbols), staged))
+def starters(*symbols, commitments=(), **staged):
+    return RiskControls(starter_book=StarterBook(
+        tuple((s, "open", 6) for s in symbols) + tuple(commitments), staged))
 
 
 def test_conviction_six_is_sized_at_three_percent(risk):
@@ -179,26 +181,106 @@ def test_bearish_options_thesis_keeps_raw_seven():
 
 
 # ------------------------------------------------------- ledger + engine
+def _states(ledger):
+    return sorted((sym, state) for sym, state, _grade in ledger.starter_commitments(now=NOW))
+
+
 def test_starter_session_cap_and_starter_book(tmp_path):
     ledger = make_ledger(tmp_path)
     day = NOW.date()
     a, b, c, full = ledger.enqueue_intents([
-        NewIntent(s, "buy", s, meta={"effective_conviction": g}) for s, g in
+        NewIntent(s, "buy", s, meta={"effective_conviction": g, "raw_conviction": g}) for s, g in
         [("AAA", 6), ("BBB", 6), ("CCC", 6), ("DDD", 8)]])
     reserve = {"new_stock_session": day, "new_stock_limit": 5}
     assert ledger.staged_starters(6, 7, now=NOW) == {"AAA": 6, "BBB": 6, "CCC": 6}
-    assert ledger.claim_intent(a, starter_limit=2, **reserve).meta["starter"] is True
-    ledger.claim_intent(b, starter_limit=2, **reserve)
+    claimed = ledger.claim_intent(a, starter_limit=2, starter_grade=6, **reserve)
+    assert claimed.meta["starter"] is True and claimed.meta["starter_grade"] == 6
+    ledger.claim_intent(b, starter_limit=2, starter_grade=6, **reserve)
     with pytest.raises(NewStockEntryRefused) as capped:
-        ledger.claim_intent(c, starter_limit=2, **reserve)
+        ledger.claim_intent(c, starter_limit=2, starter_grade=6, **reserve)
     assert capped.value.code == "starter_session_cap"
     assert "starter" not in ledger.claim_intent(full, **reserve).meta  # full size is not a starter
-    assert ledger.starter_symbols() == frozenset({"AAA", "BBB"})
+    assert _states(ledger) == [("AAA", "in_flight"), ("BBB", "in_flight")]
+    assert ledger.starter_commitments(now=NOW)[0][2] == 6
     assert ledger.staged_starters(6, 7, now=NOW) == {"CCC": 6}
     ledger.ack_intent(b, IntentStatus.SUBMITTED)
     ledger.ack_intent(b, IntentStatus.CANCELLED, meta={"filled_qty": 0})
-    assert ledger.starter_symbols() == frozenset({"AAA"})
-    assert ledger.claim_intent(c, starter_limit=2, **reserve).status is IntentStatus.SUBMITTING
+    assert _states(ledger) == [("AAA", "in_flight")]  # a cancelled, unfilled starter is gone
+    assert ledger.claim_intent(c, starter_limit=2, starter_grade=6, **reserve).status is IntentStatus.SUBMITTING
+
+
+def test_ambiguous_and_partially_filled_cancelled_starters_stay_committed(tmp_path):
+    ledger = make_ledger(tmp_path)
+    reserve = {"new_stock_session": NOW.date(), "new_stock_limit": 5}
+    a, b = ledger.enqueue_intents([NewIntent(s, "buy", s, meta={"effective_conviction": 6, "raw_conviction": 6})
+                                   for s in ("AAA", "BBB")])
+    for i in (a, b):
+        ledger.claim_intent(i, starter_limit=2, starter_grade=6, **reserve)
+    ledger.ack_intent(a, IntentStatus.AMBIGUOUS)
+    ledger.ack_intent(b, IntentStatus.SUBMITTED)
+    ledger.ack_intent(b, IntentStatus.CANCELLED, meta={"filled_qty": 10})  # partial fill, then cancelled
+    assert _states(ledger) == [("AAA", "in_flight"), ("BBB", "unlinked_fill")]
+
+
+def test_starter_graduates_only_on_a_filled_top_up(tmp_path):
+    ledger = make_ledger(tmp_path)
+    (a,) = ledger.enqueue_intents([NewIntent("AAA", "buy", "AAA", meta={"effective_conviction": 6,
+                                                                        "raw_conviction": 6})])
+    ledger.claim_intent(a, starter_limit=2, starter_grade=6, new_stock_session=NOW.date(), new_stock_limit=5)
+    ledger.ack_intent(a, IntentStatus.SUBMITTED)
+    ledger.ack_intent(a, IntentStatus.FILLED, meta={"filled_qty": 30})
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, entry_intent_id) VALUES ('pos-0001','AAA',?)",
+                  (a,))
+    assert _states(ledger) == [("AAA", "open")]
+    top_ups = ledger.enqueue_intents([
+        NewIntent("AAA", "buy", f"AAA:add:{n}", position_id="pos-0001",
+                  meta={"effective_conviction": 8, "raw_conviction": 8}) for n in range(2)])
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE order_intents SET status='cancelled', meta_json=json_set(meta_json,'$.filled_qty',5)"
+                  " WHERE intent_id=?", (top_ups[0],))
+    assert _states(ledger) == [("AAA", "open")]  # a cancelled top-up, even partly filled, does not graduate it
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE order_intents SET status='filled' WHERE intent_id=?", (top_ups[1],))
+    assert _states(ledger) == []  # a filled top-up (8+) graduates the starter
+
+
+def test_handoff_waiting_starter_buys_are_staged(tmp_path):
+    from stock_agent.research_store import ResearchStore
+
+    ledger = make_ledger(tmp_path)
+    research = ResearchStore(ledger.store, Config)
+    ledger.store.apply_migrations()
+    for n, (symbol, raw, eff, owner) in enumerate(
+            [("AAA", 6, 6, False), ("BBB", 6, 7, False), ("CCC", 8, 8, False), ("DDD", 7, 7, True)]):
+        meta = {"raw_conviction": raw, "effective_conviction": eff}
+        if owner:
+            meta["owner_directive_added"] = "2026-11-23"
+        intent = NewIntent(symbol, "buy", f"handoff:{n}", meta=meta, session_date=NOW.date(),
+                           next_attempt_at=NOW, expires_at=NOW + timedelta(hours=4))
+        research.stage_pending_buy(f"key-000{n}", f"thesis-000{n}", intent, "none")
+    # raw 6 promoted to effective 7 is still a starter; full-size and owner buys are not
+    assert ledger.staged_starters(6, 7, now=NOW) == {"AAA": 6, "BBB": 6}
+    assert ledger.staged_starters(6, 7, now=NOW + timedelta(hours=5)) == {}  # expired handoffs drop out
+
+
+def thesis_buy(eng, symbol, grade, *, raw=None, cited=True, meta_grade=None, ref=50):
+    """An opening buy linked to a ledger thesis (grades on the thesis; optional stale meta copy)."""
+    raw = grade if raw is None else raw
+    evidence = [{"evidence_id": "issuer:0001", "url": "https://example.com/ir/0001", "title": "Results",
+                 "snippet": "Quarterly results press release.", "published_at": "2026-11-20T12:00:00+00:00"}]
+    payload = {"draft": {"symbol": symbol, "direction": "BUY",
+                         "claims": [{"text": "Results beat.", "evidence_ids": ["issuer:0001"] if cited else []}]},
+               "raw_conviction": raw, "effective_conviction": grade, "evidence": evidence,
+               "inputs_as_of": "2026-11-23T14:00:00+00:00"}
+    tid = eng.ledger.record_thesis(symbol, payload, "entry_candidate", activate=True,
+                                   generated_at=eng.now())
+    copy = meta_grade if meta_grade is not None else grade
+    ids = eng.ledger.enqueue_intents([NewIntent(
+        symbol, "buy", f"t:{symbol}:{tid}", thesis_ids=(tid,), reference_price=D(ref), origin="prescan",
+        meta={"effective_conviction": copy, "raw_conviction": copy if meta_grade is not None else raw,
+              "sector": "Technology"})])
+    return eng.ledger.get_intent(ids[0])
 
 
 def test_engine_buys_two_starters_then_refuses_a_third(world, tmp_path, monkeypatch):
@@ -210,8 +292,7 @@ def test_engine_buys_two_starters_then_refuses_a_third(world, tmp_path, monkeypa
     async def go():
         out = []
         for symbol, grade in (("AAA", 6), ("BBB", 6), ("CCC", 6), ("DDD", 8)):
-            it = enqueue(eng, symbol, "buy", ref=50, effective_conviction=grade, raw_conviction=grade)
-            out.append(await eng.execute_intent(replace(it, origin="prescan")))
+            out.append(await eng.execute_intent(thesis_buy(eng, symbol, grade)))
         return out
 
     first, second, third, full = asyncio.run(go())
@@ -252,8 +333,7 @@ def test_engine_starter_exposure_cap_is_a_distinct_code(world, tmp_path, monkeyp
     async def go():
         out = []
         for symbol in ("AAA", "BBB"):
-            it = enqueue(eng, symbol, "buy", ref=50, effective_conviction=6, raw_conviction=6)
-            out.append(await eng.execute_intent(replace(it, origin="prescan")))
+            out.append(await eng.execute_intent(thesis_buy(eng, symbol, 6)))
         return out
 
     first, second = asyncio.run(go())
@@ -273,3 +353,166 @@ def test_top_up_still_needs_eight(risk):
     assert risk.evaluate_trade(held, seven).reasons == ("top_up_conviction",)
     eight = replace(seven, raw_conviction=8, effective_conviction=8)
     assert risk.evaluate_trade(held, eight).ok
+
+
+# ------------------------------------------- release 15 risk-review fixes
+def test_unresolved_starter_commitment_is_reserved_not_zero(risk):
+    # reviewer repro: an AMBIGUOUS starter with no live order + two visible 3% starters + a 3% candidate
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    assert risk.evaluate_trade(book, six, controls=starters("BBB", "CCC")).ok  # 9% with nothing hidden
+    for state in ("in_flight", "unlinked_fill", "open"):  # open but missing from the live book
+        hidden = starters("BBB", "CCC", commitments=[("DDD", state, 6)])
+        assert risk.evaluate_trade(book, six, controls=hidden).reasons == ("starter_exposure_cap",), state
+    unknown = starters("BBB", commitments=[("DDD", "in_flight", None)])
+    assert risk.evaluate_trade(book, six, controls=unknown).reasons == ("starter_exposure_unknown",)
+
+
+def test_in_flight_starter_counts_at_least_its_tier(risk):
+    # a partly visible in-flight starter (1% working) still reserves its full 3% tier
+    book = snapshot(stock("BBB", 30, "Industrials"), cash="94000", orders=(_order("CCC", qty="10", done="0"),))
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    assert risk.evaluate_trade(book, six, controls=starters("BBB", commitments=[("CCC", "in_flight", 6)])).ok
+    three = starters("BBB", commitments=[("CCC", "in_flight", 6), ("DDD", "unlinked_fill", 6)])
+    assert risk.evaluate_trade(book, six, controls=three).reasons == ("starter_exposure_cap",)
+
+
+def test_raw_six_promoted_to_seven_is_still_a_three_percent_starter(risk):
+    # reviewer repro: raw 6 / effective 7 must not be sized as a 5% full-size buy
+    promoted = buy(qty="1", raw_conviction=6, effective_conviction=7)
+    assert risk.propose_equity_qty(snapshot(), promoted, now=NOW, controls=starters()) == 30
+    assert risk.evaluate_trade(snapshot(), replace(promoted, qty=D(31)), controls=starters()).reasons == (
+        "sizing_limit",)
+    assert risk.evaluate_trade(snapshot(), replace(promoted, qty=D(30))).reasons == ("starter_exposure_unknown",)
+    full = buy(qty="1", raw_conviction=7, effective_conviction=6)  # raw 7 demoted to 6 stays a starter too
+    assert risk.propose_equity_qty(snapshot(), full, now=NOW, controls=starters()) == 30
+
+
+def test_engine_raw_six_effective_seven_buys_a_flagged_starter(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    res = asyncio.run(eng.execute_intent(thesis_buy(eng, "AAA", 7, raw=6)))
+    assert res.status == IntentStatus.FILLED and 55 <= res.filled_qty <= 60  # 3%, not 5%
+    meta = eng.ledger.get_intent(res.intent_id).meta
+    assert meta["starter"] is True and meta["starter_grade"] == 6
+    assert any("starter (conviction 6)" in body for _sev, title, body in eng.alerts if title == "Bought AAA")
+
+
+def test_engine_sizes_from_the_ledger_thesis_not_the_staged_copy(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    stale = thesis_buy(eng, "AAA", 6, meta_grade=8)  # staged meta says 8/8, the thesis says 6/6
+    res = asyncio.run(eng.execute_intent(stale))
+    assert res.status == IntentStatus.FILLED and 55 <= res.filled_qty <= 60
+    assert eng.ledger.get_intent(res.intent_id).meta["starter"] is True
+
+
+def test_engine_opening_buy_with_a_missing_thesis_is_refused(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    it = enqueue(eng, "AAA", "buy", ref=50)
+    it = replace(it, origin="prescan", thesis_ids=("th-0000",))
+    res = asyncio.run(eng.execute_intent(it))
+    assert res.status == IntentStatus.SKIPPED and res.code == "research_stale"
+
+
+def test_engine_starter_needs_cited_dated_primary_evidence(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    for symbol in ("AAA", "BBB"):
+        world.price(symbol, 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    res = asyncio.run(eng.execute_intent(thesis_buy(eng, "AAA", 6, cited=False)))
+    assert res.status == IntentStatus.SKIPPED and res.code == "starter_no_primary_evidence"
+    assert not [o for o in world.alpaca.orders.values() if o.side == "buy"]
+    full = asyncio.run(eng.execute_intent(thesis_buy(eng, "BBB", 8, cited=False)))
+    assert full.status == IntentStatus.FILLED  # the guard is for starters only
+    did, passed = ReportBuilder(Config, ledger=eng.ledger)._daily_decisions_summary(
+        world.clock.now_et().date(), [])
+    assert any("AAA" in line and "starter (conviction 6) needs at least one cited, dated primary" in line
+               for line in passed), passed
+
+
+def test_concurrent_starters_are_serialised_by_the_capital_lock(world, tmp_path, monkeypatch):
+    # The exposure check runs before the claim, outside the ledger transaction; the capital lock
+    # (always wired by the scheduler) keeps snapshot -> risk -> claim -> submit sequential.
+    monkeypatch.setattr(Config, "STARTER_MAX_EXPOSURE_PCT", 0.04)
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    for symbol in ("AAA", "BBB"):
+        world.price(symbol, 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+
+    async def go():
+        eng._capital_lock = asyncio.Lock()
+        a, b = thesis_buy(eng, "AAA", 6), thesis_buy(eng, "BBB", 6)
+        return await asyncio.gather(eng.execute_intent(a), eng.execute_intent(b))
+
+    first, second = asyncio.run(go())
+    bought = sum(r.filled_qty or 0 for r in (first, second) if r.status == IntentStatus.FILLED)
+    assert bought * 50 <= 0.04 * 100_000 * 1.01  # together within the 4% cap
+
+
+def test_scheduler_wires_one_capital_lock():
+    import inspect
+
+    from stock_agent import scheduler
+
+    src = inspect.getsource(scheduler)
+    assert "self.capital_lock = asyncio.Lock()" in src and "capital_lock=self.capital_lock" in src
+
+
+# ------------------------------------------------------- LIVE isolation
+def test_live_mode_keeps_the_pre_release_floors(monkeypatch, risk):
+    from stock_agent.config import conviction_setting
+
+    monkeypatch.setattr(Config, "MODE", "LIVE")
+    assert conviction_setting(Config, "MIN_CONVICTION") == 7 and not is_starter(6, Config)
+    assert conviction_setting(Config, "OPTIONS_MIN_EFFECTIVE_CONVICTION") == 8
+    assert load_options_settings(Config, {}).min_effective_conviction == 8
+    live = RiskManager(Config)
+    six = buy(qty="1", raw_conviction=6, effective_conviction=6)
+    assert "conviction_floor" in live.evaluate_trade(snapshot(), six, controls=starters()).reasons
+    assert "conviction_floor" in live.evaluate_trade(
+        snapshot(), option(raw_conviction=7, effective_conviction=7)).reasons
+    monkeypatch.setattr(Config, "STARTER_ALLOW_LIVE", True)
+    monkeypatch.setattr(Config, "OPTIONS_SPREAD_7_ALLOW_LIVE", True)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 6 and is_starter(6, Config)
+    assert load_options_settings(Config, {}).min_effective_conviction == 7
+    monkeypatch.setattr(Config, "MODE", "PAPER")
+    monkeypatch.setattr(Config, "STARTER_ALLOW_LIVE", False)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 6  # PAPER is unaffected by the flags
+
+
+def test_live_isolation_settings_never_fail_startup():
+    s = load_settings({})
+    assert s.STARTER_ALLOW_LIVE is False and s.OPTIONS_SPREAD_7_ALLOW_LIVE is False
+    on = load_settings({"STARTER_ALLOW_LIVE": "true", "OPTIONS_SPREAD_7_ALLOW_LIVE": "true"})
+    assert on.STARTER_ALLOW_LIVE is True and on.OPTIONS_SPREAD_7_ALLOW_LIVE is True
+
+
+# ------------------------------------------------- research gate extras
+def _owner_thesis(grade):
+    return {**_thesis(grade, job="prescan"), "adjustment_reason": "owner_directive",
+            "owner_directive_added": "2026-11-23", "owner_conviction": grade, "generated_at": None}
+
+
+def test_cautious_owner_stock_buy_at_seven_now_passes_the_floor():
+    # documented, accepted change: cautious floor is base + 1 = 7, so an owner 7 is no longer floored
+    seven = _gate(_owner_thesis(7), risk_off=True).is_entry_eligible("ABC", NOW, allow_owner=True)
+    assert "conviction_below_floor_or_invalid" not in seven.reasons
+    six = _gate(_owner_thesis(6), risk_off=True).is_entry_eligible("ABC", NOW, allow_owner=True)
+    assert "conviction_below_floor_or_invalid" in six.reasons
+
+
+def test_risk_off_that_raises_counts_as_risk_off():
+    def broken(_now):
+        raise RuntimeError("macro state unreadable")
+
+    health = SimpleNamespace(research_entry_blockers=lambda *_: (), risk_off=broken)
+    ledger = SimpleNamespace(current_thesis=lambda _: SimpleNamespace(thesis_id="thesis", payload=_thesis(6)))
+    refused = ResearchGate(ledger, health, Config).is_entry_eligible("ABC", NOW)
+    assert not refused.ok and "conviction_below_floor_or_invalid" in refused.reasons
+    ledger7 = SimpleNamespace(current_thesis=lambda _: SimpleNamespace(thesis_id="thesis", payload=_thesis(7)))
+    assert ResearchGate(ledger7, health, Config).is_entry_eligible("ABC", NOW).ok

@@ -3,9 +3,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Protocol
 
-from stock_agent.config import Config, conviction_setting, is_starter
+from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
 from stock_agent.ledger import BookSnapshot, OpenOrder
 from stock_agent.research_gate import OwnerEntryProof
 
@@ -319,10 +319,11 @@ class OwnerOptionScope:
 class StarterBook:
     """Starter (below full-size conviction) stock exposure already committed.
 
-    ``symbols``: open starter positions and in-flight starter buys (valued from the live book).
-    ``staged``: queued, not yet claimed starter buys, symbol -> grade (valued at their size tier).
+    ``commitments``: ``(symbol, state, grade)`` from ``Ledger.starter_commitments``; state is
+    ``open``, ``in_flight`` or ``unlinked_fill``. ``staged``: queued or handoff-waiting starter
+    buys, symbol -> grade, valued at their size tier.
     """
-    symbols: frozenset[str] = frozenset()
+    commitments: tuple[tuple[str, str, int | None], ...] = ()
     staged: Mapping[str, int] = field(default_factory=dict)
 
 
@@ -818,7 +819,7 @@ class RiskManager:
             entry_value = qty * (max(price, mark) if kind == TradeKind.ADD else price)
             if entry_value > target - held:
                 return RiskVerdict(False, ("sizing_limit",), projection.totals())
-            if kind == TradeKind.BUY and is_starter(intent.effective_conviction, self.config):
+            if kind == TradeKind.BUY and is_starter(self._sizing_grade(intent, kind, controls), self.config):
                 over = self._starter_exposure_over(projection, symbol, entry_value, controls)
                 if over:
                     return RiskVerdict(False, (over,), projection.totals())
@@ -851,22 +852,40 @@ class RiskManager:
 
     def _starter_exposure_over(self, book: _Projection, symbol: str, entry_value: Decimal,
                                controls: RiskControls) -> str | None:
-        """Open + in-flight + staged starter exposure plus this buy must fit STARTER_MAX_EXPOSURE_PCT."""
+        """Open + in-flight + staged starter exposure plus this buy must fit STARTER_MAX_EXPOSURE_PCT.
+
+        Each committed symbol counts at the larger of its live value (holding plus pending
+        orders) and its reserved value. An in-flight or unlinked-filled starter reserves its
+        tier size; an open starter reserves its tier only when the live book shows nothing
+        for it, so missing evidence is never valued at $0. An unknown grade fails closed.
+        """
         starters = controls.starter_book
         if starters is None:
             return "starter_exposure_unknown"
-        used = Decimal(0)
-        for sym in starters.symbols:
+        live: dict[str, Decimal] = {}
+        reserved: dict[str, Decimal] = {}
+        for sym, state, grade in starters.commitments:
+            sym = sym.strip().upper()
             if sym == symbol:
                 continue
-            stock = book.stocks.get(sym)
-            if stock is not None and stock.qty > 0:
-                used += stock.qty * stock.mark
-            pending = book.pending_values.get(sym)
-            if pending is not None:
-                used += pending[1]
+            tier = self.config.CONVICTION_SIZE_MAP.get(grade) if type(grade) is int else None
+            if tier is None:
+                return "starter_exposure_unknown"
+            if sym not in live:
+                value = Decimal(0)
+                stock = book.stocks.get(sym)
+                if stock is not None and stock.qty > 0:
+                    value += stock.qty * stock.mark
+                pending = book.pending_values.get(sym)
+                if pending is not None:
+                    value += pending[1]
+                live[sym] = value
+            if state != "open" or live[sym] <= 0:
+                reserved[sym] = reserved.get(sym, Decimal(0)) + _decimal(tier) * book.equity
+        used = sum((max(value, reserved.get(sym, Decimal(0))) for sym, value in live.items()), Decimal(0))
         for sym, grade in starters.staged.items():
-            if sym == symbol or sym in starters.symbols:
+            sym = sym.strip().upper()
+            if sym == symbol or sym in live:
                 continue
             tier = self.config.CONVICTION_SIZE_MAP.get(grade)
             if tier is None:
@@ -875,6 +894,12 @@ class RiskManager:
         if used + entry_value > self._ratio("STARTER_MAX_EXPOSURE_PCT") * book.equity:
             return "starter_exposure_cap"
         return None
+
+    def _sizing_grade(self, intent: TradeIntent, kind: TradeKind, controls: RiskControls) -> Any:
+        """Ordinary stock buys: a raw grade below full size is sized as a starter."""
+        if kind == TradeKind.BUY and controls.owner_entry is None:
+            return sizing_grade(intent.raw_conviction, intent.effective_conviction, self.config)
+        return intent.effective_conviction
 
     def propose_equity_qty(
         self, snapshot: "BookSnapshot", intent: TradeIntent, *,
@@ -1362,7 +1387,7 @@ class RiskManager:
                                  else intent.stop_distance)
         if not self._ratio("STOP_LOSS_PCT_MIN") <= stop_distance <= self._ratio("STOP_LOSS_PCT_MAX"):
             return Decimal(0), Decimal(0), "invalid_stop_distance"
-        tier = self.config.CONVICTION_SIZE_MAP.get(intent.effective_conviction)
+        tier = self.config.CONVICTION_SIZE_MAP.get(self._sizing_grade(intent, kind, controls))
         if tier is None:
             return Decimal(0), Decimal(0), "invalid_sizing_tier"
         pct = min(self._ratio("MAX_POSITION_PCT"), _decimal(tier),

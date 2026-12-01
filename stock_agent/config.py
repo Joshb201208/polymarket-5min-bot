@@ -318,6 +318,10 @@ class Settings(BaseModel):
     OWNER_OPTION_MIN_CONVICTION: int = Field(default=8, ge=1, le=10)
     STARTER_MAX_PER_SESSION: int = Field(default=2, ge=0, le=100)
     STARTER_MAX_EXPOSURE_PCT: float = Field(default=0.09, gt=0.0, le=1.0)
+    # LIVE-mode isolation: with these off, LIVE keeps the pre-release floors (stock 7, spreads 8).
+    STARTER_ALLOW_LIVE: bool = False
+    OPTIONS_SPREAD_7_ALLOW_LIVE: bool = False
+    OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION: int = Field(default=8, ge=1, le=10)
     CONVICTION_SIZE_MAP: dict[int, float] = Field(
         default_factory=lambda: dict(_DEFAULT_CONVICTION_SIZE_MAP)
     )
@@ -810,12 +814,42 @@ def _sync_config_class(settings: Settings) -> None:
         setattr(Config, name, val)
 
 
-def conviction_setting(config: Any, name: str) -> int:
-    """A conviction floor from `config`, falling back to the code default for fakes."""
+def _raw_conviction_setting(config: Any, name: str) -> int:
     value = getattr(config, name, None)
     if type(value) is int:
         return value
     return int(Settings.model_fields[name].default)
+
+
+def is_paper(config: Any) -> bool:
+    """Only an explicit PAPER mode counts as paper; anything else gets the LIVE guards."""
+    return str(getattr(config, "MODE", "") or "").strip().upper() == "PAPER"
+
+
+def conviction_setting(config: Any, name: str) -> int:
+    """A conviction floor from `config`, falling back to the code default for fakes.
+
+    LIVE isolation: outside PAPER, unless STARTER_ALLOW_LIVE, the stock floor is the
+    full-size floor (no starters); unless OPTIONS_SPREAD_7_ALLOW_LIVE, the spread floor is
+    OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION.
+    """
+    value = _raw_conviction_setting(config, name)
+    if not is_paper(config):
+        if name == "MIN_CONVICTION" and getattr(config, "STARTER_ALLOW_LIVE", False) is not True:
+            value = max(value, _raw_conviction_setting(config, "CONVICTION_FULL_SIZE_MIN"))
+        elif (name == "OPTIONS_MIN_EFFECTIVE_CONVICTION"
+              and getattr(config, "OPTIONS_SPREAD_7_ALLOW_LIVE", False) is not True):
+            value = max(value, _raw_conviction_setting(config, "OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION"))
+    return value
+
+
+def sizing_grade(raw: Any, effective: Any, config: Any) -> Any:
+    """The grade an ordinary stock buy is sized and tagged at: a raw grade below the
+    full-size floor is never promoted to full size by the +/-1 adjustment."""
+    full_min = conviction_setting(config, "CONVICTION_FULL_SIZE_MIN")
+    if type(raw) is int and type(effective) is int and raw < full_min:
+        return min(effective, full_min - 1)
+    return effective
 
 
 def is_starter(grade: Any, config: Any) -> bool:
@@ -843,6 +877,8 @@ __all__ = [
     "SettingsError",
     "conviction_label",
     "conviction_setting",
+    "is_paper",
     "is_starter",
+    "sizing_grade",
     "load_settings",
 ]

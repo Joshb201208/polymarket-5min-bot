@@ -109,7 +109,11 @@ class ResearchGate:
         raw_floor = max(base, conviction_setting(self.config, "OPTIONS_MIN_RAW_CONVICTION")) if (
             direction is Direction.BEARISH) else base
         risk_off = getattr(self.health, "risk_off", None)
-        if risk_off is not None and risk_off(utc_now) is not False:  # unreadable counts as risk-off
+        try:
+            regime_off = risk_off is not None and risk_off(utc_now) is not False
+        except Exception:  # noqa: BLE001 - unreadable counts as risk-off
+            regime_off = True
+        if regime_off:  # unreadable counts as risk-off
             floor = max(floor, base + conviction_setting(self.config, "CONVICTION_RISK_OFF_STEP"))
         owner_entry = None
         owner_record = payload.get("adjustment_reason") == OWNER_DIRECTIVE or "owner_directive_added" in payload
