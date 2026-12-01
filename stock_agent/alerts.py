@@ -1781,6 +1781,20 @@ def _classify_risk_token(
             f"Could not buy {sym} because our per-trade stop-loss risk budget sized the order below one share.",
         )
 
+    if norm == "starter_session_cap":
+        return (
+            "starter_session_cap",
+            f"Skipped the starter (conviction 6) buy of {sym} because the per-session starter-buy limit was reached.",
+        )
+
+    if norm in {"starter_exposure_cap", "starter_exposure_unknown"}:
+        why = ("total open and pending starter positions are at their equity cap" if norm == "starter_exposure_cap"
+               else "open starter exposure could not be read")
+        return (
+            norm,
+            f"Skipped the starter (conviction 6) buy of {sym} because {why}.",
+        )
+
     if norm == "entries_paused":
         return (
             "entries_paused",
