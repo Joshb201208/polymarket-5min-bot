@@ -1128,8 +1128,11 @@ class RiskManager:
                             bool(order.legs) and all(getattr(leg, "position_intent", None)
                                                      in {"buy_to_close", "sell_to_close"} for leg in order.legs)
                         )
-                        if limit < 0 and closing:
-                            continue  # Credit not usable before fill.
+                        if limit <= 0 and closing:
+                            # A closing credit (< 0) or a zero-price close (the worthless
+                            # near-expiry ladder sends 0.00) can never require cash: nothing
+                            # to reserve, and its credit is not usable before the fill.
+                            continue
                         if limit <= 0:
                             raise ValueError("open option debit has no executable upper bound")
                         reserve = quantity * limit * 100
