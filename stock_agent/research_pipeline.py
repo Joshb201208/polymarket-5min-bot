@@ -189,7 +189,9 @@ def _safe_previous(thesis) -> dict | None:
     )}
 
 
-def _scheduled_entry_grade(thesis, symbol, session, now) -> int | None:
+def _scheduled_entry_grade(thesis, symbol, session, now, floor: int = 6) -> int | None:
+    # `floor` is the configured ordinary stock floor, so only a BUY that could still be
+    # admitted is protected from replacement by a neutral single-story review.
     if thesis is None or thesis.role is not ThesisRole.ENTRY_CANDIDATE or now >= session.closes_at:
         return None
     job = thesis.payload.get("job")
@@ -202,7 +204,7 @@ def _scheduled_entry_grade(thesis, symbol, session, now) -> int | None:
             and now.astimezone(NY).date() == session.date
             and isinstance(draft, dict) and draft.get("direction") == Direction.BUY
             and isinstance(draft.get("thesis_break"), str) and draft["thesis_break"].strip()
-            and type(grade) is int and 6 <= grade <= 10):
+            and type(grade) is int and floor <= grade <= 10):
         return grade
     return None
 
@@ -788,7 +790,7 @@ class ResearchPipeline:
         baseline = self.ledger.last_filled_thesis(position_id) if position_id else None
         current = self.ledger.current_thesis(symbol)
         scheduled_entry_grade = (
-            _scheduled_entry_grade(current, symbol, session, now)
+            _scheduled_entry_grade(current, symbol, session, now, conviction_setting(self.config, "MIN_CONVICTION"))
             if kind in {"news", "market_move"} and holding is None and owner is None and reanchor is None else None
         )
         evidence = {
@@ -1026,7 +1028,9 @@ class ResearchPipeline:
                     preserve_scheduled = (
                         fresh_book is not None and not any(h.symbol == symbol and h.qty > 0 for h in fresh_book.holdings)
                         and active is not None and active.thesis_id == current.thesis_id
-                        and _scheduled_entry_grade(active, symbol, session, checked_at) is not None
+                        and _scheduled_entry_grade(
+                            active, symbol, session, checked_at, conviction_setting(self.config, "MIN_CONVICTION"),
+                        ) is not None
                     )
                     if preserve_scheduled:
                         payload["retained_scheduled_thesis_id"] = active.thesis_id

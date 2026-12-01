@@ -430,3 +430,25 @@ def test_common_execution_cap_journals_excess_without_order(world, tmp_path, mon
     assert [(r["stage"], r["symbol"], r["origin"]) for r in rows] == [
         ("skipped", symbol, origin) for symbol, origin in entries[expected:]
     ]
+
+
+@pytest.mark.parametrize(("floor", "grade", "kept"), [(6, 6, True), (7, 6, False), (7, 7, True), (5, 5, True)])
+def test_scheduled_entry_retention_follows_the_configured_stock_floor(floor, grade, kept):
+    from stock_agent.research_pipeline import _scheduled_entry_grade
+
+    session = Session(START.date(), START - timedelta(minutes=30), START + timedelta(hours=5))
+    thesis = SimpleNamespace(
+        role=ThesisRole.ENTRY_CANDIDATE, decision_id=f"prescan:{session.date}:ABC", generated_at=START - timedelta(hours=1),
+        payload={"job": "prescan", "effective_conviction": grade,
+                 "draft": {"direction": "BUY", "thesis_break": "Reported margins revert"}},
+    )
+    assert _scheduled_entry_grade(thesis, "ABC", session, START, floor) == (grade if kept else None)
+
+
+def test_live_mode_without_starter_flag_does_not_retain_a_grade_six_scheduled_buy():
+    from stock_agent.config import conviction_setting
+
+    live = SimpleNamespace(MODE="LIVE", MIN_CONVICTION=6, CONVICTION_FULL_SIZE_MIN=7)
+    paper = SimpleNamespace(MODE="PAPER", MIN_CONVICTION=6, CONVICTION_FULL_SIZE_MIN=7)
+    assert conviction_setting(live, "MIN_CONVICTION") == 7
+    assert conviction_setting(paper, "MIN_CONVICTION") == 6
