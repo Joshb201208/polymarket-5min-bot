@@ -1037,7 +1037,7 @@ class ResearchPipeline:
             "reason": "owner_directive_unavailable", "input": reason, **(failure_codes or {}),
         })
         funnel.rejected_by_reason["owner_directive_unavailable"] += 1
-        self._owner_event(owner, "unavailable", input=reason)
+        self._owner_event(owner, "unavailable", input=reason, **(failure_codes or {}))
         await self._owner_alert(owner, "unavailable", reason)
 
     def _defer_prescan_confirmation(self, key, thesis_id, attempts) -> None:

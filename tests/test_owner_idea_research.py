@@ -107,6 +107,64 @@ def test_owner_decision_is_priced_evidence_bound_and_never_silently_abstains(
             assert FILING in alerts[0][0][2]
 
 
+@pytest.mark.parametrize(("evidence_frame", "code", "backup_grounded"), [
+    (None, "no_search_frame", True),
+    ({"type": "search_results", "results": []}, "empty_web_results", False),
+    ({"type": "search_results", "results": [{"url": "file:///private"}]}, "rejected_web_results", False),
+    ({"type": "search_results", "results": [{"url": FILING, "content": ""}]}, "blank_page_content", False),
+])
+def test_ungrounded_owner_answer_tries_metered_fallback_and_never_buys_without_grounding(
+    tmp_path, monkeypatch, caplog, evidence_frame, code, backup_grounded,
+):
+    clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
+    directive = FocusItem("ABC", None, "Veto if reported margins reverse.", START.date() - timedelta(days=2),
+                          START.date() + timedelta(days=5), stance="bullish", owner_conviction=8)
+    calls = []
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        calls.append(req.url.host)
+        rows = ledger.store.query("SELECT reserved_microusd, exit_work FROM research_usage")
+        assert len(rows) == len(calls) and all(row[0] > 0 and not row[1] for row in rows)
+        if req.url.host == "api.perplexity.ai":
+            direction = "BUY" if not backup_grounded else "INSUFFICIENT_EVIDENCE"
+            raw = _reply(body, direction=direction, stop=17 if direction == "BUY" else None).json()
+            raw["output"] = ([evidence_frame] if evidence_frame else []) + raw["output"][1:]
+        else:
+            assert openai_search_pass(body) == (len(calls) == 2)
+            raw = _reply(body, direction="AVOID", stop=None).json()
+            if not backup_grounded:
+                raw["output"] = raw["output"][1:]
+        raw["usage"] = {"input_tokens": 500, "output_tokens": 200}
+        return httpx.Response(200, json=raw)
+
+    async def run():
+        await ledger.refresh("fixture")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            pipe = make_pipe(http)
+            pipe.directives = lambda **_: {"ABC": directive}
+            monkeypatch.setattr(pipe.analyst.llm, "_routes", lambda *_: [
+                ModelRoute("perplexity", "anthropic/claude-sonnet-5-5"), ModelRoute("openai", "gpt-6-luna"),
+            ])
+            _prescan(pipe, clock)
+            outcome = await pipe.run("prescan")
+            await pipe.run("prescan")  # Not another redraw for the same key.
+            return outcome, pipe.store.work_state(f"prescan:{START.date()}:ABC")
+
+    outcome, work = asyncio.run(run())
+    assert not outcome.intents and not outcome.option_candidates
+    assert calls == ["api.perplexity.ai"] + ["api.openai.com"] * (2 if backup_grounded else 1)
+    event, = ledger.journal.read({"research.owner_directive"})
+    assert ledger.owner_directive_vetoed("ABC", directive.added) is backup_grounded
+    assert event["outcome"] == ("vetoed" if backup_grounded else "unavailable")
+    if not backup_grounded:
+        expected = [f"perplexity:{code}", "openai:missing_web_evidence"]
+        assert event["failure_codes"] == expected
+        assert json.loads(work["details_json"])["failure_codes"] == expected
+    assert f"Research perplexity route failed (owner grounding, code={code})" in caplog.text
+    assert "file:///private" not in caplog.text
+
+
 def test_daily_cadence_only_adds_forced_review_in_preopen_prescan(tmp_path):
     clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
     seen = []

@@ -24,7 +24,7 @@ from stock_agent.research_schemas import (
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=StrictModel)
 _OUTPUT = 1_800
-_PERPLEXITY_GROUNDED_OUTPUT = 4_096
+_PERPLEXITY_GROUNDED_OUTPUT = 8_192
 _INPUT_BUDGET = 48_000
 _SEARCH_TOKENS = 2_500
 _OPENAI_SEARCH_WINDOW = 128_000
@@ -45,7 +45,8 @@ _PROVIDER_CODES = frozenset({
     "authentication_error", "permission_error", "overloaded_error", "server_error", "api_error",
     "max_output_tokens", "max_tokens", "max_steps", "content_filter", "cancelled", "canceled",
     "invalid_tool_input", "unavailable", "max_uses_exceeded", "too_many_requests",
-    "query_too_long", "request_too_large", "blank_page_content",
+    "query_too_long", "request_too_large", "blank_page_content", "missing_web_evidence",
+    "no_search_frame", "empty_web_results", "rejected_web_results",
 })
 _OUTPUT_CODES = frozenset({
     "response_json", "response_envelope", "answer_empty", "answer_too_large", "answer_json",
@@ -316,9 +317,15 @@ class LLMClient:
                 if not self._available(route, now):
                     continue
                 try:
-                    reuse_owner = bool(route_index and request.grounded and (owner_web or request.owner_evidence))
+                    reuse_owner = bool(route_index and request.grounded and (
+                        owner_web or (request.owner_evidence and not any(err.kind == "no_grounding" for err in attempts))
+                    ))
                     response = await self._execute(route, request, blob, frozen_web=owner_web if reuse_owner else None,
                                                    observe=remember if owner_as_of and not reuse_owner else None)
+                    missing_grounding = request.grounded and not response.evidence and not (
+                        reuse_owner and request.owner_evidence
+                    )
+                    grounding_code = response.grounding_code or "missing_web_evidence"
                     normalization_notes = {}
                     try:
                         value = strict_json(request.value_type, response.text, normalization_notes=normalization_notes)
@@ -329,6 +336,9 @@ class LLMClient:
                             item["loc"] == ("direction",) and item["type"] == "literal_error"
                             for item in issues
                         ):
+                            if missing_grounding:
+                                raise ProviderError(route.provider, route.model, "no_grounding",
+                                                    code=grounding_code) from None
                             # A complete thesis with a disallowed owner vote is still a decision.
                             attempts.append(ProviderError(route.provider, route.model, "decision_rejected",
                                                           code="schema_direction", schema_issues=safe_issues))
@@ -351,9 +361,9 @@ class LLMClient:
                     except ValueError:
                         raise ProviderError(route.provider, route.model, "invalid_output", code="answer_json",
                                             schema_issues=("$:json_invalid",)) from None
-                    if request.grounded and not response.evidence and not (reuse_owner and request.owner_evidence):
+                    if missing_grounding:
                         raise ProviderError(route.provider, route.model, "no_grounding", has_answer=True,
-                                            code=response.grounding_code)
+                                            code=grounding_code)
                     try:
                         if request.validate:
                             request.validate(value, response.evidence)
@@ -381,6 +391,12 @@ class LLMClient:
                     )
                 except ProviderError as error:
                     attempts.append(error)
+                    if request.local_decision_validation and error.kind == "no_grounding":
+                        # A response without grounding is not the owner's one
+                        # decision. Log it but don't mark the provider sick.
+                        logger.warning("Research %s route failed (owner grounding, code=%s)",
+                                       route.provider, error.safe_code)
+                        continue
                     if request.single_review and error.has_answer:
                         break
                     # Transport failures never count as an owner's one decision.
@@ -456,7 +472,7 @@ class LLMClient:
             # tool already returned results. Only evidence feeds pass two.
             evidence = self._evidence(route.provider, grounded_data)
             if not evidence:
-                raise ProviderError(route.provider, route.model, "no_grounding")
+                raise ProviderError(route.provider, route.model, "no_grounding", code="missing_web_evidence")
             original = json.loads(blob)
             if route.provider == "openai" or request.local_decision_validation:
                 # Only supplied sources may be resolved by the second pass.
@@ -519,7 +535,8 @@ class LLMClient:
                         raise
                     grounding_code = error.safe_code
             if live and not evidence and not request.single_review:
-                raise ProviderError(route.provider, route.model, "no_grounding", code=grounding_code)
+                raise ProviderError(route.provider, route.model, "no_grounding",
+                                    code=grounding_code or "missing_web_evidence")
         if not text or len(text.encode()) > 22_000:
             raise ProviderError(route.provider, route.model, "invalid_output",
                                 code="answer_too_large" if text else "answer_empty")
@@ -530,11 +547,19 @@ class LLMClient:
     def _require_completed(route: ModelRoute, data: dict) -> None:
         if data.get("status") != "completed" or data.get("error") or data.get("incomplete_details"):
             incomplete, error = data.get("incomplete_details"), data.get("error")
-            raise ProviderError(route.provider, route.model, "incomplete_output", code=_provider_code(
+            code = _provider_code(
                 incomplete.get("reason") if isinstance(incomplete, dict) else None,
                 error.get("code") if isinstance(error, dict) else None,
                 error.get("type") if isinstance(error, dict) else None,
-            ))
+            )
+            if route.provider == "perplexity" and code == "max_output_tokens":
+                usage = _dict(data.get("usage"))
+                output = data.get("output")
+                logger.info("Research perplexity hit run token cap (output_tokens=%s, search_frames=%s, messages=%s, "
+                            "reported_tool_reasoning_tokens=%s)", _safe_token_count(usage.get("output_tokens")),
+                            _frame_count(output, "search_results"), _frame_count(output, "message"),
+                            _reported_tool_reasoning_tokens(usage))
+            raise ProviderError(route.provider, route.model, "incomplete_output", code=code)
 
     def _payload(self, route: ModelRoute, request: LLMRequest, blob: str, *, evidence_pass: bool = False) -> dict:
         schema = transport_schema(request.value_type, provider=route.provider, best_ideas=request.best_ideas)
@@ -561,6 +586,17 @@ class LLMClient:
                 body["response_format"]["json_schema"]["strict"] = True
             if request.grounded:
                 body["max_output_tokens"] = _PERPLEXITY_GROUNDED_OUTPUT
+                body["instructions"] += (
+                    "\nKeep the final answer concise: aim for 1–3 short supported claims, short summary "
+                    "and cases, and only material risks/catalysts. For web claims use the exact returned URL "
+                    "(preferred) or exact returned result ID as a JSON string; do not cite display ordinals "
+                    "or invent identifiers. Use supplied evidence IDs exactly as written."
+                )
+                if request.local_decision_validation:
+                    body["instructions"] += (
+                        "\nBefore deciding, use web_search for recent dated issuer/SEC evidence and check "
+                        "the owner invalidation. Do not treat successful JSON formatting as evidence."
+                    )
                 body["max_tool_calls"] = _TOOL_CALLS
                 body["tools"] = [{
                     "type": "web_search", "max_results": 8, "max_tokens": _SEARCH_TOKENS,
@@ -699,13 +735,16 @@ class LLMClient:
     def _evidence(self, provider: str, data: dict) -> tuple[Evidence, ...]:
         rows = []
         claude_search_limit = False
+        search_frame = False
         contents = data.get("content", ()) if provider == "anthropic" else data.get("output", ())
         for item in contents:
             kind = item.get("type")
             if kind == "search_results":
+                search_frame = True
                 rows.extend((row, "perplexity_search" if provider == "perplexity" else None)
-                            for row in item.get("results", ()))
+                            for row in item.get("results") or ())
             elif kind == "web_search_call":
+                search_frame = True
                 if item.get("status") not in {None, "completed"}:
                     raise ProviderError(provider, "", "search_failed")
                 rows.extend((row, None) for row in (item.get("action") or {}).get("sources") or ())
@@ -724,7 +763,7 @@ class LLMClient:
                                 for row in piece.get("annotations", ()) if row.get("type") == "url_citation")
             elif kind == "text":
                 rows.extend((row, None) for row in item.get("citations") or ())
-        found: dict[str, Evidence] = {}
+        found: dict[str | tuple[str, str], Evidence] = {}
         annotated = {}
         blocked = {
             _web_url_key(row["url"]) for row, _ in rows if isinstance(row.get("url"), str) and _public_url(row["url"])
@@ -735,6 +774,16 @@ class LLMClient:
             logger.warning("Research %s dropped web results (code=blank_page_content, count=%d)", provider, len(blocked))
         claude_result = False
         now = self.now()
+        # Perplexity IDs are numeric on the wire and can also appear as
+        # strings. Different searches can return the same URL with a new ID.
+        # Preserve these exact aliases, but never trust an ID that points to
+        # more than one page (including an explicitly blocked page).
+        result_urls: dict[str, set[str]] = {}
+        if provider == "perplexity":
+            for row, _ in rows:
+                url, result_id = row.get("url"), _result_id(row.get("id"))
+                if result_id is not None and isinstance(url, str):
+                    result_urls.setdefault(result_id, set()).add(_web_url_key(url) if _public_url(url) else url)
         for row, source in rows:
             url = row.get("url")
             if not isinstance(url, str) or len(url) > 500 or not _public_url(url) or _web_url_key(url) in blocked:
@@ -743,8 +792,10 @@ class LLMClient:
                 claude_result = True
             if source == "openai_citation":
                 annotated[url] = None
-            evidence_id = str((row.get("id") if provider != "openai" else None)
-                              or hashlib.sha256(url.encode()).hexdigest()[:16])
+            raw_id = _result_id(row.get("id")) if provider != "openai" else None
+            if raw_id is not None and len(result_urls.get(raw_id, ())) > 1:
+                raw_id = None
+            evidence_id = raw_id if raw_id is not None else hashlib.sha256(url.encode()).hexdigest()[:16]
             if source == "perplexity_search":
                 published = utc_datetime(row.get("published_at"))
                 day_bound = _earliest_publication(row.get("date"), now) if published is None else None
@@ -758,7 +809,8 @@ class LLMClient:
                 snippet=str(row.get("content") or row.get("page_content") or row.get("snippet")
                             or row.get("cited_text") or "")[:800],
             )
-            prior = found.setdefault(url, item)
+            key = (_web_url_key(url), evidence_id) if source == "perplexity_search" else url
+            prior = found.setdefault(key, item)
             if source == "openai_citation" and prior is not item:
                 # The tool source list often contains only URLs; keep citation
                 # titles without replacing real metadata from the same URL.
@@ -768,9 +820,41 @@ class LLMClient:
             raise ProviderError(provider, "", "no_grounding", code="blank_page_content")
         if claude_search_limit and not claude_result:
             raise ProviderError(provider, "", "search_failed", code="max_uses_exceeded")
+        if provider == "perplexity" and not found:
+            code = "rejected_web_results" if rows else "empty_web_results" if search_frame else "no_search_frame"
+            raise ProviderError(provider, "", "no_grounding", code=code)
         if annotated:
             found = {**{url: found[url] for url in annotated}, **found}
         return tuple(found.values())[:16]
+
+
+def _result_id(value: object) -> str | None:
+    return str(value) if type(value) is int or (isinstance(value, str) and value.strip()) else None
+
+
+def _safe_token_count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 1_000_000 else None
+
+
+def _dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _reported_tool_reasoning_tokens(usage: dict) -> int | None:
+    counts = []
+    for tool in _dict(usage.get("tool_calls_details")).values():
+        rows = _dict(tool).get("token_usage")
+        if isinstance(rows, list):
+            for row in rows:
+                details = _dict(_dict(row).get("output_tokens_details"))
+                if (count := _safe_token_count(details.get("reasoning_tokens"))) is not None:
+                    counts.append(count)
+    return _safe_token_count(sum(counts)) if counts else None
+
+
+def _frame_count(output: object, kind: str) -> int | None:
+    return (sum(isinstance(item, dict) and item.get("type") == kind for item in output)
+            if isinstance(output, list) else None)
 
 
 def _earliest_publication(value: object, now: datetime) -> datetime | None:
