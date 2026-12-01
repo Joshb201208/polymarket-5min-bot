@@ -11,7 +11,7 @@ import pytest
 from stock_agent.fundamentals_service import FundamentalsService
 from stock_agent.health import ProviderHealthRegistry
 from stock_agent.news_service import NewsService
-from stock_agent.research_pipeline import ResearchPipeline, SourceUnavailable
+from stock_agent.research_pipeline import ResearchPipeline, SourceUnavailable, news_evidence_fingerprint
 from stock_agent.research_sources import ResearchSources
 from stock_agent.state_store import StateStore
 
@@ -123,6 +123,18 @@ def test_owner_handoff_news_requires_fresh_issuer_catalysts_without_focus_boost(
         ordinary = await source.handoff_material_news("NVDA", after, NOW)
         owner = await source.handoff_material_news("NVDA", after, NOW, owner=True)
         assert len(ordinary) == 6  # Capped at 6 newest stories with materiality_score >= 5
+        excluded = frozenset({news_evidence_fingerprint(ordinary[0])})
+        others = await source.handoff_material_news("NVDA", after, NOW, exclude_fingerprints=excluded)
+        assert len(others) == 6 and ordinary[0].evidence_id not in {ev.evidence_id for ev in others}
+        assert await source.handoff_material_news("NVDA", after, NOW, owner=True, exclude_fingerprints=excluded) == owner
+
+        async def poll_revised(*_a, **_kw):
+            revised = item(ordinary[0].evidence_id, "NVIDIA revises the timing of its earnings announcement")
+            return SimpleNamespace(ok=True, as_of=NOW, covered_symbols={"NVDA"}, items=(revised,))
+
+        revised_source = ResearchSources(None, SimpleNamespace(poll_news=poll_revised), list_universe=None)
+        revised = await revised_source.handoff_material_news("NVDA", after, NOW, exclude_fingerprints=excluded)
+        assert [ev.evidence_id for ev in revised] == [ordinary[0].evidence_id]
         # Verify with plenty of room (test exact blocking set without 6-item cap hiding any noise):
         assert {ev.evidence_id for ev in owner} <= {
             "cuts_guidance",

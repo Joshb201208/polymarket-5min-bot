@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from stock_agent.analyst import EXIT_PROMPT_VERSION, Analyst, ResearchInput
+from stock_agent.analyst import EXIT_PROMPT_VERSION, Analyst, ResearchInput, _source_key
 from stock_agent.ledger import BookSnapshot, IntentStatus, JobStatus, NewIntent, StaleBook, ThesisRole
 from stock_agent.llm_client import ModelRoute, ProviderUnavailable, SCHEDULED_REVIEW_TRANSPORT_SECONDS
 from stock_agent.research_focus import FocusItem, focus_symbols, owner_backed
@@ -28,6 +28,7 @@ _INPUT_BLOCKERS = {"broker_book_blocked", "broker_book_unavailable", "quote_stal
                    "news_stale_or_unavailable", "llm_unavailable", "research_health_unavailable"}
 _FRESH_SET = "research:fresh_scheduled_set"
 _SCHEDULED = {"prescan", "weekly", "midweek"}
+MATERIAL_NEWS_MIN_SCORE = 5
 # Every scheduled job gets the longer web-search allowance; leaving one out
 # makes its grounded reviews time out before the provider answers.
 _LONG_SEARCH = _SCHEDULED | {"market_move"}
@@ -200,9 +201,44 @@ def _scheduled_entry_grade(thesis, symbol, session, now) -> int | None:
             and now.astimezone(NY).date() == session.date
             and isinstance(draft, dict) and draft.get("direction") == Direction.BUY
             and isinstance(draft.get("thesis_break"), str) and draft["thesis_break"].strip()
-            and type(grade) is int and 7 <= grade <= 10):
+            and type(grade) is int and 6 <= grade <= 10):
         return grade
     return None
+
+
+def _material_entry_update(story, evidence, evidence_ids, scheduled_as_of) -> bool:
+    # Match the live-news and re-anchor threshold, independently of the model.
+    if story is not None and story.issuer_specific and story.materiality >= MATERIAL_NEWS_MIN_SCORE:
+        return True
+    refs = {_source_key(ref) for ref in evidence_ids}
+    for item in evidence:
+        if not ({item.evidence_id, _source_key(item.url)} & refs):
+            continue
+        # A low-scoring direct issuer trigger is also ambiguous if cited as
+        # a dated fact; we don't infer whether its domain is first party.
+        issuer_trigger = (
+            story is not None and story.issuer_specific
+            and _source_key(item.url) == _source_key(story.evidence.url)
+        )
+        if not (_edgar_filing(item.url) or issuer_trigger):
+            continue
+        if item.published_at is None or scheduled_as_of is None:
+            return True
+        # A day-only date may span time zones. If its latest possible instant
+        # could be newer than the scheduled review, don't retain the BUY.
+        upper = item.published_at + timedelta(hours=50 if item.date_precision == "day" else 0)
+        if upper > scheduled_as_of:
+            return True
+    return False
+
+
+def news_evidence_fingerprint(item: Evidence) -> str:
+    # Retrieval time varies by poll. A changed publication, URL, headline
+    # or excerpt must be checked again even if the vendor reuses the story ID.
+    return hashlib.sha256(json.dumps((
+        item.evidence_id, item.url, item.published_at.isoformat() if item.published_at else None,
+        item.title, item.snippet, item.date_precision,
+    ), ensure_ascii=False).encode()).hexdigest()
 
 
 def _reconstitute(payload: dict) -> NewIntent:
@@ -678,8 +714,13 @@ class ResearchPipeline:
         material_since = getattr(self.sources, "handoff_material_news", None)
         current = self.ledger.current_thesis(symbol)
         inputs_as_of = utc_datetime(current.payload.get("inputs_as_of"))
+        material_options = {"owner": True} if owner else {}
+        if material_since and inputs_as_of and not owner and not intent.meta.get("handoff_reviewed"):
+            reviewed = self.store.retained_news_fingerprints(symbol, current.thesis_id, current.created_at)
+            if reviewed:
+                material_options["exclude_fingerprints"] = reviewed
         material = await material_since(
-            symbol, inputs_as_of, self.clock(), **({"owner": True} if owner else {}),
+            symbol, inputs_as_of, self.clock(), **material_options,
         ) if material_since and inputs_as_of else ()
         code, holding = check_identity()
         if code:
@@ -958,6 +999,7 @@ class ResearchPipeline:
             if scheduled_entry_grade is not None:
                 effect = getattr(record.draft, "scheduled_entry_effect", None)
                 payload["scheduled_entry_effect"] = effect
+                scheduled_as_of = utc_datetime(current.payload.get("inputs_as_of")) or utc_datetime(current.generated_at)
                 # A claim that directly states an invalidation was hit
                 # contradicts a neutral label. Conditions alone are prospective.
                 invalidations = {
@@ -967,6 +1009,7 @@ class ResearchPipeline:
                 would_preserve = (
                     effect == "neutral" and record.draft.thesis_change == "unchanged"
                     and not record.normalization_notes.get("claims")
+                    and not _material_entry_update(story, record.evidence, evidence_ids, scheduled_as_of)
                     and not any(claim.text.strip().casefold() in invalidations for claim in record.draft.claims)
                     and (direction in {Direction.HOLD, Direction.INSUFFICIENT_EVIDENCE}
                          or (direction is Direction.BUY and record.effective_conviction < scheduled_entry_grade))
@@ -984,6 +1027,8 @@ class ResearchPipeline:
                     )
                     if preserve_scheduled:
                         payload["retained_scheduled_thesis_id"] = active.thesis_id
+                        if kind == "news" and story is not None:
+                            payload["retained_news_fingerprint"] = news_evidence_fingerprint(story.evidence)
             thesis_id = self.ledger.record_thesis(
                 symbol, payload, role, source=f"{record.provider}/{record.model}", decision_id=key,
                 generated_at=record.generated_at,
@@ -1011,6 +1056,7 @@ class ResearchPipeline:
                         "news_reaction", story_id=story.story_id, symbol=symbol, thesis_id=thesis_id,
                         direction=direction, raw_conviction=record.raw_conviction,
                         effective_conviction=record.effective_conviction,
+                        issuer_specific=story.issuer_specific, materiality=story.materiality,
                         **({"retained_scheduled_thesis_id": payload["retained_scheduled_thesis_id"]}
                            if preserve_scheduled else {}),
                     )

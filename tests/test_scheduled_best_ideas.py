@@ -264,6 +264,12 @@ def test_indirect_symbol_cap_survives_restart_without_blocking_issuer_specific_n
     ("market_move", "HOLD", 5, "neutral", "unchanged", "changed_in_flight", False),
     ("news", "HOLD", 5, "neutral", "unchanged", "uncited_claim", False),
     ("news", "HOLD", 5, "neutral", "unchanged", "invalidation_claim", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "material_issuer_paraphrase", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "material_issuer_threshold", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "sec_citation", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "undated_sec_citation", False),
+    ("news", "HOLD", 5, "neutral", "unchanged", "old_sec_citation", True),
+    ("news", "HOLD", 5, "neutral", "unchanged", "scheduled_buy_six", True),
 ])
 def test_scheduled_entry_only_survives_an_explicitly_neutral_unheld_update(
     tmp_path, job, direction, grade, effect, change, context, retain,
@@ -272,16 +278,26 @@ def test_scheduled_entry_only_survives_an_explicitly_neutral_unheld_update(
     session = Session(START.date(), START - timedelta(minutes=30), START + timedelta(hours=5))
     baseline_at = START - timedelta(days=1, hours=1) if context == "previous_day" else START - timedelta(hours=1)
     baseline = ledger.record_thesis(
-        "ABC", {"job": "prescan", "effective_conviction": 7,
+        "ABC", {"job": "prescan", "effective_conviction": 6 if context == "scheduled_buy_six" else 7,
+                "inputs_as_of": (baseline_at - timedelta(minutes=5)).isoformat(),
                 "draft": {"direction": "BUY", "thesis_break": "Reported margins revert"}},
         ThesisRole.ENTRY_CANDIDATE, decision_id=f"prescan:{baseline_at.date()}:ABC",
         generated_at=baseline_at, activate=True,
     )
-    evidence = Evidence(evidence_id="trigger", title="Example Devices updates outlook", url=FILING,
-                        published_at=START, retrieved_at=START, publisher="Fixture", snippet="Fixture results")
+    evidence_url = FILING if context == "material_issuer_paraphrase" or context.endswith("sec_citation") else SECONDARY
+    published = {
+        "sec_citation": baseline_at - timedelta(minutes=1),  # New since inputs, even if before generation.
+        "undated_sec_citation": None,
+        "old_sec_citation": baseline_at - timedelta(minutes=10),
+    }.get(context, START)
+    evidence = Evidence(evidence_id="trigger", title="Example Devices updates outlook", url=evidence_url,
+                        published_at=published, retrieved_at=START, publisher="Fixture", snippet="Fixture results")
     security = SecurityInputs("ABC", "Example Devices", "Technology", Decimal(20), START, True,
                               evidence=(evidence,))
-    story = NewsEvent("ABC", "story", evidence, 9) if job == "news" else None
+    story = NewsEvent(
+        "ABC", "story", evidence, 5 if context == "material_issuer_threshold" else 9,
+        issuer_specific=context in {"material_issuer_paraphrase", "material_issuer_threshold"},
+    ) if job == "news" else None
     expected_scope = context not in {"held", "previous_day"}
     scopes = []
 
@@ -301,6 +317,12 @@ def test_scheduled_entry_only_survives_an_explicitly_neutral_unheld_update(
             draft["claims"][0]["evidence_ids"] = []
         if context == "invalidation_claim":
             draft["claims"][0]["text"] = "Reported margins revert"
+        if context == "material_issuer_paraphrase":
+            draft["claims"][0]["text"] = (
+                "Issuer reports gross margin fell from 42% to 29% and cuts full-year guidance"
+            )
+        if context.endswith("sec_citation"):
+            draft["claims"][0]["evidence_ids"] = [FILING]
         if context == "changed_in_flight":
             ledger.record_thesis("ABC", {"draft": {"direction": "AVOID"}}, ThesisRole.ENTRY_CANDIDATE, activate=True)
         item["text"] = json.dumps(draft)

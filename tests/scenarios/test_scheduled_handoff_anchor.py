@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -189,7 +190,8 @@ def test_handoff_rechecks_new_material_news_only(world, monkeypatch, headline, n
     _run(world, monkeypatch, body, anchored=True)
 
 
-def test_retained_scheduled_thesis_still_reanchors_once_for_new_material_news(world, monkeypatch):
+@pytest.mark.parametrize("new_material_story", [False, True])
+def test_retained_scheduled_thesis_only_reanchors_for_new_material_news(world, monkeypatch, new_material_story):
     async def body(h):
         baseline = h.scheduler.ledger.current_thesis("AAPL")
         await h.advance(17, 9, 35)
@@ -206,10 +208,24 @@ def test_retained_scheduled_thesis_still_reanchors_once_for_new_material_news(wo
 
         world.openai.respond_with(responder)
         h.reply = Reply(direction="HOLD", conviction=5, thesis_change="unchanged")
+        # The first update reaches the news lane as non-issuer-specific noise;
+        # the handoff's separate material-news feed stays unmodified.
+        original_news = h.scheduler.research.sources.live_news
+
+        async def indirect_news(*args):
+            return tuple(replace(event, issuer_specific=False) for event in await original_news(*args))
+
+        monkeypatch.setattr(h.scheduler.research.sources, "live_news", indirect_news)
         await h.scheduler.research.run("news")
         assert h.scheduler.ledger.current_thesis("AAPL").thesis_id == baseline.thesis_id
         reactions = list(h.scheduler.ledger.journal.read({"news_reaction"}))
         assert reactions[-1]["retained_scheduled_thesis_id"] == baseline.thesis_id
+
+        if not new_material_story:
+            calls = len(h.calls)
+            assert (await _sweep(h)).detail["handoff_outcomes"] == {"handoff_promoted": 1}
+            assert len(h.calls) == calls
+            return
 
         world.news(["AAPL"], "AAPL cuts revenue guidance after revised quarterly results",
                    at=world.clock.now() - timedelta(minutes=1))
