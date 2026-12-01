@@ -855,11 +855,10 @@ class RiskManager:
         """Open + in-flight + staged starter exposure plus this buy must fit STARTER_MAX_EXPOSURE_PCT.
 
         Each committed symbol counts at the larger of its live value (holding plus pending
-        orders) and its reserved value. An in-flight starter always reserves its tier size;
-        an open starter reserves it when the live book shows nothing for it; an unlinked
-        filled starter reserves it while the book holds the symbol or has a working order,
-        and counts nothing only once the book is flat with no working order. An unknown
-        grade fails closed.
+        orders) and its reserved value. In-flight and unlinked-filled starters always reserve
+        their tier size (absence from a snapshot is not proof of a sale; the ledger drops
+        them only on attributable sell-to-flat evidence); an open starter reserves it when
+        the live book shows nothing for it. An unknown grade fails closed.
         """
         starters = controls.starter_book
         if starters is None:
@@ -882,10 +881,6 @@ class RiskManager:
                 if pending is not None:
                     value += pending[1]
                 live[sym] = value
-            if state == "unlinked_fill" and live[sym] <= 0:
-                # The fill already happened: a fresh book that is flat with no working order
-                # for the symbol is authoritative evidence that it has been sold.
-                continue
             if state != "open" or live[sym] <= 0:
                 reserved[sym] = reserved.get(sym, Decimal(0)) + _decimal(tier) * book.equity
         used = sum((max(value, reserved.get(sym, Decimal(0))) for sym, value in live.items()), Decimal(0))

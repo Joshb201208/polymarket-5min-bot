@@ -374,7 +374,7 @@ def test_unresolved_starter_commitment_is_reserved_not_zero(risk):
     book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
     six = buy(qty="30", raw_conviction=6, effective_conviction=6)
     assert risk.evaluate_trade(book, six, controls=starters("BBB", "CCC")).ok  # 9% with nothing hidden
-    for state in ("in_flight", "open"):  # unresolved, or open but missing from the live book
+    for state in ("in_flight", "unlinked_fill", "open"):  # unresolved, or missing from the live book
         hidden = starters("BBB", "CCC", commitments=[("DDD", state, 6)])
         assert risk.evaluate_trade(book, six, controls=hidden).reasons == ("starter_exposure_cap",), state
     unknown = starters("BBB", commitments=[("DDD", "in_flight", None)])
@@ -552,14 +552,39 @@ def test_unlinked_filled_starter_never_expires_by_age(tmp_path):
         assert ("DDD", "unlinked_fill") in _states_at(ledger, NOW + timedelta(days=days)), days
 
 
-def test_unlinked_filled_starter_resolves_on_close_proof(tmp_path):
+def test_unlinked_filled_starter_needs_an_attributable_sell_to_flat(tmp_path):
     ledger = make_ledger(tmp_path)
-    _filled_unlinked_starter(ledger)
-    far = "2099-01-01T00:00:00+00:00"  # closed after the fill
+    _filled_unlinked_starter(ledger)  # FILLED 30 shares, no link
+    later = "2099-01-01T15:00:00+00:00"  # after the entry fill
+
+    def close(cause):
+        with ledger.store.transaction() as c:
+            c.execute("DELETE FROM positions_meta")
+            c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at, close_cause) "
+                      "VALUES ('pos-0001','DDD',?,?,?)", ("2026-11-23T15:00:00+00:00", later, cause))
+
+    def sell(n, qty):
+        with ledger.store.transaction() as c:
+            c.execute("INSERT INTO broker_activities(activity_id, activity_type, ts, symbol, qty, side, raw_json) "
+                      "VALUES (?, 'FILL', ?, 'DDD', ?, 'sell', '{}')", (f"act-000{n}", later, qty))
+
+    close("unexplained")  # reconcile's close of a merely missing position is not proof
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+    close("buy fill 30 @ 100 on 2099-01-01")  # a buy-fill explanation is not a sale
+    assert _states(ledger) == [("DDD", "unlinked_fill")]
+    close("sell fill 10 @ 100 on 2099-01-01")
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # explained close, but no sell fill recorded
+    sell(1, 10)
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # 10 of 30 sold: not replayed to flat
+    sell(2, 20)
+    assert _states(ledger) == []  # sells after the entry replay it to flat + explained close
+    close("unexplained")
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # sell fills without an attributable close
     with ledger.store.transaction() as c:
-        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at) "
-                  "VALUES ('pos-0001','DDD',?,?)", ("2026-11-23T15:00:00+00:00", far))
-    assert _states(ledger) == []
+        c.execute("UPDATE positions_meta SET close_cause='sell fill 30 @ 100 on 2099-01-01'")
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at) VALUES ('pos-0002','DDD',?)",
+                  (later,))
+    assert _states(ledger) == [("DDD", "unlinked_fill")]  # something is open again
 
 
 def test_unlinked_fill_held_in_the_book_blocks_on_day_four(risk):
@@ -572,8 +597,9 @@ def test_unlinked_fill_held_in_the_book_blocks_on_day_four(risk):
     working = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000",
                        orders=(_order("DDD", qty="5", done="0"),))
     assert risk.evaluate_trade(working, six, controls=held).reasons == ("starter_exposure_cap",)
+    # reviewer repro: absent from the snapshot (no sell proof) still reserves its 3% tier
     flat = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
-    assert risk.evaluate_trade(flat, six, controls=held).ok  # flat and no working order: sold
+    assert risk.evaluate_trade(flat, six, controls=held).reasons == ("starter_exposure_cap",)
 
 
 def test_staged_grades_come_from_the_linked_thesis(tmp_path):
@@ -625,3 +651,17 @@ def test_only_the_research_pipeline_creates_opening_buys_and_always_links_a_thes
 
 def _states_at(ledger, when):
     return sorted((sym, state) for sym, state, _grade in ledger.starter_commitments(now=when))
+
+
+def test_reviewer_repro_filled_starter_missing_from_a_fresh_snapshot(tmp_path, risk):
+    # SQLite FILLED 30 DDD, no sell; the fresh broker snapshot omits DDD (visibility lag);
+    # two other visible 3% starters + a 3% candidate must be refused, not accepted
+    ledger = make_ledger(tmp_path)
+    _filled_unlinked_starter(ledger)
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    assert risk.evaluate_trade(book, six, controls=controls).reasons == ("starter_exposure_cap",)
+    visible = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"),
+                       stock("DDD", 30, "Industrials"), cash="91000")
+    assert risk.evaluate_trade(visible, six, controls=controls).reasons == ("starter_exposure_cap",)
