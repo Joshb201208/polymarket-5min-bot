@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_setting
 from stock_agent.models import DailySummary, Position, Signal, Thesis, Trade
 
 logger = logging.getLogger(__name__)
@@ -461,7 +461,8 @@ class DiscordReporter:
 
     async def send_startup(self, mode: str, cash: float, *, equity: float | None = None) -> bool:
         stop_desc = "ATR 7–12% (broker GTC)"
-        min_conv = getattr(self.config, "MIN_CONVICTION", 7)
+        min_conv = conviction_setting(self.config, "MIN_CONVICTION")
+        full_min = conviction_setting(self.config, "CONVICTION_FULL_SIZE_MIN")
         fields = [
             {"name": "Mode", "value": f"`{mode}`", "inline": True},
             {"name": "Available Cash", "value": f"${cash:,.0f}", "inline": True},
@@ -469,7 +470,9 @@ class DiscordReporter:
             {"name": "Max Gross Exposure", "value": f"{self.config.effective_max_gross_exposure_pct:.0%}",
              "inline": True},
             {"name": "Stop Protection", "value": stop_desc, "inline": True},
-            {"name": "Min Conviction", "value": f"{min_conv}/10", "inline": True},
+            {"name": "Min Conviction",
+             "value": f"{min_conv}/10" + (f" (below {full_min}: starter size)" if min_conv < full_min else ""),
+             "inline": True},
         ]
         if equity is not None:
             fields.insert(1, {"name": "Account Equity", "value": f"${equity:,.0f}", "inline": True})

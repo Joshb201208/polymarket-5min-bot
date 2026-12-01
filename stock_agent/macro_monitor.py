@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_setting
 
 logger = logging.getLogger(__name__)
 
@@ -343,11 +343,12 @@ class MacroMonitor:
                 snap.regime = REGIME_DIP_OPPORTUNITY
             else:
                 snap.regime = REGIME_NORMAL
-        base = max(7, int(getattr(self.config, "MIN_CONVICTION", 7) or 7))
+        base = conviction_setting(self.config, "MIN_CONVICTION")
         uni = int(getattr(self.config, "UNIVERSE_SIZE", 50) or 50)
         deep = int(getattr(self.config, "DEEP_ANALYSIS_SIZE", 20) or 20)
         if snap.regime == REGIME_CAUTIOUS:
-            snap.min_conviction_override = max(8, base)
+            # risk-off: one step above the configured base (6 -> 7), never a hard-coded grade
+            snap.min_conviction_override = min(10, base + conviction_setting(self.config, "CONVICTION_RISK_OFF_STEP"))
             snap.scan_depth_override, snap.analysis_depth_override = max(1, uni * 4 // 5), max(1, deep * 3 // 4)
         elif snap.regime in (REGIME_AGGRESSIVE_DEPLOY, REGIME_DIP_OPPORTUNITY):
             wide = 8 if snap.regime == REGIME_AGGRESSIVE_DEPLOY else 7
@@ -377,10 +378,10 @@ class MacroMonitor:
         return self._last_snapshot
 
     def get_effective_min_conviction(self) -> int:
-        base = max(7, int(getattr(self.config, "MIN_CONVICTION", 7) or 7))
+        base = conviction_setting(self.config, "MIN_CONVICTION")
         s = self._last_snapshot
         if s and s.min_conviction_override is not None:
-            return max(7, int(s.min_conviction_override))
+            return max(base, int(s.min_conviction_override))
         return base
 
     def get_effective_universe_size(self) -> int:
@@ -423,7 +424,7 @@ class MacroMonitor:
             {"name": "Regime", "value": f"**{snapshot.regime.replace('_', ' ').title()}**", "inline": True},
             {"name": "Score", "value": f"`{snapshot.regime_score:+d}` ({snapshot.fresh_factors}/5 factors fresh)",
              "inline": True},
-            {"name": "Min conviction", "value": f"{snapshot.min_conviction_override or 7}/10", "inline": True},
+            {"name": "Min conviction", "value": f"{snapshot.min_conviction_override or conviction_setting(self.config, 'MIN_CONVICTION')}/10", "inline": True},
         ]
         for sym, label in (("SPY", "S&P 500 (SPY)"), ("QQQ", "Nasdaq 100 (QQQ)"), ("TLT", "Long bonds (TLT)"),
                            ("USO", "Oil (USO)"), ("UUP", "Dollar (UUP)"), ("VIXY", "Volatility (VIXY)")):

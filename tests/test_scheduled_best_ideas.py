@@ -171,7 +171,8 @@ def test_best_ideas_rejects_hold_and_preserves_cautious_floor(tmp_path):
         if openai_search_pass(body):
             return response(body)
         calls.append(body)
-        return response(body, direction="HOLD" if len(calls) == 1 else "BUY")
+        # a starter (6) is below the cautious floor (6 + 1)
+        return response(body, direction="HOLD" if len(calls) == 1 else "BUY", conviction=6)
 
     async def go():
         await ledger.refresh("test")
@@ -189,7 +190,7 @@ def test_best_ideas_rejects_hold_and_preserves_cautious_floor(tmp_path):
     assert outcome.detail["entry_funnel"]["rejected_by_reason"]["conviction_below_floor"] == 1
 
 
-@pytest.mark.parametrize(("score", "nominated"), [(7, False), (8, True)])
+@pytest.mark.parametrize(("score", "nominated"), [(6, False), (7, True)])  # R15: BEARISH floor 8 -> 7
 def test_scheduled_bearish_nomination_keeps_existing_options_floor_and_route(tmp_path, score, nominated):
     _, ledger, _, pipeline = rig(tmp_path, symbol="MSFT")
 

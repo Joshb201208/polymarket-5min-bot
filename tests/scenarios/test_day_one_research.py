@@ -59,7 +59,7 @@ def test_day_one_cautious_research_produces_equity_and_bearish_options(
                 "HOLD" if stale_preopen == "hold" and data["reference_price"] is None
                 else "BEARISH" if symbol == "MSFT" else "BUY"
             ),
-            "conviction": 7 if symbol == "JPM" else 9,
+            "conviction": 6 if symbol == "JPM" else 9,  # 6 sits below the cautious floor (6 + 1)
             "summary": "The issuer updated its outlook.", "bull_case": "Improving demand.",
             "bear_case": "Demand may weaken.", "claims": [
                 {"text": "The issuer issued updated guidance.", "evidence_ids": [story["evidence_id"]]},
@@ -117,7 +117,7 @@ def test_day_one_cautious_research_produces_equity_and_bearish_options(
                 intents, ideas = outcome.intents, outcome.option_candidates
                 info = outcome.detail["entry_funnel"]
             assert [(intent.symbol, intent.side) for intent in intents] == [("AAPL", "buy")]
-            assert intents[0].meta["minimum_conviction"] == 8
+            assert intents[0].meta["minimum_conviction"] == 7
             assert intents[0].reference_price == 100
             assert scheduler.prices.last_quote("AAPL").as_of >= world.clock.now() - timedelta(seconds=90)
             assert [(idea.symbol, idea.direction, idea.source) for idea in ideas] == [
