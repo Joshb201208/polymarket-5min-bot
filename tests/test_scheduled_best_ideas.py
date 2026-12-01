@@ -57,7 +57,7 @@ def response(body, *, direction="BUY", cite=FILING, conviction=7, symbol="ABC"):
 def rig(tmp_path, *, supplied_url=SECONDARY, coverage=True, symbol="ABC"):
     clock = SimpleNamespace(t=START)
     now = lambda: clock.t  # noqa: E731
-    config = openai_only()
+    config = openai_only(MODE="PAPER")
     ledger = make_ledger(tmp_path, StubBroker(), clock=now)
     work = ResearchStore(ledger.store, config)
     ledger.store.apply_migrations()
