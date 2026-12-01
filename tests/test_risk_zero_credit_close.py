@@ -29,6 +29,11 @@ def _mleg(limit, intents=("sell_to_close", "buy_to_close"), *, order_id="gs-clos
                      order_class="mleg", position_intent=top, legs=legs)
 
 
+def _mleg_no_legs(limit, top):
+    return OpenOrder("mleg-bare", "mleg-bare", "", "", "limit", D(1), D(0), D(1), D(limit), None, "day", "",
+                     NOW, order_class="mleg", position_intent=top)
+
+
 def _single(side, limit, intent, symbol="JPM261127C00345000"):
     return OpenOrder("jpm-close", "jpm-close", symbol, side, "limit", D(1), D(0), D(1), D(limit), None,
                      "day", "us_option", NOW, order_class="simple", position_intent=intent)
@@ -70,6 +75,9 @@ def test_mu_handoff_shape_sizes_while_the_gs_zero_close_works():
     _mleg("0.00", ("sell_to_close", "sell_to_open")),        # mixed: one leg opens
     _mleg("0.00", (None, None)),                            # intent unknown: not provably closing
     _mleg(None),                                            # no limit at all
+    _mleg("0.00", ("sell_to_close", "sell_to_open"), top="buy_to_close"),  # parent never blesses legs
+    _mleg("0.00", (None, None), top="sell_to_close"),       # parent never fills in missing leg intents
+    _mleg_no_legs("0.00", "buy_to_close"),                  # mleg without leg evidence
     _single("buy", "0", "buy_to_open"),                     # single-leg opening buy at 0
 ])
 def test_opening_or_unproven_option_order_without_positive_limit_still_fails_closed(order):
@@ -80,6 +88,12 @@ def test_opening_or_unproven_option_order_without_positive_limit_still_fails_clo
 
 def test_single_leg_sell_to_close_at_a_cent_reserves_nothing():
     for risk, book in _books(_single("sell", "0.01", "sell_to_close")):
+        verdict = risk.evaluate_trade(book, buy())
+        assert verdict.ok and verdict.after.free_cash == risk.evaluate_trade(snapshot(), buy()).after.free_cash
+
+
+def test_single_leg_buy_to_close_at_zero_uses_its_own_intent():
+    for risk, book in _books(_single("buy", "0", "buy_to_close")):
         verdict = risk.evaluate_trade(book, buy())
         assert verdict.ok and verdict.after.free_cash == risk.evaluate_trade(snapshot(), buy()).after.free_cash
 

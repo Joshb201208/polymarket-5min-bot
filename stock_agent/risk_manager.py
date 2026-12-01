@@ -1124,10 +1124,15 @@ class RiskManager:
                 position_intent = getattr(order, "position_intent", None)
                 if is_option:
                     if order_id not in reserved_orders and order.client_order_id not in reserved_orders:
-                        closing = position_intent in {"buy_to_close", "sell_to_close"} or (
-                            bool(order.legs) and all(getattr(leg, "position_intent", None)
-                                                     in {"buy_to_close", "sell_to_close"} for leg in order.legs)
-                        )
+                        # With legs, every leg must say it closes (a parent intent never
+                        # blesses mixed or missing leg intents); an mleg with no legs is not a
+                        # proven close; a true single-leg order uses its own intent.
+                        if order.legs:
+                            closing = all(getattr(leg, "position_intent", None)
+                                          in {"buy_to_close", "sell_to_close"} for leg in order.legs)
+                        else:
+                            closing = (order.order_class != "mleg"
+                                       and position_intent in {"buy_to_close", "sell_to_close"})
                         if limit <= 0 and closing:
                             # A closing credit (< 0) or a zero-price close (the worthless
                             # near-expiry ladder sends 0.00) can never require cash: nothing
