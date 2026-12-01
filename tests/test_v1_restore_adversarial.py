@@ -459,7 +459,8 @@ def test_prebuy_refresh_rolling_minute_budget_caps_slow_provider_storm(world, tm
     for sym in ("AAA", "BBB", "CCC", "DDD"):
         tid = eng.ledger.record_thesis(
             sym,
-            {"conviction": 8, "draft": {"symbol": sym, "direction": "BUY"}},
+            {"conviction": 8, "raw_conviction": 8, "effective_conviction": 8,
+             "draft": {"symbol": sym, "direction": "BUY"}},
             ThesisRole.ENTRY_CANDIDATE,
             source="test",
             activate=True,
@@ -533,7 +534,8 @@ def test_promoted_buy_superseded_by_newer_live_buy_fills_once_without_false_bloc
 
     # AAA: promoted prescan buy I_1, then newer live_news BUY T_2 queues I_2 before I_1 submits.
     t1 = eng.ledger.record_thesis(
-        "AAA", {"conviction": 8, "draft": {"symbol": "AAA", "direction": "BUY"}},
+        "AAA", {"conviction": 8, "raw_conviction": 8, "effective_conviction": 8,
+                "draft": {"symbol": "AAA", "direction": "BUY"}},
         ThesisRole.ENTRY_CANDIDATE, source="test", activate=True,
     )
     [i1_id] = eng.ledger.enqueue_intents([NewIntent(
@@ -542,7 +544,8 @@ def test_promoted_buy_superseded_by_newer_live_buy_fills_once_without_false_bloc
         meta={"effective_conviction": 8, "raw_conviction": 8, "sector": "Technology", "scheduled_handoff": True},
     )])
     t2 = eng.ledger.record_thesis(
-        "AAA", {"conviction": 9, "draft": {"symbol": "AAA", "direction": "BUY"}},
+        "AAA", {"conviction": 9, "raw_conviction": 9, "effective_conviction": 9,
+                "draft": {"symbol": "AAA", "direction": "BUY"}},
         ThesisRole.ENTRY_CANDIDATE, source="test", activate=True,
     )
     [i2_id] = eng.ledger.enqueue_intents([NewIntent(
@@ -553,7 +556,8 @@ def test_promoted_buy_superseded_by_newer_live_buy_fills_once_without_false_bloc
 
     # BBB: promoted prescan buy I_3, then adverse HOLD T_hold replaces thesis with no replacement buy.
     tb1 = eng.ledger.record_thesis(
-        "BBB", {"conviction": 8, "draft": {"symbol": "BBB", "direction": "BUY"}},
+        "BBB", {"conviction": 8, "raw_conviction": 8, "effective_conviction": 8,
+                "draft": {"symbol": "BBB", "direction": "BUY"}},
         ThesisRole.ENTRY_CANDIDATE, source="test", activate=True,
     )
     [i3_id] = eng.ledger.enqueue_intents([NewIntent(
