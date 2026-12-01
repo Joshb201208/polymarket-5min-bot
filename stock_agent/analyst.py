@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass, replace
@@ -395,9 +396,10 @@ def _edgar_text(url: str) -> bool:
 
 
 def _index_evidence(data: ResearchInput, web: tuple[Evidence, ...]) -> dict[str, Evidence]:
-    known = {}
     # Provider retrieval necessarily follows input collection. Only publication
     # time controls as-of; a source without one can support background, not trade.
+    eligible = {}
+    source_urls: dict[str, set[str]] = {}
     for item in (*data.evidence, *web):
         if item.published_at is not None and (
             item.published_at > data.as_of or data.as_of - item.published_at > timedelta(days=120)
@@ -405,6 +407,22 @@ def _index_evidence(data: ResearchInput, web: tuple[Evidence, ...]) -> dict[str,
             continue
         if not item.url.startswith(("https://", "http://")):
             continue
-        known.setdefault(item.evidence_id, item)
-        known.setdefault(_source_key(item.url), item)
+        url = _source_key(item.url)
+        eligible.setdefault((item.evidence_id, url), item)
+        source_urls.setdefault(item.evidence_id, set()).add(url)
+    known = {}
+    used = set(source_urls)
+    for (evidence_id, url), item in eligible.items():
+        if len(source_urls[evidence_id]) > 1:
+            # A bare conflicting ID is never valid input. A precise URL still
+            # resolves to one source and gets a unique, stable persisted ID.
+            digest = hashlib.sha256(json.dumps((evidence_id, url)).encode()).hexdigest()[:24]
+            canonical = f"source:{digest}"
+            while canonical in used:
+                canonical += ":1"
+            used.add(canonical)
+            item = item.model_copy(update={"evidence_id": canonical})
+        elif "://" not in evidence_id:
+            known[evidence_id] = item
+        known.setdefault(url, item)
     return known

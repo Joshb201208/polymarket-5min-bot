@@ -18,7 +18,8 @@ import httpx
 from pydantic import ValidationError
 
 from stock_agent.research_schemas import (
-    Evidence, OwnerSummary, ResearchTask, StrictModel, strict_json, transport_schema, utc_datetime,
+    Direction, Evidence, OwnerSummary, OwnerThesisDraft, ResearchTask, StrictModel, strict_json,
+    transport_schema, utc_datetime,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ _OUTPUT_CODES = frozenset({
     "thesis_symbol", "thesis_direction", "thesis_exit_rule", "thesis_target_band",
     "thesis_unknown_evidence", "thesis_missing_dated_evidence", "thesis_missing_invalidation",
     "thesis_missing_trigger_evidence", "owner_stop", "owner_veto_claim", "owner_veto_text", "owner_veto_date",
+    "owner_supplied_veto_no_web",
 })
 _SCHEMA_PATHS = frozenset({
     "$", "symbol", "direction", "conviction", "summary", "bull_case", "bear_case", "claims", "claims[]",
@@ -317,14 +319,10 @@ class LLMClient:
                 if not self._available(route, now):
                     continue
                 try:
-                    reuse_owner = bool(route_index and request.grounded and (
-                        owner_web or (request.owner_evidence and not any(err.kind == "no_grounding" for err in attempts))
-                    ))
+                    reuse_owner = bool(route_index and request.grounded and owner_web)
                     response = await self._execute(route, request, blob, frozen_web=owner_web if reuse_owner else None,
                                                    observe=remember if owner_as_of and not reuse_owner else None)
-                    missing_grounding = request.grounded and not response.evidence and not (
-                        reuse_owner and request.owner_evidence
-                    )
+                    missing_grounding = request.grounded and not response.evidence
                     grounding_code = response.grounding_code or "missing_web_evidence"
                     normalization_notes = {}
                     try:
@@ -350,7 +348,7 @@ class LLMClient:
                                 else "schema_invalid")
                         fixed = None
                         if (request.local_decision_validation and route.provider == "anthropic"
-                                and (not request.grounded or response.evidence or (reuse_owner and request.owner_evidence))
+                                and (not request.grounded or response.evidence)
                                 and all(item["loc"] == ("summary",) and item["type"] == "string_too_long"
                                         for item in issues)):
                             fixed = await self._repair_owner_summary(route, request, response, normalization_notes)
@@ -362,6 +360,21 @@ class LLMClient:
                         raise ProviderError(route.provider, route.model, "invalid_output", code="answer_json",
                                             schema_issues=("$:json_invalid",)) from None
                     if missing_grounding:
+                        if (request.local_decision_validation and isinstance(value, OwnerThesisDraft)
+                                and value.direction in {Direction.AVOID, Direction.BEARISH} and request.validate):
+                            try:
+                                request.validate(value, ())
+                            except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                                pass  # No qualifying veto on supplied evidence; try actual grounding.
+                            else:
+                                # A dated veto can block a BUY but cannot become an
+                                # actionable/latching decision without web grounding.
+                                code = "owner_supplied_veto_no_web"
+                                attempts.append(ProviderError(route.provider, route.model, "decision_rejected",
+                                                              code=code))
+                                logger.warning("Research %s route failed (owner grounding, code=%s, grounding=%s)",
+                                               route.provider, code, grounding_code)
+                                break
                         raise ProviderError(route.provider, route.model, "no_grounding", has_answer=True,
                                             code=grounding_code)
                     try:
