@@ -20,6 +20,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+from .config import conviction_setting
+
 logger = logging.getLogger(__name__)
 
 
@@ -139,4 +141,6 @@ def load_options_settings(config: Any = None, environ: Mapping[str, str] | None 
         v = _get(config, cfg_name)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             shared[field_name] = type(getattr(base, field_name))(v)
+    if config is not None:  # LIVE isolation guard (see config.conviction_setting)
+        shared["min_effective_conviction"] = conviction_setting(config, "OPTIONS_MIN_EFFECTIVE_CONVICTION")
     return replace(base, mode=resolve_mode(config, environ), **shared)

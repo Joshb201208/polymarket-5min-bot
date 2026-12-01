@@ -35,7 +35,8 @@ from typing import Any, Awaitable, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPosition, OrderRequest, round_price
-from stock_agent.config import Config, conviction_setting, is_starter
+from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
+from stock_agent.trial_metrics import primary_evidence_flags
 from stock_agent.ledger import (
     IntentStatus, LedgerError, NewIntent, NewStockEntryRefused, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday,
 )
@@ -560,7 +561,7 @@ class ExecutionEngine:
         "risk_refused", "risk_controls_unavailable", "insufficient_buying_power", "broker_rejected",
         "intent_expired", "duplicate", "top_up_already_today", "top_up_thesis_direction",
         "new_stock_session_cap", "new_stock_issuer_already_admitted",
-        "starter_session_cap", "starter_exposure_cap", "starter_exposure_unknown",
+        "starter_session_cap", "starter_exposure_cap", "starter_exposure_unknown", "starter_no_primary_evidence",
         "owner_directive_invalid", "owner_directive_vetoed", "owner_directive_used", "owner_directive_session_hold",
         "owner_directive_exited",
         "nothing_to_sell", "exit_cap", "research_inputs_pending", "other"})
@@ -759,7 +760,7 @@ class ExecutionEngine:
             grades = (f"; owner grade {claimed.meta.get('owner_conviction')}, "
                       f"model grade {claimed.meta.get('raw_conviction')}" if self._owner_marked(claimed) else "")
             if (claimed.meta or {}).get("starter") is True:
-                grades += f"; starter (conviction {claimed.meta.get('effective_conviction')})"
+                grades += f"; starter (conviction {claimed.meta.get('starter_grade')})"
             await self.alert("info", f"Bought {intent.symbol}",
                              f"{res.filled_qty:g} shares at {res.avg_price or 0:.2f}{grades}", key=None)
         return res
@@ -777,7 +778,7 @@ class ExecutionEngine:
 
         try:
             return StarterBook(
-                symbols=self.ledger.starter_symbols(),
+                commitments=self.ledger.starter_commitments(now=self.now()),
                 staged=self.ledger.staged_starters(
                     conviction_setting(self.config, "MIN_CONVICTION"),
                     conviction_setting(self.config, "CONVICTION_FULL_SIZE_MIN"),
@@ -837,16 +838,32 @@ class ExecutionEngine:
                 may_initialize and thesis.role == ThesisRole.HELD_REVIEW
                 and "/" in thesis.source and thesis.payload.get("legacy_v0") is not True
             )
+        entry_thesis = None
+        if not add and not owner_marked and intent.thesis_ids:
+            # Bind the final gate to the ledger's thesis grades, not the staged meta copy.
+            entry_thesis = self.ledger.get_thesis(intent.thesis_ids[0]) if len(intent.thesis_ids) == 1 else None
+            if entry_thesis is None or entry_thesis.symbol != intent.symbol:
+                return self._skip(intent, "opening buy requires its linked thesis", "research_stale")
         if not owner_marked:
             dist = await self._stop_distance(intent.symbol, ask)
-        ti = self._trade_intent(intent, limit, q, dist, add_thesis=thesis,
+        ti = self._trade_intent(intent, limit, q, dist, add_thesis=thesis, entry_thesis=entry_thesis,
                                 last_filled_conviction=last_filled_conviction,
                                 initial_reaffirmation=initial_reaffirmation)
         controls = self._risk_controls()
         if owner_entry is not None:
             controls = replace(controls, owner_entry=owner_entry, owner_option_scope=self._owner_option_scope(owner_entry))
-        starter = not add and owner_entry is None and is_starter(ti.effective_conviction, self.config)
+        grade = ti.effective_conviction if add or owner_entry is not None else sizing_grade(
+            ti.raw_conviction, ti.effective_conviction, self.config)
+        starter = not add and owner_entry is None and is_starter(grade, self.config)
         if starter:
+            if entry_thesis is None or not primary_evidence_flags(
+                    entry_thesis.payload, fallback_as_of=entry_thesis.generated_at)[1]:
+                return self._skip(intent, f"starter (conviction {grade}) needs at least one cited, dated "
+                                  "primary evidence item: starter_no_primary_evidence",
+                                  "starter_no_primary_evidence")
+            # The exposure check reads the book before the ledger claim (it needs the live
+            # book, so it cannot run inside the claim transaction). The scheduler's capital
+            # lock around snapshot -> risk -> claim -> submit keeps starters sequential.
             controls = replace(controls, starter_book=self._starter_book(intent))
         qty = int(self.risk.propose_equity_qty(snap, ti, now=self.now(), controls=controls))
 
@@ -855,7 +872,7 @@ class ExecutionEngine:
             starter_code = self._starter_code(why.reasons)
             text = "risk sizing gave less than one share" + (": " + "; ".join(why.reasons) if why.reasons else "")
             if starter_code == "starter_exposure_cap":
-                text = (f"starter (conviction {ti.effective_conviction}) exposure cap "
+                text = (f"starter (conviction {grade}) exposure cap "
                         f"({float(self.config.STARTER_MAX_EXPOSURE_PCT):.0%} of equity, open + pending starters) "
                         f"reached: starter_exposure_cap")
             return self._skip(intent, text, starter_code or "risk_size_zero",
@@ -879,7 +896,8 @@ class ExecutionEngine:
                 new_stock_session=self.session_date() if not add else None,
                 new_stock_limit=self.config.MAX_NEW_STOCK_POSITIONS_PER_SESSION if not add else None,
                 **({"owner_entry": owner_entry} if owner_entry is not None else {}),
-                **({"starter_limit": conviction_setting(self.config, "STARTER_MAX_PER_SESSION")} if starter else {}),
+                **({"starter_limit": conviction_setting(self.config, "STARTER_MAX_PER_SESSION"),
+                    "starter_grade": grade} if starter else {}),
             )
         except TopUpAlreadyToday as e:
             return self._skip(intent, str(e), "top_up_already_today")
@@ -1151,7 +1169,7 @@ class ExecutionEngine:
 
     def _trade_intent(self, intent: OrderIntent, limit: float, q: Any, dist: Any, *,
                       add_thesis: ThesisRecord | None = None, last_filled_conviction: int | None = None,
-                      initial_reaffirmation: bool = False):
+                      initial_reaffirmation: bool = False, entry_thesis: ThesisRecord | None = None):
         from stock_agent.risk_manager import TradeIntent, TradeKind
 
         m = dict(intent.meta or {})
@@ -1162,6 +1180,9 @@ class ExecutionEngine:
             m.update(raw_conviction=add_thesis.payload.get("raw_conviction"),
                      effective_conviction=add_thesis.payload.get("effective_conviction"),
                      thesis_change=add_thesis.payload["draft"].get("thesis_change"))
+        elif entry_thesis is not None:
+            m.update(raw_conviction=entry_thesis.payload.get("raw_conviction"),
+                     effective_conviction=entry_thesis.payload.get("effective_conviction"))
         kw: dict[str, Any] = dict(
             kind=TradeKind.ADD if add else TradeKind.BUY,
             symbol=intent.symbol,

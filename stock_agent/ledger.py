@@ -782,46 +782,88 @@ class Ledger:
         ids = json.loads(fill[0] or "[]")
         return self.get_thesis(ids[0]) if ids else None
 
-    def starter_symbols(self) -> frozenset[str]:
-        """Symbols whose open stock position, or in-flight opening buy, is a starter.
+    STARTER_UNLINKED_FILL_DAYS = 3
 
-        A starter is flagged on its opening intent at claim time (``meta.starter``); positions
-        opened before the flag existed were all full-size grades and are not counted. A
-        position stops counting once a top-up (which needs TOP_UP_MIN_CONVICTION) has filled.
-        A filled starter buy not yet linked to a position by reconcile still counts (fail closed);
-        risk values it from the live book, so a symbol no longer held adds nothing.
+    def starter_commitments(self, *, now: datetime) -> tuple[tuple[str, str, int | None], ...]:
+        """Active starter commitments as ``(symbol, state, grade)``.
+
+        A starter is flagged on its opening intent at claim time (``meta.starter``, grade in
+        ``meta.starter_grade``); positions opened before the flag existed were all full-size
+        grades and are not counted. States:
+
+        - ``open``: linked open position; it stops being a starter (graduates) only once a
+          top-up through the add path has FILLED. A cancelled or unfilled top-up, or a
+          cancelled one with a partial fill, does not graduate it.
+        - ``in_flight``: an unlinked buy that is submitting/submitted/ambiguous/partially filled.
+        - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
+          with ``meta.filled_qty`` > 0) updated within STARTER_UNLINKED_FILL_DAYS.
+
+        Risk values ``open`` from the live book when visible and every other state at no less
+        than its tier size, so a commitment with missing live evidence is never worth $0.
         """
         rows = self.store.query(
-            """SELECT i.symbol FROM positions_meta p JOIN order_intents i ON i.intent_id=p.entry_intent_id
+            """SELECT i.symbol, 'open' AS state, i.meta_json FROM positions_meta p
+               JOIN order_intents i ON i.intent_id=p.entry_intent_id
                WHERE p.closed_at IS NULL AND json_extract(i.meta_json,'$.starter')=1
                  AND NOT EXISTS (SELECT 1 FROM order_intents t WHERE t.position_id=p.position_id
                                  AND t.kind='equity' AND t.side='buy' AND t.status='filled')
-               UNION
-               SELECT symbol FROM order_intents
+               UNION ALL
+               SELECT symbol, CASE WHEN status IN ('submitting','submitted','ambiguous','partially_filled')
+                                   THEN 'in_flight' ELSE 'unlinked_fill' END, meta_json
+               FROM order_intents
                WHERE kind='equity' AND side='buy' AND position_id IS NULL
                  AND json_extract(meta_json,'$.starter')=1
+                 AND NOT EXISTS (SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=order_intents.intent_id)
                  AND (status IN ('submitting','submitted','ambiguous','partially_filled')
-                      OR (status='filled' AND NOT EXISTS (
-                          SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=order_intents.intent_id)))""")
-        return frozenset(r[0] for r in rows)
+                      OR ((status='filled' OR CAST(json_extract(meta_json,'$.filled_qty') AS REAL)>0)
+                          AND updated_at>=?))""",
+            (_iso(now - timedelta(days=self.STARTER_UNLINKED_FILL_DAYS)),))
+        out = []
+        for r in rows:
+            meta = json.loads(r["meta_json"] or "{}")
+            grade = meta.get("starter_grade", meta.get("effective_conviction"))
+            out.append((r["symbol"], r["state"], grade if type(grade) is int else None))
+        return tuple(out)
 
     def staged_starters(self, low: int, full_min: int, *, now: datetime,
                         exclude_intent_id: str | None = None) -> dict[str, int]:
-        """Queued (staged, not yet claimed) opening stock buys graded as starters: symbol -> grade."""
-        rows = self.store.query(
+        """Staged opening stock buys sized as starters: symbol -> grade.
+
+        Counts queued (unclaimed) order intents and buys waiting in the research handoff
+        (``research_pending_buys``). The grade is the sizing grade: a raw grade below
+        ``full_min`` is capped at ``full_min - 1`` whatever the effective grade. Owner
+        entries are never starters.
+        """
+        rows = list(self.store.query(
             """SELECT intent_id, symbol, expires_at, meta_json FROM order_intents
-               WHERE kind='equity' AND side='buy' AND position_id IS NULL AND status='queued'""")
+               WHERE kind='equity' AND side='buy' AND position_id IS NULL AND status='queued'"""))
         out: dict[str, int] = {}
+
+        def add(symbol: str, meta: Mapping[str, Any]) -> None:
+            if meta.get("owner_directive_added") is not None:
+                return
+            grade = meta.get("effective_conviction", meta.get("conviction"))
+            raw = meta.get("raw_conviction")
+            if type(grade) is int and type(raw) is int and raw < full_min:
+                grade = min(grade, full_min - 1)
+            if type(grade) is int and low <= grade < full_min:
+                out[symbol] = max(grade, out.get(symbol, grade))
+
         for r in rows:
             if r["intent_id"] == exclude_intent_id:
                 continue
             expires = _dt(r["expires_at"])
             if expires is not None and expires <= now:
                 continue
-            meta = json.loads(r["meta_json"] or "{}")
-            grade = meta.get("effective_conviction", meta.get("conviction"))
-            if type(grade) is int and low <= grade < full_min:
-                out[r["symbol"]] = max(grade, out.get(r["symbol"], grade))
+            add(r["symbol"], json.loads(r["meta_json"] or "{}"))
+        if self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_pending_buys'"):
+            for r in self.store.query(
+                """SELECT symbol, details_json FROM research_pending_buys
+                   WHERE status='waiting' AND expires_at_s>?""", (int(now.timestamp()),)):
+                intent = (json.loads(r["details_json"] or "{}") or {}).get("intent") or {}
+                if intent.get("position_id") is None and intent.get("side", "buy") == "buy" \
+                        and intent.get("kind", "equity") == "equity":
+                    add(r["symbol"], intent.get("meta") or {})
         return out
 
     def top_up_baseline(self, position_id: str) -> tuple[int | None, bool]:
@@ -1140,7 +1182,7 @@ class Ledger:
                      top_up_session: date | None = None, top_up_baseline_grade: int | None = None,
                      new_stock_session: date | None = None, new_stock_limit: int | None = None,
                      owner_entry: OwnerEntryProof | None = None,
-                     starter_limit: int | None = None) -> OrderIntent:
+                     starter_limit: int | None = None, starter_grade: int | None = None) -> OrderIntent:
         """Mark SUBMITTING before the HTTP call. Raises ``LedgerError`` when the
         intent is not QUEUED, is expired, or (buys) its thesis was superseded."""
         it = self.get_intent(intent_id)
@@ -1176,14 +1218,15 @@ class Ledger:
             if new_stock_limit is None or new_stock_limit < 1:
                 raise LedgerError("a new-stock reservation requires a positive session limit")
             return self._claim_new_stock(it, new_stock_session, new_stock_limit, owner_entry=owner_entry,
-                                         starter_limit=starter_limit)
+                                         starter_limit=starter_limit, starter_grade=starter_grade)
         if starter_limit is not None:
             raise LedgerError("a starter reservation must be an opening new-stock buy")
         return self._transition(intent_id, IntentStatus.SUBMITTING, bump_attempts=True)
 
     def _claim_new_stock(self, it: OrderIntent, session: date, limit: int, *,
                          owner_entry: OwnerEntryProof | None = None,
-                         starter_limit: int | None = None) -> OrderIntent:
+                         starter_limit: int | None = None,
+                         starter_grade: int | None = None) -> OrderIntent:
         """`starter_limit` is set only for a starter (below full-size conviction) buy: it caps
         how many starters may fill or be reserved this NY session and marks the intent."""
         from stock_agent.research_gate import OwnerEntryProof
@@ -1248,9 +1291,12 @@ class Ledger:
                     raise LedgerError("an owner entry is never a starter buy")
                 if len(starters) >= starter_limit:
                     raise NewStockEntryRefused("starter_session_cap",
-                                               f"starter (conviction {(it.meta or {}).get('effective_conviction')}) per-session limit "
+                                               f"starter (conviction {starter_grade}) per-session limit "
                                                f"({starter_limit}) reached for this NY session (fills/reservations)")
+                if type(starter_grade) is not int:
+                    raise LedgerError("a starter reservation requires its sizing grade")
                 owner_meta["starter"] = True
+                owner_meta["starter_grade"] = starter_grade
             return self._transition(it.intent_id, IntentStatus.SUBMITTING, bump_attempts=True,
                                     meta={"new_stock_session": day, "new_stock_issuer": issuer, **owner_meta})
 

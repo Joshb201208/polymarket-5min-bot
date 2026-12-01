@@ -615,6 +615,40 @@ def is_dated_primary_evidence(item: Mapping[str, Any], *, as_of: datetime | None
 # ---------------------------------------------------------------------------
 # Metric 6: Quote-caused option rejection classification
 # ---------------------------------------------------------------------------
+def primary_evidence_flags(payload: Mapping[str, Any], *, fallback_as_of: Any = None) -> tuple[bool, bool]:
+    """``(with_dated_primary, with_dated_primary_cited)`` for one thesis payload.
+
+    The trial metric and the starter evidence guard share this predicate: cited means a
+    claim of the draft lists the evidence id of a dated primary item.
+    """
+    draft = payload.get("draft") if isinstance(payload.get("draft"), Mapping) else payload
+    as_of_dt = _parse_iso(
+        payload.get("inputs_as_of")
+        or (payload.get("inputs") or {}).get("AS_OF")
+        if isinstance(payload.get("inputs"), Mapping)
+        else payload.get("inputs_as_of")
+    ) or _parse_iso(fallback_as_of)
+
+    raw_ev = payload.get("evidence")
+    if not isinstance(raw_ev, list):
+        inp = payload.get("inputs")
+        raw_ev = inp.get("evidence") if isinstance(inp, Mapping) else []
+    ev_list = [e for e in (raw_ev or []) if isinstance(e, Mapping)]
+    primary_ids = {
+        str(e.get("evidence_id") or "")
+        for e in ev_list
+        if is_dated_primary_evidence(e, as_of=as_of_dt)
+    }
+    has_primary = bool(primary_ids)
+    cited_ids: set[str] = set()
+    if isinstance(draft, Mapping) and isinstance(draft.get("claims"), list):
+        for claim in draft["claims"]:
+            if isinstance(claim, Mapping) and isinstance(claim.get("evidence_ids"), list):
+                cited_ids.update(str(cid) for cid in claim["evidence_ids"] if cid)
+    has_primary_cited = bool(primary_ids & cited_ids)
+    return has_primary, has_primary_cited
+
+
 def is_quote_caused_option_reason(reason: Any) -> bool:
     """True when an option scan/mark/close/order rejection was caused by missing,
     stale, one-sided, crossed, or wide quotes."""
@@ -745,30 +779,8 @@ def _collect_research_and_evidence(
                 if not job and ":" in decision_id:
                     job = decision_id.split(":", 1)[0].strip().lower()
 
-                as_of_dt = _parse_iso(
-                    payload.get("inputs_as_of")
-                    or (payload.get("inputs") or {}).get("AS_OF")
-                    if isinstance(payload.get("inputs"), Mapping)
-                    else payload.get("inputs_as_of")
-                ) or _parse_iso(row["generated_at"] or row["created_at"])
-
-                raw_ev = payload.get("evidence")
-                if not isinstance(raw_ev, list):
-                    inp = payload.get("inputs")
-                    raw_ev = inp.get("evidence") if isinstance(inp, Mapping) else []
-                ev_list = [e for e in (raw_ev or []) if isinstance(e, Mapping)]
-                primary_ids = {
-                    str(e.get("evidence_id") or "")
-                    for e in ev_list
-                    if is_dated_primary_evidence(e, as_of=as_of_dt)
-                }
-                has_primary = bool(primary_ids)
-                cited_ids: set[str] = set()
-                if isinstance(draft, Mapping) and isinstance(draft.get("claims"), list):
-                    for claim in draft["claims"]:
-                        if isinstance(claim, Mapping) and isinstance(claim.get("evidence_ids"), list):
-                            cited_ids.update(str(cid) for cid in claim["evidence_ids"] if cid)
-                has_primary_cited = bool(primary_ids & cited_ids)
+                has_primary, has_primary_cited = primary_evidence_flags(
+                    payload, fallback_as_of=row["generated_at"] or row["created_at"])
 
                 targets = ["rolling_7d"]
                 if ts_day == session_iso:
