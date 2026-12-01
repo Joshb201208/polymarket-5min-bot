@@ -181,6 +181,17 @@ def test_bearish_options_thesis_keeps_raw_seven():
 
 
 # ------------------------------------------------------- ledger + engine
+def _linked(ledger, rows):
+    """Opening buys, each made from its own linked ledger thesis (grades on the thesis)."""
+    out = []
+    for symbol, raw, eff, meta in rows:
+        tid = ledger.record_thesis(symbol, {"draft": {"symbol": symbol, "direction": "BUY"},
+                                            "raw_conviction": raw, "effective_conviction": eff},
+                                   "entry_candidate", activate=True)
+        out.append(NewIntent(symbol, "buy", f"{symbol}:{tid}", thesis_ids=(tid,), meta=meta))
+    return ledger.enqueue_intents(out)
+
+
 def _states(ledger):
     return sorted((sym, state) for sym, state, _grade in ledger.starter_commitments(now=NOW))
 
@@ -188,9 +199,8 @@ def _states(ledger):
 def test_starter_session_cap_and_starter_book(tmp_path):
     ledger = make_ledger(tmp_path)
     day = NOW.date()
-    a, b, c, full = ledger.enqueue_intents([
-        NewIntent(s, "buy", s, meta={"effective_conviction": g, "raw_conviction": g}) for s, g in
-        [("AAA", 6), ("BBB", 6), ("CCC", 6), ("DDD", 8)]])
+    a, b, c, full = _linked(ledger, [(s, g, g, {"effective_conviction": g, "raw_conviction": g})
+                                     for s, g in [("AAA", 6), ("BBB", 6), ("CCC", 6), ("DDD", 8)]])
     reserve = {"new_stock_session": day, "new_stock_limit": 5}
     assert ledger.staged_starters(6, 7, now=NOW) == {"AAA": 6, "BBB": 6, "CCC": 6}
     claimed = ledger.claim_intent(a, starter_limit=2, starter_grade=6, **reserve)
@@ -256,9 +266,12 @@ def test_handoff_waiting_starter_buys_are_staged(tmp_path):
         meta = {"raw_conviction": raw, "effective_conviction": eff}
         if owner:
             meta["owner_directive_added"] = "2026-11-23"
-        intent = NewIntent(symbol, "buy", f"handoff:{n}", meta=meta, session_date=NOW.date(),
+        tid = ledger.record_thesis(symbol, {"draft": {"symbol": symbol, "direction": "BUY"},
+                                            "raw_conviction": raw, "effective_conviction": eff},
+                                   "entry_candidate", activate=True)
+        intent = NewIntent(symbol, "buy", f"handoff:{n}", thesis_ids=(tid,), meta=meta, session_date=NOW.date(),
                            next_attempt_at=NOW, expires_at=NOW + timedelta(hours=4))
-        research.stage_pending_buy(f"key-000{n}", f"thesis-000{n}", intent, "none")
+        research.stage_pending_buy(f"key-000{n}", tid, intent, "none")
     # raw 6 promoted to effective 7 is still a starter; full-size and owner buys are not
     assert ledger.staged_starters(6, 7, now=NOW) == {"AAA": 6, "BBB": 6}
     assert ledger.staged_starters(6, 7, now=NOW + timedelta(hours=5)) == {}  # expired handoffs drop out
@@ -361,7 +374,7 @@ def test_unresolved_starter_commitment_is_reserved_not_zero(risk):
     book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
     six = buy(qty="30", raw_conviction=6, effective_conviction=6)
     assert risk.evaluate_trade(book, six, controls=starters("BBB", "CCC")).ok  # 9% with nothing hidden
-    for state in ("in_flight", "unlinked_fill", "open"):  # open but missing from the live book
+    for state in ("in_flight", "open"):  # unresolved, or open but missing from the live book
         hidden = starters("BBB", "CCC", commitments=[("DDD", state, 6)])
         assert risk.evaluate_trade(book, six, controls=hidden).reasons == ("starter_exposure_cap",), state
     unknown = starters("BBB", commitments=[("DDD", "in_flight", None)])
@@ -373,7 +386,7 @@ def test_in_flight_starter_counts_at_least_its_tier(risk):
     book = snapshot(stock("BBB", 30, "Industrials"), cash="94000", orders=(_order("CCC", qty="10", done="0"),))
     six = buy(qty="30", raw_conviction=6, effective_conviction=6)
     assert risk.evaluate_trade(book, six, controls=starters("BBB", commitments=[("CCC", "in_flight", 6)])).ok
-    three = starters("BBB", commitments=[("CCC", "in_flight", 6), ("DDD", "unlinked_fill", 6)])
+    three = starters("BBB", commitments=[("CCC", "in_flight", 6), ("DDD", "in_flight", 6)])
     assert risk.evaluate_trade(book, six, controls=three).reasons == ("starter_exposure_cap",)
 
 
@@ -516,3 +529,99 @@ def test_risk_off_that_raises_counts_as_risk_off():
     assert not refused.ok and "conviction_below_floor_or_invalid" in refused.reasons
     ledger7 = SimpleNamespace(current_thesis=lambda _: SimpleNamespace(thesis_id="thesis", payload=_thesis(7)))
     assert ResearchGate(ledger7, health, Config).is_entry_eligible("ABC", NOW).ok
+
+
+# ----------------------------------------------- re-review fixes (309b98f)
+def _filled_unlinked_starter(ledger, symbol="DDD"):
+    (i,) = ledger.enqueue_intents([NewIntent(symbol, "buy", f"{symbol}:fill",
+                                             meta={"effective_conviction": 6, "raw_conviction": 6})])
+    ledger.claim_intent(i, starter_limit=2, starter_grade=6, new_stock_session=NOW.date(), new_stock_limit=5)
+    ledger.ack_intent(i, IntentStatus.SUBMITTED)
+    ledger.ack_intent(i, IntentStatus.FILLED, meta={"filled_qty": 30})
+    return i
+
+
+def test_unlinked_filled_starter_never_expires_by_age(tmp_path):
+    # reviewer repro: reconcile imported DDD without linking its entry intent
+    ledger = make_ledger(tmp_path)
+    _filled_unlinked_starter(ledger)
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at) VALUES ('pos-0001','DDD',?)",
+                  ("2026-11-23T15:00:00+00:00",))
+    for days in (2, 4, 30):
+        assert ("DDD", "unlinked_fill") in _states_at(ledger, NOW + timedelta(days=days)), days
+
+
+def test_unlinked_filled_starter_resolves_on_close_proof(tmp_path):
+    ledger = make_ledger(tmp_path)
+    _filled_unlinked_starter(ledger)
+    far = "2099-01-01T00:00:00+00:00"  # closed after the fill
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at) "
+                  "VALUES ('pos-0001','DDD',?,?)", ("2026-11-23T15:00:00+00:00", far))
+    assert _states(ledger) == []
+
+
+def test_unlinked_fill_held_in_the_book_blocks_on_day_four(risk):
+    # two other 3% starters + unlinked DDD still held at 3% + a proposed 3% -> refused
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"),
+                    stock("DDD", 30, "Industrials"), cash="91000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+    held = starters("BBB", "CCC", commitments=[("DDD", "unlinked_fill", 6)])
+    assert risk.evaluate_trade(book, six, controls=held).reasons == ("starter_exposure_cap",)
+    working = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000",
+                       orders=(_order("DDD", qty="5", done="0"),))
+    assert risk.evaluate_trade(working, six, controls=held).reasons == ("starter_exposure_cap",)
+    flat = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    assert risk.evaluate_trade(flat, six, controls=held).ok  # flat and no working order: sold
+
+
+def test_staged_grades_come_from_the_linked_thesis(tmp_path):
+    from stock_agent.research_store import ResearchStore
+
+    ledger = make_ledger(tmp_path)
+    research = ResearchStore(ledger.store, Config)
+    ledger.store.apply_migrations()
+    # reviewer repro: linked thesis 6/6, staged copy 8/8
+    _linked(ledger, [("AAA", 6, 6, {"effective_conviction": 8, "raw_conviction": 8}),
+                     ("BBB", 8, 8, {"effective_conviction": 6, "raw_conviction": 6})])
+    tid = ledger.record_thesis("CCC", {"draft": {"symbol": "CCC", "direction": "BUY"},
+                                       "raw_conviction": 6, "effective_conviction": 6},
+                               "entry_candidate", activate=True)
+    research.stage_pending_buy("key-0001", tid, NewIntent(
+        "CCC", "buy", "handoff:1", thesis_ids=(tid,), meta={"raw_conviction": 8, "effective_conviction": 8},
+        session_date=NOW.date(), next_attempt_at=NOW, expires_at=NOW + timedelta(hours=4)), "none")
+    ledger.enqueue_intents([NewIntent("DDD", "buy", "DDD:gone", thesis_ids=("th-0000",),
+                                      meta={"raw_conviction": 8, "effective_conviction": 8})])
+    # AAA and CCC are starters by their theses; BBB is full size; an unreadable thesis reserves a starter
+    assert ledger.staged_starters(6, 7, now=NOW) == {"AAA": 6, "CCC": 6, "DDD": 6}
+
+
+def test_engine_refuses_an_ordinary_opening_buy_without_a_thesis(world, tmp_path, monkeypatch):
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    ids = eng.ledger.enqueue_intents([NewIntent("AAA", "buy", "t:AAA:none", reference_price=D(50), origin="prescan",
+                                                meta={"effective_conviction": 8, "raw_conviction": 8,
+                                                      "sector": "Technology"})])
+    res = asyncio.run(eng.execute_intent(eng.ledger.get_intent(ids[0])))
+    assert res.status == IntentStatus.SKIPPED and res.code == "research_stale"
+    assert not [o for o in world.alpaca.orders.values() if o.side == "buy"]
+
+
+def test_only_the_research_pipeline_creates_opening_buys_and_always_links_a_thesis():
+    import inspect
+    import pathlib
+
+    from stock_agent import research_pipeline
+
+    root = pathlib.Path(research_pipeline.__file__).parent
+    makers = sorted(p.name for p in root.glob("*.py") if "NewIntent(" in p.read_text())
+    # execution.py and scheduler.py only create sells (hard stops, trims)
+    assert makers == ["execution.py", "research_pipeline.py", "scheduler.py"]
+    src = inspect.getsource(research_pipeline.ResearchPipeline._intent)
+    assert "thesis_ids=thesis_ids" in src
+
+
+def _states_at(ledger, when):
+    return sorted((sym, state) for sym, state, _grade in ledger.starter_commitments(now=when))

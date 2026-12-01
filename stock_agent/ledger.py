@@ -782,7 +782,16 @@ class Ledger:
         ids = json.loads(fill[0] or "[]")
         return self.get_thesis(ids[0]) if ids else None
 
-    STARTER_UNLINKED_FILL_DAYS = 3
+    def linked_entry_thesis(self, symbol: str, thesis_ids: Sequence[str]) -> ThesisRecord | None:
+        """The one ledger thesis an opening stock buy was made from, or None.
+
+        Shared by the final execution gate and the staged-starter reserve so both read the
+        same grades (never a staged meta copy).
+        """
+        if len(tuple(thesis_ids or ())) != 1:
+            return None
+        thesis = self.get_thesis(tuple(thesis_ids)[0])
+        return thesis if thesis is not None and thesis.symbol == symbol else None
 
     def starter_commitments(self, *, now: datetime) -> tuple[tuple[str, str, int | None], ...]:
         """Active starter commitments as ``(symbol, state, grade)``.
@@ -796,11 +805,16 @@ class Ledger:
           cancelled one with a partial fill, does not graduate it.
         - ``in_flight``: an unlinked buy that is submitting/submitted/ambiguous/partially filled.
         - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
-          with ``meta.filled_qty`` > 0) updated within STARTER_UNLINKED_FILL_DAYS.
+          with ``meta.filled_qty`` > 0). It never expires by age: it stays committed until
+          proof resolves it, i.e. a filled top-up on an open position of the symbol after the
+          fill (graduated), or a closed position of the symbol with no open one (exited).
+          Reconcile may import the holding without linking the intent, so an open unlinked
+          position keeps it committed.
 
         Risk values ``open`` from the live book when visible and every other state at no less
         than its tier size, so a commitment with missing live evidence is never worth $0.
         """
+        del now  # resolution is by linkage/close proof, never by age
         rows = self.store.query(
             """SELECT i.symbol, 'open' AS state, i.meta_json FROM positions_meta p
                JOIN order_intents i ON i.intent_id=p.entry_intent_id
@@ -808,16 +822,23 @@ class Ledger:
                  AND NOT EXISTS (SELECT 1 FROM order_intents t WHERE t.position_id=p.position_id
                                  AND t.kind='equity' AND t.side='buy' AND t.status='filled')
                UNION ALL
-               SELECT symbol, CASE WHEN status IN ('submitting','submitted','ambiguous','partially_filled')
-                                   THEN 'in_flight' ELSE 'unlinked_fill' END, meta_json
-               FROM order_intents
-               WHERE kind='equity' AND side='buy' AND position_id IS NULL
-                 AND json_extract(meta_json,'$.starter')=1
-                 AND NOT EXISTS (SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=order_intents.intent_id)
-                 AND (status IN ('submitting','submitted','ambiguous','partially_filled')
-                      OR ((status='filled' OR CAST(json_extract(meta_json,'$.filled_qty') AS REAL)>0)
-                          AND updated_at>=?))""",
-            (_iso(now - timedelta(days=self.STARTER_UNLINKED_FILL_DAYS)),))
+               SELECT i.symbol, CASE WHEN i.status IN ('submitting','submitted','ambiguous','partially_filled')
+                                     THEN 'in_flight' ELSE 'unlinked_fill' END, i.meta_json
+               FROM order_intents i
+               WHERE i.kind='equity' AND i.side='buy' AND i.position_id IS NULL
+                 AND json_extract(i.meta_json,'$.starter')=1
+                 AND NOT EXISTS (SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=i.intent_id)
+                 AND (i.status IN ('submitting','submitted','ambiguous','partially_filled')
+                      OR ((i.status='filled' OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)
+                          AND NOT EXISTS (  -- graduated: a later filled top-up on an open position
+                              SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
+                              WHERE o.symbol=i.symbol AND o.closed_at IS NULL AND t.kind='equity'
+                                AND t.side='buy' AND t.status='filled' AND t.updated_at>=i.updated_at)
+                          AND NOT (  -- exited: closed after the fill and nothing open
+                              EXISTS (SELECT 1 FROM positions_meta c WHERE c.symbol=i.symbol
+                                      AND c.closed_at IS NOT NULL AND c.closed_at>=i.updated_at)
+                              AND NOT EXISTS (SELECT 1 FROM positions_meta o WHERE o.symbol=i.symbol
+                                              AND o.closed_at IS NULL))))""")
         out = []
         for r in rows:
             meta = json.loads(r["meta_json"] or "{}")
@@ -835,18 +856,26 @@ class Ledger:
         entries are never starters.
         """
         rows = list(self.store.query(
-            """SELECT intent_id, symbol, expires_at, meta_json FROM order_intents
+            """SELECT intent_id, symbol, expires_at, meta_json, thesis_ids_json FROM order_intents
                WHERE kind='equity' AND side='buy' AND position_id IS NULL AND status='queued'"""))
         out: dict[str, int] = {}
 
-        def add(symbol: str, meta: Mapping[str, Any]) -> None:
+        def add(symbol: str, meta: Mapping[str, Any], thesis_ids: Sequence[str]) -> None:
             if meta.get("owner_directive_added") is not None:
                 return
-            grade = meta.get("effective_conviction", meta.get("conviction"))
-            raw = meta.get("raw_conviction")
-            if type(grade) is int and type(raw) is int and raw < full_min:
+            # Grade from the linked ledger thesis (what the final gate uses), never the
+            # staged copy; a buy whose thesis cannot be read is reserved as a starter.
+            thesis = self.linked_entry_thesis(symbol, thesis_ids)
+            if thesis is None:  # the final gate refuses it; until then reserve it as a starter
+                out[symbol] = max(low, out.get(symbol, low))
+                return
+            raw, grade = thesis.payload.get("raw_conviction"), thesis.payload.get("effective_conviction")
+            if type(grade) is not int or type(raw) is not int:
+                out[symbol] = max(low, out.get(symbol, low))
+                return
+            if raw < full_min:
                 grade = min(grade, full_min - 1)
-            if type(grade) is int and low <= grade < full_min:
+            if low <= grade < full_min:
                 out[symbol] = max(grade, out.get(symbol, grade))
 
         for r in rows:
@@ -855,15 +884,15 @@ class Ledger:
             expires = _dt(r["expires_at"])
             if expires is not None and expires <= now:
                 continue
-            add(r["symbol"], json.loads(r["meta_json"] or "{}"))
+            add(r["symbol"], json.loads(r["meta_json"] or "{}"), json.loads(r["thesis_ids_json"] or "[]"))
         if self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_pending_buys'"):
             for r in self.store.query(
-                """SELECT symbol, details_json FROM research_pending_buys
+                """SELECT symbol, thesis_id, details_json FROM research_pending_buys
                    WHERE status='waiting' AND expires_at_s>?""", (int(now.timestamp()),)):
                 intent = (json.loads(r["details_json"] or "{}") or {}).get("intent") or {}
                 if intent.get("position_id") is None and intent.get("side", "buy") == "buy" \
                         and intent.get("kind", "equity") == "equity":
-                    add(r["symbol"], intent.get("meta") or {})
+                    add(r["symbol"], intent.get("meta") or {}, (r["thesis_id"],))
         return out
 
     def top_up_baseline(self, position_id: str) -> tuple[int | None, bool]:
