@@ -665,3 +665,77 @@ def test_reviewer_repro_filled_starter_missing_from_a_fresh_snapshot(tmp_path, r
     visible = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"),
                        stock("DDD", 30, "Industrials"), cash="91000")
     assert risk.evaluate_trade(visible, six, controls=controls).reasons == ("starter_exposure_cap",)
+
+
+# ------------------------------------------- re-review fix (7eb8655): linked starters
+def _filled_linked_starter(ledger, symbol="DDD"):
+    i = _filled_unlinked_starter(ledger, symbol)
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, entry_intent_id) "
+                  "VALUES ('pos-0001', ?, ?, ?)", (symbol, "2026-11-23T15:00:00+00:00", i))
+    return i
+
+
+def _act(ledger, n, side, qty, ts="2099-01-01T15:00:00+00:00", symbol="DDD"):
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO broker_activities(activity_id, activity_type, ts, symbol, qty, side, raw_json) "
+                  "VALUES (?, 'FILL', ?, ?, ?, ?, '{}')", (f"act-{n:04d}", ts, symbol, qty, side))
+
+
+def _close_pos(ledger, cause, position_id="pos-0001", closed_at="2099-01-02T15:00:00+00:00"):
+    with ledger.store.transaction() as c:
+        c.execute("UPDATE positions_meta SET closed_at=?, close_cause=? WHERE position_id=?",
+                  (closed_at, cause, position_id))
+
+
+def test_reviewer_repro_linked_starter_closed_on_a_buy_fill_explanation(tmp_path, risk):
+    # SQLite linked 30-share DDD starter, two other visible 3% starters, DDD missing from the
+    # snapshot; reconcile closes DDD with a BUY-fill explanation and no sell at all
+    ledger = make_ledger(tmp_path)
+    _filled_linked_starter(ledger)
+    book = snapshot(stock("BBB", 30, "Industrials"), stock("CCC", 30, "Industrials"), cash="94000")
+    six = buy(qty="30", raw_conviction=6, effective_conviction=6)
+
+    def reasons():
+        controls = starters("BBB", "CCC", commitments=ledger.starter_commitments(now=NOW))
+        return risk.evaluate_trade(book, six, controls=controls).reasons
+
+    assert reasons() == ("starter_exposure_cap",)
+    _act(ledger, 1, "buy", 30)
+    _close_pos(ledger, "buy fill 30 @ 100 on 2099-01-01")
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    assert reasons() == ("starter_exposure_cap",)
+    _close_pos(ledger, "unexplained")  # closed on mere absence
+    assert reasons() == ("starter_exposure_cap",)
+
+
+def test_linked_starter_released_only_by_the_shared_close_proof(tmp_path):
+    ledger = make_ledger(tmp_path)
+    _filled_linked_starter(ledger)
+    _act(ledger, 1, "sell", 30, ts="2026-01-01T15:00:00+00:00")  # before the entry fill: not counted
+    _close_pos(ledger, "sell fill 30 @ 100 on 2026-01-01")
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    _act(ledger, 2, "sell", 30, symbol="EEE")  # another symbol's sale: not counted
+    _close_pos(ledger, "sell fill 30 @ 100 on 2099-01-01")
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    _act(ledger, 3, "sell", 30, ts="2099-01-03T15:00:00+00:00")  # after the close: not counted
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    _act(ledger, 4, "sell", 30)
+    assert _states(ledger) == []  # sell after entry, replayed to flat, explained close
+
+
+def test_sell_of_an_overlapping_holding_is_not_attributable_to_the_starter(tmp_path):
+    # a later re-entry (or any other holding) of the symbol open inside the window means the
+    # sells cannot be attributed: the starter stays reserved
+    ledger = make_ledger(tmp_path)
+    _filled_linked_starter(ledger)
+    with ledger.store.transaction() as c:
+        c.execute("INSERT INTO positions_meta(position_id, symbol, opened_at, closed_at, close_cause) "
+                  "VALUES ('pos-0002','DDD','2099-01-01T10:00:00+00:00','2099-01-02T16:00:00+00:00',"
+                  "'sell fill 60 @ 100 on 2099-01-02')")
+    _act(ledger, 1, "sell", 60)
+    _close_pos(ledger, "sell fill 60 @ 100 on 2099-01-01")
+    assert _states(ledger) == [("DDD", "closed_unproven")]
+    with ledger.store.transaction() as c:
+        c.execute("DELETE FROM positions_meta WHERE position_id='pos-0002'")
+    assert _states(ledger) == []
