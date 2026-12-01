@@ -1602,6 +1602,8 @@ class ReportBuilder:
                 reason = str(it.meta.get("reason") or it.meta.get("rule") or it.origin).replace("_", " ")
                 conv = it.meta.get("effective_conviction") or it.meta.get("conviction")
                 conv_txt = f" (conviction {conv}/10)" if conv else ""
+                if it.side == "buy" and it.meta.get("starter") is True:
+                    conv_txt = f" — starter (conviction {conv})"
                 if it.side == "buy":
                     did.append(f"• **Bought {it.symbol}** ({it.sleeve}){conv_txt} — {reason}.")
                 else:
@@ -2981,6 +2983,9 @@ class ReportBuilder:
             "research_stale": "thesis/inputs went stale before order",
             "position_changed": "position changed before order",
             "risk_size_zero": "sized below 1 share under risk caps",
+            "starter_session_cap": "starter (conviction 6) per-session limit reached",
+            "starter_exposure_cap": "starter (conviction 6) total exposure cap reached",
+            "starter_exposure_unknown": "starter exposure unreadable (refused)",
             "risk_refused": "portfolio risk cap",
             "risk_controls_unavailable": "risk controls unavailable",
             "insufficient_buying_power": "insufficient overnight buying power",

@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from stock_agent.config import conviction_setting
 from stock_agent.analyst import EXIT_PROMPT_VERSION, Analyst, ResearchInput, _source_key
 from stock_agent.ledger import BookSnapshot, IntentStatus, JobStatus, NewIntent, StaleBook, ThesisRole
 from stock_agent.llm_client import ModelRoute, ProviderUnavailable, SCHEDULED_REVIEW_TRANSPORT_SECONDS
@@ -911,15 +912,17 @@ class ResearchPipeline:
         if (not holding and security.tradable and _fresh_quote(security, now, max_age=timedelta(seconds=90))
                 and (news_ok is None or news_ok(symbol, now))):
             funnel.healthy_unheld_theses += 1
-        floor = 8 if story or direction is Direction.BEARISH or (
-            str(context.get("regime", "")).lower() in {"cautious", "risk_off", "bear"}
-        ) else 7
+        cfg = self.config
+        base = conviction_setting(cfg, "MIN_CONVICTION")
+        floor = conviction_setting(cfg, "MIN_CONVICTION_EVENT") if story or direction is Direction.BEARISH else base
+        if str(context.get("regime", "")).lower() in {"cautious", "risk_off", "bear"}:
+            floor = max(floor, base + conviction_setting(cfg, "CONVICTION_RISK_OFF_STEP"))
         if holding and direction is Direction.BUY:
-            floor = max(floor, 8)
+            floor = max(floor, conviction_setting(cfg, "TOP_UP_MIN_CONVICTION"))
         if reanchor is not None:
             floor = max(floor, reanchor.meta["minimum_conviction"])
         conviction_ok = (
-            (direction is Direction.BUY if owner else entry_direction and record.raw_conviction >= 7)
+            (direction is Direction.BUY if owner else entry_direction and record.raw_conviction >= base)
             and record.effective_conviction >= floor
         )
         if conviction_ok:
@@ -1264,7 +1267,7 @@ class ResearchPipeline:
         baseline_grade, may_initialize = self.ledger.top_up_baseline(position_id) if position_id else (None, False)
         reaffirmed = (
             position_id is not None and record.draft.thesis_change in {"strengthened", "unchanged"}
-            and record.effective_conviction >= 8
+            and record.effective_conviction >= conviction_setting(self.config, "TOP_UP_MIN_CONVICTION")
             and (may_initialize or (baseline_grade is not None and record.effective_conviction >= baseline_grade))
         )
         if (qualifies or defer) and direction is Direction.BUY and (not holding or reaffirmed):

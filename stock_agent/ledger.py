@@ -782,6 +782,48 @@ class Ledger:
         ids = json.loads(fill[0] or "[]")
         return self.get_thesis(ids[0]) if ids else None
 
+    def starter_symbols(self) -> frozenset[str]:
+        """Symbols whose open stock position, or in-flight opening buy, is a starter.
+
+        A starter is flagged on its opening intent at claim time (``meta.starter``); positions
+        opened before the flag existed were all full-size grades and are not counted. A
+        position stops counting once a top-up (which needs TOP_UP_MIN_CONVICTION) has filled.
+        A filled starter buy not yet linked to a position by reconcile still counts (fail closed);
+        risk values it from the live book, so a symbol no longer held adds nothing.
+        """
+        rows = self.store.query(
+            """SELECT i.symbol FROM positions_meta p JOIN order_intents i ON i.intent_id=p.entry_intent_id
+               WHERE p.closed_at IS NULL AND json_extract(i.meta_json,'$.starter')=1
+                 AND NOT EXISTS (SELECT 1 FROM order_intents t WHERE t.position_id=p.position_id
+                                 AND t.kind='equity' AND t.side='buy' AND t.status='filled')
+               UNION
+               SELECT symbol FROM order_intents
+               WHERE kind='equity' AND side='buy' AND position_id IS NULL
+                 AND json_extract(meta_json,'$.starter')=1
+                 AND (status IN ('submitting','submitted','ambiguous','partially_filled')
+                      OR (status='filled' AND NOT EXISTS (
+                          SELECT 1 FROM positions_meta m WHERE m.entry_intent_id=order_intents.intent_id)))""")
+        return frozenset(r[0] for r in rows)
+
+    def staged_starters(self, low: int, full_min: int, *, now: datetime,
+                        exclude_intent_id: str | None = None) -> dict[str, int]:
+        """Queued (staged, not yet claimed) opening stock buys graded as starters: symbol -> grade."""
+        rows = self.store.query(
+            """SELECT intent_id, symbol, expires_at, meta_json FROM order_intents
+               WHERE kind='equity' AND side='buy' AND position_id IS NULL AND status='queued'""")
+        out: dict[str, int] = {}
+        for r in rows:
+            if r["intent_id"] == exclude_intent_id:
+                continue
+            expires = _dt(r["expires_at"])
+            if expires is not None and expires <= now:
+                continue
+            meta = json.loads(r["meta_json"] or "{}")
+            grade = meta.get("effective_conviction", meta.get("conviction"))
+            if type(grade) is int and low <= grade < full_min:
+                out[r["symbol"]] = max(grade, out.get(r["symbol"], grade))
+        return out
+
     def top_up_baseline(self, position_id: str) -> tuple[int | None, bool]:
         """Return the actual fill grade and whether an adopted holding may initialize one."""
         fill = self._last_filled_buy(position_id)
@@ -1097,7 +1139,8 @@ class Ledger:
     def claim_intent(self, intent_id: str, *, check_thesis: bool = True,
                      top_up_session: date | None = None, top_up_baseline_grade: int | None = None,
                      new_stock_session: date | None = None, new_stock_limit: int | None = None,
-                     owner_entry: OwnerEntryProof | None = None) -> OrderIntent:
+                     owner_entry: OwnerEntryProof | None = None,
+                     starter_limit: int | None = None) -> OrderIntent:
         """Mark SUBMITTING before the HTTP call. Raises ``LedgerError`` when the
         intent is not QUEUED, is expired, or (buys) its thesis was superseded."""
         it = self.get_intent(intent_id)
@@ -1132,11 +1175,17 @@ class Ledger:
         if new_stock_session is not None:
             if new_stock_limit is None or new_stock_limit < 1:
                 raise LedgerError("a new-stock reservation requires a positive session limit")
-            return self._claim_new_stock(it, new_stock_session, new_stock_limit, owner_entry=owner_entry)
+            return self._claim_new_stock(it, new_stock_session, new_stock_limit, owner_entry=owner_entry,
+                                         starter_limit=starter_limit)
+        if starter_limit is not None:
+            raise LedgerError("a starter reservation must be an opening new-stock buy")
         return self._transition(intent_id, IntentStatus.SUBMITTING, bump_attempts=True)
 
     def _claim_new_stock(self, it: OrderIntent, session: date, limit: int, *,
-                         owner_entry: OwnerEntryProof | None = None) -> OrderIntent:
+                         owner_entry: OwnerEntryProof | None = None,
+                         starter_limit: int | None = None) -> OrderIntent:
+        """`starter_limit` is set only for a starter (below full-size conviction) buy: it caps
+        how many starters may fill or be reserved this NY session and marks the intent."""
         from stock_agent.research_gate import OwnerEntryProof
         from stock_agent.risk_manager import classify_symbol
 
@@ -1178,6 +1227,7 @@ class Ledger:
                 (it.intent_id, day),
             )
             occupied = set()
+            starters = set()
             for row in rows:
                 meta = json.loads(row["meta_json"] or "{}")
                 if row["status"] == IntentStatus.QUEUED and meta.get("new_stock_session") != day:
@@ -1185,12 +1235,22 @@ class Ledger:
                     # today; if used again it goes through this claim again.
                     continue
                 occupied.add(meta.get("new_stock_issuer") or classify_symbol(row["symbol"]).issuer)
+                if meta.get("starter") is True:
+                    starters.add(meta.get("new_stock_issuer") or classify_symbol(row["symbol"]).issuer)
             if issuer in occupied:
                 raise NewStockEntryRefused("new_stock_issuer_already_admitted",
                                            "this issuer filled today or already has an active entry reservation")
             if len(occupied) >= limit:
                 raise NewStockEntryRefused("new_stock_session_cap",
                                            f"new-stock limit ({limit}) reached for this NY session (fills/reservations)")
+            if starter_limit is not None:
+                if owner_entry is not None:
+                    raise LedgerError("an owner entry is never a starter buy")
+                if len(starters) >= starter_limit:
+                    raise NewStockEntryRefused("starter_session_cap",
+                                               f"starter (conviction {(it.meta or {}).get('effective_conviction')}) per-session limit "
+                                               f"({starter_limit}) reached for this NY session (fills/reservations)")
+                owner_meta["starter"] = True
             return self._transition(it.intent_id, IntentStatus.SUBMITTING, bump_attempts=True,
                                     meta={"new_stock_session": day, "new_stock_issuer": issuer, **owner_meta})
 

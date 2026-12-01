@@ -50,17 +50,17 @@ def test_no_hard_coded_index_levels():
         assert not hasattr(mm, name)
 
 
-def test_calm_uptrend_is_normal_with_conviction_seven(world, tmp_path):
+def test_calm_uptrend_is_normal_with_the_base_conviction_six(world, tmp_path):
     seed(world, calm())
     m, _, _ = monitor(world, tmp_path)
     snap = run(m.check_conditions())
     assert snap.fresh_factors == 5 and not snap.degraded
-    assert snap.regime == REGIME_NORMAL and m.get_effective_min_conviction() == 7
+    assert snap.regime == REGIME_NORMAL and m.get_effective_min_conviction() == 6
     lv = snap.key_levels["SPY"]
     assert lv["sma50"] is not None and lv["sma200"] is not None and lv["high90"] is not None
 
 
-def test_broad_risk_off_is_cautious_and_raises_the_bar_to_eight(world, tmp_path):
+def test_broad_risk_off_is_cautious_and_raises_the_bar_one_step_to_seven(world, tmp_path):
     seed(world, calm())
     m, store, alerts = monitor(world, tmp_path)
     run(m.check_conditions())
@@ -70,18 +70,18 @@ def test_broad_risk_off_is_cautious_and_raises_the_bar_to_eight(world, tmp_path)
     m2, _, alerts = monitor(world, tmp_path, alerts, store)
     snap = run(m2.check_conditions())
     assert snap.regime == REGIME_CAUTIOUS, snap.factors
-    assert m2.get_effective_min_conviction() == 8
+    assert m2.get_effective_min_conviction() == 7
     assert snap.regime_changed and any(t == "Macro regime changed" for _, t in alerts)
     assert world.orders_sent() == []  # a regime change never trades
 
 
-def test_deep_drawdown_with_fear_is_aggressive_but_never_below_seven(world, tmp_path):
+def test_deep_drawdown_with_fear_is_aggressive_but_never_below_the_base(world, tmp_path):
     seed(world, {"SPY": tail(480, 20, -14), "QQQ": tail(380, 20, -16), "TLT": ramp(90, 92),
                  "USO": ramp(70, 72), "UUP": ramp(28, 28.2), "VIXY": tail(18, 10, 40)})
     m, _, _ = monitor(world, tmp_path)
     snap = run(m.check_conditions())
     assert snap.regime == REGIME_AGGRESSIVE_DEPLOY and snap.spy_drawdown_pct >= 10
-    assert m.get_effective_min_conviction() == 7
+    assert m.get_effective_min_conviction() == 6
 
 
 def test_missing_inputs_stay_none_and_hold_the_prior_regime(world, tmp_path):
@@ -106,7 +106,7 @@ def test_no_price_service_is_degraded_normal_not_zeros(world, tmp_path):
     snap = run(m.check_conditions())
     assert snap.degraded and snap.fresh_factors == 0
     assert all(v is None for v in snap.factors.values()) and snap.closes["SPY"] is None
-    assert snap.regime == REGIME_NORMAL and m.get_effective_min_conviction() == 7
+    assert snap.regime == REGIME_NORMAL and m.get_effective_min_conviction() == 6
     assert m.format_discord_brief(snap)["title"].startswith("Macro Brief")
 
 
@@ -124,7 +124,7 @@ def test_deferred_load_rehydrates_once_the_store_is_open(world, tmp_path):
     m2.bind_store(fresh, load=False)
     fresh.open()
     assert m2.load_state().regime == REGIME_CAUTIOUS
-    assert m2.get_effective_min_conviction() == 8
+    assert m2.get_effective_min_conviction() == 7
 
     # Eager load against an unopened store does not lose state: it retries on access.
     again = StateStore(tmp_path / "macro.db", clock=world.clock.now)

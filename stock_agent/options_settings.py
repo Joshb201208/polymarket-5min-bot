@@ -45,8 +45,12 @@ class OptionsSettings:
     max_loss_total_pct: float = 0.10
     max_open_structures: int = 6
     # entry gate
-    min_effective_conviction: int = 8
-    single_option_min_conviction: int = 9
+    # Defaults mirror Config (OPTIONS_* / OWNER_OPTION_MIN_CONVICTION); load_options_settings copies them.
+    min_effective_conviction: int = 7  # defined-risk spreads
+    min_raw_conviction: int = 7  # the model's own grade, ordinary (non-owner) ideas
+    single_option_min_conviction: int = 9  # a lone option is the preferred shape
+    single_fallback_min_conviction: int = 8  # below this a lone option is never opened
+    owner_min_effective_conviction: int = 8  # owner option ideas keep their pre-release floor
     # contract selection
     min_dte: int = 21
     max_dte: int = 60
@@ -115,11 +119,16 @@ def resolve_mode(config: Any = None, environ: Mapping[str, str] | None = None) -
     return OptionsMode.DEFINED_RISK
 
 
-# Budgets have one numerical source: the risk settings on Config, when present.
+# Budgets and conviction floors have one numerical source: Config, when present.
 _SHARED_BUDGETS = {
     "max_loss_per_structure_pct": "RISK_OPTION_MAX_LOSS_PCT",
     "max_loss_total_pct": "RISK_OPTION_TOTAL_LOSS_PCT",
     "max_open_structures": "RISK_OPTION_MAX_STRUCTURES",
+    "min_effective_conviction": "OPTIONS_MIN_EFFECTIVE_CONVICTION",
+    "min_raw_conviction": "OPTIONS_MIN_RAW_CONVICTION",
+    "single_option_min_conviction": "OPTIONS_SINGLE_MIN_CONVICTION",
+    "single_fallback_min_conviction": "OPTIONS_SINGLE_FALLBACK_MIN_CONVICTION",
+    "owner_min_effective_conviction": "OWNER_OPTION_MIN_CONVICTION",
 }
 
 

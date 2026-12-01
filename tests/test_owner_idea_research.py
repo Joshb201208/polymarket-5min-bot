@@ -599,7 +599,9 @@ def test_live_review_preserves_owner_thesis_or_records_session_hold(tmp_path, mo
         body = json.loads(req.content)
         if "Act as a risk reviewer" in body["instructions"]:
             return _reply(body, direction="BUY", stop=17)
-        ordinary = response(body, direction=direction, cite="live-event")
+        # R15 lowered the BEARISH floor to 7; a 6 keeps this an owner-lane pause, not an options candidate
+        ordinary = response(body, direction=direction, cite="live-event",
+                            **({"conviction": 6} if direction == "BEARISH" else {}))
         if direction == "EXIT_PROPOSED":
             raw = ordinary.json()
             item = raw["output"][-1]["content"][0]

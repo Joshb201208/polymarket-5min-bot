@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from enum import StrEnum
 from typing import Protocol
 
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_setting, is_starter
 from stock_agent.ledger import BookSnapshot, OpenOrder
 from stock_agent.research_gate import OwnerEntryProof
 
@@ -70,7 +70,7 @@ class TradeIntent:
     raw_conviction: int | None = None
     effective_conviction: int | None = None
     last_filled_conviction: int | None = None
-    minimum_conviction: int = 7
+    minimum_conviction: int = 1  # extra per-intent floor; the config floors always apply
     stop_distance: Decimal | None = None
     analysis_price: Decimal | None = None
     signal_at: datetime | None = None
@@ -316,6 +316,17 @@ class OwnerOptionScope:
 
 
 @dataclass(frozen=True)
+class StarterBook:
+    """Starter (below full-size conviction) stock exposure already committed.
+
+    ``symbols``: open starter positions and in-flight starter buys (valued from the live book).
+    ``staged``: queued, not yet claimed starter buys, symbol -> grade (valued at their size tier).
+    """
+    symbols: frozenset[str] = frozenset()
+    staged: Mapping[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class RiskControls:
     pause_new_buys: bool = False
     drawdown: DrawdownState = field(default_factory=DrawdownState)
@@ -324,6 +335,7 @@ class RiskControls:
     holding_convictions: Mapping[str, int] = field(default_factory=dict)
     owner_entry: OwnerEntryProof | None = None
     owner_option_scope: OwnerOptionScope | None = None
+    starter_book: StarterBook | None = None  # required for a starter buy; None refuses it
 
 
 @dataclass(frozen=True)
@@ -806,6 +818,10 @@ class RiskManager:
             entry_value = qty * (max(price, mark) if kind == TradeKind.ADD else price)
             if entry_value > target - held:
                 return RiskVerdict(False, ("sizing_limit",), projection.totals())
+            if kind == TradeKind.BUY and is_starter(intent.effective_conviction, self.config):
+                over = self._starter_exposure_over(projection, symbol, entry_value, controls)
+                if over:
+                    return RiskVerdict(False, (over,), projection.totals())
             before = self._breaches(projection)
             equity_before = projection.equity
             projection.add_buy(symbol, c, qty, price, mark)
@@ -832,6 +848,33 @@ class RiskManager:
                                allowed_existing_breaches=unchanged if not reasons else ())
         except (ValueError, TypeError, ArithmeticError, AttributeError):
             return RiskVerdict(False, ("invalid_risk_input",))
+
+    def _starter_exposure_over(self, book: _Projection, symbol: str, entry_value: Decimal,
+                               controls: RiskControls) -> str | None:
+        """Open + in-flight + staged starter exposure plus this buy must fit STARTER_MAX_EXPOSURE_PCT."""
+        starters = controls.starter_book
+        if starters is None:
+            return "starter_exposure_unknown"
+        used = Decimal(0)
+        for sym in starters.symbols:
+            if sym == symbol:
+                continue
+            stock = book.stocks.get(sym)
+            if stock is not None and stock.qty > 0:
+                used += stock.qty * stock.mark
+            pending = book.pending_values.get(sym)
+            if pending is not None:
+                used += pending[1]
+        for sym, grade in starters.staged.items():
+            if sym == symbol or sym in starters.symbols:
+                continue
+            tier = self.config.CONVICTION_SIZE_MAP.get(grade)
+            if tier is None:
+                return "starter_exposure_unknown"
+            used += _decimal(tier) * book.equity
+        if used + entry_value > self._ratio("STARTER_MAX_EXPOSURE_PCT") * book.equity:
+            return "starter_exposure_cap"
+        return None
 
     def propose_equity_qty(
         self, snapshot: "BookSnapshot", intent: TradeIntent, *,
@@ -1253,8 +1296,13 @@ class RiskManager:
         if status and str(status).lower() != "active":
             reasons.append("broker_account_inactive")
         raw, effective = intent.raw_conviction, intent.effective_conviction
-        floor = self.config.MIN_CONVICTION
-        effective_floor = max(8 if option else floor, intent.minimum_conviction)
+        floor = conviction_setting(self.config, "MIN_CONVICTION")
+        if option:
+            floor = max(floor, conviction_setting(self.config, "OPTIONS_MIN_RAW_CONVICTION"))
+        effective_floor = max(
+            conviction_setting(self.config, "OPTIONS_MIN_EFFECTIVE_CONVICTION") if option else floor,
+            intent.minimum_conviction,
+        )
         now = now or snapshot.as_of
         owner = controls.owner_entry
         if owner is not None:
@@ -1265,7 +1313,8 @@ class RiskManager:
                 and owner.generated_at == intent.signal_at and now.utcoffset() is not None
                 and owner.added <= now.astimezone(UTC).date() <= owner.expires
                 and type(raw) is int and 1 <= raw <= 10 and owner.raw_conviction == raw
-                and type(effective) is int and max(floor, effective_floor, 7) <= effective <= 9
+                and type(effective) is int and max(floor, effective_floor, conviction_setting(
+                    self.config, "OWNER_OPTION_MIN_CONVICTION" if option else "OWNER_MIN_CONVICTION")) <= effective <= 9
                 and owner.effective_conviction == effective
             )
             if valid and lane == "stock":
@@ -1327,7 +1376,7 @@ class RiskManager:
             if stock is None or stock.qty <= 0:
                 return target, held, "top_up_requires_holding"
             prior = intent.last_filled_conviction
-            if intent.effective_conviction < 8 or (
+            if intent.effective_conviction < conviction_setting(self.config, "TOP_UP_MIN_CONVICTION") or (
                 prior is None and not intent.initial_reaffirmation
             ) or (
                 prior is not None

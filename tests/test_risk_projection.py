@@ -371,7 +371,7 @@ def test_missing_data_blocks_new_exposure_but_not_known_risk_reductions(risk):
 
 
 @pytest.mark.parametrize(("changes", "reason"), [
-    ({"raw_conviction": 6, "effective_conviction": 7}, "conviction_floor"),
+    ({"raw_conviction": 5, "effective_conviction": 6}, "conviction_floor"),
     ({"raw_conviction": 7, "effective_conviction": 9}, "conviction_adjustment"),
     ({"raw_conviction": 7, "effective_conviction": 7, "minimum_conviction": 8}, "conviction_floor"),
     ({"signal_at": NOW - timedelta(hours=97)}, "stale_signal"),

@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from stock_agent import research_focus
+from stock_agent.config import conviction_setting
 from stock_agent.research_schemas import Direction, utc_datetime
 
 OWNER_DIRECTIVE = "owner_directive"
@@ -101,11 +102,15 @@ class ResearchGate:
                 reasons.append("owner_option_held_review_ineligible")
         elif direction not in {Direction.BUY, Direction.BEARISH}:
             reasons.append("non_entry_direction")
-        choose_floor = getattr(self.health, "extra_conviction_floor", None)
-        floor = max(
-            8 if payload.get("job") in {"news", "earnings"} else 7,
-            choose_floor(utc_now) if choose_floor is not None else 7,
-        )
+        base = conviction_setting(self.config, "MIN_CONVICTION")
+        event = payload.get("job") in {"news", "earnings"} or direction is Direction.BEARISH
+        floor = conviction_setting(self.config, "MIN_CONVICTION_EVENT") if event else base
+        # a BEARISH thesis can only open options, whose raw-grade floor stays OPTIONS_MIN_RAW_CONVICTION
+        raw_floor = max(base, conviction_setting(self.config, "OPTIONS_MIN_RAW_CONVICTION")) if (
+            direction is Direction.BEARISH) else base
+        risk_off = getattr(self.health, "risk_off", None)
+        if risk_off is not None and risk_off(utc_now) is not False:  # unreadable counts as risk-off
+            floor = max(floor, base + conviction_setting(self.config, "CONVICTION_RISK_OFF_STEP"))
         owner_entry = None
         owner_record = payload.get("adjustment_reason") == OWNER_DIRECTIVE or "owner_directive_added" in payload
         if owner_record or held_option:
@@ -114,7 +119,8 @@ class ResearchGate:
             if (not allow_owner or owner_lane not in ("stock", "option")
                     or (not held_option and direction is not Direction.BUY)):
                 reasons.append("owner_directive_requires_opening_buy")
-            elif type(raw) is not int or not 1 <= raw <= 10 or type(grade) is not int or not floor <= grade <= 9:
+            elif (type(raw) is not int or not 1 <= raw <= 10 or type(grade) is not int
+                  or not max(floor, conviction_setting(self.config, "OWNER_MIN_CONVICTION")) <= grade <= 9):
                 reasons.append("conviction_below_floor_or_invalid")
             elif generated is not None:
                 session = utc_now.astimezone(_MARKET_TZ).date()
@@ -149,7 +155,8 @@ class ResearchGate:
                         )
                         if held_option:
                             effective = grade
-        elif type(raw) is not int or not 7 <= raw <= 10 or type(effective) is not int or not floor <= effective <= 10:
+        elif (type(raw) is not int or not raw_floor <= raw <= 10
+              or type(effective) is not int or not floor <= effective <= 10):
             reasons.append("conviction_below_floor_or_invalid")
         max_age_s = self.config.RESEARCH_THESIS_MAX_AGE_H * 3600
         if (

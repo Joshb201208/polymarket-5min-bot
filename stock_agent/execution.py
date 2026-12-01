@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPosition, OrderRequest, round_price
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_setting, is_starter
 from stock_agent.ledger import (
     IntentStatus, LedgerError, NewIntent, NewStockEntryRefused, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday,
 )
@@ -560,6 +560,7 @@ class ExecutionEngine:
         "risk_refused", "risk_controls_unavailable", "insufficient_buying_power", "broker_rejected",
         "intent_expired", "duplicate", "top_up_already_today", "top_up_thesis_direction",
         "new_stock_session_cap", "new_stock_issuer_already_admitted",
+        "starter_session_cap", "starter_exposure_cap", "starter_exposure_unknown",
         "owner_directive_invalid", "owner_directive_vetoed", "owner_directive_used", "owner_directive_session_hold",
         "owner_directive_exited",
         "nothing_to_sell", "exit_cap", "research_inputs_pending", "other"})
@@ -757,9 +758,34 @@ class ExecutionEngine:
         if res.filled_qty > 0:
             grades = (f"; owner grade {claimed.meta.get('owner_conviction')}, "
                       f"model grade {claimed.meta.get('raw_conviction')}" if self._owner_marked(claimed) else "")
+            if (claimed.meta or {}).get("starter") is True:
+                grades += f"; starter (conviction {claimed.meta.get('effective_conviction')})"
             await self.alert("info", f"Bought {intent.symbol}",
                              f"{res.filled_qty:g} shares at {res.avg_price or 0:.2f}{grades}", key=None)
         return res
+
+    STARTER_RISK_CODES = ("starter_exposure_cap", "starter_exposure_unknown")
+
+    @classmethod
+    def _starter_code(cls, reasons: Any) -> str | None:
+        """A starter-cap refusal keeps its own funnel code so the daily report names it."""
+        return next((c for c in cls.STARTER_RISK_CODES if c in tuple(reasons or ())), None)
+
+    def _starter_book(self, intent: OrderIntent) -> Any:
+        """Open, in-flight and staged starter buys. Unreadable -> None (the risk gate refuses)."""
+        from stock_agent.risk_manager import StarterBook
+
+        try:
+            return StarterBook(
+                symbols=self.ledger.starter_symbols(),
+                staged=self.ledger.staged_starters(
+                    conviction_setting(self.config, "MIN_CONVICTION"),
+                    conviction_setting(self.config, "CONVICTION_FULL_SIZE_MIN"),
+                    now=self.now(), exclude_intent_id=intent.intent_id),
+            )
+        except Exception as e:  # noqa: BLE001 - fail closed, never guess the starter book
+            logger.warning("starter book unreadable for %s: %s", intent.symbol, e)
+            return None
 
     async def _authorise_and_submit_buy(self, intent: OrderIntent, q: Any, limit: float, ask: float):
         from dataclasses import replace
@@ -819,18 +845,27 @@ class ExecutionEngine:
         controls = self._risk_controls()
         if owner_entry is not None:
             controls = replace(controls, owner_entry=owner_entry, owner_option_scope=self._owner_option_scope(owner_entry))
+        starter = not add and owner_entry is None and is_starter(ti.effective_conviction, self.config)
+        if starter:
+            controls = replace(controls, starter_book=self._starter_book(intent))
         qty = int(self.risk.propose_equity_qty(snap, ti, now=self.now(), controls=controls))
 
         if qty < 1:
             why = self.risk.evaluate_trade(snap, replace(ti, qty=Decimal(1)), now=self.now(), controls=controls)
-            return self._skip(intent, "risk sizing gave less than one share"
-                              + (": " + "; ".join(why.reasons) if why.reasons else ""), "risk_size_zero",
+            starter_code = self._starter_code(why.reasons)
+            text = "risk sizing gave less than one share" + (": " + "; ".join(why.reasons) if why.reasons else "")
+            if starter_code == "starter_exposure_cap":
+                text = (f"starter (conviction {ti.effective_conviction}) exposure cap "
+                        f"({float(self.config.STARTER_MAX_EXPOSURE_PCT):.0%} of equity, open + pending starters) "
+                        f"reached: starter_exposure_cap")
+            return self._skip(intent, text, starter_code or "risk_size_zero",
                               risk_reasons=list(why.reasons or ()))
 
         ti = replace(ti, qty=Decimal(qty))
         verdict = self.risk.evaluate_trade(snap, ti, now=self.now(), controls=controls)
         if not verdict.ok:
-            return self._skip(intent, "risk: " + "; ".join(verdict.reasons), "risk_refused",
+            return self._skip(intent, "risk: " + "; ".join(verdict.reasons),
+                              self._starter_code(verdict.reasons) or "risk_refused",
                               risk_reasons=list(verdict.reasons or ()))
         try:  # A14d: record that risk passed before anything can fail at the broker
             self.ledger.ack_intent(intent.intent_id, IntentStatus.QUEUED, meta={"passed_risk": True})
@@ -844,6 +879,7 @@ class ExecutionEngine:
                 new_stock_session=self.session_date() if not add else None,
                 new_stock_limit=self.config.MAX_NEW_STOCK_POSITIONS_PER_SESSION if not add else None,
                 **({"owner_entry": owner_entry} if owner_entry is not None else {}),
+                **({"starter_limit": conviction_setting(self.config, "STARTER_MAX_PER_SESSION")} if starter else {}),
             )
         except TopUpAlreadyToday as e:
             return self._skip(intent, str(e), "top_up_already_today")

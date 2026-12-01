@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit, urlunsplit
 
+from stock_agent.config import conviction_setting
 from stock_agent.llm_client import LLMClient, LLMRequest, LLMResult, ModelRoute, OutputRuleError, ProviderUnavailable
 from stock_agent.research_schemas import (
     BEST_IDEAS_DIRECTIONS,
@@ -311,8 +312,9 @@ class Analyst:
         raw = kept.conviction
         cap = min(1, max(0, int(self.llm.config.RESEARCH_MAX_ADJUSTMENT)))
         effective = max(1, min(10, raw + max(-cap, min(cap, adjustment if adjustment_reason else 0))))
-        if raw < 7:
-            effective = min(6, effective)
+        full_min = conviction_setting(self.llm.config, "CONVICTION_FULL_SIZE_MIN")
+        if raw < full_min:  # an adjustment never lifts a starter (or weaker) raw grade to full size
+            effective = min(full_min - 1, effective)
         if owner:
             effective = owner.owner_conviction
         return ThesisEvaluation(ThesisRecord(
