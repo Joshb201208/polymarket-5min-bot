@@ -811,13 +811,14 @@ class Ledger:
 
         A filled starter (linked or not) is released only by graduation (a top-up through
         the add path that FILLED after it; a cancelled or unfilled top-up does not count) or
-        by the same positive close proof, ``_starter_close_proven``. Never by age, and never
+        by the same positive close proof, ``_starter_close_proven`` (broker fill replay from
+        the entry's own buy fill onward nets to flat, nothing of the symbol open). Never by age, and never
         by absence from a snapshot. Risk values ``open`` from the live book when visible and
         every other state at no less than its tier size.
         """
         del now  # resolution is by linkage/close proof, never by age
         rows = self.store.query(
-            """SELECT i.intent_id, i.symbol, i.status, i.updated_at, i.meta_json,
+            """SELECT i.intent_id, i.symbol, i.status, i.updated_at, i.meta_json, i.broker_order_id,
                       p.position_id, p.closed_at
                FROM order_intents i LEFT JOIN positions_meta p ON p.entry_intent_id=i.intent_id
                WHERE i.kind='equity' AND i.side='buy' AND i.position_id IS NULL
@@ -838,8 +839,7 @@ class Ledger:
             if r["position_id"] is not None and r["closed_at"] is None:
                 out.append((symbol, "open", grade))
                 continue
-            if self._starter_close_proven(symbol, r["updated_at"], _dec(meta.get("filled_qty")),
-                                          r["position_id"]):
+            if self._starter_close_proven(symbol, r["broker_order_id"]):
                 continue
             out.append((symbol, "unlinked_fill" if r["position_id"] is None else "closed_unproven", grade))
         return tuple(out)
@@ -858,53 +858,41 @@ class Ledger:
                  AND t.status='filled' AND julianday(t.updated_at)>=julianday(?) LIMIT 1""",
             (symbol, filled_at)))
 
-    def _starter_close_proven(self, symbol: str, filled_at: str, filled_qty: Decimal | None,
-                              position_id: str | None) -> bool:
-        """Positive close proof, identical for linked and unlinked starters (owner-proof pattern).
+    def _starter_close_proven(self, symbol: str, broker_order_id: str | None) -> bool:
+        """Positive close proof, identical for linked and unlinked starters.
 
-        Needs a closed position (the linked one, else one of the symbol closed after the fill)
-        whose close_cause is a SELL fill explanation ('sell fill ... on <date>' or
-        'flat_then_reopened') matched by a broker SELL fill dated in (entry fill, close], and
-        a replay of the broker fills in that window to flat: filled_qty + buys - sells <= 0.
-        The window is strictly after the entry fill and ends at that close, so sells before the
-        entry or belonging to a later re-entry are never counted; if any other position of the
-        symbol overlaps the window the sells are not attributable and nothing is released.
-        Nothing of the symbol may be open. 'unexplained' or buy-fill closes never qualify.
+        The entry's own broker BUY fill (matched by its broker order id) anchors the replay at
+        the broker fill time, not the ledger's observation time. Released only when every
+        broker fill of the symbol from that first entry fill onward (the entry's own fills,
+        any intervening or later buys, and the sells), replayed in order, nets to zero or
+        below, and no position row of the symbol is open. Unknown entry fill time, a close
+        written on absence, or a close explained by a buy fill never release it.
         """
-        if filled_qty is None or filled_qty <= 0:
+        if not broker_order_id:
             return False
         if self.store.query("SELECT 1 FROM positions_meta WHERE symbol=? AND closed_at IS NULL LIMIT 1", (symbol,)):
             return False
-        closes = self.store.query(
-            """SELECT position_id, closed_at, close_cause FROM positions_meta
-               WHERE symbol=? AND closed_at IS NOT NULL AND julianday(closed_at)>=julianday(?)
-                 AND (? IS NULL OR position_id=?)""", (symbol, filled_at, position_id, position_id))
-        for close in closes:
-            cause = str(close["close_cause"] or "")
-            if not (cause.startswith("sell fill ") or cause == "flat_then_reopened"):
-                continue
-            overlap = self.store.query(
-                """SELECT 1 FROM positions_meta WHERE symbol=? AND position_id<>?
-                     AND (opened_at IS NULL OR julianday(opened_at)<=julianday(?))
-                     AND (closed_at IS NULL OR julianday(closed_at)>julianday(?)) LIMIT 1""",
-                (symbol, close["position_id"], close["closed_at"], filled_at))
-            if overlap:  # another holding of the symbol in the window: sells are not attributable
-                continue
-            fills = self.store.query(
-                """SELECT ts, qty, side FROM broker_activities
-                   WHERE symbol=? AND activity_type='FILL' AND qty>0
-                     AND julianday(ts)>julianday(?) AND julianday(ts)<=julianday(?)""",
-                (symbol, filled_at, close["closed_at"]))
-            sells = [f for f in fills if str(f["side"] or "").startswith("sell")]
-            explained = any(
-                (cause == "flat_then_reopened") or str(f["ts"])[:10] == cause[-10:] for f in sells)
-            net = filled_qty
-            for f in fills:
-                q = Decimal(str(f["qty"]))
-                net += -q if str(f["side"] or "").startswith("sell") else q
-            if sells and explained and net <= 0:
-                return True
-        return False
+        entry = self.store.query(
+            """SELECT MIN(julianday(ts)) AS t FROM broker_activities
+               WHERE activity_type='FILL' AND order_id=? AND symbol=? AND side LIKE 'buy%' AND qty>0""",
+            (broker_order_id, symbol))
+        if not entry or entry[0]["t"] is None:
+            return False
+        fills = self.store.query(
+            """SELECT qty, side FROM broker_activities
+               WHERE symbol=? AND activity_type='FILL' AND qty>0 AND julianday(ts)>=?
+               ORDER BY julianday(ts), activity_id""", (symbol, entry[0]["t"]))
+        net = Decimal(0)
+        for f in fills:
+            side = str(f["side"] or "")
+            q = Decimal(str(f["qty"]))
+            if side.startswith("sell"):
+                net -= q
+            elif side.startswith("buy"):
+                net += q
+            else:
+                return False  # unknown side: cannot replay
+        return net <= 0
 
     def staged_starters(self, low: int, full_min: int, *, now: datetime,
                         exclude_intent_id: str | None = None) -> dict[str, int]:
