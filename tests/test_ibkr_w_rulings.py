@@ -384,9 +384,9 @@ def test_w8_latch_is_exactly_attributed_and_never_lowered(tmp_path):
                                 con_id=5) is None
         assert s.sell_cum_latch("sa-l-1") is None
         assert s.latch_sell_cum(perm=900101, client_id=1, order_id=0, filled=Decimal(29), terminal=True,
-                                at=AT) == "sa-l-1"
+                                at=AT) == {"ref": "sa-l-1", "reblocked": False}
         assert s.latch_sell_cum(perm=0, client_id=1, order_id=101, filled=Decimal(0), terminal=True,
-                                at=AT) == "sa-l-1"
+                                at=AT) == {"ref": "sa-l-1", "reblocked": False}
         assert s.sell_cum_latch("sa-l-1") == {"max": 29, "term_min": 0, "term_max": 29}   # sticky conflict
     finally:
         s.close()

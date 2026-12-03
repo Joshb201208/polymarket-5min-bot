@@ -18,6 +18,8 @@ Every action takes an operator name (`by=`) and is written to the audit log (`en
 
 This action releases an own SELL that is blocked (for example an Inactive one). It succeeds only when the broker gives proof: a raw terminal status, or a completed-orders row whose cumulative reconciles with the executions. It never succeeds on the operator's word alone. Cancel the order at the broker first.
 
+`resolve_sell` cannot clear a fill-count conflict. Once IBKR has reported different cumulative fills for the same SELL (for example 29 filled, then 0 filled), that contract stays blocked for new SELLs and nothing in this release unblocks it. This also applies when the conflicting report arrives after the reservation was released: the contract is blocked again. The bot also holds every automatic SELL release in three more cases: the fill-count record could not be saved, a saved record is still waiting in the write-ahead folder next to the orders DB (`<db>.latch-wal`), or the orders DB is rolled back. Restarting does not make any of these safe. Check the order and the position at IBKR and escalate to the owner.
+
 ## Intent clear: `clear_intents(by=..., client_order_id=...)`
 
 This action clears an unresolved write-ahead entry (BUY) intent after checking at the broker. It never clears a SELL reservation: naming a SELL ref is refused, and a bulk clear leaves SELL reservations in place. A SELL is released only by `resolve_sell` with broker proof (or, for a quarantined lost send, a clean boundary).

@@ -10,15 +10,19 @@ so the stored clientId is checked against the configured one before any cancel.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from stock_agent.ibkr.ports import LatchDeferred  # noqa: F401 - re-exported
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -129,6 +133,9 @@ CREATE TABLE IF NOT EXISTS foreign_activity (
   cleared_at TEXT
 );
 """
+
+
+_WAL_IDS = itertools.count()
 
 
 @dataclass
@@ -286,12 +293,80 @@ class _EntryIntents:
                 (f"operator {by}", at.isoformat())).rowcount
 
     def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Decimal, terminal: bool,
-                       at: datetime, ref: str | None = None, con_id: int = 0) -> str | None:
-        """W8: the durable cumulative record of an unresolved own SELL, updated from broker
-        evidence attributed exactly to its orders row (client plus permId or orderId, no
-        disagreeing id, the reservation's conId when known). Keeps the highest cumulative ever
-        reported and the lowest/highest terminal cumulative. Returns the ref latched (None =
-        evidence of no unresolved own SELL). A write failure raises."""
+                       at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
+        """W8g: the evidence is first written (fsynced) to a write-ahead file next to the DB
+        and removed only once the DB has it, so a failed or deferred write (or a crash) is
+        replayed by the next process before any proof; while a file is pending every
+        automatic release is held."""
+        ev = {"perm": int(perm or 0), "client_id": int(client_id or 0), "order_id": int(order_id or 0),
+              "filled": None if filled is None else str(filled), "terminal": bool(terminal), "at": at.isoformat(),
+              "ref": ref, "con_id": int(con_id or 0)}
+        path = self._latch_wal_write(ev)
+        got = self._latch_tx(perm=perm, client_id=client_id, order_id=order_id, filled=filled, terminal=terminal,
+                             at=at, ref=ref, con_id=con_id)      # raises: the file stays (replayed later)
+        if path is not None:
+            path.unlink()
+        return got
+
+    def _latch_wal_dir(self) -> Path | None:
+        hw = getattr(self, "_hw", None)
+        return None if hw is None else hw.with_name(hw.name.removesuffix(".hw") + ".latch-wal")
+
+    def _latch_wal_write(self, ev: dict[str, Any]) -> Path | None:
+        d = self._latch_wal_dir()
+        if d is None:
+            return None
+        d.mkdir(exist_ok=True)
+        path = d / f"{time.time_ns():020d}-{os.getpid()}-{next(_WAL_IDS):06d}.json"
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(ev, sort_keys=True))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        fd = os.open(str(d), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return path
+
+    def pending_latches(self) -> int:
+        """W8g: evidence files not yet in the DB (unreadable directory = pending)."""
+        d = self._latch_wal_dir()
+        if d is None or not d.exists():
+            return 0
+        return len(list(d.glob("*.json")))
+
+    def replay_latches(self) -> int:
+        """W8g: write pending evidence into the DB in arrival order; returns how many are
+        still pending (a LatchDeferred rollback or a failure stops the replay)."""
+        d = self._latch_wal_dir()
+        if d is None or not d.exists():
+            return 0
+        for path in sorted(d.glob("*.json")):
+            ev = json.loads(path.read_text())
+            try:
+                self._latch_tx(perm=ev["perm"], client_id=ev["client_id"], order_id=ev["order_id"],
+                               filled=None if ev["filled"] is None else Decimal(ev["filled"]),
+                               terminal=bool(ev["terminal"]), at=datetime.fromisoformat(ev["at"]), ref=ev.get("ref"),
+                               con_id=int(ev.get("con_id") or 0))
+            except Exception:  # noqa: BLE001 - stays pending (held)
+                break
+            path.unlink()
+        return self.pending_latches()
+
+    def _latch_tx(self, *, perm: int, client_id: int, order_id: int, filled: Decimal | None, terminal: bool,
+                  at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
+        """W8: the durable cumulative record of an own SELL, updated from broker evidence
+        attributed exactly to its orders row (client plus permId or orderId, no disagreeing
+        id, the reservation's conId when known). Keeps the highest cumulative ever reported
+        and the lowest/highest terminal cumulative (a sticky conflict). W8d: evidence for an
+        already released SELL that differs from what it was released on re-opens its
+        reservation (that conId is blocked for new SELLs again). Returns {"ref", "reblocked"}
+        or None (no own SELL). W8b-2: refused (LatchDeferred) while the DB is rolled back:
+        nothing is written and the sidecar header is never rewritten before the audited
+        clear. A write failure raises."""
         perm, client_id, order_id = int(perm or 0), int(client_id or 0), int(order_id or 0)
         if not (perm or order_id) or filled is None or not filled.is_finite() or filled < 0:
             return None
@@ -299,19 +374,23 @@ class _EntryIntents:
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             try:
+                why = self._rollback_reason(db)  # type: ignore[attr-defined]
+                if why:
+                    raise LatchDeferred(why)
                 rows = db.execute(
-                    "SELECT DISTINCT o.client_order_id, o.perm_id, o.order_id, s.con_id FROM orders o JOIN sell_intents s"
-                    " ON s.client_order_id = o.client_order_id AND s.resolved_at IS NULL WHERE o.client_id = ?"
+                    "SELECT o.client_order_id, o.perm_id, o.order_id, s.con_id, s.symbol, s.qty, s.resolved_at"
+                    " FROM orders o JOIN sell_intents s ON s.client_order_id = o.client_order_id WHERE o.client_id = ?"
                     " AND ((? > 0 AND o.perm_id = ?) OR (? > 0 AND o.order_id = ?)"
-                    " OR (o.client_order_id = ? AND o.perm_id = 0 AND o.order_id = 0))",   # a quarantined identity
-                    (client_id, perm, perm, order_id, order_id, ref or "")).fetchall()
-                hits = {r[0] for r in rows
+                    " OR (o.client_order_id = ? AND o.perm_id = 0 AND o.order_id = 0))"   # a quarantined identity
+                    " ORDER BY s.id", (client_id, perm, perm, order_id, order_id, ref or "")).fetchall()
+                rows = [r for r in rows
                         if not (perm and r[1] and int(r[1]) != perm) and not (order_id and r[2] and int(r[2]) != order_id)
-                        and (ref is None or r[0] == ref) and not (con_id and int(r[3] or 0) != int(con_id))}
-                if len(hits) != 1:
-                    db.execute("COMMIT")
+                        and (ref is None or r[0] == ref) and not (con_id and int(r[3] or 0) != int(con_id))]
+                if len({r[0] for r in rows}) != 1:
+                    db.execute("ROLLBACK")
                     return None
-                got = hits.pop()
+                got, last = rows[0][0], rows[-1]
+                released = all(r[6] is not None for r in rows)
                 old = db.execute("SELECT max_cum, term_min, term_max FROM sell_cum_latch WHERE client_order_id=?",
                                  (got,)).fetchone()
                 mx = filled if old is None else max(Decimal(old[0]), filled)
@@ -320,26 +399,36 @@ class _EntryIntents:
                 if terminal:
                     lo = filled if lo is None else min(lo, filled)
                     hi = filled if hi is None else max(hi, filled)
-                if old is not None and (Decimal(old[0]), old[1], old[2]) == (
-                        mx, None if lo is None else str(lo), None if hi is None else str(hi)):
-                    db.execute("COMMIT")
-                    return got                   # nothing new: no write, no sequence
+                vals = (str(mx), None if lo is None else str(lo), None if hi is None else str(hi))
+                same = old is not None and (str(Decimal(old[0])), old[1], old[2]) == vals
+                # a released SELL proven at cumulative c: any exact report other than c re-blocks
+                reblock = released and (filled != (Decimal(old[0]) if old is not None else Decimal(0))
+                                        or (old is not None and not same))
+                if same and not reblock:
+                    db.execute("ROLLBACK")
+                    return {"ref": got, "reblocked": False}
                 db.execute("INSERT INTO sell_cum_latch (client_order_id, perm_id, client_id, order_id, con_id, max_cum,"
                            " term_min, term_max, at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(client_order_id) DO UPDATE"
                            " SET perm_id=MAX(perm_id, excluded.perm_id), order_id=MAX(order_id, excluded.order_id),"
                            " max_cum=excluded.max_cum, term_min=excluded.term_min, term_max=excluded.term_max,"
                            " at=excluded.at",
-                           (got, perm, client_id, order_id, int(con_id or 0), str(mx),
-                            None if lo is None else str(lo), None if hi is None else str(hi), at.isoformat()))
+                           (got, perm, client_id, order_id, int(con_id or last[3] or 0), *vals, at.isoformat()))
+                if reblock:
+                    # W8d: a lower or higher report after the release: this conflict holds for good
+                    db.execute("UPDATE sell_cum_latch SET term_min='-1' WHERE client_order_id=?", (got,))
+                    db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at) VALUES (?,?,?,?,?)",
+                               (got, last[4], last[5], int(last[3] or 0), at.isoformat()))
+                    vals = (vals[0], "-1", vals[2])
                 # W8b: the evidence is in the sidecar too, so an orders-only restore cannot erase it
-                self._log_send(db, "latch", got, at=at, client_id=client_id, side="sell", con_id=int(con_id or 0),
-                               extra={"latch": {"max": str(mx), "term_min": None if lo is None else str(lo),
-                                                "term_max": None if hi is None else str(hi)}})
+                self._log_send(db, "latch", got, at=at, client_id=client_id, side="sell",  # type: ignore[attr-defined]
+                               symbol=str(last[4] or ""), con_id=int(last[3] or 0), qty=str(last[5] or ""),
+                               extra={"latch": {"max": vals[0], "term_min": vals[1], "term_max": vals[2],
+                                                "reblocked": reblock}})
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-        return got
+        return {"ref": got, "reblocked": reblock}
 
     @staticmethod
     def _restore_latch(db: Any, ref: str, got: dict[str, Any], at: datetime) -> None:
@@ -655,6 +744,10 @@ class _EntryFence:
             ref, side = str(x.get("ref") or ""), str(x.get("side") or "")
             if x.get("kind") == "latch" and ref and isinstance(x.get("latch"), dict):
                 self._restore_latch(db, ref, x["latch"], at)
+                if x["latch"].get("reblocked"):
+                    db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at) VALUES (?,?,?,?,?)",
+                               (ref, str(x.get("symbol") or ""), str(x.get("qty") or "0"), int(x.get("con_id") or 0),
+                                at.isoformat()))
             if x.get("kind") == "fence" and ref:
                 cost = str(x.get("cost") or "0")
                 db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",

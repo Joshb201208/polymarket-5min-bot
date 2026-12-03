@@ -77,12 +77,9 @@ def _conflicts():
     for o in out:
         if o not in uniq:
             uniq.append(o)
-    # Only consistent zero evidence exists when the restart's settle runs: releasing then
-    # is the liveness case X-C0; the 29 arrives after the release (positions in the fake
-    # stay 29, so the second SELL is coherent). Not distinguishable at decision time.
-    late = (["C0", "X", "R29"], ["C0", "X", "C29"])
-    return [pytest.param(o, marks=pytest.mark.xfail(strict=True, reason="29 only after a released zero"))
-            if o in late else o for o in uniq]
+    # W8d: C0-X-R29 / C0-X-C29 (the 29 only after a released zero) re-block the contract:
+    # no second SELL goes out.
+    return uniq
 
 
 @pytest.mark.parametrize("steps", _conflicts(), ids=lambda s: "-".join(s))
