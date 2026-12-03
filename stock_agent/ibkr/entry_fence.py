@@ -154,11 +154,37 @@ def _check_ticket(o: FenceOrder, t: dict[str, Any] | None, used: bool) -> None:
         ("side", o.buy and t["side"] == "BUY"), ("quantity", o.qty == 1 == Decimal(t["qty"])),
         ("order type", o.order_type == t["order_type"]),
         ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["limit"])),
-        ("all-in", o.cost is not None and o.cost <= Decimal(t["max_cost"])),
+        # risk P1 (2): the debit is the all-in cost, so it must exceed the notional (a
+        # positive fee reserve; the adapter supplies the authoritative reserve)
+        ("all-in", o.cost is not None and o.cost.is_finite() and o.limit is not None and o.qty is not None
+         and o.qty * o.limit < o.cost <= Decimal(t["max_cost"])),
+        # risk P1 (1): the NY day is derived from the one gateway-checked clock
+        ("session day", hours is not None and o.ny_day is not None
+         and o.ny_day.isoformat() == t["session"] == o.at.astimezone(hours[0].tzinfo).date().isoformat()),
         ("not_after", o.at < datetime.fromisoformat(t["not_after"])))
     bad = [name for name, ok in checks if not ok]
     if bad:
         raise FenceRefused(f"the order does not match the stage 1 probe ticket ({', '.join(bad)})")
+
+
+def check_ticket_rev(state: dict[str, Any], ticket_rev: Any) -> None:
+    """Risk P1 (2): the intent must carry the revision of the ticket it was prepared and
+    revalidated against (read from fence_state()["ticket_rev"]); field-match alone is no
+    authority version."""
+    if type(ticket_rev) is not int or ticket_rev != state["ticket_rev"]:
+        raise FenceRefused(f"the probe ticket revision changed (intent {ticket_rev!r}, stored "
+                           f"{state['ticket_rev']}): revalidate against the current ticket")
+
+
+def check_probe_clock(o: FenceOrder, *, at: datetime, submitted_at: datetime) -> None:
+    """Risk P1 (1): the probe's window, binding and send times are ONE gateway-checked
+    instant: ``at`` and ``submitted_at`` must equal ``o.at`` (tz-aware), so the record
+    can never be written at or past not_after for an order checked earlier."""
+    for name, t in (("order", o.at), ("binding", at), ("submitted", submitted_at)):
+        if t is None or t.tzinfo is None:
+            raise FenceRefused(f"the probe {name} time is unknown or has no time zone")
+    if not (o.at == at == submitted_at):
+        raise FenceRefused("the probe order, binding and send times must be the one gateway-checked clock")
 
 
 def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
@@ -195,8 +221,11 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
     return new
 
 
+_LEGACY_TICKET_KEYS = frozenset({"ref", "expires"})
+
+
 def fresh_state() -> dict[str, Any]:
-    return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "day": None,
+    return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "ticket_rev": 0, "day": None,
             "day_usd": Decimal(0), "cum_usd": Decimal(0), "per_order_cap": PER_ORDER_USD, "day_cap": DAY_USD, "cum_cap": CUMULATIVE_USD}
 
 
@@ -275,7 +304,13 @@ def operator_action(state: dict[str, Any], *, set_stage: int | None = None, appr
     if revoke_probe:
         new["ticket"] = None
     if approve_probe is not None:
+        if state["probe_used"]:
+            raise ValueError("the stage 1 one-share probe was already sent: a new ticket could never be used")
         new["ticket"] = _ticket(approve_probe)
+    if approve_probe is not None or new["ticket"] != state["ticket"]:
+        # risk P1 (2): the ticket's authority version; every approve / revoke bumps it, so
+        # an intent prepared against an earlier ticket cannot consume a re-approved one
+        new["ticket_rev"] = int(state["ticket_rev"]) + 1
     if reset_cumulative:
         new["cum_usd"] = Decimal(0)
     for key, v in (("cum_cap", cumulative_cap), ("day_cap", day_cap), ("per_order_cap", per_order_cap)):
@@ -294,14 +329,19 @@ def load(text: str | None) -> dict[str, Any]:
         return fresh_state()
     j = json.loads(text)
     j.setdefault("probe", None)                   # P1: state written before the probe record existed
+    j.setdefault("ticket_rev", 0)
     if set(j) != set(fresh_state()):
         raise ValueError("entry fence state has unexpected keys")
     st = dict(j)
     for k in ("day_usd", "cum_usd", "per_order_cap", "day_cap", "cum_cap"):
         st[k] = _amount(j[k], k)
+    if type(st["ticket_rev"]) is not int or st["ticket_rev"] < 0:
+        raise ValueError("entry fence ticket revision is malformed")
     if type(st["probe_used"]) is not bool or not (st["day"] is None or isinstance(st["day"], str)) \
             or st["stage"] not in STAGES or type(st["stage"]) is not int:
         raise ValueError("entry fence state is malformed")
+    if isinstance(st["ticket"], dict) and set(st["ticket"]) & _LEGACY_TICKET_KEYS:
+        st["ticket"] = None          # a pre-P1 ticket (order ref / expires) is revoked, never converted
     if st["ticket"] is not None:
         st["ticket"] = _ticket(st["ticket"])
     if st["probe"] is not None:
@@ -312,6 +352,6 @@ def load(text: str | None) -> dict[str, Any]:
 
 
 __all__ = ["CUMULATIVE_USD", "DAY_USD", "FenceOrder", "FenceRefused", "PER_ORDER_USD", "PROBE_ALL_IN_MAX",
-           "PROBE_LANE", "PROBE_RECORD_KEYS", "PROBE_REF_PREFIX", "is_probe_ref", "probe_record",
+           "PROBE_LANE", "PROBE_RECORD_KEYS", "check_probe_clock", "check_ticket_rev", "PROBE_REF_PREFIX", "is_probe_ref", "probe_record",
            "US_PRIMARY_EXCHANGES", "apply", "dump", "effective_stage", "entry_stage", "fresh_state", "load",
            "operator_action", "session_hours"]

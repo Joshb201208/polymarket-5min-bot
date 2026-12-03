@@ -471,6 +471,8 @@ class _EntryFence:
 
     def probe_record(self) -> dict[str, str] | None:
         """The consumed probe's audit record (entry_fence.PROBE_RECORD_KEYS) or None."""
+        if self.fence_rollback():
+            return None      # a restored / rolled-back DB proves no probe (never inferred from probe_used)
         rec = self.fence_state()["probe"]
         return None if rec is None else dict(rec)
 
@@ -737,7 +739,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                 raise
 
     def consume_probe(self, order: Any, *, lane: str, client_id: int, submitted_at: datetime, qty: float,
-                      at: datetime) -> dict[str, Any]:
+                      at: datetime, ticket_rev: int) -> dict[str, Any]:
         """P1-P3: the stage 1 probe, in ONE BEGIN IMMEDIATE (every handle and process on this
         DB waits): the send gate (N4), the W3 never-twice check of the ref, the ticket
         compare and consume (entry_fence.apply with probe=True), its binding to this one
@@ -757,6 +759,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
             raise entry_fence.FenceRefused(f"the probe ref must be {entry_fence.PROBE_REF_PREFIX}<12 hex>")
         if float(qty) != 1.0:
             raise entry_fence.FenceRefused("the probe is one share")
+        entry_fence.check_probe_clock(order, at=at, submitted_at=submitted_at)
         when = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
         with self._lock:
             db = self._db
@@ -767,10 +770,11 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                         db.execute("SELECT 1 FROM entry_intents WHERE client_order_id=?", (ref,)).fetchone():
                     raise SendRefused(f"{ref} is already recorded as sent: never sent twice")
                 st = self._fence_row(db)
+                entry_fence.check_ticket_rev(st, ticket_rev)
                 ticket = st["ticket"]
                 new = entry_fence.apply(st, order)           # compares; refuses a used / absent ticket
                 assert ticket is not None
-                consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat())
+                consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat(), ticket_rev=str(ticket_rev))
                 new["probe"] = record = entry_fence.probe_record(ticket, ref, at)
                 text = entry_fence.dump(new)
                 db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"

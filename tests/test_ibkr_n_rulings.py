@@ -659,7 +659,8 @@ def test_e_the_stage_1_ticket_is_good_only_from_open_plus_5_to_close_minus_5(tmp
     def consume(at):     # P3: the probe sends only through consume_probe
         o = _fo("sa-probe-0000000000a1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
                 order_type="LMT", limit=D(30), at=at, probe=True)
-        return s.consume_probe(o, lane=entry_fence.PROBE_LANE, client_id=7, submitted_at=at, qty=1.0, at=at)
+        return s.consume_probe(o, lane=entry_fence.PROBE_LANE, client_id=7, submitted_at=at, qty=1.0, at=at,
+                               ticket_rev=s.fence_state()["ticket_rev"])
     for at in (opens + timedelta(minutes=4), closes - timedelta(minutes=4), opens, closes - timedelta(seconds=1),
                closes - timedelta(minutes=5)):                  # the last: not_after (close - 5) is exclusive
         with pytest.raises(FenceRefused, match="session|not_after"):

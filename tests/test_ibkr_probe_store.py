@@ -69,8 +69,13 @@ def _memory():
 
 
 def _consume(s, order=None, **kw):
+    """The one gateway-checked clock: binding and send times are the order's checked time."""
+    o = order or _order()
     kw.setdefault("lane", PROBE_LANE)
-    return s.consume_probe(order or _order(), client_id=7, submitted_at=AT, qty=1.0, at=AT, **kw)
+    kw.setdefault("at", o.at)
+    kw.setdefault("submitted_at", o.at)
+    kw.setdefault("ticket_rev", s.fence_state()["ticket_rev"])
+    return s.consume_probe(o, client_id=7, qty=1.0, **kw)
 
 
 STORES = [pytest.param(_sqlite, id="sqlite"), pytest.param(lambda tmp: _memory(), id="memory")]
@@ -153,7 +158,8 @@ def test_second_consume_is_refused_whatever_the_ref(tmp_path, mk):
     _consume(s)
     with pytest.raises((FenceRefused, SendRefused)):
         _consume(s)                                               # same ref
-    s.fence_operator(by="operator", at=AT, approve_probe=_ticket())          # even a re-approved ticket
+    with pytest.raises(ValueError, match="already sent"):                    # no re-approval after use
+        s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
     with pytest.raises(FenceRefused, match="already sent"):
         _consume(s, _order(REF2))
     assert s.lookup(REF2) is None and REF2 not in s.open_intents()
@@ -270,7 +276,8 @@ def test_the_probe_record_is_exactly_the_pinned_fields_plus_ref_and_utc_time(tmp
     s = mk(tmp_path)
     assert s.probe_record() is None and s.fence_state()["probe"] is None
     sgt = timezone(timedelta(hours=8))
-    out = s.consume_probe(_order(), lane=PROBE_LANE, client_id=7, submitted_at=AT, qty=1.0, at=AT.astimezone(sgt))
+    out = s.consume_probe(_order(), lane=PROBE_LANE, client_id=7, submitted_at=AT, qty=1.0, at=AT.astimezone(sgt),
+                          ticket_rev=s.fence_state()["ticket_rev"])
     want = dict(ref=REF, at="2026-12-03T15:00:00+00:00", account=ACCOUNT, symbol="SPYX", con_id=str(CON),
                 primary_exchange="ARCA", session=DAY.isoformat(), limit="30", max_cost="37.50")
     assert s.probe_record() == want == out["probe"]
@@ -292,3 +299,138 @@ def test_a_malformed_probe_record_makes_the_state_unreadable(bad):
     assert entry_fence.load(entry_fence.dump(dict(st, probe=good)))["probe"] == good
     with pytest.raises(ValueError):                            # a record needs a used probe
         entry_fence.load(entry_fence.dump(dict(st, probe=good, probe_used=False)))
+
+
+# ------------------------------------------------------------------ risk BLOCK on 4de67c1
+@pytest.mark.parametrize("mk", STORES)
+@pytest.mark.parametrize("field", ["at", "submitted_at"])
+def test_binding_or_send_time_past_not_after_is_refused_and_unconsumed(tmp_path, mk, field):
+    """Order checked at 15:00 but bound / submitted at the ticket's 20:00 not_after."""
+    s = mk(tmp_path)
+    late = datetime.fromisoformat(NOT_AFTER)
+    kw = dict(dict(at=AT, submitted_at=AT), **{field: late})
+    with pytest.raises(FenceRefused, match="one gateway-checked clock"):
+        s.consume_probe(_order(), lane=PROBE_LANE, client_id=7, qty=1.0, ticket_rev=1, **kw)
+    st = s.fence_state()
+    assert st["ticket"] is not None and not st["probe_used"] and st["cum_usd"] == 0 and s.lookup(REF) is None
+
+
+@pytest.mark.parametrize("mk", STORES)
+def test_a_naive_binding_time_is_refused(tmp_path, mk):
+    s = mk(tmp_path)
+    with pytest.raises(FenceRefused, match="time zone"):
+        s.consume_probe(_order(), lane=PROBE_LANE, client_id=7, qty=1.0, at=AT.replace(tzinfo=None),
+                        submitted_at=AT, ticket_rev=1)
+    assert s.fence_state()["ticket"] is not None
+
+
+@pytest.mark.parametrize("mk", STORES)
+def test_an_ny_day_other_than_the_clock_and_session_is_refused(tmp_path, mk):
+    s = mk(tmp_path)
+    with pytest.raises(FenceRefused, match="session day"):
+        _consume(s, _order(ny_day=date(2026, 12, 4)))
+    assert s.fence_state()["ticket"] is not None
+
+
+@pytest.mark.parametrize("mk", STORES)
+@pytest.mark.parametrize("cost", ["0.01", "30", "29.99", "37.51"])
+def test_an_all_in_cost_at_or_below_notional_or_over_the_ceiling_is_refused(tmp_path, mk, cost):
+    """1 x 30 limit: the F6 debit must exceed the 30 notional (fee reserve) and stay <= 37.50."""
+    s = mk(tmp_path)
+    with pytest.raises(FenceRefused, match="all-in"):
+        _consume(s, _order(cost=D(cost)))
+    st = s.fence_state()
+    assert st["ticket"] is not None and st["cum_usd"] == 0
+    assert _consume(s, _order(cost=D("30.01")))["ref"] == REF
+
+
+def test_a_legacy_active_ticket_is_revoked_on_load_and_nothing_else_changes():
+    legacy = dict(account=ACCOUNT, symbol="SPYX", con_id=str(CON), side="BUY", qty="1", order_type="LMT",
+                  limit="30", max_cost="37.50", ref="sa-probe-1", tif="DAY", outside_rth="false",
+                  session=DAY.isoformat(), expires="2026-12-03T21:00:00+00:00")
+    st = dict(entry_fence.fresh_state(), ticket=legacy, cum_usd=D(7), cum_cap=D(40), day="2026-12-02")
+    text = json.dumps({k: (str(v) if isinstance(v, Decimal) else v) for k, v in st.items() if k != "probe"})
+    got = entry_fence.load(text)
+    assert got["ticket"] is None and got["probe"] is None and got["probe_used"] is False
+    assert (got["cum_usd"], got["cum_cap"], got["day"], got["stage"]) == (D(7), D(40), "2026-12-02", 1)
+    with pytest.raises(FenceRefused, match="none stored"):
+        entry_fence.apply(got, _order())
+
+
+def test_a_legacy_used_probe_stays_used():
+    st = dict(entry_fence.fresh_state(), probe_used=True)
+    text = json.dumps({k: (str(v) if isinstance(v, Decimal) else v) for k, v in st.items() if k != "probe"})
+    got = entry_fence.load(text)
+    assert got["probe_used"] is True and got["probe"] is None
+    with pytest.raises(ValueError, match="already sent"):
+        entry_fence.operator_action(got, approve_probe=_ticket())
+    forced = dict(got, ticket=entry_fence.operator_action(entry_fence.fresh_state(), approve_probe=_ticket())["ticket"])
+    with pytest.raises(FenceRefused, match="already sent"):
+        entry_fence.apply(forced, _order())
+
+
+# ------------------------------------------------------------------ risk integration items
+@pytest.mark.parametrize("mk", STORES)
+def test_an_intent_from_before_a_revoke_and_reapprove_cannot_consume_the_new_ticket(tmp_path, mk):
+    s = mk(tmp_path)
+    rev = s.fence_state()["ticket_rev"]
+    assert rev >= 1
+    s.fence_operator(by="operator", at=AT, revoke_probe=True)
+    s.fence_operator(by="operator", at=AT, approve_probe=_ticket())          # identical fields
+    assert s.fence_state()["ticket_rev"] == rev + 2
+    for stale in (rev, rev + 1, None, str(rev + 2), True):
+        with pytest.raises(FenceRefused, match="revision changed"):
+            _consume(s, ticket_rev=stale)
+    assert s.fence_state()["ticket"] is not None and s.lookup(REF) is None
+    out = _consume(s, ticket_rev=rev + 2)
+    assert out["ticket"]["ticket_rev"] == str(rev + 2)
+
+
+def test_every_ticket_change_bumps_the_revision():
+    st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=1)
+    assert st["ticket_rev"] == 0
+    st = entry_fence.operator_action(st, approve_probe=_ticket())
+    st = entry_fence.operator_action(st, approve_probe=_ticket())             # re-approve, same fields
+    assert st["ticket_rev"] == 2
+    st = entry_fence.operator_action(st, set_stage=2)                          # stage change revokes
+    assert st["ticket"] is None and st["ticket_rev"] == 3
+    st = entry_fence.operator_action(st, set_stage=2)                          # no change, no bump
+    assert st["ticket_rev"] == 3
+    for bad in (-1, "1", 1.0, True):
+        with pytest.raises(ValueError):
+            entry_fence.load(entry_fence.dump(dict(st, ticket_rev=bad)))
+
+
+def _backup(src, dst):
+    import sqlite3
+    a, b = sqlite3.connect(str(src)), sqlite3.connect(str(dst))
+    a.backup(b)
+    a.close()
+    b.close()
+
+
+def test_a_restored_db_loses_the_probe_record_and_never_infers_it_from_probe_used(tmp_path):
+    """The Stage-2 promotion predicate reads probe_record(): after a restore of a DB from
+    before the consume it is None, also after clear_rollback (which keeps probe_used)."""
+    import shutil
+    db = tmp_path / "orders.sqlite3"
+    s = _sqlite(tmp_path)
+    _backup(db, tmp_path / "backup")
+    _consume(s)
+    assert s.probe_record()["ref"] == REF
+    s.close()
+    for side in ("", "-wal", "-shm"):
+        (tmp_path / f"orders.sqlite3{side}").unlink(missing_ok=True)
+    shutil.copy(tmp_path / "backup", db)
+    r = SqliteOrderStore(db)
+    assert r.fence_rollback() is not None and r.probe_record() is None
+    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    st = r.fence_state()
+    assert st["probe_used"] is True and st["probe"] is None and r.probe_record() is None
+
+
+def test_a_rolled_back_store_reports_no_probe_record_even_if_the_row_has_one(tmp_path, monkeypatch):
+    s = _sqlite(tmp_path)
+    _consume(s)
+    monkeypatch.setattr(type(s), "fence_rollback", lambda self: "restored")
+    assert s.probe_record() is None

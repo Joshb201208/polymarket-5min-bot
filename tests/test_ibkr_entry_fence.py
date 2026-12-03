@@ -176,7 +176,8 @@ def test_m3_a_stage_change_revokes_an_unused_ticket_and_2_to_1_never_rearms(tmp_
     with pytest.raises(FenceRefused, match="needs an operator-approved probe ticket"):
         s.consume_probe(_fo("sa-probe-0000000000a1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE,
                             symbol="SPYX", order_type="LMT", limit=D(30), at=AT, probe=True),
-                        lane=entry_fence.PROBE_LANE, client_id=7, submitted_at=AT, qty=1.0, at=AT)
+                        lane=entry_fence.PROBE_LANE, client_id=7, submitted_at=AT, qty=1.0, at=AT,
+                        ticket_rev=s.fence_state()["ticket_rev"])
     assert s.lookup("sa-probe-0000000000a1") is None
 
 

@@ -148,7 +148,7 @@ class MemoryOrderStore:
         return None if rec is None else dict(rec)
 
     def consume_probe(self, order: Any, *, lane: str, client_id: int, submitted_at: datetime, qty: float,
-                      at: datetime) -> dict[str, Any]:
+                      at: datetime, ticket_rev: int) -> dict[str, Any]:
         """P1-P3 in process memory: same checks and effects as SqliteOrderStore.consume_probe,
         all-or-nothing (nothing is written unless every check passes)."""
         from stock_agent.ibkr import entry_fence
@@ -163,12 +163,14 @@ class MemoryOrderStore:
             raise entry_fence.FenceRefused(f"the probe ref must be {entry_fence.PROBE_REF_PREFIX}<12 hex>")
         if float(qty) != 1.0:
             raise entry_fence.FenceRefused("the probe is one share")
+        entry_fence.check_probe_clock(order, at=at, submitted_at=submitted_at)
         if ref in self.rows or ref in self.open_intents():
             raise SendRefused(f"{ref} is already recorded as sent: never sent twice")
         st = self.fence_state()
+        entry_fence.check_ticket_rev(st, ticket_rev)
         ticket = st["ticket"]
         new = entry_fence.apply(st, order)
-        consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat())
+        consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat(), ticket_rev=str(ticket_rev))
         new["probe"] = record = entry_fence.probe_record(ticket, ref, at)
         self.__dict__["fence"] = new
         self.record_intent(ref, client_id=client_id, submitted_at=submitted_at, qty=qty)
