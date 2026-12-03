@@ -427,7 +427,8 @@ def _inactive_sell(env, *, cancelled_at_ibkr=False):
         async def bot():
             assert await c.connect()
             await c.get_account()
-            await c.entry_stage_action(by="operator", set_stage=2)
+            # an earlier life already at stage 2 (R3's live 1 -> 2 proof is tested in test_ibkr_probe_send)
+            c.orders.fence_operator(by="operator", at=ib.now, set_stage=2)
             await c.submit_order(_exit(qty=2, cid="sa-0000005"))
             ib.cancelOrder = lambda order, manualCancelOrderTime="": None    # the bot's own cancel: no answer
             ib.status(ib._trades[-1], "Inactive")

@@ -503,7 +503,7 @@ def test_w9_after_restart_a_completed_row_without_order_id_holds_with_the_alert(
             held = [a for a in alerts if a[0] == "critical" and "own SELL held" in a[1]]
             assert len(held) == 1
             body = held[0][2]
-            assert "UNCOVERED EXPOSURE" in body and "clean_boundary" in body and "owner escalation" in body
+            assert "UNCOVERED OR UNVERIFIED EXPOSURE" in body and "clean_boundary" in body and "owner escalation" in body
             assert "restart clears it" in body                     # only as "do not assume"
             with pytest.raises(BrokerError):
                 await c2.submit_order(_exit(29, "sa-next"))

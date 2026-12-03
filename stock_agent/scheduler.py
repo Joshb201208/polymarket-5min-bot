@@ -2326,6 +2326,7 @@ class StockAgentScheduler:
         if self._shutdown:
             return
         await self._verify_session_protection()
+        await self._maybe_send_probe()
         try:
             async with asyncio.timeout(8):
                 await self._queue_delivery_trims(_now_et())
@@ -2335,6 +2336,28 @@ class StockAgentScheduler:
         await self._run_market_monitoring()
         if self.engine.normalised and not self._normalised:
             self._normalised = await self._reconcile_scheduler("normalise completed")
+
+    async def _maybe_send_probe(self):
+        """P2: at IBKR stage 1 the bot itself sends the operator-approved one-share probe
+        (the broker checks the ticket, window, clock, price and cost; no ticket = no-op).
+        Pause markers block it; its GTC stop comes from the next protection check."""
+        send = getattr(self.broker, "send_probe", None)
+        if send is None or not self._session_broker() or not self._entries_enabled():
+            return
+
+        async def quote(symbol):
+            got = await self.prices.get_quotes([symbol], purpose="order_sizing", max_age_s=60)
+            return got.quotes.get(symbol)
+        try:
+            got = await send(quote=quote)
+        except Exception as exc:  # noqa: BLE001 - a refusal is reported, never retried blindly
+            await self._alert("critical", "IBKR stage 1 probe not sent", f"{type(exc).__name__}: {exc}",
+                              key="ibkr-probe-send")
+            return
+        if got.get("sent"):
+            await self._alert("info", "IBKR stage 1 probe sent",
+                              f"{got.get('reason')} ({got.get('ref')}); its GTC stop follows at the next "
+                              "protection check.", key=f"ibkr-probe-sent:{got.get('ref')}")
 
     async def _resume_execution(self):
         async with asyncio.timeout(30):

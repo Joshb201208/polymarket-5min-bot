@@ -206,25 +206,33 @@ def test_m3_stage_actions_are_logged_with_who_and_need_a_name(tmp_path):
 
 # ================================================================== M2: the stage 1 ticket
 
-@pytest.mark.xfail(strict=True, reason="P2: stage 1 sends only via the dedicated probe origination path "
-                   "(broker_execution_engineer ports this client-level test onto consume_probe)")
+def _pq(ib, ask=30.0):
+    """A fresh order_sizing quote for the probe (P2)."""
+    async def get(sym):
+        return SimpleNamespace(symbol=sym, bid=ask - 0.1, ask=ask, as_of=ib.now)
+    return get
+
+
 def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=1)
         await c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
-        # (a refused attempt keeps its id-map row, so each uses its own ref)
-        for bad, why in ((req(symbol="OTHER", qty=1, limit_price=30.0, client_order_id="sa-probe-a"), "symbol"),
-                         (req(qty=1, limit_price=30.0, client_order_id="sa-probe-x"), "order ref"),
-                         (req(qty=1, limit_price=31.0, client_order_id="sa-probe-b"), "limit"),
-                         (req(qty=2, limit_price=15.0, client_order_id="sa-probe-c"), "quantity")):
-            with pytest.raises(BrokerError, match=why):
+        # P2: no caller-built order opens at stage 1, whatever its ref, symbol, limit or size
+        for bad in (req(symbol="OTHER", qty=1, limit_price=30.0, client_order_id="sa-probe-a"),
+                    req(qty=1, limit_price=30.0, client_order_id="sa-probe-0000000000a1"),
+                    req(qty=1, limit_price=31.0, client_order_id="sa-probe-b"),
+                    req(qty=2, limit_price=15.0, client_order_id="sa-probe-c")):
+            with pytest.raises(BrokerError, match="stage 1"):
                 await c.submit_order(bad)
         assert ib.placed == []
-        await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
-        assert len(ib.placed) == 1 and c.orders.fence_state()["ticket"] is None
+        assert not (await c.send_probe(quote=_pq(ib, ask=30.01)))["sent"]      # above the ticket limit
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
+        got = await c.send_probe(quote=_pq(ib))
+        assert got["sent"] and len(ib.placed) == 1 and c.orders.fence_state()["ticket"] is None
         await c.aclose()
         ib2, c2 = await _client(tmp_path, stage=1)                   # restart, same state DB
-        with pytest.raises(BrokerError, match="probe was already sent"):
+        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]
+        with pytest.raises(BrokerError, match="stage 1"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
         assert ib2.placed == []
         await c2.submit_order(_exit())                                # exits are never fenced
@@ -961,8 +969,9 @@ def _restorable(tmp_path):
         src.backup(dst)
         src.close()
         dst.close()
-        await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
-        assert len(ib.placed) == 1
+        got = await c.send_probe(quote=_pq(ib))
+        assert got["sent"] and len(ib.placed) == 1
+        c.probe_ref = got["ref"]
         return ib, c
     return go()
 
@@ -989,8 +998,6 @@ async def _restore_and_restart(tmp_path, c):
     return ib2, c2, alerts
 
 
-@pytest.mark.xfail(strict=True, reason="P2: stage 1 sends only via the dedicated probe origination path "
-                   "(broker_execution_engineer ports this client-level test onto consume_probe)")
 def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_probe(tmp_path):
     """test_harness test_m2_restoring[filled_and_gone]: the restored file had the ticket
     armed and no debit, so the same one-share probe was sent again (undetected)."""
@@ -999,9 +1006,13 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         ib2, c2, alerts = await _restore_and_restart(tmp_path, c)
         st = c2.orders.fence_state()
         assert st["stage"] == 1 and st["ticket"] is None
+        ref = c.probe_ref
+        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]         # no ticket, rolled back
         with pytest.raises(BrokerError, match="does not match its high-water"):
-            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
-        assert ib2.placed == []
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
+        assert ib2.placed == [] and c2.orders.probe_record() is None   # rolled back: no probe proof
+        with pytest.raises(BrokerError, match="stage 2 (action )?refused"):   # R3: never from a rollback
+            await c2.entry_stage_action(by="operator", set_stage=2)
         assert [a[0] for a in alerts if "rolled back" in a[1]] == ["critical"]
         with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
             await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib2))
@@ -1011,11 +1022,12 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         st = await c2.entry_stage_action(by="operator", clear_rollback=True)
         assert st["stage"] == 1 and st["ticket"] is None and c2.orders.fence_rollback() is None
         # N4a: the lost probe identity stays quarantined (outcome unknown), never resent
-        assert "sa-probe-1" in {q["client_order_id"] for q in c2.orders.quarantined()}
+        assert ref in {q["client_order_id"] for q in c2.orders.quarantined()}
         with pytest.raises(BrokerError):
-            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
-        with pytest.raises(BrokerError, match="probe was already sent"):   # N4b: the used probe is kept
-            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
+        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]          # N4b: the used probe is kept
+        with pytest.raises(BrokerError, match="stage 2 (action )?refused"):   # R3: restored metadata
+            await c2.entry_stage_action(by="operator", set_stage=2)
         await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits go again after the clear
         assert len(ib2.placed) == 1
         await c2.aclose()

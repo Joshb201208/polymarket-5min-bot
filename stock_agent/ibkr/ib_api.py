@@ -73,11 +73,31 @@ class IbApi(Protocol):
     def reqMarketDataType(self, marketDataType: int) -> None: ...
 
 
-def make_ib() -> IbApi:  # pragma: no cover - needs ib_async installed
-    """A real ib_async.IB. ib_async==2.1.0 is pinned by gateway ops."""
+def detach_summary_resubscribe(ib: Any) -> Any:
+    """Security: ib_async 2.1.0 IB.__init__ attaches IB._onError to errorEvent, and on
+    every error 1102 it fires an uncancelled reqAccountSummaryAsync() with a new reqId
+    (ib.py:414-418, 2244-2261). IBKR allows two live account summaries (error 322), so two
+    1102 blips would leave both slots taken and every later account refresh failing. The
+    client reads the summary itself (request-scoped, cancelled) and handles 1100-1102, so
+    the handler is detached; if it is still attached afterwards, refuse to build the IB."""
+    handler = getattr(ib, "_onError", None)
+    event = getattr(ib, "errorEvent", None)
+    if handler is None or event is None:
+        raise RuntimeError("ib_async IB has no _onError / errorEvent: unknown version, refusing to connect")
+    event.disconnect(handler)
+    if handler in event:
+        raise RuntimeError("ib_async IB._onError is still attached to errorEvent (1102 would leak "
+                           "account summary subscriptions); refusing to connect")
+    return ib
+
+
+def make_ib() -> IbApi:
+    """A real ib_async.IB (ib_async==2.1.0 is pinned by gateway ops), with its 1102
+    account-summary resubscribe detached. Note: connectAsync always sends
+    reqPositionsAsync() at connect (ib.py:2056), whatever readonly/fetchFields say."""
     from ib_async import IB  # type: ignore[import-not-found]
 
-    return IB()
+    return detach_summary_resubscribe(IB())
 
 
-__all__ = ["IbApi", "make_ib"]
+__all__ = ["IbApi", "detach_summary_resubscribe", "make_ib"]
