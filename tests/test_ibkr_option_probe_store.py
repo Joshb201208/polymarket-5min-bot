@@ -94,9 +94,13 @@ def opt_pos(con, q):
 PAIR = (opt_pos(LONG, 1.0), opt_pos(SHORT, -1.0))
 
 
-def ccproof(s, *, positions=PAIR, at=T2, reads_at=(T0, T1)):
+_STORED = object()
+
+
+def ccproof(s, *, positions=PAIR, at=T2, reads_at=(T0, T1), placed_at=_STORED):
     """The audited close clear: a CloseClearProof minted by the hooks from two reads (nothing for
-    the close ref / ids / legs; positions EXACTLY the journal's +1/-1)."""
+    the close ref / ids / legs; positions EXACTLY the journal's +1/-1), built for the store's
+    close_placed_at unless ``placed_at`` is given (None = never placed)."""
     lane = s.option_probe_state()
     close = lane["close"]
     reads = [hooks.close_clear_read(lane, close, at=t, account="U0000001", fresh_connection=True,
@@ -104,7 +108,8 @@ def ccproof(s, *, positions=PAIR, at=T2, reads_at=(T0, T1)):
                                     completed_trades=[], fills=[], positions=list(positions),
                                     underlying_unexplained=D(0)) for t in reads_at]
     return hooks.close_clear_proof(lane, close, reads, by="operator", at=at, gateway="gateway up; marker run-1",
-                                   runner_lock_free=True, evicted_client_id=close["client_id"])
+                                   runner_lock_free=True, evicted_client_id=close["client_id"],
+                                   placed_at=lane["close_placed_at"] if placed_at is _STORED else placed_at)
 
 
 def store(tmp_path, name="orders.sqlite3", *, armed=True):
@@ -883,8 +888,11 @@ def test_placed_without_a_perm_id_stays_pending_send_stamped_and_boot_holds_it(t
     def ts(sec):
         return (AT + timedelta(seconds=sec)).isoformat()
     for r1 in (0, 60, 119):                                     # Q1: read 1 >= 120 s after the placement
-        with pytest.raises(ValueError, match="at least 120 s"):
-            r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r, reads_at=(ts(r1), ts(r1 + 31)), at=ts(r1 + 40)))
+        with pytest.raises(ValueError, match="120"):           # the hooks refuse to mint it
+            ccproof(r, reads_at=(ts(r1), ts(r1 + 31)), at=ts(r1 + 40))
+        with pytest.raises(ValueError, match="different close_placed_at"):   # a proof built for "never placed"
+            r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r, reads_at=(ts(r1), ts(r1 + 31)),
+                                                                   at=ts(r1 + 40), placed_at=None))
     nxt = AT + timedelta(days=1)
     with pytest.raises(ValueError, match="same-NY-session"):    # a later session: no tool clear
         ccproof(r, reads_at=(nxt.isoformat(), (nxt + timedelta(seconds=31)).isoformat()),
