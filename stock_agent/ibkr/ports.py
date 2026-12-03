@@ -13,6 +13,11 @@ from typing import Any, Protocol
 from stock_agent.ibkr.mapping import correction_key
 
 
+class LatchWalFailed(OSError):
+    """Risk (b): the sell-evidence write-ahead file itself could not be written (the
+    evidence may be lost): the durable write interlock holds every new order."""
+
+
 class LatchDeferred(Exception):
     """W8b-2: the orders DB is rolled back: broker evidence is not written until the audited
     clear_rollback (it stays in the store's write-ahead file; every automatic release is held)."""

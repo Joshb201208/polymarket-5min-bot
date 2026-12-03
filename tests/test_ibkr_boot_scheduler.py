@@ -45,6 +45,9 @@ class _Gateway(AlpacaClient):
     def set_write_admission(self, callback):
         self.write_admission = callback
 
+    def set_entry_pause(self, callback):
+        self.entry_pause = callback
+
     async def get_clock(self):
         if not self.ready:
             raise BrokerError("network", "Gateway unavailable")
@@ -76,6 +79,7 @@ def test_boot_offline_and_recovery_require_current_stock_and_option_reconcile(wo
             await sched.startup()
             assert sched._state_ready and not sched._reconciled
             assert "Gateway is disconnected" in gateway.write_admission()
+            assert gateway.entry_pause.__func__.__name__ == "_entry_pause_now"    # the probe's final gate
             assert not (await sched.market_gate("protection")).allowed
             assert sched.health.status("ibkr", "broker").state is HealthState.UNHEALTHY
             assert sched.health.status("alpaca", "broker") is None

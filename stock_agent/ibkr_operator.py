@@ -8,6 +8,9 @@ runner adds no SQL, no new behaviour and no bypass:
 - status: a read-only open (sqlite mode=ro) of the orders DB and its high-water sidecar.
   No client, no fill journal, no Gateway connection and no alert service, so nothing
   queued by the bot is flushed and nothing is written.
+- clear-write-interlock --proof, clear-entry-freeze --proof: offline; the only way back from
+  a durable write interlock (risk (b)) or a durable entry freeze (risk (c)), after a staffed
+  reconciliation with IBKR. The proof text is kept in the file and the alert.
 - approve-probe, declare-resubmit-off, revoke-probe, reset-cumulative: offline. They never connect, so no
   reconnect resync runs.
 - set-stage, resolve-sell, clear-rollback: these connect, because the client method
@@ -71,7 +74,8 @@ LOCK_FILE = "agent.lock"
 # Every order write on ib_async.IB, and the socket-client calls below them.
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
-OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative")
+OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-write-interlock",
+           "clear-entry-freeze")
 
 
 class WriteRefused(RuntimeError):
@@ -211,6 +215,12 @@ def _parser() -> argparse.ArgumentParser:
     r = sub.add_parser("resolve-sell", help="release a blocked own SELL on broker proof (connects; reads only)")
     r.add_argument("client_order_id")
     sub.add_parser("clear-rollback", help="clear the orders DB rollback lock (connects; reads only)")
+    w = sub.add_parser("clear-write-interlock", help="clear the durable order-write interlock after a staffed "
+                       "reconciliation with IBKR (offline)")
+    w.add_argument("--proof", required=True, help="what was reconciled (kept in the interlock file and alert)")
+    f = sub.add_parser("clear-entry-freeze", help="clear the durable entry freezes (e.g. a probe without a "
+                       "proven stop) after a staffed reconciliation (offline)")
+    f.add_argument("--proof", required=True, help="what was reconciled (kept in the alert)")
     return p
 
 
@@ -263,10 +273,22 @@ def _status(path: Path, settings: Any) -> dict[str, Any]:
                 # as store.probe_record(): a rolled-back DB proves no probe (durable.probe stays for audit)
                 "probe_record": None if rolled else st.get("probe"),
                 "open_entry_intents": sorted(orders.open_intents()),
+                "write_interlock": _interlock_status(orders),
                 "open_sell_intents": {ref: {"symbol": sym, "qty": q, "con_id": con}
                                       for ref, (sym, q, con) in orders.open_sell_intents().items()}}
     finally:
         orders.close()
+
+
+def _interlock_status(store: Any) -> dict[str, Any]:
+    from stock_agent.ibkr import write_interlock as wil
+
+    state, why = wil.read_state(wil.interlock_path(store))
+    try:
+        frozen: Any = sorted(wil.read_freezes(wil.freeze_path(store)))
+    except Exception as e:  # noqa: BLE001 - reported
+        frozen = f"unreadable ({type(e).__name__})"
+    return {"state": state, "held": why, "entry_freezes": frozen}
 
 
 async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
@@ -288,6 +310,10 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
         return (0 if ok else 1), {"client_order_id": args.client_order_id, "proven": ok}
     if args.action == "clear-rollback":
         return 0, await client.entry_stage_action(by=by, clear_rollback=True)
+    if args.action == "clear-write-interlock":
+        return 0, client.clear_write_interlock(by=by, proof=args.proof)
+    if args.action == "clear-entry-freeze":
+        return 0, client.clear_entry_freeze(by=by, proof=args.proof)
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
 
 
@@ -316,6 +342,11 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
         return f"own SELL {args.client_order_id} released on broker proof"
     if action == "clear-rollback":
         return f"orders DB rollback lock cleared (stage now {st.get('stage')}; budget reset is a separate step)"
+    if action == "clear-write-interlock":
+        return (f"order-write interlock cleared (was {st.get('prior')}: {st.get('prior_why')}); proof: "
+                f"{str(args.proof).strip()[:200]}")
+    if action == "clear-entry-freeze":
+        return f"entry freezes cleared ({', '.join(st.get('cleared') or []) or 'none'}); proof: {str(args.proof).strip()[:200]}"
     return None  # pragma: no cover
 
 

@@ -60,12 +60,13 @@ from stock_agent.ibkr.mapping import (
     unset,
     whole_shares,
 )
-from stock_agent.ibkr.ports import FillJournal, LatchDeferred, MemoryOrderStore, OrderStore
+from stock_agent.ibkr.ports import FillJournal, LatchDeferred, LatchWalFailed, MemoryOrderStore, OrderStore
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
 from stock_agent.ibkr import entry_fence
+from stock_agent.ibkr import write_interlock as wil
 from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, stock_fee_reserve
 
 logger = logging.getLogger(__name__)
@@ -78,9 +79,16 @@ PROBE_QUOTE_MAX_AGE_S = 60
 PROBE_ALL_IN_CAP = Decimal("37.50")
 
 
+def _book_age_ok(now: datetime, as_of: Any) -> bool:
+    """Approved Friday amendment: 0 <= age <= 60 s (a future-dated book refuses)."""
+    if not isinstance(as_of, datetime) or as_of.tzinfo is None:
+        return False
+    return timedelta(0) <= now - as_of <= timedelta(seconds=PROBE_QUOTE_MAX_AGE_S)
+
+
 def probe_price(q: Any, now: datetime, ticket: dict[str, Any], *, feed: Any) -> tuple[Decimal | None, str]:
-    """P2 price rule: a fresh (<= 60 s, not future-dated), positive, non-crossed quote for
-    the ticket's symbol; the ask rounded UP to a valid tick (0.01 at or above $1, else
+    """P2 price rule: a fresh (0..60 s, never future-dated), positive, non-crossed quote with
+    a displayed offer size for the ticket's symbol; the ask rounded UP to a valid tick (0.01 at or above $1, else
     0.0001); <= the ticket limit; notional + fee reserve <= max_cost and $37.50."""
     if q is None:
         return None, "no quote"
@@ -93,11 +101,14 @@ def probe_price(q: Any, now: datetime, ticket: dict[str, Any], *, feed: Any) -> 
         return None, "no positive bid and ask"
     if bid > ask:
         return None, "the quote is crossed"
-    if not isinstance(as_of, datetime) or as_of.tzinfo is None:
-        return None, "the quote has no time"
-    age = now - as_of
-    if not (timedelta(seconds=-2) <= age <= timedelta(seconds=PROBE_QUOTE_MAX_AGE_S)):
-        return None, f"the quote is not fresh ({age.total_seconds():.0f}s)"
+    if not _book_age_ok(now, as_of):
+        why = "has no time" if not isinstance(as_of, datetime) or as_of.tzinfo is None else \
+            f"is not fresh (must be 0..{PROBE_QUOTE_MAX_AGE_S}s old: {(now - as_of).total_seconds():.1f}s)"
+        return None, f"the quote {why}"
+    if hasattr(q, "ask_size"):      # risk (d): the live book carries it (Quote.ask_size); zero/None refuses
+        size = _dec(q.ask_size)
+        if size is None or size <= 0:
+            return None, "no displayed offer size"
     tick = Decimal("0.01") if ask >= 1 else Decimal("0.0001")
     price = (ask / tick).to_integral_value(rounding=ROUND_CEILING) * tick
     limit, cap = Decimal(ticket["limit"]), Decimal(ticket["max_cost"])
@@ -314,6 +325,7 @@ class IbkrClient:
         self._poll_s = poll_s
         self._clock = clock
         self._admission: Callable[[], str | None] | None = None
+        self._entry_pause: Callable[[], str | None] | None = None
         # set by the scheduler after broker_preflight binds the book epoch (None = unbound)
         self.book_epoch_id: str | None = None
         # scheduler wires this to a critical alert: (family, title, body)
@@ -356,6 +368,8 @@ class IbkrClient:
         self._raw: dict[tuple, dict[str, Any]] = {}
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
         self._latch_failed = False                              # W8: a latch write failed: hold all
+        self._interlock_hold: str | None = None                 # risk (b): durable write interlock
+        self._interlock_armed = False                           # this process wrote "running"
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
         self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
         self._probe_lane: dict[str, Any] | None = None          # P2: the one in-flight probe send
@@ -405,7 +419,74 @@ class IbkrClient:
             self.session._say("critical", "IBKR orders DB rolled back: forced stage 1",
                               f"{rolled}. New entries are at stage 1 with no ticket until an operator "
                               "clear_rollback stage action; exits still go.", "orders-rollback")
+        self._arm_interlock()
         return await self.session.connect()
+
+    def _arm_interlock(self) -> None:
+        """Risk (b)/(c): before this process gets any order write permission, read the
+        durable write interlock (not clean = every new order held, critical page on every
+        boot) and arm it ("running"); load the durable entry freezes."""
+        path = wil.interlock_path(self.orders)
+        if path is None or self._interlock_armed:
+            return
+        state, why = wil.read_state(path)
+        if why is None:
+            try:
+                wil.write_state(path, wil.RUNNING)
+                self._interlock_armed = True
+            except Exception as e:  # noqa: BLE001 - fail closed for this process
+                why = f"the write interlock could not be armed ({type(e).__name__})"
+        if why is not None:
+            self._interlock_hold = why
+            self.session._say("critical", "IBKR order writes held: write interlock",
+                              f"{why}. No new orders, stops or replaces are sent (own cancels still go; resting "
+                              "stops at IBKR stay). Reconcile with IBKR, then an operator runs "
+                              "clear-write-interlock --proof.", "write-interlock")
+        fpath = wil.freeze_path(self.orders)
+        try:
+            frozen = wil.read_freezes(fpath) if fpath is not None else {}
+        except Exception as e:  # noqa: BLE001 - fail closed
+            frozen = {"entry_freeze_unreadable": f"the entry freeze file is unreadable ({type(e).__name__})"}
+        for key, reason in frozen.items():
+            self.session.block_entries(key, reason, "IBKR new trades paused (durable freeze)",
+                                       f"{reason}. Kept across restarts; an operator clears it with "
+                                       "clear-entry-freeze --proof after reconciling.")
+
+    def clear_write_interlock(self, *, by: str, proof: str) -> dict[str, Any]:
+        """Offline operator verb (staffed reconciliation): the only path back to clean."""
+        path = wil.interlock_path(self.orders)
+        if path is None:
+            raise BrokerError("guard", "no persistent orders DB: no write interlock to clear")
+        if not str(by).strip() or not str(proof).strip():
+            raise BrokerError("guard", "clear-write-interlock needs --by and a non-empty --proof")
+        before, why = wil.read_state(path)
+        wil.write_state(path, wil.CLEAN, by=str(by).strip(), proof=str(proof).strip()[:500],
+                        prior=before or "unreadable", prior_why=why)
+        return {"write_interlock": wil.CLEAN, "prior": before or "unreadable", "prior_why": why}
+
+    def clear_entry_freeze(self, *, by: str, proof: str) -> dict[str, Any]:
+        """Offline operator verb: drop every durable entry freeze after reconciliation."""
+        path = wil.freeze_path(self.orders)
+        if path is None:
+            raise BrokerError("guard", "no persistent orders DB: no entry freeze to clear")
+        if not str(by).strip() or not str(proof).strip():
+            raise BrokerError("guard", "clear-entry-freeze needs --by and a non-empty --proof")
+        try:
+            prior = wil.read_freezes(path)
+        except Exception as e:  # noqa: BLE001 - cleared anyway: the operator reconciled
+            prior = {"unreadable": type(e).__name__}
+        wil.write_freezes(path, {})
+        return {"cleared": sorted(prior)}
+
+    def _interlock_fault(self, why: str) -> None:
+        self._interlock_hold = self._interlock_hold or why
+        path = wil.interlock_path(self.orders)
+        if path is None:
+            return
+        try:
+            wil.write_state(path, wil.FAULT, why=why)
+        except Exception:  # noqa: BLE001 - the armed "running" state already holds the next boot
+            logger.exception("IBKR write interlock fault not saved (the armed state still holds a restart)")
 
     def _storage_unavailable(self) -> str | None:
         """U1/U2: every DATA_DIR file the client writes (orders DB + its high-water sidecar,
@@ -427,6 +508,14 @@ class IbkrClient:
     async def aclose(self) -> None:
         self._raw_off = True           # a closed client records no more broker evidence
         await self.session.aclose()
+        if self._interlock_armed and self._interlock_hold is None and not self._latch_failed:
+            path = wil.interlock_path(self.orders)
+            try:
+                if path is not None:
+                    wil.write_state(path, wil.CLEAN)
+                self._interlock_armed = False
+            except Exception:  # noqa: BLE001 - stays "running": the next boot holds
+                logger.exception("IBKR write interlock not set clean on close")
 
     async def close(self) -> None:
         await self.aclose()
@@ -473,6 +562,13 @@ class IbkrClient:
 
     def health(self) -> dict[str, Any]:
         return self.session.health()
+
+    def set_entry_pause(self, fn: Callable[[], str | None] | None) -> None:
+        """Risk (final gate): fn() is the scheduler's CURRENT entry safety state (manual and
+        configured pause, shutdown, ledger block, drawdown, ...), read synchronously after a
+        probe's durable consume and immediately before its socket write; non-None refuses
+        that opening write only (never an exit)."""
+        self._entry_pause = fn
 
     def set_write_admission(self, fn: Callable[[], str | None] | None) -> None:
         """fn() is called synchronously right before any order message is sent; a
@@ -566,6 +662,8 @@ class IbkrClient:
                                   "fixes it: check the orders DB and the order at IBKR and escalate.",
                                   "sell-latch-failed")
             self._latch_failed = True
+            if isinstance(e, LatchWalFailed):     # the evidence itself may be lost (risk (b))
+                self._interlock_fault(f"sell evidence write failed ({e})")
             return None
         if got and got.get("unsafe"):
             why = (f"IBKR reported {got['ref']} {got['unsafe']}: an invalid terminal record (sticky; never "
@@ -1725,19 +1823,79 @@ class IbkrClient:
             self.session.unspend(ref, cost, margin)
             why = str(e) if isinstance(e, entry_fence.FenceRefused) else f"probe not saved ({type(e).__name__})"
             raise BrokerError("guard", f"IBKR stage 1 probe: {why}; not sent", path=f"ibkr:{op}") from e
-        lane["consumed"] = got
+        lane["consumed"], lane["consumed_at"] = got, fence.at     # the one-use spent authorisation
         self._capital_event(f"own {op} sent")
+        # the entry-only block this consume itself just latched (the spent permit); any other
+        # block, or a later account event overwriting it, refuses at the socket check
+        lane["spent_block"] = dict(self.session.entry_blocks)
 
-    def _probe_socket_check(self, lane: dict[str, Any], ref: str) -> None:
-        """P1a tail / risk (3): after the durable consume, immediately before the socket:
-        the deadline and the quote age again. Crossed = not sent, the ticket stays spent and
-        the entry intent unresolved (an operator checks and clears it)."""
-        now = self.now()
+    def _probe_bind_check(self, lane: dict[str, Any], req: Any, order: Any, contract: Any) -> None:
+        """Risk (7), before the durable consume: what reaches the socket is exactly what
+        prepare_probe bound (ref, ticket revision, contract, one share, a DAY limit BUY at
+        the bound marketable price) and the bound book is still 0..60 s old. Any
+        difference = not sent, ticket unchanged."""
         why = None
-        if now >= lane["not_after"]:
-            why = "the ticket's not_after passed"
-        elif not (timedelta(seconds=-2) <= now - lane["quote_at"] <= timedelta(seconds=PROBE_QUOTE_MAX_AGE_S)):
-            why = f"the quote is older than {PROBE_QUOTE_MAX_AGE_S}s"
+        try:
+            now = self.now()
+            st = self.orders.fence_state()
+            tk = st.get("ticket") or {}
+            if (order.orderRef or "") != lane["ref"] or req.client_order_id != lane["ref"]:
+                why = "the order ref is not the prepared one"
+            elif st.get("ticket_rev") != lane["ticket_rev"] or str(tk.get("symbol", "")).upper() != lane["symbol"]:
+                why = "the ticket changed since the probe was prepared"
+            elif (bot_symbol(contract) != lane["symbol"] or int(getattr(contract, "conId", 0) or 0) != lane["con_id"]
+                  or getattr(contract, "secType", "") != "STK"):
+                why = "the contract is not the ticket's"
+            elif (order.action != "BUY" or order.orderType != "LMT" or order.tif != "DAY"
+                  or _dec(order.totalQuantity) != Decimal(1) or _dec(req.qty) != Decimal(1)):
+                why = "the order is not one share, DAY limit BUY"
+            elif _dec(order.lmtPrice) != lane["price"] or _dec(req.limit_price) != lane["price"]:
+                why = f"the limit {order.lmtPrice} is not the bound price {lane['price']}"
+            elif not _book_age_ok(now, lane["quote_at"]):
+                why = f"the bound quote is not 0..{PROBE_QUOTE_MAX_AGE_S}s old"
+        except Exception as e:  # noqa: BLE001 - unknown = no send
+            why = f"the bound probe could not be checked ({type(e).__name__})"
+        if why:
+            raise BrokerError("guard", f"IBKR stage 1 probe {lane['ref']}: {why}; not sent (ticket unchanged)",
+                              path="ibkr:submit")
+
+    def _probe_socket_check(self, lane: dict[str, Any], ref: str, gen: int) -> None:
+        """P1a tail / risk (2)/(3)/(5): after the durable consume and immediately before the
+        socket, synchronously (no await): the one-use spent authorisation (the consumed
+        record; the spent permit is intentionally void), the same connection, a fresh good
+        marker and no session block, the order gate, the write admission, the scheduler's
+        current entry safety state (manual/config pause), the clock (readable, not before
+        the consume, the ticket session, before not_after) and the book age 0..60 s. Crossed
+        = not sent, the ticket stays spent and the entry intent unresolved (an operator
+        checks and clears it). Opening probe only: exits never come here."""
+        why = None
+        try:
+            s = self.session
+            m = s.marker()
+            if not lane.get("consumed") or lane.get("ref") != ref:
+                why = "the probe was not durably consumed"
+            elif s.connection_generation != gen:
+                why = "the IBKR connection changed"
+            elif s._gate_reason or s._blocks or not m.ok or not s.ready:
+                why = f"IBKR is not writable ({s.write_reason or m.reason or m.kind})"
+            elif s.entry_blocks != lane.get("spent_block") or set(s.entry_blocks) - {"account_proof"}:
+                why = "new trades are paused: " + "; ".join(sorted(s.entry_blocks.values()))
+            elif self._admission is not None and (r := self._admission()):
+                why = f"write admission refused: {r}"
+            elif self._entry_pause is not None and (r := self._entry_pause()):
+                why = f"entries are paused: {r}"
+            else:
+                self._order_gate("submit")
+                now = self.now()
+                at = lane.get("consumed_at")
+                if not isinstance(at, datetime) or now < at or now.astimezone(_NY).date().isoformat() != lane["session"]:
+                    why = "the clock moved backwards or left the ticket session"
+                elif now >= lane["not_after"]:
+                    why = "the ticket's not_after passed"
+                elif not _book_age_ok(now, lane["quote_at"]):
+                    why = f"the quote is not 0..{PROBE_QUOTE_MAX_AGE_S}s old"
+        except Exception as e:  # noqa: BLE001 - unknown = not sent
+            why = f"the final check failed ({type(e).__name__}: {e})"
         if why:
             self.session._say("critical", "IBKR stage 1 probe not sent",
                               f"The probe {ref} was recorded (ticket spent) but not sent: {why} just before the "
@@ -1800,13 +1958,91 @@ class IbkrClient:
         req = OrderRequest(symbol=tk["symbol"], side="buy", qty=1, type="limit", time_in_force="day",
                            limit_price=float(price), client_order_id=ref, position_intent="buy_to_open")
         self._probe_lane = {"ref": ref, "ticket_rev": st["ticket_rev"], "not_after": not_after,
-                            "quote_at": q.as_of, "price": price}
+                            "quote_at": q.as_of, "price": price, "symbol": str(tk["symbol"]).upper(),
+                            "con_id": int(tk["con_id"]), "session": str(tk["session"])}
         return {"req": req, "ref": ref, "reason": f"1 {tk['symbol']} at {price}", "not_after": not_after}
+
+    PROBE_STOP_WAIT_S = 10.0     # risk (6): a stop not proven working within this = not protected
+    PROBE_STOP_POLL_S = 1.0
+
+    async def verify_probe_stop(self, symbol: str, stop_price: Any = None) -> str | None:
+        """Risk (1)/(6): the ONLY proof that a filled probe is protected. None = proven:
+        a fresh all-client open-orders read shows exactly one working SELL of the conId and
+        it passes W9b ``_working_stop`` (the durable reservation's ref, symbol, conId and
+        qty; the send record's permId/orderId/clientId; this connection's raw working
+        status with present filled/remaining; GTC STP; a bounded stop price), its raw
+        remaining equals the bot's own journaled long, and a NEWLY requested positions read
+        agrees exactly (broker = own + foreign), all on one unchanged connection/contract
+        mark; its auxPrice is a finite positive price EQUAL to ``stop_price`` (the stop the
+        bot recorded; missing = not proven). PendingSubmit / unknown is "not yet protected": re-read for at most
+        PROBE_STOP_WAIT_S, then the reason (the caller freezes entries and pages)."""
+        want = _price(stop_price)
+        if want is None:
+            return "the bot has no recorded stop price for the probe position"
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.PROBE_STOP_WAIT_S
+        while True:
+            try:
+                why = await self._probe_stop_proof(symbol, want)
+            except Exception as e:  # noqa: BLE001 - unknown = not protected
+                why = f"the stop could not be verified ({type(e).__name__}: {e})"
+            if why is None or loop.time() >= end:
+                return why
+            await asyncio.sleep(self.PROBE_STOP_POLL_S)
+
+    async def _probe_stop_proof(self, symbol: str, want: Decimal) -> str | None:
+        await self._started()
+        self.session.require_read("probe stop")
+        contract = await self._stock_contract(symbol)
+        con = int(getattr(contract, "conId", 0) or 0)
+        if not con:
+            return "the contract is not qualified"
+        async with self._write_lock:
+            own = dict(self.orders.open_sell_intents())
+            mark = self._mark(con)
+            snap = await self._refresh_open()       # fresh, every client of the account
+            sells = [t for t in snap if t.order.action == "SELL" and int(getattr(t.contract, "conId", 0) or 0) == con]
+            if len(sells) != 1:
+                return f"{len(sells)} working SELL order(s) of conId {con}, not exactly one own stop"
+            rem = self._working_stop(sells[0], con, own)
+            if rem is None:
+                raw = self._raw_of(int(sells[0].order.permId or sells[0].orderStatus.permId or 0),
+                                   sells[0].order.clientId, sells[0].order.orderId)
+                return (f"the stop {sells[0].order.orderRef or sells[0].order.orderId} is not proven working "
+                        f"(raw {raw['status'] if raw else 'none'}, listed {sells[0].orderStatus.status})")
+            if _price(sells[0].order.auxPrice) != want:
+                return f"the stop price {sells[0].order.auxPrice!r} is not the recorded {want}"
+            self._last_positions = None
+            await self.own_held_qty(symbol, con)            # newly requested positions
+            if self._last_positions is None:
+                return "no fresh positions read"
+            broker = sum(float(p.position) for p in self._last_positions
+                         if p.account == self.account and getattr(p.contract, "secType", "") == "STK"
+                         and int(getattr(p.contract, "conId", 0) or 0) == con)
+            mine, foreign = self._journal_net(symbol, foreign=False, con=con), self.foreign_net_qty(symbol, con)
+            if self._mark(con) != mark:
+                return "the contract's orders or fills changed during the proof"
+            if mine < 1 or abs(mine - (broker - foreign)) > 1e-9:
+                return f"IBKR holds {broker:g} but the bot's journal explains {mine:g} own + {foreign:g} foreign"
+            if _dec(mine) != rem:
+                return f"the stop covers {rem:g} but the bot holds {mine:g}"
+        return None
 
     def freeze_entries(self, key: str, reason: str) -> None:
         """The engine's freeze (e.g. a filled probe without a verified stop): new trades
         only; exits, stops and own cancels still go."""
         self.session.block_entries(key, reason, "IBKR new trades paused", reason)
+        path = wil.freeze_path(self.orders)          # risk (c): survives a restart
+        try:
+            if path is not None:
+                frozen = wil.read_freezes(path)
+                frozen[key] = reason
+                wil.write_freezes(path, frozen)
+        except Exception as e:  # noqa: BLE001 - in-process hold + page; the interlock holds a restart
+            self.session.block_entries("entry_freeze_unsaved", f"entry freeze not saved ({type(e).__name__})",
+                                       "IBKR entry freeze not saved", "The freeze holds this process only; "
+                                       "order writes are held across a restart by the write interlock.")
+            self._interlock_fault(f"entry freeze not saved ({type(e).__name__})")
 
     def drop_probe_lane(self, ref: str) -> None:
         """The engine's finally: an armed lane never outlives its one attempt."""
@@ -1956,7 +2192,10 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - unknown = refused
             rolled, rows = f"rollback check failed ({type(e).__name__})", []
         why = None
-        if rolled:
+        if self._interlock_hold and op != "cancel":
+            why = (f"write interlock held ({self._interlock_hold}): no new orders, stops or replaces until "
+                   "clear-write-interlock")
+        elif rolled:
             why = f"{rolled}: no orders until an operator clear_rollback"
         elif any(r.get("client_order_id") == "*" for r in rows):    # orders_store.WHOLE_ACCOUNT
             why = "orders sent before a rollback are unknown (quarantined): no orders until a clean-boundary declaration"
@@ -1969,6 +2208,12 @@ class IbkrClient:
 
     async def _submit_stock_locked(self, req: OrderRequest, *, sell: bool, skip_guard: bool) -> Any:
         self._order_gate("submit")
+        if not sell and (req.type != "limit" or _price(req.limit_price) is None):
+            # explicit and first, before any cost arithmetic: a market BUY, or a missing /
+            # non-finite / UNSET_DOUBLE / non-positive / unbounded limit, has no bounded cost
+            self.drop_probe_lane(req.client_order_id or "")      # an armed probe lane is spent too
+            raise BrokerError("guard", f"IBKR opening {req.type} order with limit {req.limit_price!r} has no bounded "
+                              "all-in cost (market or unpriced BUY); not sent", path="ibkr:submit")
         # N2: qualify first; holdings, blockers, sizing and ownership are keyed to conId + account
         contract = await self._stock_contract(req.symbol)
         con = int(getattr(contract, "conId", 0) or 0)
@@ -2002,10 +2247,11 @@ class IbkrClient:
                                     and self._probe_lane.get("ref") == cid) else None
         if lane is not None:
             self._probe_lane = None          # single use: a refusal below never re-arms it
+            self._probe_bind_check(lane, req, order, contract)
         self._final_admission(gen, "submit", risk_reducing=sell, cost=cost, order=order, symbol=req.symbol,
                               contract=contract, probe=lane)
         if lane is not None:      # P2: consume_probe wrote the id-map row and the entry intent
-            self._probe_socket_check(lane, cid)
+            self._probe_socket_check(lane, cid, gen)
         else:
             # S3/S5: the id-map row and a sell's durable reservation, in one transaction, only
             # once every check has passed: a refusal leaves no "outcome unknown" id, and a failed

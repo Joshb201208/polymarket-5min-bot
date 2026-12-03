@@ -38,6 +38,18 @@ def _lane(eng, world, *, req=True):
     eng.broker.prepare_probe = prepare_probe
     eng.broker.drop_probe_lane = calls["drop"].append
     eng.broker.freeze_entries = lambda key, why: calls["freeze"].append((key, why))
+    calls["verify"], calls["proof"] = [], None      # proof: None = derive from the fake world
+
+    async def verify_probe_stop(symbol, stop_price=None):
+        """Stand-in for the adapter's strict proof (tested in test_ibkr_probe_stop_proof.py)."""
+        calls["verify"].append(symbol)
+        calls.setdefault("stop_price", []).append(stop_price)
+        if calls["proof"] is not None:
+            return calls["proof"] or None
+        stops = [o for o in world.alpaca.open_orders(symbol) if o.type == "stop" and o.side == "sell"]
+        ok = len(stops) == 1 and stops[0].time_in_force == "gtc" and stops[0].qty == 1
+        return None if ok else f"{len(stops)} stop(s)"
+    eng.broker.verify_probe_stop = verify_probe_stop
     return calls
 
 
@@ -66,6 +78,8 @@ def test_the_probe_is_owned_filled_and_stopped_by_the_ordinary_lifecycle(world, 
     assert len(stops) == 1 and stops[0].time_in_force == "gtc" and stops[0].qty == 1   # at once, not next tick
     assert eng.ledger.open_position_meta("SPYX") is not None
     assert calls["drop"] == [REF] and calls["freeze"] == [] and _crit(eng) == []
+    assert calls["verify"] == ["SPYX"] and eng.unproven_probes() == []        # strict proof recorded
+    assert calls["stop_price"] and float(calls["stop_price"][0]) > 0     # the recorded stop is what IBKR must show
 
 
 def test_a_stop_that_cannot_be_placed_pages_and_freezes_entries(world, tmp_path, monkeypatch):
@@ -82,6 +96,7 @@ def test_a_stop_that_cannot_be_placed_pages_and_freezes_entries(world, tmp_path,
     assert any("stop not in place" in t for t in _crit(eng))
     assert any("probe filled, stop not verified" in t for t in _crit(eng))
     assert [k for k, _ in calls["freeze"]] == ["probe_stop"]
+    assert [it.client_order_id for it in eng.unproven_probes()] == [REF]      # durable: entries stay frozen
 
 
 @pytest.mark.parametrize("uncertain", [False, True])
@@ -148,3 +163,85 @@ def test_the_capital_lock_covers_the_probe_send_but_never_its_stop(world, tmp_pa
     eng.broker.submit_order = submit
     assert run(eng.run_ibkr_probe(_book)).filled_qty == 1
     assert held == {"limit": True, "stop": False} and not lock.locked()
+
+
+def test_no_strict_proof_means_not_protected_and_entries_stay_frozen(world, tmp_path, monkeypatch):
+    """Risk (1)/(6): a stop the broker cannot prove working (e.g. raw PendingSubmit) is
+    "not yet protected": page + freeze, and the ordinary buy path is held durably."""
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+    calls["proof"] = "the stop is not proven working (raw PendingSubmit)"
+    assert run(eng.run_ibkr_probe(_book)).filled_qty == 1
+    assert any("stop not verified" in t for t in _crit(eng)) and calls["freeze"]
+    assert [it.client_order_id for it in eng.unproven_probes()] == [REF]
+    [iid] = eng.ledger.enqueue_intents([NewIntent(symbol="SPYX", side="buy", dedupe_key="k2", origin="prescan")])
+    [res] = run(eng.execute_due())
+    assert res.status == IntentStatus.QUEUED and "without a proven stop" in res.reason
+
+
+def test_a_broker_without_the_strict_proof_never_proves_the_probe(world, tmp_path, monkeypatch):
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+    del eng.broker.verify_probe_stop
+    assert run(eng.run_ibkr_probe(_book)).filled_qty == 1
+    assert any("stop not verified" in t for t in _crit(eng)) and eng.unproven_probes()
+
+
+def test_a_crash_after_the_fill_is_booked_re_pages_and_freezes_on_the_next_boot(world, tmp_path, monkeypatch):
+    """Risk (c): the unproven state is the ledger (no proof record), so a new engine (a
+    restart) re-verifies every cycle: frozen and paged until the strict proof holds."""
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+    calls["proof"] = "no stop yet"
+    run(eng.run_ibkr_probe(_book))
+    eng2 = make_engine(world, tmp_path, monkeypatch)          # same state dir: the restart
+    calls2 = _lane(eng2, world)
+    calls2["proof"] = "no stop yet"
+    run(eng2.recheck_probe_stops())
+    assert calls2["verify"] == ["SPYX"] and calls2["freeze"] and any("stop not verified" in t for t in _crit(eng2))
+    calls2["proof"] = ""                                       # proven now
+    run(eng2.recheck_probe_stops())
+    assert eng2.unproven_probes() == []
+    run(eng2.recheck_probe_stops())
+    assert calls2["verify"] == ["SPYX", "SPYX"]               # proven once: not re-read
+
+
+def test_a_booking_failure_after_the_socket_pages_freezes_and_never_says_not_sent(world, tmp_path, monkeypatch):
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+
+    async def boom(*a, **k):
+        raise RuntimeError("journal down (test)")
+    monkeypatch.setattr(eng, "_finish", boom)
+    res = run(eng.run_ibkr_probe(_book))
+    assert res.status == IntentStatus.SUBMITTED
+    assert any("booking failed" in t for t in _crit(eng)) and not any("not sent" in t for t in _crit(eng))
+    assert calls["freeze"] and [it.client_order_id for it in eng.unproven_probes()] == [REF]
+
+
+def test_an_accepted_probe_after_a_broker_error_is_never_called_protected_without_proof(world, tmp_path,
+                                                                                        monkeypatch):
+    """Risk (1): the _broker_failure path verifies strictly instead of saying 'protected'."""
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+    calls["proof"] = "no stop yet"
+    real = eng._place_and_wait
+
+    async def lost(req):
+        await real(req)
+        raise BrokerError("server", "poll failed after send (test)", uncertain=True)
+    monkeypatch.setattr(eng, "_place_and_wait", lost)
+    res = run(eng.run_ibkr_probe(_book))
+    assert res.status == IntentStatus.FILLED and calls["verify"] == ["SPYX"]
+    assert not any("protected" in b for _, _, b in eng.alerts if "recovered" in b)
+    assert any("stop not verified" in t for t in _crit(eng)) and eng.unproven_probes()
+
+
+def test_the_restart_resolve_path_verifies_the_probe_stop(world, tmp_path, monkeypatch):
+    """Risk (1): a probe recovered by resolve (restart) is checked by the strict proof too."""
+    eng, calls = _setup(world, tmp_path, monkeypatch)
+    [iid] = eng.ledger.enqueue_intents([NewIntent(symbol="SPYX", side="buy", dedupe_key=f"ibkr-probe:{REF}",
+                                                  client_order_id=REF, origin="ibkr_probe")])
+    eng.ledger.claim_intent(iid, check_thesis=False)
+    eng.ledger.ack_intent(iid, IntentStatus.AMBIGUOUS, error="crash after send (test)")
+    run(eng.broker.submit_order(OrderRequest(symbol="SPYX", side="buy", qty=1, type="limit", time_in_force="day",
+                                             limit_price=31.0, client_order_id=REF, position_intent="buy_to_open")))
+    calls["proof"] = "no stop yet"
+    run(eng.resolve_pending())
+    assert eng.ledger.get_intent(iid).status == IntentStatus.FILLED
+    assert calls["verify"] == ["SPYX"] and calls["freeze"] and eng.unproven_probes()

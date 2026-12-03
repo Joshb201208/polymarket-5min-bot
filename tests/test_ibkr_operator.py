@@ -563,3 +563,28 @@ def test_the_module_runs_and_shows_its_usage():
     got = subprocess.run([sys.executable, "-B", "-m", "stock_agent.ibkr_operator", "--help"],
                          capture_output=True, text=True, timeout=60)
     assert got.returncode == 0 and "--by" in got.stdout and "approve-probe" in got.stdout
+
+
+# ================================================================ risk (b)/(c): the offline clears
+
+def test_clear_write_interlock_and_entry_freeze_are_offline_audited_and_need_proof(tmp_path):
+    from stock_agent.ibkr import write_interlock as wil
+
+    env = Env(tmp_path)
+    store = env.store()
+    wil.write_state(wil.interlock_path(store), wil.FAULT, why="sell evidence write failed (test)")
+    wil.write_freezes(wil.freeze_path(store), {"probe_stop": "probe filled without a verified stop (test)"})
+    store.close()
+    st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
+    assert st["state"] == wil.FAULT and "sell-evidence" in st["held"] and st["entry_freezes"] == ["probe_stop"]
+    assert env("--by", "operator", "clear-write-interlock")[0] == 2            # --proof is required
+    code, body = env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)")
+    assert code == 0 and body["result"]["prior"] == wil.FAULT and "interlock cleared" in body["alert"]
+    assert "reconciled with IBKR" in body["alert"]
+    code, body = env("--by", "operator", "clear-entry-freeze", "--proof", "stop placed by hand (test)")
+    assert code == 0 and body["result"]["cleared"] == ["probe_stop"] and "probe_stop" in body["alert"]
+    assert all(not c.session.started for _ib, c in env.clients)                # offline: never connected
+    st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
+    assert st == {"state": wil.CLEAN, "held": None, "entry_freezes": []}
+    code, body = env("--by", "operator", "clear-write-interlock", "--proof", " ")
+    assert code == 1 and "non-empty --proof" in body["error"]

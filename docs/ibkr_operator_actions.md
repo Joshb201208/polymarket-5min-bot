@@ -38,6 +38,19 @@ This action clears an unresolved write-ahead entry (BUY) intent after checking a
 
 The orders store also refuses, atomically, a second send of an already recorded ref and a second unresolved SELL of the same contract.
 
+## Write interlock and entry freezes (risk (b)/(c))
+
+The file `<db>.write-interlock`, next to the orders DB and its sidecar, is set to `running` at connect, before the process may send any order. Only a clean close of a process that had no failed sell-evidence write sets it back to `clean`. A failed sell-evidence (`.latch-wal`) write sets it to `fault`. If even that write fails, the file still says `running`, so the next start holds as well. At every start, a file that is `running`, `fault`, unreadable, or missing while the orders DB already has a sidecar holds every new order, stop and replace. Own exact cancels still go, and resting stops at IBKR stay. The hold raises a critical alert on every start. A restart never clears it.
+
+Engine entry freezes, for example a filled probe whose stop was not proven, are saved in `<db>.entry-freeze` and reloaded at every start.
+
+Each is cleared only by an offline runner verb, after a staffed reconciliation with IBKR:
+
+- `python -m stock_agent.ibkr_operator --by NAME clear-write-interlock --proof "TEXT"`
+- `python -m stock_agent.ibkr_operator --by NAME clear-entry-freeze --proof "TEXT"`
+
+The proof text is kept in the interlock file and in the audited alert. `status` reports both under `write_interlock`.
+
 ## Restore rules (summary)
 
 - Restore state files only with the bot stopped, the market closed and zero working orders.

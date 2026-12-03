@@ -69,6 +69,10 @@ def test_w3_two_clients_with_stale_id_checks_cannot_duplicate_one_buy(tmp_path):
         ready, n = asyncio.Event(), 0
         try:
             assert await c2.connect()
+            # risk (b): the write interlock holds a second process that boots while c1 runs
+            # (its file says "running"); this test checks the store's atomic guard under it
+            assert c2._interlock_hold and "did not close cleanly" in c2._interlock_hold
+            c2._interlock_hold = None
             await c2.get_account()
             for c in (c1, c2):
                 get = c.get_order_by_client_id

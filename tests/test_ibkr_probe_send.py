@@ -26,8 +26,8 @@ NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 REF = re.compile(r"^sa-probe-[0-9a-f]{12}$")
 
 
-def _q(at=NOW, *, bid=29.9, ask=30.0, symbol="SPYX", source="alpaca_iex_book"):
-    return SimpleNamespace(symbol=symbol, bid=bid, ask=ask, as_of=at, source=source)
+def _q(at=NOW, *, bid=29.9, ask=30.0, symbol="SPYX", source="alpaca_iex_book", ask_size=100):
+    return SimpleNamespace(symbol=symbol, bid=bid, ask=ask, as_of=at, source=source, ask_size=ask_size)
 
 
 def _quote(ib, *, age=0.0, **kw):
@@ -55,6 +55,12 @@ async def _armed(tmp_path, *, lot=0, **tk):
 
 # ================================================================== the price rule
 
+@pytest.mark.parametrize("age", [timedelta(0), timedelta(seconds=60)])
+def test_p2_the_book_age_bounds_are_inclusive(age):
+    """Approved Friday amendment: exactly 0 <= age <= 60 s."""
+    assert probe_price(_q(NOW - age), NOW, _tk(), feed="iex")[1] == ""
+
+
 @pytest.mark.parametrize("ask,want", [(30.0, "30.00"), (29.991, "30.00"), (29.5, "29.50"), (1.0, "1.00"),
                                       (0.50001, "0.5001"), (0.5, "0.5000")])
 def test_p2_the_ask_is_rounded_up_to_a_valid_tick(ask, want):
@@ -67,7 +73,10 @@ def test_p2_the_ask_is_rounded_up_to_a_valid_tick(ask, want):
     (_q(ask=0), "positive"), (_q(bid=None), "positive"), (_q(bid=float("nan")), "positive"),
     (_q(bid=30.5, ask=30.0), "crossed"), (_q(NOW - timedelta(seconds=61)), "not fresh"),
     (_q(NOW + timedelta(seconds=5)), "not fresh"), (_q(NOW.replace(tzinfo=None)), "no time"),
-    (_q(ask=30.001), "above the ticket limit")])
+    (_q(ask=30.001), "above the ticket limit"),
+    (_q(NOW + timedelta(seconds=1)), "not fresh"), (_q(NOW + timedelta(microseconds=1)), "not fresh"),
+    (_q(NOW - timedelta(seconds=60, microseconds=1)), "not fresh"),
+    (_q(ask_size=0), "offer size"), (_q(ask_size=None), "offer size"), (_q(ask_size=-100), "offer size")])
 def test_p2_an_unusable_quote_or_a_price_above_the_limit_is_not_sent(q, why):
     price, got = probe_price(q, NOW, _tk(), feed="iex")
     assert price is None and why in got
@@ -382,3 +391,99 @@ def test_a_new_or_revoked_ticket_voids_the_resubmit_off_declaration():
     assert "resubmit_off" not in old and entry_fence.load(old)["resubmit_off"] is None   # older state: not declared
     with pytest.raises(ValueError, match="resubmit-off"):
         entry_fence.load(entry_fence.dump(dict(st, resubmit_off="yes")))
+
+
+# ============================== risk BLOCK on f6305be: the bound probe and the final gate
+
+def _flip(c, ib, how):
+    """Things that can change while consume_probe fsyncs (no await in between)."""
+    from pathlib import Path
+
+    from tests.test_ibkr_equity import write_marker
+    if how == "marker_read_only":
+        write_marker(Path(_MARKER["path"]).parent, mode="read_only\n")
+    elif how == "generation":
+        c.session.connection_generation += 1
+    elif how == "admission":
+        c.set_write_admission(lambda: "IBKR entry conditions changed (test)")
+    elif how == "operator_pause":
+        c.set_entry_pause(lambda: "operator entry pause")
+    elif how == "entry_block":
+        c.session.block_entries("test", "a new block (test)", "t", "b")
+    elif how == "clock_back":
+        ib.now = ib.now - timedelta(seconds=1)
+    elif how == "rollback":
+        c.orders.fence_rollback = lambda: "the orders DB is rolled back (test)"
+
+
+@pytest.mark.parametrize("how", ["marker_read_only", "generation", "admission", "operator_pause", "entry_block",
+                                 "clock_back", "rollback"])
+def test_a_gate_that_closes_during_the_consume_stops_the_socket_write(tmp_path, how):
+    """Risk (2): synchronous post-consume gate, without the spend permit the consume voids."""
+    async def go():
+        ib, c = await _armed(tmp_path)
+        alerts = _alerts(c)
+        real = c.orders.consume_probe
+
+        def consume(*a, **kw):
+            got = real(*a, **kw)
+            _flip(c, ib, how)
+            return got
+        c.orders.consume_probe = consume
+        with pytest.raises(BrokerError, match="not sent \\(ticket spent\\)"):
+            await _send(c, _quote(ib))
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is None
+        assert [a for a in alerts if a[0] == "critical" and "probe not sent" in a[1]]
+        await c.aclose()
+    run(go())
+
+
+def test_the_post_consume_gate_passes_on_its_own_spent_permit(tmp_path):
+    """The consume's own capital event (spent permit) is the only block it tolerates."""
+    async def go():
+        ib, c = await _armed(tmp_path)
+        c.set_entry_pause(lambda: None)
+        c.set_write_admission(lambda: None)
+        got = await _send(c, _quote(ib))
+        assert got["sent"] and len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("change", [dict(limit_price=31.0), dict(limit_price=29.99), dict(qty=2),
+                                    dict(symbol="OTHER"), dict(time_in_force="gtc"), dict(type="market")])
+def test_a_mutated_prepared_request_never_changes_what_reaches_the_socket(tmp_path, change):
+    """Risk (7): ticket limit $31, the book prices $30; the same ref with any other field
+    is refused before the consume (ticket unchanged, nothing at the socket)."""
+    async def go():
+        ib, c = await _armed(tmp_path, limit="31")
+        prep = await c.prepare_probe(quote=_quote(ib))
+        assert prep["req"].limit_price == 30.0
+        bad = prep["req"].model_copy(update=change)
+        with pytest.raises(BrokerError, match="not sent"):
+            await c.submit_order(bad)
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
+        assert c._probe_lane is None                                   # one attempt, never re-armed
+        await c.aclose()
+    run(go())
+
+
+def test_a_bound_quote_gone_stale_before_the_consume_refuses_with_the_ticket_unchanged(tmp_path):
+    async def go():
+        ib, c = await _armed(tmp_path)
+        prep = await c.prepare_probe(quote=_quote(ib, age=59))
+        ib.now = ib.now + timedelta(seconds=2)
+        with pytest.raises(BrokerError, match="ticket unchanged"):
+            await c.submit_order(prep["req"])
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
+        await c.aclose()
+    run(go())
+
+
+def test_a_future_dated_book_is_never_sent(tmp_path):
+    async def go():
+        ib, c = await _armed(tmp_path)
+        got = await _send(c, _quote(ib, age=-1))
+        assert not got["sent"] and "not fresh" in got["reason"] and ib.placed == []
+        await c.aclose()
+    run(go())

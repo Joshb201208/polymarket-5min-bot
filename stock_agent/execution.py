@@ -497,6 +497,8 @@ class ExecutionEngine:
         else:
             await self._finish(it, last, extra_filled=filled - _f(last.filled_qty),
                                avg=notional / filled if filled else None)
+            if it.origin == self.PROBE_ORIGIN and filled > 0:
+                await self._verify_probe_stop(it.symbol, it.client_order_id)    # restart/recovered fill
 
     async def _finish(self, it: OrderIntent, order: BrokerOrder, extra_filled: float = 0.0,
                       avg: float | None = None) -> ExecResult:
@@ -743,6 +745,10 @@ class ExecutionEngine:
                 cur2 = self.ledger.get_intent(intent.intent_id)
                 if cur2 is not None and cur2.status not in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED):
                     meta = cur2.meta or {}
+                    if intent.origin == self.PROBE_ORIGIN:     # risk: _resolve ran the strict proof;
+                        return ExecResult(                        # never "protected" here
+                                          intent.intent_id, intent.symbol, cur2.status,
+                                          _f(meta.get("filled_qty")), meta.get("avg_price"), reason=str(e))
                     await self.alert("warning", f"{intent.symbol}: order recovered after a broker error",
                                      f"{e}; the remainder was cancelled on retry and the filled shares "
                                      "are protected.", key=f"accepted-{intent.intent_id}")
@@ -754,6 +760,9 @@ class ExecutionEngine:
                 await self._protect_symbol(intent.symbol)
             except Exception as pe:
                 logger.warning("protect after failure for %s: %s", intent.symbol, pe)
+            if intent.origin == self.PROBE_ORIGIN:
+                self._freeze_probe(intent.client_order_id, f"probe {intent.client_order_id} accepted, outcome "
+                                                           f"unresolved: {e}")
             await self.alert("critical", f"{intent.symbol}: filled shares may be unprotected",
                              f"{intent.side} {intent.symbol}: {e}. The broker would not cancel the rest of order "
                              f"{intent.client_order_id}, and a stop cannot rest beside it. Retrying the cancel "
@@ -812,7 +821,7 @@ class ExecutionEngine:
         whose exact own GTC stop is not verified pages and freezes entries. None = not sent."""
         prepare = getattr(self.broker, "prepare_probe", None)
         if (prepare is None or self._draining or not self.normalised or not self._writable()
-                or self.ledger.trading_block() or not (await self._gate("entry")).allowed):
+                or self.ledger.trading_block() or self.unproven_probes() or not (await self._gate("entry")).allowed):
             return None
         async with self._workflow():
             # as buy(): the capital lock covers prepare through submit/confirm only; the
@@ -831,10 +840,59 @@ class ExecutionEngine:
             if not isinstance(got, tuple):
                 return got
             intent, order = got
-            res = await self._finish(intent, order)
+            try:
+                res = await self._finish(intent, order)
+            except Exception as e:  # noqa: BLE001 - risk (4): the order may be at IBKR; never "not sent"
+                self._freeze_probe(intent.client_order_id, f"probe {intent.client_order_id} sent; booking failed")
+                await self.alert("critical", f"{intent.symbol}: IBKR probe sent, booking failed",
+                                 f"Probe {intent.client_order_id} reached IBKR but booking its outcome failed "
+                                 f"({type(e).__name__}: {e}). It may be filled and unprotected. New entries "
+                                 "are paused; it is resolved against IBKR every tick. Check IBKR now.",
+                                 key=f"probe-finish:{intent.client_order_id}")
+                return ExecResult(intent.intent_id, intent.symbol, IntentStatus.SUBMITTED, reason=str(e))
             if res.filled_qty > 0:
                 await self._verify_probe_stop(intent.symbol, intent.client_order_id)
             return res
+
+    PROBE_PROOF_KEY = "ibkr_probe_stop_proven:"
+    _PROBE_DONE_NO_FILL = frozenset({IntentStatus.REJECTED, IntentStatus.SKIPPED, IntentStatus.EXPIRED,
+                                     IntentStatus.CANCELLED})
+
+    def unproven_probes(self) -> list[OrderIntent]:
+        """Risk (c), durable: every probe intent that may hold a share (in flight, unknown,
+        or with any fill) and has no recorded strict stop proof. Derived from the ledger,
+        so a crash between the fill booking and the stop check still counts after a
+        restart. Unreadable = one synthetic entry (entries stay frozen)."""
+        try:
+            out = []
+            for it in self.ledger.list_intents(origin=self.PROBE_ORIGIN):
+                if it.status in self._PROBE_DONE_NO_FILL and _f((it.meta or {}).get("filled_qty")) <= 0:
+                    continue
+                if it.status == IntentStatus.QUEUED:
+                    continue
+                if not self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id)):
+                    out.append(it)
+            return out
+        except Exception:  # noqa: BLE001 - unknown = frozen
+            return [None]  # type: ignore[list-item]
+
+    async def recheck_probe_stops(self) -> None:
+        """Every cycle (and so on every boot): an unproven probe with a fill is re-verified
+        strictly; until proven, entries stay frozen and the page repeats."""
+        pending = self.unproven_probes()
+        if not pending:
+            return
+        for it in pending:
+            if it is None:
+                self._freeze_probe("state", "the probe ledger state is unreadable")
+                await self.alert("critical", "IBKR probe state unreadable",
+                                 "The ledger could not be read to prove the probe's stop. New entries are paused.",
+                                 key="probe-stop:state")
+            elif _f((it.meta or {}).get("filled_qty")) > 0 or it.status in (IntentStatus.FILLED,
+                                                                             IntentStatus.PARTIALLY_FILLED):
+                await self._verify_probe_stop(it.symbol, it.client_order_id)
+            else:
+                self._freeze_probe(it.client_order_id, f"probe {it.client_order_id} outcome unresolved")
 
     async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]
                           ) -> tuple[OrderIntent, BrokerOrder] | ExecResult | None:
@@ -875,32 +933,45 @@ class ExecutionEngine:
         return ExecResult(intent.intent_id, intent.symbol, status, reason=str(e),
                           code="broker_rejected" if known else "")
 
-    async def _verify_probe_stop(self, symbol: str, ref: str) -> None:
-        """Risk: the filled probe is protected only once exactly one own GTC sell stop
-        covers exactly the bot's own shares at the broker; otherwise page and freeze."""
-        why = None
+    def _freeze_probe(self, ref: str, why: str) -> None:
+        freeze = getattr(self.broker, "freeze_entries", None)
+        if freeze is not None:
+            try:
+                freeze("probe_stop", why)
+            except Exception as e:  # noqa: BLE001 - the durable ledger state still blocks entries
+                logger.warning("probe freeze failed: %s", e)
+
+    async def _verify_probe_stop(self, symbol: str, ref: str) -> bool:
+        """Risk (1)/(6)/(c): the filled probe is protected only on the broker's strict proof
+        (``verify_probe_stop``: fresh all-client read, exact reserved identity, raw working
+        GTC stop covering exactly the bot's own shares, agreeing fresh positions). Proof is
+        recorded durably; anything else freezes entries and pages (repeated every cycle and
+        every boot until proven). A broker without the strict proof never proves it."""
+        verify = getattr(self.broker, "verify_probe_stop", None)
         try:
-            pos = await self.broker.get_position(symbol)
-            own = await self._own_qty(pos) if pos is not None and pos.is_long else 0.0
-            stops = [o for o in await self._open_orders(symbol) if o.is_sell_stop and _is_own(o)]
-            if own < 1:
-                why = "the probe's shares are not visible at IBKR"
-            elif len(stops) != 1 or stops[0].time_in_force != "gtc" or abs(_f(stops[0].remaining_qty) - own) > 1e-9:
-                why = f"{len(stops)} own stop(s) for {own:g} own share(s), not exactly one GTC stop covering them"
+            meta = self.ledger.open_position_meta(symbol)
+            stop = None if meta is None else meta.stop_price
+            why = (await verify(symbol, stop) if verify is not None else "this broker cannot prove a probe stop")
         except Exception as e:  # noqa: BLE001 - unknown coverage = not protected
             why = f"the stop could not be verified ({type(e).__name__})"
         if why is None:
-            return
-        freeze = getattr(self.broker, "freeze_entries", None)
-        if freeze is not None:
-            freeze("probe_stop", f"probe {ref} filled without a verified stop: {why}")
+            try:
+                self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol})
+                return True
+            except Exception as e:  # noqa: BLE001 - proof not durable = not proven
+                why = f"the stop is proven but the proof was not saved ({type(e).__name__})"
+        self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified",
                          f"Probe {ref} filled but {why}. New entries are paused; check IBKR now.",
                          key=f"probe-stop:{ref}")
+        return False
 
     async def buy(self, intent: OrderIntent) -> ExecResult:
         if intent.origin == self.PROBE_ORIGIN:
             return self._skip(intent, "an IBKR probe is sent only by its own lane", "probe_lane_only")
+        if self.unproven_probes():
+            return await self._hold(intent, "an IBKR probe may hold a share without a proven stop; entries are "
+                                    "frozen", code="books_untrusted")
         if not self.normalised:
             return await self._hold(intent, "account clean-up has not finished; entries are held",
                                     code="cleanup_pending")

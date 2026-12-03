@@ -45,6 +45,7 @@ class Quote:
     retrieved_at: datetime
     source: str
     is_market_hours: bool
+    ask_size: Decimal | None = None   # displayed offer size (the probe book only; None elsewhere)
 
 
 @dataclass(frozen=True)
@@ -220,9 +221,10 @@ class PriceService:
         if not isinstance(book, dict):
             return None
         bid, ask, as_of, now = _positive(book.get("bp")), _positive(book.get("ap")), _timestamp(book.get("t")), self.now()
-        if bid is None or ask is None or bid > ask or not _is_recent(as_of, now, max_age_s):
+        size = _positive(book.get("as"))      # risk: a displayed offer is required (zero/missing = none)
+        if bid is None or ask is None or size is None or bid > ask or not _is_recent(as_of, now, max_age_s):
             return None
-        return Quote(sym, ask, bid, ask, None, None, as_of, now, f"alpaca_{feed}_book", True)
+        return Quote(sym, ask, bid, ask, None, None, as_of, now, f"alpaca_{feed}_book", True, ask_size=size)
 
     async def _market_open(self, now: datetime) -> bool:
         if self.calendar is not None and hasattr(self.calendar, "is_open"):

@@ -22,7 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from stock_agent.ibkr.ports import LatchDeferred  # noqa: F401 - re-exported
+from stock_agent.ibkr.ports import LatchDeferred, LatchWalFailed  # noqa: F401 - re-exported
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -303,7 +303,10 @@ class _EntryIntents:
               "filled": None if filled is None else str(filled), "terminal": bool(terminal), "at": at.isoformat(),
               "ref": ref, "con_id": int(con_id or 0), "status": status,
               "remaining": None if remaining is None else str(remaining), "invalid": invalid}
-        path = self._latch_wal_write(ev)
+        try:
+            path = self._latch_wal_write(ev)
+        except Exception as e:  # noqa: BLE001 - risk (b): typed for the write interlock
+            raise LatchWalFailed(f"sell-evidence write-ahead file not written ({type(e).__name__}: {e})") from e
         got = self._latch_tx(perm=perm, client_id=client_id, order_id=order_id, filled=filled, terminal=terminal,
                              at=at, ref=ref, con_id=con_id, status=status, remaining=remaining,
                              invalid=invalid)                   # raises: the file stays (replayed later)

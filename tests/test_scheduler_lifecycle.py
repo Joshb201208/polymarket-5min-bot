@@ -1003,3 +1003,20 @@ def test_live_option_story_replayed_until_manager_confirms_durable_handling(tmp_
         await sched._cleanup()
 
     asyncio.run(check())
+
+
+def test_the_probe_final_gate_reads_the_current_pause_synchronously(tmp_path, monkeypatch):
+    """Risk (final gate): the adapter's post-consume probe check gets the CURRENT entry
+    safety state (pause file, configured pause), not the earlier awaited market gate."""
+    now = datetime(2026, 11, 27, 10, tzinfo=ET)
+    sched, _ = build(tmp_path, monkeypatch, now)
+    sched.store.open()
+    sched._normalised = sched._reconciled = True
+    assert sched._entry_pause_now() is None
+    sched.pause_file.touch()
+    assert "operator entry pause" in sched._entry_pause_now()
+    sched.pause_file.unlink()
+    monkeypatch.setattr(sched.config, "STOCK_TRADING_PAUSED", True, raising=False)
+    assert "operator entry pause" in sched._entry_pause_now()
+    monkeypatch.setattr(sched, "_entry_safety_locks", lambda: 1 / 0)
+    assert "unreadable" in sched._entry_pause_now()

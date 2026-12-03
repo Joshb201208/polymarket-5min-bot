@@ -210,7 +210,8 @@ def test_m3_stage_actions_are_logged_with_who_and_need_a_name(tmp_path):
 def _pq(ib, ask=30.0):
     """A fresh live book on the configured feed for the probe (P2, lead ruling)."""
     async def get(sym):
-        return SimpleNamespace(symbol=sym, bid=ask - 0.1, ask=ask, as_of=ib.now, source="alpaca_iex_book")
+        return SimpleNamespace(symbol=sym, bid=ask - 0.1, ask=ask, as_of=ib.now, source="alpaca_iex_book",
+                               ask_size=100)
     return get
 
 

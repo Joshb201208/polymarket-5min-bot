@@ -429,6 +429,15 @@ class StockAgentScheduler:
             logger.debug("Runtime trial metrics collection skipped", exc_info=True)
             return None
 
+    def _entry_pause_now(self) -> str | None:
+        """Risk (final gate): the current entry safety state, synchronously, for the
+        adapter's post-consume probe check (opening writes only)."""
+        try:
+            locks = self._entry_safety_locks()
+        except Exception as e:  # noqa: BLE001 - unknown = paused
+            return f"entry safety state unreadable ({type(e).__name__})"
+        return "; ".join(reason for reason, _ in locks.values()) or None
+
     def _entry_safety_locks(self) -> dict[str, tuple[str, str]]:
         if self._shutdown:
             return {"shutdown": ("service shutdown", "the service restarts and reaches readiness")}
@@ -1282,6 +1291,8 @@ class StockAgentScheduler:
         if self._session_broker():
             if set_write_admission := getattr(self.broker, "set_write_admission", None):
                 set_write_admission(self._broker_write_admission)
+            if set_entry_pause := getattr(self.broker, "set_entry_pause", None):
+                set_entry_pause(self._entry_pause_now)
             self._wire_broker_alerts()
             try:
                 async with asyncio.timeout(8):
@@ -2326,6 +2337,11 @@ class StockAgentScheduler:
         if self._shutdown:
             return
         await self._verify_session_protection()
+        try:      # risk (c): durable, every cycle and so every boot; never blocks exits
+            await self.engine.recheck_probe_stops()
+        except Exception as exc:  # noqa: BLE001 - the ledger state still blocks entries
+            await self._alert("critical", "IBKR probe stop check failed", f"{type(exc).__name__}: {exc}",
+                              key="ibkr-probe-recheck")
         await self._maybe_send_probe()
         try:
             async with asyncio.timeout(8):
@@ -2349,8 +2365,10 @@ class StockAgentScheduler:
         try:
             got = await self.engine.run_ibkr_probe(book)
         except Exception as exc:  # noqa: BLE001 - reported, never retried blindly
-            self._broker_protection_key = None
-            await self._alert("critical", "IBKR stage 1 probe not sent", f"{type(exc).__name__}: {exc}",
+            self._broker_protection_key = None     # risk (4): it may have reached IBKR; never "not sent"
+            await self._alert("critical", "IBKR stage 1 probe attempt failed",
+                              f"{type(exc).__name__}: {exc}. If it reached IBKR it is resolved every tick and "
+                              "new entries stay frozen until its stop is proven; check IBKR.",
                               key="ibkr-probe-send")
             return
         if got is None:
