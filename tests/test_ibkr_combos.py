@@ -251,3 +251,29 @@ def test_option_route_rule():
     from stock_agent.ibkr.combos import option_route
 
     assert (option_route("XSP"), option_route("SPY"), option_route("AAA")) == ("CBOE", "CBOE", "SMART")
+
+
+def test_zero_price_close_of_every_leg_is_allowed_with_explicit_close_flags():
+    # a worthless spread closes at 0.00: no sign, so only when every leg closes
+    assert check_option_body(mleg(CLOSE_CREDIT, 0.00)) == 0.0
+    contract, order = asyncio.run(build_option_order(_QualifyIB(), ConIdCache(), mleg(CLOSE_CREDIT, 0.00),
+                                                     account="ACCT", risk_reducing=True))
+    assert order.lmtPrice == 0.0 and order.action == "BUY"
+    assert [lg.openClose for lg in contract.comboLegs] == [2, 2]
+
+
+def test_zero_price_open_or_single_leg_is_refused():
+    refused(mleg(PUT_DEBIT, 0.00), match="zero-price combo must close every leg")
+    refused(mleg([(P95, "buy", "buy_to_open"), (P90, "sell", "sell_to_close")], 0.00), match="close every leg")
+    body = {"symbol": P95, "side": "sell", "qty": "1", "type": "limit", "limit_price": "0.00",
+            "position_intent": "sell_to_close", "client_order_id": "c", "time_in_force": "day"}
+    refused(body, match="non-zero")
+
+
+def test_every_combo_leg_carries_its_open_close_flag():
+    contract, _ = asyncio.run(build_option_order(_QualifyIB(), ConIdCache(), mleg(PUT_CREDIT, -1.00),
+                                                 account="ACCT"))
+    assert [lg.openClose for lg in contract.comboLegs] == [1, 1]
+    contract, _ = asyncio.run(build_option_order(_QualifyIB(), ConIdCache(), mleg(CLOSE_CREDIT, 1.00),
+                                                 account="ACCT", risk_reducing=True))
+    assert [lg.openClose for lg in contract.comboLegs] == [2, 2]

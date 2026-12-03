@@ -44,15 +44,26 @@ class _Leg:
     symbol: str
     sign: int  # +1 buy, -1 sell
     ratio: int
+    intent: str = ""  # Alpaca position_intent, e.g. "sell_to_close"
+
+
+# ComboLeg.openClose: 1 = open, 2 = close (0 = same as parent is never sent for a combo).
+# https://interactivebrokers.github.io/tws-api/classIBApi_1_1ComboLeg.html
+LEG_OPEN, LEG_CLOSE = 1, 2
+
+
+def _open_close(intent: str) -> int | None:
+    return LEG_CLOSE if intent.endswith("_to_close") else LEG_OPEN if intent.endswith("_to_open") else None
 
 
 def _legs(body: Mapping[str, Any]) -> list[_Leg]:
     if body.get("order_class") == "mleg":
         raw = body.get("legs") or []
         out = [_Leg(str(lg.get("symbol") or ""), 1 if lg.get("side") == "buy" else -1,
-                    int(str(lg.get("ratio_qty", "1")))) for lg in raw]
+                    int(str(lg.get("ratio_qty", "1"))), str(lg.get("position_intent") or "")) for lg in raw]
     else:
-        out = [_Leg(str(body.get("symbol") or ""), 1 if body.get("side") == "buy" else -1, 1)]
+        out = [_Leg(str(body.get("symbol") or ""), 1 if body.get("side") == "buy" else -1, 1,
+                    str(body.get("position_intent") or ""))]
     if not out or any(lg.ratio <= 0 for lg in out):
         raise _guard("bad legs")
     return out
@@ -104,8 +115,11 @@ def check_option_body(body: Mapping[str, Any], *, quotes: Mapping[str, Quote] | 
         limit = float(str(body.get("limit_price")))
     except ValueError as e:
         raise _guard("limit_price is not a number") from e
-    if not math.isfinite(limit) or abs(limit) < _EPS:
-        raise _guard("limit_price must be finite and non-zero")
+    if not math.isfinite(limit):
+        raise _guard("limit_price must be finite")
+    zero = abs(limit) < _EPS
+    if zero and body.get("order_class") != "mleg":
+        raise _guard("limit_price must be non-zero")
     why = uncovered_option_open(dict(body))
     if why:
         raise _guard(why)
@@ -115,6 +129,12 @@ def check_option_body(body: Mapping[str, Any], *, quotes: Mapping[str, Quote] | 
             parse_occ(lg.symbol)
     except ContractError as e:
         raise _guard(str(e)) from e
+    if zero:
+        # A zero-price combo has no sign; it is only ever a close of every leg (e.g. a
+        # worthless spread). Each ComboLeg then carries openClose=close explicitly.
+        if not all(_open_close(lg.intent) == LEG_CLOSE for lg in legs):
+            raise _guard("a zero-price combo must close every leg (position_intent *_to_close)")
+        return 0.0
     if body.get("order_class") != "mleg":
         # single leg: Alpaca carries an unsigned price; sign it by side
         if limit < 0:
@@ -222,6 +242,12 @@ async def build_option_order(ib: Any, cache: ConIdCache, body: Mapping[str, Any]
         exchange = await _route(ib, cache, root, [con[lg.symbol] for lg in legs], risk_reducing=risk_reducing)
         contract = bag_contract(root, [(con[lg.symbol], lg.ratio, "BUY" if lg.sign > 0 else "SELL")
                                        for lg in legs], exchange=exchange)
+        # explicit per-leg open/close flags, from each leg's position_intent
+        for cl, lg in zip(contract.comboLegs, legs, strict=True):
+            flag = _open_close(lg.intent)
+            if flag is None:
+                raise _guard(f"leg {lg.symbol} has no open/close position_intent")
+            cl.openClose = flag
         action, price = "BUY", limit
     else:
         contract = option_contract(legs[0].symbol)
@@ -250,5 +276,5 @@ def exercise_args(symbol: str, qty: int, *, account: str, exercise: bool) -> tup
     return (contract, EXERCISE, int(qty), account, 0) if exercise else (contract, LAPSE, int(qty), account, 1)
 
 
-__all__ = ["EXERCISE", "LAPSE", "MIN_MID_EDGE", "build_option_order", "check_option_body", "exercise_args",
+__all__ = ["EXERCISE", "LAPSE", "LEG_CLOSE", "LEG_OPEN", "MIN_MID_EDGE", "build_option_order", "check_option_body", "exercise_args",
            "expiry_payoff_range", "mid_net"]
