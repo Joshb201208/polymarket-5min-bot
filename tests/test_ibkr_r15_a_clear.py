@@ -329,3 +329,69 @@ def test_d1_control_the_exact_probe_is_still_proven(tmp_path):
         assert await c.verify_probe_stop("SPYX", 27) is None
         await c.aclose()
     run(go())
+def _exec_row(c, side, exec_id, *, con, symbol="SPYX", perm=7000001, ref="", acct=LIVE):
+    from datetime import datetime as _dt
+    from types import SimpleNamespace as NS
+
+    from tests.test_ibkr_equity import stock
+
+    ex = NS(execId=exec_id, side=side, shares=1.0, price=30.0, permId=perm, orderId=0, clientId=0,
+            orderRef=ref, acctNumber=acct, cumQty=1.0, liquidation=0, time=_dt.now(timezone.utc))
+    assert c.fills.record_execution(stock(symbol, con), ex)
+
+
+async def _restarted(ib, c):
+    """A new client on the same order store and journal; the stop's raw status re-delivered."""
+    from stock_agent.ibkr.client import IbkrClient
+    from tests.test_ibkr_equity import skip_clock
+
+    stop = next(t for t in ib.trades() if getattr(t.order, "orderRef", "") == "sa-stop-0001")
+    c2 = IbkrClient(ib=ib, settings=c.settings, order_store=c.orders, fill_journal=c.fills, poll_s=0.01,
+                    clock=lambda: ib.now)
+    skip_clock(c2)
+    c2.PROBE_STOP_WAIT_S, c2.PROBE_STOP_POLL_S = 0.05, 0.01
+    await c.aclose()
+    assert await c2.connect()
+    await c2.get_account()
+    ib.status(stop, "Submitted", filled=0)
+    return c2
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "restart"])
+@pytest.mark.parametrize("case", ["con0_foreign_round_trip", "con0_own_ref", "con0_blank_account",
+                                  "con0_other_symbol", "other_conid_same_symbol", "con0_other_account"])
+def test_d2_an_execution_without_a_usable_conid_that_may_be_the_probe_is_unproven(tmp_path, case, restart):
+    """Lead/risk on 77b7db0: the exact-conId sums skip con_id-0 rows, so a manual SELL + BUY
+    journalled without a conId would pass (broker +1, exact stop). Unproven unless the row is
+    positively another account or another symbol; durable across a restart."""
+    from tests.test_ibkr_entry_fence import SPYX_CON
+    from tests.test_ibkr_r15_e5d_fixes import _probe_with_stop
+
+    async def go():
+        ib, c = await _probe_with_stop(tmp_path)
+        n_cancel = len(ib.cancelled)
+        if case == "con0_foreign_round_trip":
+            _exec_row(c, "SLD", "0000c1.01", con=0)
+            _exec_row(c, "BOT", "0000c2.01", con=0, perm=7000002)
+        elif case == "con0_own_ref":
+            own = next(a for a in c.fills.activities() if a["con_id"] == SPYX_CON)
+            _exec_row(c, "SLD", "0000c3.01", con=0, perm=int(own["order_id"]), ref=own["client_order_id"])
+        elif case == "con0_blank_account":
+            _exec_row(c, "SLD", "0000c4.01", con=0, acct="")
+        elif case == "con0_other_symbol":
+            _exec_row(c, "BOT", "0000c5.01", con=0, symbol="QQQX")
+        elif case == "other_conid_same_symbol":
+            _exec_row(c, "BOT", "0000c6.01", con=SPYX_CON + 1)
+        else:
+            _exec_row(c, "BOT", "0000c7.01", con=0, acct="U0000009")
+        if restart:
+            c = await _restarted(ib, c)
+        why = await c.verify_probe_stop("SPYX", 27)
+        if case in ("con0_other_symbol", "other_conid_same_symbol", "con0_other_account"):
+            assert why is None, why
+        else:
+            assert why is not None and "conId" in why, why
+            assert "7000001" not in why and "7000002" not in why
+        assert len(ib.cancelled) == n_cancel
+        await c.aclose()
+    run(go())

@@ -2876,6 +2876,10 @@ class IbkrClient:
                 return "an execution of the contract in the bot's journal has no finite, positive quantity"
             if self._mark(con) != mark:
                 return "the contract's orders, fills or positions changed during the proof"
+            n_unid = self._probe_unidentified_execs(symbol)
+            if n_unid:
+                return (f"the bot's journal holds {n_unid} execution(s) without a usable conId that may be "
+                        f"{symbol} on this account; Stage 1 cannot attribute the probe share exactly")
             if mine != PROBE_SHARES:
                 return f"the bot's journal explains {mine} own shares, not exactly the one probe share"
             # risk on d46d2b6: Stage 1's reduced contract is exact. Broker +1, own journal +1,
@@ -2893,6 +2897,29 @@ class IbkrClient:
             if self._mark(con) != mark:      # pre-publication: no await since, re-checked anyway
                 return "the contract's orders, fills or positions changed during the proof"
         return None
+
+    def _probe_unidentified_execs(self, symbol: str) -> int:
+        """Lead/risk on 77b7db0, Stage 1 stop proof only: the exact-conId journal sums skip a
+        row journalled without a usable conId, so a manual SELL + BUY replacement journalled
+        that way would leave broker +1 and an exact stop. Every such row, own or foreign, that
+        is not positively excluded (another identified account, or another non-blank symbol)
+        counts; any count is unproven. The journal row is durable, so this holds on restart."""
+        want, n = str(symbol).strip().upper(), 0
+        for a in self.fills.activities():
+            try:
+                cid = int(a.get("con_id") or 0)
+            except Exception:  # noqa: BLE001 - unreadable conId = may be it
+                cid = 0
+            if cid > 0:
+                continue
+            acct = str(a.get("account") or "").strip()
+            if acct and self.account and acct != str(self.account):
+                continue      # positively another account
+            sym = str(a.get("symbol") or "").strip().upper()
+            if sym and sym != want:
+                continue      # positively another contract
+            n += 1
+        return n
 
     @staticmethod
     def _orders_of(snap: list[Any], symbol: str, con: int) -> list[Any]:
