@@ -12,7 +12,8 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass, field
+import weakref
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timedelta
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
@@ -233,8 +234,10 @@ def _associated(t: Any, rec_ref: str, *, perm_id: Any, order_id: Any, client_id:
 def _non_guaranteed(o: Any) -> bool:
     """True if smartComboRoutingParams asks for a non-guaranteed combo (or is unreadable)."""
     params = getattr(o, "smartComboRoutingParams", None)
-    if params in (None, []):
+    if params is None or (isinstance(params, (list, tuple)) and not params):
         return False
+    if not isinstance(params, (list, tuple)) or not all(hasattr(p, "tag") and hasattr(p, "value") for p in params):
+        return True
     try:
         return any(_str(getattr(p, "tag", "")).lower() == "nonguaranteed"
                    and _str(getattr(p, "value", "")).strip().lower() not in ("0", "false", "") for p in params)
@@ -331,7 +334,7 @@ def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades:
 
 CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close RECORDS (sends) per NY session
 CLOSE_RESEND_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Inactive"})
-EVIDENCE_SOURCES = frozenset({"open", "status", "completed"})
+EVIDENCE_SOURCES = frozenset({"live", "completed"})
 
 
 @dataclass(frozen=True)
@@ -341,7 +344,36 @@ class LadderStep:
     order_id: int | None = None  # cancel: the working close's orderId (our clientId)
 
 
-_MINT = object()
+_MINTED: dict[int, tuple[Any, tuple[Any, ...], Any]] = {}
+
+
+def _snapshot(obj: Any) -> tuple[Any, ...]:
+    return tuple(id(v) if f.name == "trade" else v for f in fields(obj) for v in (getattr(obj, f.name),))
+
+
+def _mint(obj: Any, rebuild: Callable[[], Any] | None = None) -> Any:
+    """Register an adapter-built object: id -> (weakref, field snapshot, rebuild from the
+    raw rows). A copy (e.g. dataclasses.replace) is a new object and is not registered;
+    an in-place field change no longer matches the snapshot; a raw row changed after the
+    build no longer rebuilds to the same verdict (lead: G1/G2 binding)."""
+    key = id(obj)
+    _MINTED[key] = (weakref.ref(obj, lambda _r, k=key: _MINTED.pop(k, None)), _snapshot(obj), rebuild)
+    return obj
+
+
+def _minted(obj: Any) -> bool:
+    """True only for the very object the adapter built, unchanged, whose raw rows still
+    rebuild to exactly the same fields (recomputed here, at the point of use)."""
+    e = _MINTED.get(id(obj))
+    if e is None or e[0]() is not obj or e[1] != _snapshot(obj):
+        return False
+    if e[2] is None:
+        return True
+    try:
+        again = e[2]()
+    except Exception:  # noqa: BLE001
+        return False
+    return again is not None and type(again) is type(obj) and _snapshot(again) == e[1]
 
 
 @dataclass(frozen=True)
@@ -358,34 +390,43 @@ class CloseEvidence:
     fresh: bool
     executions_since_record: Any
     trade: Any = field(repr=False, compare=False, default=None)
-    _mint: Any = field(repr=False, compare=False, default=None)
 
 
-def close_evidence_from_trade(trade: Any, *, source: str, fresh: bool,
-                              executions_since_record: int) -> CloseEvidence | None:
-    """The one adapter (L1 amended, P4). ``source``: "open" / "status" (live openOrder /
-    orderStatus in this session) or "completed" (reqCompletedOrders). ib_async 2.1.0's
-    completedOrder carries no orderId and a synthetic orderStatus (filled 0.0, permId 0):
-    for "completed" the fill is Order.filledQuantity ONLY (UNSET = not zero) and no
-    orderId is taken; for open/status the fill is orderStatus.filled."""
-    if source not in EVIDENCE_SOURCES or fresh is not True:
+def _evidence(trade: Any, executions_since_record: Any) -> CloseEvidence | None:
+    o, st = trade.order, trade.orderStatus
+    status = getattr(st, "status", None)
+    oq = getattr(o, "filledQuantity", None)
+    oq = _num(oq) if isinstance(oq, (int, float, Decimal)) and not isinstance(oq, bool) else None
+    if _pos_int(getattr(o, "orderId", None)) is None:
+        # the reqCompletedOrders row signature (ib_async 2.1.0: no orderId on the wire,
+        # synthetic orderStatus): fill = Order.filledQuantity only, no orderId / clientId
+        source, perm, oid, cid, filled = "completed", _pos_int(getattr(o, "permId", None)), None, None, oq
+    else:
+        source = "live"
+        perm, oid, cid = _ids(trade)
+        raw = getattr(st, "filled", None)
+        filled = _num(raw) if isinstance(raw, (int, float, Decimal)) and not isinstance(raw, bool) else None
+    if oq is not None and oq != 0:
+        filled = oq                     # a present nonzero order fill = filled, whatever the row
+    return CloseEvidence(source=source, ref=_str(getattr(o, "orderRef", "")), perm_id=perm, order_id=oid,
+                         client_id=cid, status=status if isinstance(status, str) else "", filled=filled,
+                         fresh=True, executions_since_record=executions_since_record, trade=trade)
+
+
+def close_evidence_from_trade(trade: Any, *, fresh: bool, executions_since_record: int) -> CloseEvidence | None:
+    """The one adapter (L1 amended, P4; G3: the caller never names the source). A row with
+    a positive Order.orderId is live (openOrder / orderStatus this session: fill =
+    orderStatus.filled); a row without one is a reqCompletedOrders row (ib_async 2.1.0
+    carries no orderId and a synthetic status there: fill = Order.filledQuantity ONLY,
+    UNSET = not zero). In both, a present nonzero Order.filledQuantity is a fill. The
+    result is re-derived from the same raw row at the point of use."""
+    if fresh is not True:
         return None
     try:
-        o, st = trade.order, trade.orderStatus
-        status = getattr(st, "status", None)
-        if source == "completed":
-            perm, oid, cid = _pos_int(getattr(o, "permId", None)), None, None
-            raw = getattr(o, "filledQuantity", None)
-        else:
-            perm, oid, cid = _ids(trade)
-            raw = getattr(st, "filled", None)
-        filled = _num(raw) if isinstance(raw, (int, float, Decimal)) and not isinstance(raw, bool) else None
-        return CloseEvidence(source=source, ref=_str(getattr(o, "orderRef", "")), perm_id=perm, order_id=oid,
-                             client_id=cid, status=status if isinstance(status, str) else "", filled=filled,
-                             fresh=True, executions_since_record=executions_since_record, trade=trade,
-                             _mint=_MINT)
+        ev = _evidence(trade, executions_since_record)
     except Exception:  # noqa: BLE001
         return None
+    return _mint(ev, lambda: _evidence(trade, executions_since_record))
 
 
 def _iso_day(v: Any) -> date | None:
@@ -464,12 +505,12 @@ def _resend_proven(lane: Mapping[str, Any], close: Mapping[str, Any], ev: Any) -
     """'' if the recorded close is broker-confirmed terminal with a present zero fill, no
     executions since the record, and is provably THIS close (permId + orderRef +
     semantics, + orderId only where the source carries one for our clientId)."""
-    if not isinstance(ev, CloseEvidence) or ev._mint is not _MINT or ev.fresh is not True:
+    if not isinstance(ev, CloseEvidence) or not _minted(ev) or ev.fresh is not True:
         return "no fresh adapter-built broker evidence for the recorded close"
     pid = _pos_int(close.get("perm_id"))
     if pid is None or ev.perm_id != pid or ev.ref != close.get("ref"):
         return "broker evidence is not for the recorded close's permId + orderRef"
-    if ev.source in ("open", "status") and ev.client_id is not None and ev.client_id == close.get("client_id") \
+    if ev.source == "live" and ev.client_id is not None and ev.client_id == close.get("client_id") \
             and ev.order_id is not None and ev.order_id != close.get("order_id"):
         return "broker evidence orderId differs from the recorded close"
     pins = op._pins(lane)  # noqa: SLF001
@@ -621,12 +662,24 @@ class ClearRead:
     ref: str
     order_id: int | None
     client_id: int | None
-    _mint: object = field(default=None, repr=False, compare=False)
 
 
 def clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
                complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
                fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
+    """See _clear_read. The verdict is minted against the raw rows and recomputed from
+    them at the point of use (clear_proof_problem)."""
+    lane_c = json.loads(json.dumps(lane, default=str))
+    rows = dict(at=at, account=account, fresh_connection=fresh_connection,
+                complete=dict(complete) if isinstance(complete, Mapping) else complete,
+                open_trades=tuple(open_trades), completed_trades=tuple(completed_trades), fills=tuple(fills),
+                positions=tuple(positions))
+    return _mint(_clear_read(lane_c, **rows), lambda: _clear_read(lane_c, **rows))
+
+
+def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
+                complete: Any, open_trades: Iterable[Any], completed_trades: Iterable[Any],
+                fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
     """One X3a proof read (all-client: reqAllOpenOrders, reqCompletedOrders(apiOnly=False),
     reqExecutions with an empty filter, reqPositions) on a fresh connection. Clean only if
     every source completed and NOTHING carries our orderRef, our pre-allocated orderId under
@@ -698,7 +751,7 @@ def clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connecti
                                         "client_id": cid, "legs": list(legs), "counts": counts,
                                         "problems": problems}, sort_keys=True).encode()).hexdigest()
     return ClearRead(at=at if isinstance(at, str) else "", digest=digest, problem="; ".join(problems), ref=ref,
-                     order_id=oid, client_id=cid, _mint=_MINT)
+                     order_id=oid, client_id=cid)
 
 
 @dataclass(frozen=True)
@@ -707,7 +760,6 @@ class ClearProof:
     at: str
     gateway: str
     reads: tuple[ClearRead, ClearRead]
-    _mint: object = field(default=None, repr=False, compare=False)
 
     def audit(self) -> dict[str, str]:
         return {"by": self.by, "at": self.at, "gateway": self.gateway,
@@ -717,10 +769,10 @@ class ClearProof:
 
 def clear_proof_problem(lane: Mapping[str, Any], proof: Any) -> str:
     """'' if ``proof`` satisfies X3a for this lane; else why the clear is refused."""
-    if not isinstance(proof, ClearProof) or proof._mint is not _MINT:
+    if not isinstance(proof, ClearProof) or not _minted(proof):
         return "the clear needs a ClearProof from clear_no_send_proof"
     r = lane.get("record") or {}
-    if len(proof.reads) != 2 or not all(isinstance(x, ClearRead) and x._mint is _MINT for x in proof.reads):
+    if len(proof.reads) != 2 or not all(isinstance(x, ClearRead) and _minted(x) for x in proof.reads):
         return "the clear needs exactly two adapter-built proof reads"
     for x in proof.reads:
         if x.problem:
@@ -743,9 +795,9 @@ def clear_proof_problem(lane: Mapping[str, Any], proof: Any) -> str:
 def clear_no_send_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str, at: str,
                         gateway: str) -> ClearProof:
     rs = tuple(reads)
-    p = ClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
+    p = _mint(ClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
                    gateway=gateway if type(gateway) is str else "",
-                   reads=rs if len(rs) == 2 else (), _mint=_MINT)  # type: ignore[arg-type]
+                   reads=rs if len(rs) == 2 else ()))  # type: ignore[arg-type]
     bad = clear_proof_problem(lane, p)
     if bad:
         raise ValueError(bad)

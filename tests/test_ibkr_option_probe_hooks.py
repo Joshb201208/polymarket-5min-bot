@@ -258,7 +258,7 @@ def close_rb(**kw):
 def status_evidence(st="Cancelled", filled=0.0, **kw):
     t = close_rb(**kw)
     t.orderStatus = NS(permId=0, status=st, filled=filled)
-    return h.close_evidence_from_trade(t, source="status", fresh=True, executions_since_record=0)
+    return h.close_evidence_from_trade(t, fresh=True, executions_since_record=0)
 
 
 def completed_trade(*, status="Cancelled", filled=0.0, perm=55, ref=None, lmt=-0.40, legs=CLOSE_LEGS):
@@ -282,7 +282,7 @@ def completed_trade(*, status="Cancelled", filled=0.0, perm=55, ref=None, lmt=-0
 
 
 def completed_evidence(**kw):
-    return h.close_evidence_from_trade(completed_trade(**kw), source="completed", fresh=True,
+    return h.close_evidence_from_trade(completed_trade(**kw), fresh=True,
                                        executions_since_record=0)
 
 
@@ -355,12 +355,11 @@ def test_hand_made_or_stale_evidence_is_refused():
                                                             "status", "filled", "fresh", "executions_since_record",
                                                             "trade")})
     assert step([], evidence=forged).action == "hold"
-    assert h.close_evidence_from_trade(completed_trade(), source="completed", fresh=False,
-                                       executions_since_record=0) is None
-    assert h.close_evidence_from_trade(completed_trade(), source="guess", fresh=True,
-                                       executions_since_record=0) is None
+    assert h.close_evidence_from_trade(completed_trade(), fresh=False, executions_since_record=0) is None
+    with pytest.raises(TypeError):                                        # G3: the caller never names the source
+        h.close_evidence_from_trade(completed_trade(), source="status", fresh=True, executions_since_record=0)
     for ex in (1, None, True, 0.0):
-        e = h.close_evidence_from_trade(completed_trade(), source="completed", fresh=True,
+        e = h.close_evidence_from_trade(completed_trade(), fresh=True,
                                         executions_since_record=ex)
         assert step([], evidence=e).action == "hold"
 
@@ -671,3 +670,63 @@ def test_audited_cleared_close_record_allows_a_fresh_close_but_every_fresh_check
     assert step([], close=cleared, positions=[]).action == "hold"       # it filled
     assert step([], close=cleared, journal=False).action == "hold"
     assert step([], close=dict(cleared, tries=6)).action == "exhausted"
+
+
+# --- harness G1-G4 (dc2fd2a), lead: binding -------------------------------------------------
+
+def test_g1_replace_or_rewrite_of_minted_evidence_is_refused():
+    import dataclasses
+    ev = completed_evidence(status="Filled", filled=1.0)
+    assert step([], evidence=ev).action == "hold"
+    assert step([], evidence=dataclasses.replace(ev, status="Cancelled", filled=D(0))).action == "hold"
+    ok = completed_evidence()
+    assert step([], evidence=ok).action == "send"
+    object.__setattr__(ok, "perm_id", ok.perm_id)                         # unchanged rewrite: still ok
+    assert step([], evidence=ok).action == "send"
+    t = completed_trade()
+    e = h.close_evidence_from_trade(t, fresh=True, executions_since_record=0)
+    t.order.filledQuantity = 1.0                                          # raw row changed after the build
+    assert step([], evidence=e).action == "hold"
+    e2 = completed_evidence(status="Filled", filled=1.0)
+    object.__setattr__(e2, "status", "Cancelled")
+    object.__setattr__(e2, "filled", D(0))
+    assert step([], evidence=e2).action == "hold"
+
+
+def test_g2_replace_cannot_launder_a_dirty_clear_read():
+    import dataclasses
+    held = _lane("hold")
+    dirty = cread(held, T0, positions=[pos(LONG, 1.0)])
+    assert dirty.problem
+    with pytest.raises(ValueError, match="two adapter-built"):
+        xproof(held, dataclasses.replace(dirty, problem=""))
+    object.__setattr__(dirty, "problem", "")
+    with pytest.raises(ValueError, match="two adapter-built"):
+        xproof(held, dirty)
+    rows = [pos(LONG, 0.0)]
+    r = cread(held, T0, positions=rows)
+    rows[0].position = 1.0                                                # raw row changed after the read
+    with pytest.raises(ValueError, match="two adapter-built"):
+        xproof(held, r)
+    p = xproof(held)
+    with pytest.raises(ValueError, match="ClearProof"):
+        op.operator_action(held, clear_no_send=dataclasses.replace(p, gateway="other"))
+
+
+def test_g3_completed_row_is_never_live_and_any_present_fill_is_filled():
+    t = completed_trade(status="Cancelled", filled=1.0)                  # synthetic orderStatus.filled 0.0
+    e = h.close_evidence_from_trade(t, fresh=True, executions_since_record=0)
+    assert e.source == "completed" and e.filled == 1 and step([], evidence=e).action == "hold"
+    live = close_rb()
+    live.orderStatus = NS(permId=0, status="Cancelled", filled=0.0)
+    live.order.filledQuantity = 1.0                                       # present nonzero on a live row
+    assert step([], evidence=h.close_evidence_from_trade(live, fresh=True,
+                                                         executions_since_record=0)).action == "hold"
+    assert status_evidence().source == "live"
+
+
+@pytest.mark.parametrize("params", ["junk", "NonGuaranteed", 7, [("NonGuaranteed", "1")], {"a": 1}])
+def test_g4_unreadable_smart_combo_routing_params_is_hold(params):
+    rb = close_rb()
+    rb.order.smartComboRoutingParams = params
+    assert step([rb]).action == "hold"
