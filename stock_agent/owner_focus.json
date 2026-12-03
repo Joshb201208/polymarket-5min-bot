@@ -8,6 +8,15 @@
     "expires": "2027-01-25"
   },
   {
+    "symbol": "SMH",
+    "note": "Bullish: both Fundstrat outlooks favor semiconductors and AI; Newton favors chips over software. Veto on dated evidence of hyperscaler capex cuts, binding export rules impairing chip guidance, or a confirmed break in semis' relative uptrend versus software. Semiconductor cluster cap applies.",
+    "stance": "bullish",
+    "owner_conviction": 8,
+    "cadence": "live",
+    "added": "2026-12-03",
+    "expires": "2027-03-31"
+  },
+  {
     "symbol": "AMD",
     "note": "Needs a customer-confirmed accelerator deployment or a dated, material order. No independent demand evidence or a widening export constraint invalidates the idea. Check semiconductor cluster headroom before any add.",
     "added": "2026-11-23",

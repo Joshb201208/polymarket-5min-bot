@@ -287,6 +287,16 @@ def test_common_issuer_and_cluster_exposure(risk):
     assert after.sector_values[CanonicalSector.COMMUNICATION_SERVICES] == D(9000)
 
 
+@pytest.mark.parametrize("symbol", ["SMH", "SOXX"])
+def test_semiconductor_etf_buy_counts_against_nvda_and_amd_cluster(symbol):
+    risk = RiskManager(Config(MARGIN_ENABLED=False, MAX_CLUSTER_PCT=0.25))
+    book = snapshot(stock("NVDA", 120, "Technology"), stock("AMD", 120, "Technology"))
+    allowed = risk.evaluate_trade(book, buy(symbol=symbol, qty="10", sector="Technology"))
+    assert allowed.ok and allowed.after.cluster_values["Semiconductors"] == D(25000)
+    refused = risk.evaluate_trade(book, buy(symbol=symbol, qty="11", sector="Technology"))
+    assert refused.reasons == ("cluster_cap",)
+
+
 def test_the_same_pending_remainder_is_reserved_once_and_reduces_sector_and_cash(risk):
     pending = order("BANKD", qty="40", done="30")
     book = snapshot(stock("BANKA", 149, "Financials"), stock("BANKB", 149, "Financial Services"),
