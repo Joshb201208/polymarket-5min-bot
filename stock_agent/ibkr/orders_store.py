@@ -67,6 +67,17 @@ CREATE TABLE IF NOT EXISTS sell_intents (
   resolved_by TEXT,
   resolved_at TEXT
 );
+CREATE TABLE IF NOT EXISTS sell_cum_latch (
+  client_order_id TEXT PRIMARY KEY,
+  perm_id INTEGER NOT NULL DEFAULT 0,
+  client_id INTEGER NOT NULL DEFAULT 0,
+  order_id INTEGER NOT NULL DEFAULT 0,
+  con_id INTEGER NOT NULL DEFAULT 0,
+  max_cum TEXT NOT NULL,
+  term_min TEXT,
+  term_max TEXT,
+  at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS adapter_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -274,6 +285,85 @@ class _EntryIntents:
                 "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
                 (f"operator {by}", at.isoformat())).rowcount
 
+    def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Decimal, terminal: bool,
+                       at: datetime, ref: str | None = None, con_id: int = 0) -> str | None:
+        """W8: the durable cumulative record of an unresolved own SELL, updated from broker
+        evidence attributed exactly to its orders row (client plus permId or orderId, no
+        disagreeing id, the reservation's conId when known). Keeps the highest cumulative ever
+        reported and the lowest/highest terminal cumulative. Returns the ref latched (None =
+        evidence of no unresolved own SELL). A write failure raises."""
+        perm, client_id, order_id = int(perm or 0), int(client_id or 0), int(order_id or 0)
+        if not (perm or order_id) or filled is None or not filled.is_finite() or filled < 0:
+            return None
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = db.execute(
+                    "SELECT DISTINCT o.client_order_id, o.perm_id, o.order_id, s.con_id FROM orders o JOIN sell_intents s"
+                    " ON s.client_order_id = o.client_order_id AND s.resolved_at IS NULL WHERE o.client_id = ?"
+                    " AND ((? > 0 AND o.perm_id = ?) OR (? > 0 AND o.order_id = ?)"
+                    " OR (o.client_order_id = ? AND o.perm_id = 0 AND o.order_id = 0))",   # a quarantined identity
+                    (client_id, perm, perm, order_id, order_id, ref or "")).fetchall()
+                hits = {r[0] for r in rows
+                        if not (perm and r[1] and int(r[1]) != perm) and not (order_id and r[2] and int(r[2]) != order_id)
+                        and (ref is None or r[0] == ref) and not (con_id and int(r[3] or 0) != int(con_id))}
+                if len(hits) != 1:
+                    db.execute("COMMIT")
+                    return None
+                got = hits.pop()
+                old = db.execute("SELECT max_cum, term_min, term_max FROM sell_cum_latch WHERE client_order_id=?",
+                                 (got,)).fetchone()
+                mx = filled if old is None else max(Decimal(old[0]), filled)
+                lo = None if old is None or old[1] is None else Decimal(old[1])
+                hi = None if old is None or old[2] is None else Decimal(old[2])
+                if terminal:
+                    lo = filled if lo is None else min(lo, filled)
+                    hi = filled if hi is None else max(hi, filled)
+                if old is not None and (Decimal(old[0]), old[1], old[2]) == (
+                        mx, None if lo is None else str(lo), None if hi is None else str(hi)):
+                    db.execute("COMMIT")
+                    return got                   # nothing new: no write, no sequence
+                db.execute("INSERT INTO sell_cum_latch (client_order_id, perm_id, client_id, order_id, con_id, max_cum,"
+                           " term_min, term_max, at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(client_order_id) DO UPDATE"
+                           " SET perm_id=MAX(perm_id, excluded.perm_id), order_id=MAX(order_id, excluded.order_id),"
+                           " max_cum=excluded.max_cum, term_min=excluded.term_min, term_max=excluded.term_max,"
+                           " at=excluded.at",
+                           (got, perm, client_id, order_id, int(con_id or 0), str(mx),
+                            None if lo is None else str(lo), None if hi is None else str(hi), at.isoformat()))
+                # W8b: the evidence is in the sidecar too, so an orders-only restore cannot erase it
+                self._log_send(db, "latch", got, at=at, client_id=client_id, side="sell", con_id=int(con_id or 0),
+                               extra={"latch": {"max": str(mx), "term_min": None if lo is None else str(lo),
+                                                "term_max": None if hi is None else str(hi)}})
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return got
+
+    @staticmethod
+    def _restore_latch(db: Any, ref: str, got: dict[str, Any], at: datetime) -> None:
+        """W8b: a latch the sidecar saw after the restored DB: merged back, never lowered."""
+        old = db.execute("SELECT max_cum, term_min, term_max FROM sell_cum_latch WHERE client_order_id=?",
+                         (ref,)).fetchone()
+        vals = [got.get("max"), got.get("term_min"), got.get("term_max")]
+        if old is not None:
+            pick = (max, min, max)
+            vals = [str(pick[i](Decimal(a), Decimal(b))) if a is not None and b is not None else (a or b)
+                    for i, (a, b) in enumerate(zip(vals, old))]
+        db.execute("INSERT INTO sell_cum_latch (client_order_id, max_cum, term_min, term_max, at) VALUES (?,?,?,?,?)"
+                   " ON CONFLICT(client_order_id) DO UPDATE SET max_cum=excluded.max_cum, term_min=excluded.term_min,"
+                   " term_max=excluded.term_max, at=excluded.at", (ref, vals[0] or "0", vals[1], vals[2], at.isoformat()))
+
+    def sell_cum_latch(self, client_order_id: str) -> dict[str, Any] | None:
+        r = self._db.execute(  # type: ignore[attr-defined]
+            "SELECT max_cum, term_min, term_max FROM sell_cum_latch WHERE client_order_id=?",
+            (client_order_id,)).fetchone()
+        if r is None:
+            return None
+        return {"max": Decimal(r[0]), "term_min": None if r[1] is None else Decimal(r[1]),
+                "term_max": None if r[2] is None else Decimal(r[2])}
+
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
         with self._lock:  # type: ignore[attr-defined]
             self._db.execute(  # type: ignore[attr-defined]
@@ -386,7 +476,7 @@ class _EntryFence:
 
     def _log_send(self, db: Any, kind: str, ref: str, *, at: datetime, client_id: int = 0, side: str = "",
                   symbol: str = "", con_id: int = 0, qty: Any = "", cost: Any = "",
-                  reset_window: bool = False) -> int:
+                  reset_window: bool = False, extra: dict[str, Any] | None = None) -> int:
         """Inside an IMMEDIATE transaction, before COMMIT: one durable sequence number and
         the sidecar written (fsynced) with it. A failed commit leaves the sidecar ahead:
         that identity then reads as outcome unknown (fail closed)."""
@@ -400,7 +490,7 @@ class _EntryFence:
         prev = [] if reset_window else list((self._read_hw() or {}).get("sends", []))
         prev.append({"seq": seq, "kind": kind, "ref": ref, "client_id": int(client_id), "side": side,
                      "symbol": symbol, "con_id": int(con_id or 0), "qty": "" if qty is None else str(qty),
-                     "cost": "" if cost is None else str(cost), "at": at.isoformat()})
+                     "cost": "" if cost is None else str(cost), "at": at.isoformat(), **(extra or {})})
         st = self._fence_row(db)
         body = json.dumps({"v": HW_VERSION, "seq": seq, "cum_usd": str(st["cum_usd"]), "day": st["day"],
                            "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]),
@@ -480,6 +570,8 @@ class _EntryFence:
         if clear_rollback and clean_boundary is not None:   # W1: never mixed, refused before any effect
             raise ValueError("clear_rollback and clean_boundary are separate operator actions: run clear_rollback "
                              "first, then the clean-boundary declaration on its own")
+        if clear_rollback and action:   # W1 (test_harness): nothing is silently dropped
+            raise ValueError(f"clear_rollback is its own operator action (not combined with {sorted(action)})")
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
@@ -561,6 +653,8 @@ class _EntryFence:
             whole = not want <= {int(x.get("seq", 0)) for x in lost}
         for x in lost:
             ref, side = str(x.get("ref") or ""), str(x.get("side") or "")
+            if x.get("kind") == "latch" and ref and isinstance(x.get("latch"), dict):
+                self._restore_latch(db, ref, x["latch"], at)
             if x.get("kind") == "fence" and ref:
                 cost = str(x.get("cost") or "0")
                 db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",

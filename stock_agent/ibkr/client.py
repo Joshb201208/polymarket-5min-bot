@@ -303,6 +303,8 @@ class IbkrClient:
         # reconnects: ("p", permId) / ("o", clientId, orderId) -> latest raw status
         self._raw: dict[tuple, dict[str, Any]] = {}
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
+        self._latch_failed = False                              # W8: a latch write failed: hold all
+        self._raw_off = False
         self._completed_at: float | None = None                # monotonic: last positive answer
         self._last_capital_cb: float | None = None   # monotonic: last execution/commission callback
         self._fees_seen: set[tuple[str, str, str]] = set()
@@ -367,6 +369,7 @@ class IbkrClient:
         return None
 
     async def aclose(self) -> None:
+        self._raw_off = True           # a closed client records no more broker evidence
         await self.session.aclose()
 
     async def close(self) -> None:
@@ -456,11 +459,13 @@ class IbkrClient:
     def _install_raw_status(self, wrapper: Any) -> None:
         """N1: record each raw orderStatus callback before ib_async applies it."""
         orig = getattr(wrapper, "orderStatus", None)
-        if orig is None or getattr(orig, "_sa_raw", False):
-            return
+        if orig is None or getattr(orig, "_sa_raw_owner", None) is self:
+            return                 # another (closed) client's hook is chained, never trusted
 
         def hook(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw):  # noqa: N803
             try:
+                if getattr(self, "_raw_off", False):
+                    return orig(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw)
                 cid = rest[2] if len(rest) > 2 else kw.get("clientId", 0)
                 rec = {"status": str(status), "filled": filled, "perm": int(permId or 0),
                        "client_id": int(cid or 0), "order_id": int(orderId or 0),
@@ -470,14 +475,9 @@ class IbkrClient:
                 if prev is None or {k: prev.get(k) for k in rec} != rec:   # identity/gen/status/cum
                     self._raw_epoch += 1          # W6: before the SDK applies it
                     self._inv_epoch += 1
-                rec["seq"] = self._raw_epoch      # completed rows requested before this are older
-                peak = _dec(filled)                # W7: the highest cumulative this order reported
-                if prev is not None and prev.get("gen") == rec["gen"] and (prev["perm"], prev["client_id"],
-                                                                          prev["order_id"]) == (
-                        rec["perm"], rec["client_id"], rec["order_id"]):
-                    old = _dec(prev.get("peak"))
-                    peak = old if peak is None or (old is not None and old > peak) else peak
-                rec["peak"] = peak
+                # W8: durable before the SDK sees it (an own unresolved SELL only)
+                self._latch(perm=rec["perm"], client_id=rec["client_id"], order_id=rec["order_id"],
+                            filled=_dec(filled), terminal=rec["status"] in _PROVEN_TERMINAL)
                 if rec["perm"]:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
@@ -487,7 +487,22 @@ class IbkrClient:
             return orig(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw)
 
         hook._sa_raw = True  # type: ignore[attr-defined]
+        hook._sa_raw_owner = self  # type: ignore[attr-defined]
         wrapper.orderStatus = hook
+
+    def _latch(self, **kw: Any) -> None:
+        """W8: record exact broker cumulative evidence durably; a failure holds every
+        automatic SELL release in this process (critical alert)."""
+        try:
+            self.orders.latch_sell_cum(at=datetime.now(timezone.utc), **kw)
+        except Exception as e:  # noqa: BLE001 - never break a callback; fail closed
+            if not self._latch_failed:
+                logger.exception("IBKR sell cumulative latch write failed: %s", e)
+                self.session._say("critical", "IBKR: sell evidence not saved",
+                                  f"The durable sell fill-count record could not be written ({type(e).__name__}). "
+                                  "No own SELL reservation is released automatically until the bot restarts with a "
+                                  "writable orders DB.", "sell-latch-failed")
+            self._latch_failed = True
 
     def _raw_of(self, perm: int, client_id: int, order_id: int) -> dict[str, Any] | None:
         r = self._raw.get(("p", int(perm))) if perm else None
@@ -590,7 +605,6 @@ class IbkrClient:
         answers in read-only API mode (error 321) and write mode is unproven, so a timeout or
         error is not "no completed orders": it leaves ``_completed_known`` False, a resync
         still finishes, and every lookup that would read a miss as "gone" refuses instead."""
-        seq = self._raw_epoch      # W6: raw callbacks after this are newer than these rows
         gen = self.session.connection_generation   # W7b: proof rows of this connection only
         try:
             async with self._completed_lock:  # ib_async keys it "completedOrders": one at a time
@@ -605,9 +619,10 @@ class IbkrClient:
         for t in self._completed:      # N1: snapshot proof rows as served (terminal is final)
             row = self._completed_row(t)
             if row is not None:
-                row["seq"], row["gen"] = seq, gen
-                prev = self._completed_rows.get(row["perm"])      # W7: highest cumulative ever served
-                row["peak"] = max(row["filled"], prev.get("peak", prev["filled"])) if prev else row["filled"]
+                row["gen"] = gen
+                if row["status"] in _PROVEN_TERMINAL and row["account"] == self.account and row["action"] == "SELL":
+                    self._latch(perm=row["perm"], client_id=row["client_id"], order_id=row["order_id"],
+                                filled=row["filled"], terminal=True, ref=row["ref"], con_id=row["con"])
                 self._completed_rows[row["perm"]] = row
         self._completed_known = True
         self._completed_at = self.session._mono()
@@ -629,6 +644,7 @@ class IbkrClient:
         return {"perm": perm, "status": str(t.orderStatus.status or ""), "filled": fq,
                 "con": int(getattr(t.contract, "conId", 0) or 0), "account": getattr(o, "account", "") or "",
                 "ref": getattr(o, "orderRef", "") or "", "client_id": int(o.clientId or 0),
+                "order_id": int(getattr(o, "orderId", 0) or 0),
                 "action": str(o.action or "")}
 
     async def _journal_executions(self, *, strict: bool = False) -> None:
@@ -1102,6 +1118,10 @@ class IbkrClient:
             raise ValueError(f"stage {stage} is not available in this release (hard cap: stage "
                              f"{entry_fence.STAGE_CAP})")
         if action.get("clear_rollback") or action.get("clean_boundary") is not None:
+            extra = sorted(k for k in action if k not in ("clear_rollback", "clean_boundary"))
+            if (action.get("clear_rollback") and action.get("clean_boundary") is not None) or extra:
+                raise ValueError("clear_rollback and clean_boundary are each their own operator action "
+                                 f"(not combined{' with ' + str(extra) if extra else ''}); nothing was changed")
             return await self._rollback_action(by, action)
         try:
             current = self.orders.fence_state()["stage"]
@@ -1449,7 +1469,7 @@ class IbkrClient:
         open_trades = await self._refresh_open()
         portfolio = {getattr(p.contract, "conId", 0): p for p in self.ib.portfolio(self.account)}
         out = []
-        for p in positions or []:
+        for p in _strict_list(positions, "reqPositions"):      # N5: unknown is never empty
             if p.account != self.account or not float(p.position):
                 continue
             sym = bot_symbol(p.contract)
@@ -1853,12 +1873,6 @@ class IbkrClient:
         if raw is not None and raw["status"] in _PROVEN_TERMINAL:
             cum, src = _dec(raw["filled"]), f"raw {raw['status']}"
             perm = perm or raw["perm"]
-            row = self._completed_rows.get(perm) if perm else None
-            if cum is None or (raw.get("peak") is not None and cum != raw["peak"]):
-                return None      # W7: a cumulative once reported higher is never downgraded
-            if row is not None and ((row["status"] in _PROVEN_TERMINAL and row["filled"] != cum)
-                                    or row.get("peak", row["filled"]) > cum):
-                return None      # W7: a terminal completed row disagrees, whatever the arrival order
         elif raw is not None:
             return None          # W6: this connection's raw says still working: a completed row contradicts it
         else:
@@ -1866,10 +1880,30 @@ class IbkrClient:
             if (row is None or row.get("gen") != self.session.connection_generation   # W7b
                     or row["status"] not in _PROVEN_TERMINAL or row["con"] != con_id
                     or row["account"] != self.account or row["ref"] != ref or row["client_id"] != rec.client_id
-                    or row["action"] != "SELL" or row.get("peak", row["filled"]) != row["filled"]):
-                return None      # W7: nor a completed cumulative once served higher
+                    or row["action"] != "SELL"):
+                return None
             cum, src = row["filled"], f"completed {row['status']}"
         if cum is None or not cum.is_finite() or cum < 0:
+            return None
+        # W8: every exact cumulative this order ever reported is in the durable latch (this
+        # evidence too, before deciding): all terminal ones agree and none was ever higher
+        self._latch(perm=perm, client_id=rec.client_id, order_id=oid, filled=cum, terminal=True, ref=ref,
+                    con_id=con_id)
+        if self._latch_failed:
+            return None
+        try:
+            latch = self.orders.sell_cum_latch(ref)
+        except Exception:  # noqa: BLE001 - unknown = held
+            return None
+        if latch is None or latch["term_min"] is None or not (latch["max"] == latch["term_min"]
+                                                              == latch["term_max"] == cum):
+            if latch is not None and (latch["term_min"] != latch["term_max"] or latch["max"] != cum):
+                self.session._say("critical", f"IBKR: own SELL {ref} has conflicting fill counts",
+                                  f"IBKR reported {ref} with different cumulative fills (highest {latch['max']:g}, "
+                                  f"terminal {latch['term_min']}..{latch['term_max']}, now {cum:g}). The contract "
+                                  "stays blocked for new SELLs; check the order at IBKR. Only independent broker "
+                                  "proof that resolves the conflict releases it (resolve_sell).",
+                                  f"sell-conflict:{ref}")
             return None
         journaled = Decimal(0)
         for a in self.fills.activities():
@@ -1933,10 +1967,12 @@ class IbkrClient:
             try:
                 self._final_admission(gen, "cancel", risk_reducing=True)
                 self.ib.cancelOrder(t.order)
+                did = "A cancel was sent"
             except Exception as e:  # noqa: BLE001 - stays blocked (fail closed)
                 logger.warning("IBKR cancel of Inactive SELL %s failed: %s", ref, e)
+                did = f"The cancel was NOT sent ({type(e).__name__})"
             self.session._say("critical", f"IBKR {symbol}: own SELL {ref} is Inactive",
-                              f"{ref} is Inactive at IBKR (not terminal: it can be reinstated). A cancel was sent; "
+                              f"{ref} is Inactive at IBKR (not terminal: it can be reinstated). {did}; "
                               "the contract stays blocked for new SELLs until IBKR confirms the cancel. If it "
                               "does not: cancel it at IBKR, then run the audited resolve_sell action.",
                               f"sell-inactive:{ref}")
@@ -2498,8 +2534,8 @@ class IbkrClient:
         # Re-read today's executions (all clients, incl. TWS/mobile) so a missed event never
         # hides a fill; the journal dedupes by execId. Earlier days come from the journal only.
         # https://interactivebrokers.github.io/tws-api/executions_commissions.html
-        for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
-            self._journal(fill)
+        for fill in _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions"):
+            self._journal(fill)                                 # N5: unknown is never empty
         return [self._classify(a) for a in self.fills.activities(after=after, order_id=order_id)]
 
     def _classify(self, act: dict) -> dict:

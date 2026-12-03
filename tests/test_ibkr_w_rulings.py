@@ -360,3 +360,161 @@ def test_w7_regressing_completed_cumulative_alone_is_not_proof():
         finally:
             await c.aclose()
     run(go())
+
+
+# ======================================================== W8: durable cumulative latch
+
+def _sell_store(tmp_path):
+    s = SqliteOrderStore(tmp_path / "orders.sqlite3")
+    s.fence_operator(by="operator", at=AT, set_stage=2)
+    s.record_send("sa-l-1", client_id=1, submitted_at=AT, qty=29, sell=("SPYX", 29, SPYX_CON), symbol="SPYX",
+                  con_id=SPYX_CON)
+    s.record_ids("sa-l-1", order_id=101, perm_id=900101)
+    return s
+
+
+def test_w8_latch_is_exactly_attributed_and_never_lowered(tmp_path):
+    from decimal import Decimal
+    s = _sell_store(tmp_path)
+    try:
+        # another order (wrong client, wrong perm, wrong conId) never poisons this one
+        assert s.latch_sell_cum(perm=900101, client_id=2, order_id=101, filled=Decimal(9), terminal=True, at=AT) is None
+        assert s.latch_sell_cum(perm=900999, client_id=1, order_id=0, filled=Decimal(9), terminal=True, at=AT) is None
+        assert s.latch_sell_cum(perm=900101, client_id=1, order_id=101, filled=Decimal(9), terminal=True, at=AT,
+                                con_id=5) is None
+        assert s.sell_cum_latch("sa-l-1") is None
+        assert s.latch_sell_cum(perm=900101, client_id=1, order_id=0, filled=Decimal(29), terminal=True,
+                                at=AT) == "sa-l-1"
+        assert s.latch_sell_cum(perm=0, client_id=1, order_id=101, filled=Decimal(0), terminal=True,
+                                at=AT) == "sa-l-1"
+        assert s.sell_cum_latch("sa-l-1") == {"max": 29, "term_min": 0, "term_max": 29}   # sticky conflict
+    finally:
+        s.close()
+
+
+def test_w8_latch_survives_an_orders_only_restore(tmp_path):
+    """Risk W8b: a backup taken after the send but before the fill evidence has the same
+    send sequence and dollars; the latch is in the sidecar, so the restore is seen and the
+    clear merges it back."""
+    from decimal import Decimal
+    s = _sell_store(tmp_path)
+    s.close()
+    _backup(tmp_path)
+    s = SqliteOrderStore(tmp_path / "orders.sqlite3")
+    assert s.latch_sell_cum(perm=900101, client_id=1, order_id=101, filled=Decimal(29), terminal=True, at=AT)
+    s.close()
+    import os
+    import shutil
+    for side in ("", "-wal", "-shm"):
+        p = tmp_path / f"orders.sqlite3{side}"
+        if p.exists():
+            os.remove(p)
+    shutil.copy(tmp_path / "backup", tmp_path / "orders.sqlite3")
+    s = SqliteOrderStore(tmp_path / "orders.sqlite3")
+    try:
+        assert s.sell_cum_latch("sa-l-1") is None
+        assert s.fence_rollback() is not None                     # the restore is seen
+        s.fence_operator(by="operator", at=AT, clear_rollback=True)
+        assert s.sell_cum_latch("sa-l-1") == {"max": 29, "term_min": 29, "term_max": 29}
+    finally:
+        s.close()
+
+
+def test_w8_a_failed_latch_write_holds_every_automatic_release():
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            def broken(**kw):
+                raise OSError("synthetic latch write failure")
+
+            c.orders.latch_sell_cum = broken
+            ib.status(t, "Cancelled")                     # genuine raw Cancelled, 0 filled
+            assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is None
+            with pytest.raises(BrokerError):
+                await c.submit_order(_exit(29, "sa-after-broken-latch"))
+            assert len(ib.placed) == 1
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_w8_consistent_zero_still_releases_and_latches():
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            ib.status(t, "Cancelled")
+            assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is not None
+            assert c.orders.sell_cum_latch("sa-exit-29") == {"max": 0, "term_min": 0, "term_max": 0}
+        finally:
+            await c.aclose()
+    run(go())
+
+
+# ======================================================== test_harness items on the W7 head
+
+@pytest.mark.parametrize("extra", [{"set_stage": 1}, {"reset_cumulative": True}])
+def test_th1_clear_rollback_with_another_action_is_refused_before_any_effect(tmp_path, extra):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=0)
+        calls = []
+        real = ib.reqAllOpenOrdersAsync
+
+        async def counted():
+            calls.append(1)
+            return await real()
+        ib.reqAllOpenOrdersAsync = counted
+        try:
+            with pytest.raises(ValueError, match="own operator action"):
+                await c.entry_stage_action(by="test", clear_rollback=True, **extra)
+            assert calls == []
+        finally:
+            await c.aclose()
+            c.orders.close()
+    run(go())
+    s = _store(tmp_path, stage=2, name="th1.sqlite3")
+    try:
+        with pytest.raises(ValueError, match="own operator action"):
+            s.fence_operator(by="operator", at=AT, clear_rollback=True, **extra)
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("what", ["positions", "activities"])
+def test_th2_an_unanswered_inventory_read_is_unknown_not_empty(what):
+    async def go():
+        ib, c = await _client(stage=2, lot=29)
+        try:
+            async def unanswered(*a, **kw):
+                return None
+            if what == "positions":
+                ib.reqPositionsAsync = unanswered
+                with pytest.raises(BrokerError, match="unknown, not empty"):
+                    await c.get_positions()
+            else:
+                ib.reqExecutionsAsync = unanswered
+                with pytest.raises(BrokerError, match="unknown, not empty"):
+                    await c.get_activities()
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_th4_the_inactive_alert_says_when_the_cancel_was_not_sent():
+    async def go():
+        ib, c, t = await _sell_29()
+        said = []
+        real = c.session._say
+        c.session._say = lambda level, title, body, key=None: (said.append(body), real(level, title, body, key))
+
+        def refused(order, manualCancelOrderTime=""):
+            raise RuntimeError("synthetic cancel refusal")
+        ib.cancelOrder = refused
+        ib.status(t, "Inactive")
+        try:
+            with pytest.raises(BrokerError):
+                await c.submit_order(_exit(29, "sa-th4"))
+            text = " ".join(b for b in said if "Inactive" in b)
+            assert "The cancel was NOT sent" in text and "A cancel was sent" not in text
+        finally:
+            await c.aclose()
+    run(go())

@@ -124,6 +124,41 @@ class MemoryOrderStore:
                 row[3], n = f"operator {by}", n + 1
         return n
 
+    def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Any, terminal: bool,
+                       at: datetime, ref: str | None = None, con_id: int = 0) -> str | None:
+        """W8 (process memory only; SqliteOrderStore keeps it durable)."""
+        perm, client_id, order_id = int(perm or 0), int(client_id or 0), int(order_id or 0)
+        if not (perm or order_id) or filled is None or filled < 0:
+            return None
+        hits = set()
+        for r in self.__dict__.get("sell_intents", []):
+            rec = self.rows.get(r[0])
+            if r[3] is not None or rec is None or rec.client_id != client_id:
+                continue
+            if not ((perm and rec.perm_id == perm) or (order_id and rec.order_id == order_id)
+                    or (ref and r[0] == ref and not rec.perm_id and not rec.order_id)):
+                continue
+            if (perm and rec.perm_id and rec.perm_id != perm) or (order_id and rec.order_id and rec.order_id != order_id):
+                continue
+            if (ref is None or r[0] == ref) and not (con_id and int(r[4] or 0) != int(con_id)):
+                hits.add(r[0])
+        if len(hits) != 1:
+            return None
+        got = hits.pop()
+        latch = self.__dict__.setdefault("latch", {})
+        old = latch.get(got)
+        new = {"max": filled if old is None else max(old["max"], filled),
+               "term_min": None if old is None else old["term_min"], "term_max": None if old is None else old["term_max"]}
+        if terminal:
+            new["term_min"] = filled if new["term_min"] is None else min(new["term_min"], filled)
+            new["term_max"] = filled if new["term_max"] is None else max(new["term_max"], filled)
+        latch[got] = new
+        return got
+
+    def sell_cum_latch(self, client_order_id: str) -> dict[str, Any] | None:
+        got = self.__dict__.get("latch", {}).get(client_order_id)
+        return None if got is None else dict(got)
+
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
         self.__dict__.setdefault("state", {})[key] = value
 
