@@ -1045,6 +1045,9 @@ class CloseClearProof(ClearProof):
 class UnfreezeProof(ClearProof):
     """Minted proof for the U1 unfreeze of a frozen lane (no record)."""
 
+    def audit(self) -> dict[str, str]:
+        return dict(super().audit(), clear_kind="u1_unfreeze")
+
 
 def close_clear_proof_problem(lane: Mapping[str, Any], close: Mapping[str, Any], proof: Any) -> str:
     if not isinstance(close, Mapping):

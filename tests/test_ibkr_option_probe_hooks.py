@@ -1212,3 +1212,8 @@ def test_r4_all_exports_resolve():
         assert hasattr(h, n), n
     for n in ("ManualClearProof", "manual_clear_proof", "close_clear_proof", "unfreeze_proof", "clear_read"):
         assert n in h.__all__
+
+
+def test_unfreeze_audit_names_its_kind():
+    assert uproof(HWV).audit()["clear_kind"] == "u1_unfreeze"
+    assert xproof(_lane("hold")).audit()["clear_kind"] == "same_session_api_proven"
