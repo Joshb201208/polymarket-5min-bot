@@ -7,12 +7,15 @@ from datetime import datetime
 
 import pytest
 
+from stock_agent.config import Config
 from tests.fakes import ET
 from tests.scenarios.v1_restore_support import Harness, Reply
 
 
 @pytest.mark.world_start(datetime(2026, 11, 15, 17, tzinfo=ET))
 def test_market_move_buy_rechecks_gate_without_stamping_scheduled_coverage(world, monkeypatch):
+    # a news-driven 7 clears research (event floor 7); a two-step cautious raise (6 + 2) refuses it at submit
+    monkeypatch.setattr(Config, "CONVICTION_RISK_OFF_STEP", 2)
     h = Harness(world, monkeypatch).install()
 
     async def scenario():

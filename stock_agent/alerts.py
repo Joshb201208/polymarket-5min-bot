@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_label, conviction_setting
 from stock_agent.discord_alerts import DiscordReporter
 from stock_agent.telegram_alerts import TelegramReporter, _escape_html
 
@@ -1779,6 +1779,33 @@ def _classify_risk_token(
         return (
             "sizing_limit",
             f"Could not buy {sym} because our per-trade stop-loss risk budget sized the order below one share.",
+        )
+
+    starter = conviction_label(conviction_setting(Config, "MIN_CONVICTION"), Config)
+    if norm == "starter_session_cap":
+        return (
+            "starter_session_cap",
+            f"Skipped the {starter} buy of {sym} because the per-session starter-buy limit was reached.",
+        )
+
+    if norm in {"starter_exposure_cap", "starter_exposure_unknown"}:
+        why = ("total open and pending starter positions are at their equity cap" if norm == "starter_exposure_cap"
+               else "open starter exposure could not be read")
+        return (
+            norm,
+            f"Skipped the {starter} buy of {sym} because {why}.",
+        )
+
+    if norm == "starter_prior_commitment_unresolved":
+        return (
+            norm,
+            f"Skipped the {starter} buy of {sym} because an earlier {starter} buy of it is not yet resolved.",
+        )
+
+    if norm == "starter_no_primary_evidence":
+        return (
+            norm,
+            f"Skipped the {starter} buy of {sym} because its thesis cites no dated primary evidence.",
         )
 
     if norm == "entries_paused":

@@ -72,7 +72,7 @@ def test_gate_not_ok_with_direction_buy_is_refused_at_submit(world, monkeypatch)
         await h.execute(4)
         assert not h.buys(), h.intent_states()
 
-    _run(world, monkeypatch, body, conviction=7)
+    _run(world, monkeypatch, body, conviction=6)  # a starter is below the cautious floor (6 + 1)
 
 
 def test_queued_buy_still_submits_when_alpaca_news_is_forbidden(world, monkeypatch):

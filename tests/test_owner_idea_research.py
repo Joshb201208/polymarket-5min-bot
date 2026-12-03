@@ -107,6 +107,165 @@ def test_owner_decision_is_priced_evidence_bound_and_never_silently_abstains(
             assert FILING in alerts[0][0][2]
 
 
+@pytest.mark.parametrize(("evidence_frame", "code", "backup_grounded"), [
+    (None, "no_search_frame", True),
+    ({"type": "search_results", "results": []}, "empty_web_results", False),
+    ({"type": "search_results", "results": [{"url": "file:///private"}]}, "rejected_web_results", False),
+    ({"type": "search_results", "results": [{"url": FILING, "content": ""}]}, "blank_page_content", False),
+])
+def test_ungrounded_owner_answer_tries_metered_fallback_and_never_buys_without_grounding(
+    tmp_path, monkeypatch, caplog, evidence_frame, code, backup_grounded,
+):
+    clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
+    directive = FocusItem("ABC", None, "Veto if reported margins reverse.", START.date() - timedelta(days=2),
+                          START.date() + timedelta(days=5), stance="bullish", owner_conviction=8)
+    calls = []
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        calls.append(req.url.host)
+        rows = ledger.store.query("SELECT reserved_microusd, exit_work FROM research_usage")
+        assert len(rows) == len(calls) and all(row[0] > 0 and not row[1] for row in rows)
+        if req.url.host == "api.perplexity.ai":
+            direction = "BUY" if not backup_grounded else "INSUFFICIENT_EVIDENCE"
+            raw = _reply(body, direction=direction, stop=17 if direction == "BUY" else None).json()
+            raw["output"] = ([evidence_frame] if evidence_frame else []) + raw["output"][1:]
+        else:
+            assert openai_search_pass(body) == (len(calls) == 2)
+            raw = _reply(body, direction="AVOID", stop=None).json()
+            if not backup_grounded:
+                raw["output"] = raw["output"][1:]
+        raw["usage"] = {"input_tokens": 500, "output_tokens": 200}
+        return httpx.Response(200, json=raw)
+
+    async def run():
+        await ledger.refresh("fixture")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            pipe = make_pipe(http)
+            pipe.directives = lambda **_: {"ABC": directive}
+            monkeypatch.setattr(pipe.analyst.llm, "_routes", lambda *_: [
+                ModelRoute("perplexity", "anthropic/claude-sonnet-5-5"), ModelRoute("openai", "gpt-6-luna"),
+            ])
+            _prescan(pipe, clock)
+            outcome = await pipe.run("prescan")
+            await pipe.run("prescan")  # Not another redraw for the same key.
+            return outcome, pipe.store.work_state(f"prescan:{START.date()}:ABC")
+
+    outcome, work = asyncio.run(run())
+    assert not outcome.intents and not outcome.option_candidates
+    assert calls == ["api.perplexity.ai"] + ["api.openai.com"] * (2 if backup_grounded else 1)
+    event, = ledger.journal.read({"research.owner_directive"})
+    assert ledger.owner_directive_vetoed("ABC", directive.added) is backup_grounded
+    assert event["outcome"] == ("vetoed" if backup_grounded else "unavailable")
+    if not backup_grounded:
+        expected = [f"perplexity:{code}", "openai:missing_web_evidence"]
+        assert event["failure_codes"] == expected
+        assert json.loads(work["details_json"])["failure_codes"] == expected
+    assert f"Research perplexity route failed (owner grounding, code={code})" in caplog.text
+    assert "file:///private" not in caplog.text
+
+
+@pytest.mark.parametrize("first", ["dated_veto", "same_day_veto", "transport"])
+def test_supplied_dated_owner_veto_stops_grounded_buy_fallback(tmp_path, monkeypatch, caplog, first):
+    clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
+    added = START.date() if first == "same_day_veto" else START.date() - timedelta(days=2)
+    directive = FocusItem("ABC", None, "Veto if the issuer cuts full-year guidance.", added,
+                          START.date() + timedelta(days=5), stance="bullish", owner_conviction=8)
+    monkeypatch.setattr(research_focus, "owner_backed", lambda **_: {"ABC": directive})
+    calls = []
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        calls.append((req.url.host, openai_search_pass(body)))
+        if req.url.host != "api.perplexity.ai":
+            return _reply(body, direction="BUY", stop=17)
+        if first == "transport":
+            raise httpx.ReadTimeout("fixture")
+        raw = _reply(body, direction="AVOID", stop=None, cite=FILING).json()
+        raw["output"] = raw["output"][1:]  # No search, but the supplied filing is visible.
+        item = raw["output"][0]["content"][0]
+        draft = json.loads(item["text"])
+        draft["thesis_break"] = draft["claims"][0]["text"] = "The issuer cut full-year guidance."
+        item["text"] = json.dumps(draft)
+        return httpx.Response(200, json=raw)
+
+    async def run():
+        await ledger.refresh("fixture")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            pipe = make_pipe(http)
+            pipe.directives = lambda **_: {"ABC": directive}
+            monkeypatch.setattr(pipe.analyst.llm, "_routes", lambda *_: [
+                ModelRoute("perplexity", "anthropic/claude-sonnet-5-5"), ModelRoute("openai", "gpt-6-luna"),
+            ])
+            _prescan(pipe, clock)
+            return await pipe.run("prescan")
+
+    outcome = asyncio.run(run())
+    event, = ledger.journal.read({"research.owner_directive"})
+    assert calls[0][0] == "api.perplexity.ai"
+    if first == "dated_veto":
+        assert len(calls) == 1
+        assert not outcome.intents and not outcome.option_candidates
+        assert event["outcome"] == "unavailable"
+        assert event["failure_codes"] == ["perplexity:owner_supplied_veto_no_web"]
+        assert "code=owner_supplied_veto_no_web" in caplog.text
+        assert not ledger.owner_directive_vetoed("ABC", directive.added)  # No ungrounded latch.
+    else:
+        assert calls[1:] == [("api.openai.com", True), ("api.openai.com", False)]
+        assert outcome.intents and event["outcome"] == "proposed"
+
+
+@pytest.mark.parametrize(("citation", "two_web_sources", "failure_code"), [
+    ("background", False, "thesis_unknown_evidence"),
+    (FILING, False, None),
+    ("https://example.org/stale", False, "owner_veto_date"),
+    ("background", True, "ambiguous_evidence_id"),
+])
+def test_owner_veto_rejects_ambiguous_evidence_id_but_resolves_exact_url(
+    tmp_path, monkeypatch, citation, two_web_sources, failure_code,
+):
+    clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
+    directive = FocusItem("ABC", None, "Veto if the issuer cuts full-year guidance.", START.date() - timedelta(days=2),
+                          START.date() + timedelta(days=5), stance="bullish", owner_conviction=8)
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        raw = _reply(body, direction="AVOID", stop=None, cite=citation).json()
+        raw["output"][0] = {"type": "search_results", "results": [
+            {"id": "background", "url": "https://example.org/stale",
+             "published_at": (START - timedelta(days=5)).isoformat()},
+        ]}
+        if two_web_sources:
+            raw["output"][0]["results"].append({
+                "id": "background", "url": "https://example.org/another",
+                "published_at": (START - timedelta(days=4)).isoformat(),
+            })
+        return httpx.Response(200, json=raw)
+
+    async def run():
+        await ledger.refresh("fixture")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            pipe = make_pipe(http)
+            pipe.directives = lambda **_: {"ABC": directive}
+            monkeypatch.setattr(pipe.analyst.llm, "_routes",
+                                lambda *_: [ModelRoute("perplexity", "anthropic/claude-sonnet-5-5")])
+            _prescan(pipe, clock)
+            return await pipe.run("prescan")
+
+    outcome = asyncio.run(run())
+    assert not outcome.intents and not outcome.option_candidates
+    event, = ledger.journal.read({"research.owner_directive"})
+    if failure_code:
+        assert event["outcome"] == "unavailable"
+        assert event["failure_codes"] == [f"perplexity:{failure_code}"]
+        return
+    assert event["outcome"] == "vetoed"
+    payload = ledger.get_thesis(event["thesis_id"]).payload
+    evidence = {item["evidence_id"]: item["url"] for item in payload["evidence"]}
+    assert len(evidence) == 2 and "background" not in evidence
+    assert evidence[payload["owner_veto_evidence_ids"][0]] == FILING
+
+
 def test_daily_cadence_only_adds_forced_review_in_preopen_prescan(tmp_path):
     clock, ledger, _, make_pipe = rig(tmp_path, supplied_url=FILING)
     seen = []
@@ -440,7 +599,9 @@ def test_live_review_preserves_owner_thesis_or_records_session_hold(tmp_path, mo
         body = json.loads(req.content)
         if "Act as a risk reviewer" in body["instructions"]:
             return _reply(body, direction="BUY", stop=17)
-        ordinary = response(body, direction=direction, cite="live-event")
+        # R15 lowered the BEARISH floor to 7; a 6 keeps this an owner-lane pause, not an options candidate
+        ordinary = response(body, direction=direction, cite="live-event",
+                            **({"conviction": 6} if direction == "BEARISH" else {}))
         if direction == "EXIT_PROPOSED":
             raw = ordinary.json()
             item = raw["output"][-1]["content"][0]

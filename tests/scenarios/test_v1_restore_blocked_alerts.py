@@ -31,6 +31,8 @@ async def risk_lines(h: Harness) -> list[str]:
 def test_twelve_blocked_buys_give_ten_lines_and_one_overflow_line(world, monkeypatch):
     h = Harness(world, monkeypatch, others=OTHERS).install()
     monkeypatch.setattr(Config, "UNIVERSE_SIZE", 1 + len(OTHERS))
+    # the conviction-7 buys clear research; a two-step cautious raise (6 + 2) blocks them at the open
+    monkeypatch.setattr(Config, "CONVICTION_RISK_OFF_STEP", 2)
 
     async def go():
         try:

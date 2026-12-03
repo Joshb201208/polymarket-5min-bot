@@ -9,7 +9,7 @@ import pytest
 
 from stock_agent.analyst import Analyst, ResearchInput, _index_evidence
 from stock_agent.ledger import JobStatus
-from stock_agent.llm_client import LLMClient, LLMRequest, ProviderError, ProviderUnavailable
+from stock_agent.llm_client import LLMClient, LLMRequest, ModelRoute, ProviderError, ProviderUnavailable
 from stock_agent.market_calendar import Session
 from stock_agent.research_focus import FocusItem
 from stock_agent.research_pipeline import prescan_runtime_seconds
@@ -179,7 +179,7 @@ def test_perplexity_fake_counts_search_and_answer_against_one_cap():
 
 def test_perplexity_raises_only_grounded_cap_and_reserves_it():
     fake = FakePerplexity()
-    fake.reply(LLMReply(text=ANSWER, output_tokens=700, search_output_tokens=1400, sources=SOURCES), ANSWER)
+    fake.reply(LLMReply(text=ANSWER, output_tokens=1700, search_output_tokens=2700, sources=SOURCES), ANSWER)
     reserved = []
     spend = SimpleNamespace(reserve=lambda *args, **kwargs: reserved.append(args[2]) or True, settle=lambda *args: None)
 
@@ -191,9 +191,10 @@ def test_perplexity_raises_only_grounded_cap_and_reserves_it():
 
     asyncio.run(run())
     grounded, plain = fake.prompts
-    assert (grounded["max_output_tokens"], plain["max_output_tokens"]) == (4096, 1800)
+    assert (grounded["max_output_tokens"], plain["max_output_tokens"]) == (8192, 1800)
+    assert "exact returned URL" in grounded["instructions"] and "exact returned URL" not in plain["instructions"]
     expected = ((len(json.dumps(grounded, ensure_ascii=False).encode()) + 2000 + 2 * 2500) * 3 * 2
-                + 4096 * 10 + 2 * 2500 + 1)
+                + 8192 * 10 + 2 * 2500 + 1)
     assert reserved[0] == expected
 
 
@@ -203,7 +204,7 @@ def test_perplexity_raises_only_grounded_cap_and_reserves_it():
     ((400, {"error": {"type": "invalid_request_error", "code": "invalid_type", "message": "never record this"}}),
      "request_rejected", "invalid_type", True),
     ((200, completed('{"direction"', [])), "invalid_output", "answer_json", True),
-    ((200, completed(ANSWER, [])), "no_grounding", None, False),
+    ((200, completed(ANSWER, [])), "no_grounding", "empty_web_results", True),
     ((200, completed()), "decision_rejected", "decision_validation", False),
 ])
 def test_owner_retries_transport_but_not_a_parsed_decision(first, kind, code, can_fallback):
@@ -242,6 +243,63 @@ def test_owner_retries_transport_but_not_a_parsed_decision(first, kind, code, ca
     assert calls == ["api.perplexity.ai"] + (["api.openai.com"] * 2 if can_fallback else [])
     if kind in {"decision_rejected", "no_grounding"}:
         assert not health
+
+
+@pytest.mark.parametrize(("refs", "expected"), [
+    (["0", "7"], None),  # Numeric zero and a second exact ID for the same URL.
+    (["0", "8"], "thesis_unknown_evidence"),  # ID 8 is ambiguous across URLs.
+    (["[0]"], "thesis_unknown_evidence"),  # No guessed display-ordinal mapping.
+])
+def test_perplexity_cites_exact_search_aliases_without_guessing(refs, expected):
+    calls = []
+    published = (NOW - timedelta(days=1)).isoformat()
+    url = SOURCES[0]["url"]
+
+    def endpoint(req):
+        body = json.loads(req.content)
+        calls.append(body)
+        draft = json.loads(response(body).json()["output"][-1]["content"][0]["text"])
+        draft["claims"][0]["evidence_ids"] = refs
+        envelope = completed(json.dumps(draft), [
+            {"id": 0, "url": url, "published_at": published},
+            {"id": 8, "url": url, "published_at": published},
+        ])
+        envelope["output"].insert(1, {"type": "search_results", "results": [
+            {"id": 7, "url": url, "published_at": published},
+            {"id": 8, "url": "https://example.org/different", "published_at": published},
+        ]})
+        return httpx.Response(200, json=envelope)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(settings(OPENAI_API_KEY=""), client=http, now=lambda: NOW))
+            data = ResearchInput("ABC", NOW, "ABC", "t", 20, None, {}, ())
+            if expected:
+                with pytest.raises(ProviderUnavailable) as exc:
+                    await analyst.evaluate(data)
+                assert exc.value.failure_codes == {"failure_codes": [f"perplexity:{expected}"]}
+            else:
+                result = await analyst.evaluate(data)
+                assert result.record.draft.claims[0].evidence_ids == refs
+
+    asyncio.run(run())
+    assert len(calls) == 1
+
+
+def test_perplexity_truncation_diagnostics_do_not_log_provider_payload(caplog):
+    with caplog.at_level("INFO"), pytest.raises(ProviderError) as exc:
+        LLMClient._require_completed(ModelRoute("perplexity", "anthropic/claude-sonnet-5-5"), {
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"output_tokens": 8192, "private_provider_text": "private payload",
+                      "tool_calls_details": {"private_tool": {"token_usage": [
+                          {"output_tokens_details": {"reasoning_tokens": 123}},
+                          {"output_tokens_details": {"reasoning_tokens": "private payload"}},
+                      ]}}},
+            "output": [{"type": "search_results", "results": [{"url": "https://example.org/private"}]}],
+        })
+    assert exc.value.safe_code == "max_output_tokens"
+    assert "output_tokens=8192, search_frames=1, messages=0, reported_tool_reasoning_tokens=123" in caplog.text
+    assert "private" not in caplog.text
 
 
 def test_only_allowlisted_error_codes_are_kept():

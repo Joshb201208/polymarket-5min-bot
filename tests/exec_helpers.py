@@ -74,12 +74,19 @@ def make_engine(world, tmp_path, monkeypatch, *, normalised=True, options=None, 
 
 def enqueue(eng, symbol, side, *, ref=None, key=None, **meta):
     snap_meta = eng.ledger.open_position_meta(symbol)
+    meta = {"effective_conviction": 8, "raw_conviction": 8, "sector": "Technology", **meta}
+    thesis_ids = ()
+    if side == "buy" and not meta.get("cover") and not snap_meta:
+        # An ordinary opening buy is only ever made from a linked ledger thesis.
+        thesis_ids = (eng.ledger.record_thesis(symbol, {
+            "draft": {"symbol": symbol, "direction": "BUY"}, "raw_conviction": meta["raw_conviction"],
+            "effective_conviction": meta["effective_conviction"]}, "entry_candidate", activate=True),)
     ids = eng.ledger.enqueue_intents([NewIntent(
         symbol=symbol, side=side, dedupe_key=key or f"t:{symbol}:{side}:{uuid.uuid4().hex[:6]}",
         reference_price=None if ref is None else Decimal(str(ref)),
         position_id=snap_meta.position_id if (snap_meta and side == "sell") else None,
         kind="cover" if meta.pop("cover", False) else "equity",
-        meta={"effective_conviction": 8, "raw_conviction": 8, "sector": "Technology", **meta})])
+        thesis_ids=thesis_ids, meta=meta)])
     return eng.ledger.get_intent(ids[0])
 
 

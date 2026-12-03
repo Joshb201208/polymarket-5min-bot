@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 
 from stock_agent.alerts import format_entry_lock_line, redact_secrets_in_text
 from stock_agent.benchmark import MIN_PAIRED_IR, BenchmarkSnapshot, BenchmarkTracker
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_label, conviction_setting
 from stock_agent.ledger import BookSnapshot, EquityMark, Holding, Ledger
 from stock_agent.logging_setup import redact_text
 from stock_agent.performance import (
@@ -1602,6 +1602,8 @@ class ReportBuilder:
                 reason = str(it.meta.get("reason") or it.meta.get("rule") or it.origin).replace("_", " ")
                 conv = it.meta.get("effective_conviction") or it.meta.get("conviction")
                 conv_txt = f" (conviction {conv}/10)" if conv else ""
+                if it.side == "buy" and it.meta.get("starter") is True:
+                    conv_txt = f" — starter (conviction {it.meta.get('starter_grade', conv)})"
                 if it.side == "buy":
                     did.append(f"• **Bought {it.symbol}** ({it.sleeve}){conv_txt} — {reason}.")
                 else:
@@ -2953,6 +2955,7 @@ class ReportBuilder:
 
     @staticmethod
     def _humanize_funnel_reason(reason_key: str) -> str:
+        starter = conviction_label(conviction_setting(Config, "MIN_CONVICTION"), Config)
         labels = {
             # Research reasons
             "no_tradable_universe": "no tradable stock list loaded",
@@ -2981,6 +2984,11 @@ class ReportBuilder:
             "research_stale": "thesis/inputs went stale before order",
             "position_changed": "position changed before order",
             "risk_size_zero": "sized below 1 share under risk caps",
+            "starter_session_cap": f"{starter} per-session limit reached",
+            "starter_exposure_cap": f"{starter} total exposure cap reached",
+            "starter_exposure_unknown": "starter exposure unreadable (refused)",
+            "starter_prior_commitment_unresolved": f"{starter} refused: an earlier starter of this symbol is unresolved",
+            "starter_no_primary_evidence": f"{starter} refused: no cited, dated primary evidence",
             "risk_refused": "portfolio risk cap",
             "risk_controls_unavailable": "risk controls unavailable",
             "insufficient_buying_power": "insufficient overnight buying power",

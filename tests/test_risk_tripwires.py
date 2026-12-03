@@ -46,7 +46,7 @@ def test_equity_limit_values():
     assert Config.MAX_POSITIONS == 20
     assert Config.MAX_SECTOR_PCT == 0.40
     assert Config.MAX_CLUSTER_PCT == 0.48
-    assert Config.MIN_CONVICTION == 7
+    assert Config.MIN_CONVICTION == 6
     assert Config.MIN_FREE_CASH_PCT == 0.02
     assert Config.MAX_INITIAL_STOP_RISK_PCT == 0.01
     assert Config.DRAWDOWN_ALERT_PCT == 0.10
@@ -56,7 +56,7 @@ def test_equity_limit_values():
 
 
 def test_conviction_size_map():
-    assert Config.CONVICTION_SIZE_MAP == {7: 0.05, 8: 0.07, 9: 0.08, 10: 0.10}
+    assert Config.CONVICTION_SIZE_MAP == {6: 0.03, 7: 0.05, 8: 0.07, 9: 0.08, 10: 0.10}
 
 
 def test_no_conviction_tier_exceeds_the_per_symbol_cap():

@@ -66,7 +66,7 @@ def _providers(world, conviction=None, symbols=_RESEARCH):
         sym = data["symbol"]
         story = next((e for e in data.get("evidence", []) if e.get("published_at")), None)
         return {
-            "symbol": sym, "direction": "BUY", "conviction": conviction(sym) if conviction else (9 if sym == "AAPL" else 7),
+            "symbol": sym, "direction": "BUY", "conviction": conviction(sym) if conviction else (9 if sym == "AAPL" else 6),
             "summary": "The issuer raised its outlook.", "bull_case": "Improving demand.",
             "bear_case": "Demand may weaken.",
             "claims": [{"text": "The issuer raised guidance.", "evidence_ids": [story["evidence_id"]]}] if story else [],
@@ -98,13 +98,13 @@ def test_day_one_buys_with_perplexity_out_and_fmp_limited(world, monkeypatch):
     sched, log = runner.agent, runner.summary()
 
     briefs = [m for m in world.alerts_sent() if "Macro Brief" in json.dumps(m.json)]
-    assert briefs and "Cautious" in json.dumps(briefs[0].json), log   # floor 8 applies (A14)
+    assert briefs and "Cautious" in json.dumps(briefs[0].json), log   # floor 6 + 1 applies (A14, R15)
     assert sched.engine.normalised, log
     assert "SHRT" not in world.alpaca.positions                     # clean-up covered the short
     buys = [r for r in world.orders_sent() if r.method == "POST" and r.status == 200
             and r.json.get("side") == "buy" and r.json.get("symbol") in _RESEARCH]
     assert buys, ("no research buy was ordered on day one", log, _funnel_events(sched))
-    assert {r.json["symbol"] for r in buys} == {"AAPL"}             # conviction 7 stays below the cautious floor
+    assert {r.json["symbol"] for r in buys} == {"AAPL"}             # conviction 6 stays below the cautious floor (7)
     filled = [s for s in _RESEARCH if s in world.alpaca.positions and world.alpaca.positions[s].qty > 0]
     assert filled == ["AAPL"], "a buy was ordered but nothing filled"
     assert world.alpaca.positions["AAPL"].qty * 100.0 <= 0.15 * world.alpaca.equity() + 1e-6
