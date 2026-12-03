@@ -18,6 +18,7 @@ import pytest
 
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr import option_probe as op
+from stock_agent.ibkr import option_probe_hooks as hooks
 from stock_agent.ibkr.entry_fence import FenceOrder, FenceRefused
 from stock_agent.ibkr.orders_store import SendRefused, SqliteOrderStore, read_option_probe
 
@@ -48,6 +49,18 @@ def order(ref=REF, **kw):
     return op.OptionProbeOrder(**o)
 
 
+T0, T1, T2 = "2026-12-08T16:00:00+00:00", "2026-12-08T16:00:31+00:00", "2026-12-08T16:01:00+00:00"
+
+
+def xproof(s, *, positions=()):
+    """X3a: a ClearProof minted by the hooks adapter from two clean all-client reads >= 30 s apart."""
+    lane = s.option_probe_state()
+    reads = [hooks.clear_read(lane, at=t, account="U0000001", fresh_connection=True,
+                              complete=dict.fromkeys(hooks.CLEAR_READ_SOURCES, True), open_trades=[],
+                              completed_trades=[], fills=[], positions=list(positions)) for t in (T0, T1)]
+    return hooks.clear_no_send_proof(lane, reads, by="operator", at=T2, gateway="gateway up; marker run-1")
+
+
 def store(tmp_path, name="orders.sqlite3", *, armed=True):
     s = SqliteOrderStore(tmp_path / name)
     if s.fence_state()["stage"] != 2:
@@ -62,6 +75,7 @@ def consume(s, o=None, **kw):
     kw.setdefault("ticket_rev", s.option_probe_state()["ticket_rev"])
     kw.setdefault("at", o.at)
     kw.setdefault("submitted_at", o.at)
+    kw.setdefault("order_id", 41)
     return s.consume_option_probe(o, client_id=7, **kw)
 
 
@@ -240,7 +254,7 @@ def test_not_sent_recheck_failed_resolves_the_intent_keeps_the_debit_and_allows_
     st = s.option_probe_state()
     assert st["ticket_rev"] > rev and st["replaces_used"] == 1 and st["status"] == "idle" and st["used"] == 1
     assert hw(tmp_path)["option_replaces_used"] == 1
-    consume(s, order(REF2))
+    consume(s, order(REF2), order_id=42)
     assert s.fence_state()["cum_usd"] == 2 * COST                                   # never refunded
     s.mark_not_sent_recheck_failed(REF2, at=AT, why="spot moved")
     with pytest.raises(ValueError, match="replacement"):
@@ -270,25 +284,68 @@ def test_sent_binds_the_perm_id_once_on_lane_orders_row_and_mirror(tmp_path):
     assert s.option_probe_state()["status"] == "open" and s.fence_rollback() is None
 
 
-def test_hold_keeps_the_intent_and_the_audited_clear_resolves_it_without_rearming(tmp_path):
+def test_hold_keeps_the_intent_and_the_x3a_clear_resolves_it_keeping_the_order_id_without_rearming(tmp_path):
+    s = store(tmp_path)
+    consume(s)
+    s.option_probe_transition(REF, "hold", at=AT)                       # crash after consume, before placeOrder
+    assert REF in s.open_intents() and s.option_probe_state()["order_id"] == 41   # M9a; P2a bound in consume
+    legacy = dict(by="operator", at=AT.isoformat(), open_orders="none", completed_orders="none",
+                  executions="none", positions="none")
+    with pytest.raises(ValueError, match="ClearProof"):                 # a dict is not a minted proof
+        s.option_probe_operator(by="operator", at=AT, clear_no_send=legacy)
+    assert REF in s.open_intents() and s.option_probe_state()["status"] == "hold"
+    proof = xproof(s)
+    s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    st = s.option_probe_state()
+    assert (st["status"], st["order_id"], st["client_id"]) == ("cleared_no_send", 41, 7)    # ids stay
+    assert REF not in s.open_intents() and s.fence_state()["cum_usd"] == COST          # M9a lifts, no refund
+    assert hw(tmp_path)["option_probe_state"] == "cleared_no_send" and hw(tmp_path)["option_order_id"] == 41
+    assert s.fence_rollback() is None and st["history"][-1]["outcome"] == "cleared_no_send"
+    label = s._db.execute("SELECT label FROM option_probe_log ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert REF in label and f"{LONG}/{SHORT}" in label and "orderId 41 clientId 7" in label
+    assert all(f"{k}={v}" in label for k, v in proof.audit().items())
+    assert read_option_probe(tmp_path / "orders.sqlite3")["status"] == "cleared_no_send"
+    with pytest.raises(ValueError):                                     # terminal: never re-armed
+        s.option_probe_operator(by="operator", at=AT, approve=ticket())
+    with pytest.raises(ValueError):
+        s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    with pytest.raises(FenceRefused):
+        consume(s, order(REF2), order_id=42)
+
+
+def test_the_x3a_clear_is_refused_when_the_sidecar_mirror_shows_a_perm_id_or_a_send(tmp_path, monkeypatch):
     s = store(tmp_path)
     consume(s)
     s.option_probe_transition(REF, "hold", at=AT)
-    assert REF in s.open_intents()                                                 # M9a keeps stocks blocked
-    proof = dict(by="operator", at=AT.isoformat(), open_orders="none", completed_orders="none",
-                 executions="none", positions="none")
-    with pytest.raises(ValueError):
-        s.option_probe_operator(by="operator", at=AT, clear_no_send=dict(proof, executions="1"))
-    assert REF in s.open_intents()
+    proof = xproof(s)
+    real = s._read_hw
+    with pytest.raises(SendRefused):           # first line: the rollback gate sees any mirror mismatch
+        monkeypatch.setattr(s, "_read_hw", lambda: {**real(), "option_perm_id": 9001})
+        s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    monkeypatch.setattr(s, "_lane_gate", lambda db: None)  # second line: the X3a precondition itself
+    for bad in ({"option_perm_id": 9001}, {"option_sent_ever": True}, {"option_record": None}):
+        monkeypatch.setattr(s, "_read_hw", lambda bad=bad: {**real(), **bad})
+        with pytest.raises(ValueError, match="high-water mirror shows"):
+            s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    for fake in (lambda: None, lambda: (_ for _ in ()).throw(ValueError("garbled"))):
+        monkeypatch.setattr(s, "_read_hw", fake)
+        with pytest.raises(ValueError, match="high-water"):
+            s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    monkeypatch.setattr(s, "_read_hw", real)
+    monkeypatch.undo()
+    assert s.option_probe_state()["status"] == "hold" and REF in s.open_intents()
     s.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
-    st = s.option_probe_state()
-    assert st["status"] == "cleared_no_send" and REF not in s.open_intents() and s.fence_state()["cum_usd"] == COST
-    label = s._db.execute("SELECT label FROM option_probe_log ORDER BY id DESC LIMIT 1").fetchone()[0]
-    assert REF in label and f"{LONG}/{SHORT}" in label and "permId none" in label
-    with pytest.raises(ValueError):
-        s.option_probe_operator(by="operator", at=AT, approve=ticket())
-    with pytest.raises(FenceRefused):
-        consume(s, order(REF2))
+    assert s.option_probe_state()["status"] == "cleared_no_send"
+
+
+def test_an_in_memory_store_never_clears_without_a_sidecar(tmp_path):
+    s = SqliteOrderStore(":memory:")
+    s.fence_operator(by="operator", at=AT, set_stage=2)
+    s.option_probe_operator(by="operator", at=AT, approve=ticket())
+    consume(s)
+    s.option_probe_transition(REF, "hold", at=AT)
+    with pytest.raises(ValueError, match="high-water"):
+        s.option_probe_operator(by="operator", at=AT, clear_no_send=xproof(s))
 
 
 def test_boot_turns_a_pending_send_into_a_durable_hold(tmp_path):
@@ -474,34 +531,44 @@ SESSION = "2026-12-08"           # AT = 16:00 UTC = 11:00 ET
 
 
 def opened(s):
-    consume(s)
-    s.option_probe_transition(REF, "sent", at=AT, perm_id=9001, order_id=55)
+    consume(s, order_id=55)
+    s.option_probe_transition(REF, "sent", at=AT, perm_id=9001)
     s.option_probe_transition(REF, "open", at=AT)
 
 
-def test_an_order_id_alone_is_bound_once_on_lane_orders_row_and_mirror(tmp_path):
+def test_the_order_id_is_bound_in_the_consume_on_lane_orders_row_and_mirror(tmp_path):
     s = store(tmp_path)
-    consume(s)
-    view = s.option_probe_transition(REF, "hold", at=AT, order_id=55)       # raise after placeOrder: orderId only
-    assert (view["order_id"], view["perm_id"], view["status"]) == (55, None, "hold")
-    assert s.option_probe_state()["order_id"] == 55 and s.lookup(REF).order_id == 55
-    assert hw(tmp_path)["option_order_id"] == 55 and s.fence_rollback() is None
+    view = consume(s, order_id=55)["lane"]                  # P2a: before placeOrder, same transaction
+    assert (view["order_id"], view["client_id"], view["perm_id"], view["status"]) == (55, 7, None, "pending_send")
+    view = s.option_probe_transition(REF, "hold", at=AT)    # a raise after placeOrder: the orderId is known
+    assert (view["order_id"], view["client_id"], view["sent_ever"]) == (55, 7, False)
+    assert s.lookup(REF).order_id == 55 and hw(tmp_path)["option_order_id"] == 55
+    assert hw(tmp_path)["option_client_id"] == 7 and s.fence_rollback() is None
     assert read_option_probe(tmp_path / "orders.sqlite3")["order_id"] == 55
-    with pytest.raises(ValueError, match="different"):
-        s.option_probe_transition(REF, "open", at=AT, order_id=56)
-    assert s.option_probe_state()["status"] == "hold"                       # the refusal moved nothing
-    s.option_probe_transition(REF, "open", at=AT, order_id=55, perm_id=9001)
-    assert s.option_probe_state()["perm_id"] == 9001 and s.option_probe_state()["order_id"] == 55
-
-
-@pytest.mark.parametrize("bad", [True, 0, -3, 55.0, "55"])
-def test_an_order_id_is_a_strict_positive_int(tmp_path, bad):
-    s = store(tmp_path)
-    consume(s)
-    with pytest.raises(ValueError, match="positive int"):
-        s.option_probe_transition(REF, "sent", at=AT, order_id=bad)
+    with pytest.raises(TypeError):
+        s.option_probe_transition(REF, "open", at=AT, order_id=55)      # never rebound after the consume
+    s.option_probe_transition(REF, "open", at=AT, perm_id=9001)
     st = s.option_probe_state()
-    assert st["status"] == "pending_send" and st["order_id"] is None
+    assert (st["perm_id"], st["order_id"], st["sent_ever"]) == (9001, 55, True) and hw(tmp_path)["option_sent_ever"]
+
+
+@pytest.mark.parametrize("bad", [True, 0, -3, 55.0, "55", None])
+def test_the_consume_order_id_is_a_strict_positive_int(tmp_path, bad):
+    s = store(tmp_path)
+    with pytest.raises(ValueError, match="positive int"):
+        consume(s, order_id=bad)
+    st = s.option_probe_state()
+    assert st["status"] == "idle" and st["order_id"] is None and st["used"] == 0 and REF not in s.open_intents()
+
+
+@pytest.mark.parametrize("bad", [-1, True, "7", None])
+def test_the_consume_client_id_is_a_strict_non_negative_int(tmp_path, bad):
+    s = store(tmp_path)
+    o = order()
+    with pytest.raises(ValueError, match="clientId"):
+        s.consume_option_probe(o, client_id=bad, ticket_rev=s.option_probe_state()["ticket_rev"], at=o.at,
+                               submitted_at=o.at, order_id=55)
+    assert s.option_probe_state()["status"] == "idle"
 
 
 def test_a_fresh_lane_reads_order_id_and_close_as_none(tmp_path):
@@ -512,22 +579,30 @@ def test_a_fresh_lane_reads_order_id_and_close_as_none(tmp_path):
 
 
 # ------------------------------------------------------------------ (B) the durable close record (L1/L2)
+CLOSE_OIDS = {CLOSE: 77, CLOSE2: 78}
+
+
 def rec(**kw):
-    c = {"ref": CLOSE, "order_id": None, "perm_id": None, "limit": "-0.40", "prev_limit": None,
+    c = {"ref": CLOSE, "client_id": 7, "order_id": 77, "perm_id": None, "limit": "-0.40",
          "status": "pending_send", "tries": 1, "session": SESSION}
     c.update(kw)
     return c
 
 
-def intent(s, ref=CLOSE, limit=D("-0.40"), session=SESSION, at=AT):
-    return s.option_probe_close_intent(ref, limit=limit, session=session, at=at)
+def intent(s, ref=CLOSE, limit=D("-0.40"), session=SESSION, at=AT, order_id=None, client_id=7):
+    """P2a: the close's orderId (getReqId) and clientId are bound in the record, before placeOrder."""
+    if order_id is None:
+        tail = ref.rsplit("-", 1)[-1] if isinstance(ref, str) else ""
+        order_id = CLOSE_OIDS.get(ref) or (70 + int(tail) if tail.isdigit() else 70)
+    return s.option_probe_close_intent(ref, limit=limit, session=session, order_id=order_id, client_id=client_id,
+                                       at=at)
 
 
 def resend(s, old, new, limit, order_id, at=AT, session=SESSION):
-    """No modify in this release: a reprice is a new record after the old one is terminal."""
+    """No modify in this release: a reprice is cancel -> a new record after the old one is terminal."""
     s.option_probe_close_terminal(old, at=at, filled=False)
-    v = intent(s, new, limit, session=session, at=at)
-    s.option_probe_close_bind(new, order_id=order_id, perm_id=order_id + 9000, at=at)
+    v = intent(s, new, limit, session=session, at=at, order_id=order_id)
+    s.option_probe_close_bind(new, perm_id=order_id + 9000, at=at)
     return v
 
 
@@ -539,7 +614,7 @@ def test_close_pending_send_working_terminal_then_a_new_record_reprices_and_fill
     assert not hasattr(s, "option_probe_close_reprice")                      # no modify in this release
     v = s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)                # permId-first identity
     assert v["close"] == rec(perm_id=9100, status="working")
-    s.option_probe_close_bind(CLOSE, order_id=77, perm_id=9100, at=AT)       # the same value again is fine
+    s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)                    # the same value again is fine
     with pytest.raises(ValueError, match="different"):
         s.option_probe_close_bind(CLOSE, perm_id=9101, at=AT)
     with pytest.raises(ValueError, match="terminal"):
@@ -548,9 +623,13 @@ def test_close_pending_send_working_terminal_then_a_new_record_reprices_and_fill
     assert v["close"]["status"] == "terminal" and v["status"] == "open"
     with pytest.raises(ValueError, match="never sent twice"):
         intent(s, CLOSE)
-    v = intent(s, CLOSE2, "-0.30")                                            # the reprice = a new record
-    assert v["close"] == rec(ref=CLOSE2, limit="-0.30", prev_limit="-0.40", tries=2)
-    s.option_probe_close_bind(CLOSE2, order_id=78, perm_id=9102, at=AT)
+    with pytest.raises(ValueError, match="never reused"):
+        intent(s, CLOSE2, "-0.30", order_id=77)                               # the old close's orderId
+    with pytest.raises(ValueError, match="never reused"):
+        intent(s, CLOSE2, "-0.30", order_id=55)                               # the open's orderId
+    v = intent(s, CLOSE2, "-0.30")                                            # the reprice = cancel -> new record
+    assert v["close"] == rec(ref=CLOSE2, order_id=78, limit="-0.30", tries=2) and "prev_limit" not in v["close"]
+    s.option_probe_close_bind(CLOSE2, perm_id=9102, at=AT)
     assert REF not in s.open_intents()                                        # S3: resolved at open
     v = s.option_probe_close_terminal(CLOSE2, at=AT, filled=True)
     assert v["status"] == "closed" and v["close"]["status"] == "terminal" and v["close"]["ref"] == CLOSE2
@@ -566,21 +645,23 @@ def test_six_close_records_per_session_the_seventh_is_refused_and_a_new_session_
     s = store(tmp_path)
     opened(s)
     intent(s, "sa-opt-close-1")
-    s.option_probe_close_bind("sa-opt-close-1", order_id=71, at=AT)
+    s.option_probe_close_bind("sa-opt-close-1", at=AT)
     for n in range(2, 7):
         v = resend(s, f"sa-opt-close-{n - 1}", f"sa-opt-close-{n}", D("-0.40"), 70 + n)
         assert v["close"]["tries"] == n
     s.option_probe_close_terminal("sa-opt-close-6", at=AT, filled=False)
+    with pytest.raises(ValueError, match="never reused"):
+        intent(s, "sa-opt-close-9", order_id=72)                             # close-2's orderId, 4 records back
     with pytest.raises(ValueError, match="6 close tries"):
-        intent(s, "sa-opt-close-7")
+        intent(s, "sa-opt-close-7", order_id=81)
     assert s.option_probe_state()["close"]["tries"] == 6
     nxt = AT + timedelta(days=1)
-    v = intent(s, "sa-opt-close-7", session="2026-12-09", at=nxt)
+    v = intent(s, "sa-opt-close-7", session="2026-12-09", at=nxt, order_id=81)
     assert (v["close"]["tries"], v["close"]["session"]) == (1, "2026-12-09")
-    s.option_probe_close_bind("sa-opt-close-7", order_id=78, at=nxt)
+    s.option_probe_close_bind("sa-opt-close-7", at=nxt)
     s.option_probe_close_terminal("sa-opt-close-7", at=nxt, filled=False)
     with pytest.raises(ValueError, match="backwards"):
-        intent(s, "sa-opt-close-8")
+        intent(s, "sa-opt-close-8", order_id=82)
 
 
 @pytest.mark.parametrize("session,at", [("2026-12-09", AT), ("2026-12-8", AT), (DAY, AT),
@@ -638,15 +719,20 @@ def test_bind_and_terminal_are_strict_and_need_the_close_in_flight(tmp_path):
     s = store(tmp_path)
     opened(s)
     with pytest.raises(ValueError, match="in flight"):
-        s.option_probe_close_bind(CLOSE, order_id=77, at=AT)
+        s.option_probe_close_bind(CLOSE, at=AT)
     with pytest.raises(ValueError, match="in flight"):
         s.option_probe_close_terminal(CLOSE, at=AT, filled=False)
+    for bad in ({"order_id": True}, {"order_id": 0}, {"order_id": "77"}, {"client_id": -1}, {"client_id": True}):
+        with pytest.raises(ValueError, match="orderId"):
+            intent(s, **bad)
     intent(s)
-    for kw in ({}, {"order_id": True}, {"perm_id": 0}, {"order_id": "77"}):
+    for kw in ({"perm_id": 0}, {"perm_id": True}, {"perm_id": "9100"}):
         with pytest.raises(ValueError):
             s.option_probe_close_bind(CLOSE, at=AT, **kw)
+    with pytest.raises(TypeError):
+        s.option_probe_close_bind(CLOSE, order_id=77, at=AT)              # the orderId is bound at the intent
     with pytest.raises(ValueError, match="in flight"):
-        s.option_probe_close_bind(CLOSE2, order_id=77, at=AT)
+        s.option_probe_close_bind(CLOSE2, at=AT)
     for filled in (1, "yes", None):
         with pytest.raises(ValueError, match="bool"):
             s.option_probe_close_terminal(CLOSE, at=AT, filled=filled)
@@ -684,7 +770,7 @@ def test_boot_holds_the_lane_on_a_pending_send_close_and_only_the_audited_clear_
     with pytest.raises(ValueError, match="open"):
         intent(r, CLOSE2)
     with pytest.raises(ValueError, match="in flight"):
-        r.option_probe_close_bind(CLOSE2, order_id=78, at=AT)
+        r.option_probe_close_bind(CLOSE2, at=AT)
     proof = {"by": "operator", "at": "2026-12-08T15:59:00+00:00", "open_orders": "none",
              "completed_orders": "none", "executions": "none"}
     for bad in ({**proof, "executions": "1"}, {**proof, "by": "x"}, {**proof, "at": "2026-12-08T15:59:00"},
@@ -692,7 +778,12 @@ def test_boot_holds_the_lane_on_a_pending_send_close_and_only_the_audited_clear_
         with pytest.raises(ValueError):
             r.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=bad)
     v = r.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=proof)
-    assert v["close"] == rec(status="terminal") and v["status"] == "hold"    # the try stays counted
+    assert v["close"] == rec(status="cleared") and v["status"] == "hold"     # ids kept, the try stays counted
+    assert hooks.close_record_problem(v["close"]) == "" and hw(tmp_path)["option_close"]["status"] == "cleared"
+    with pytest.raises(ValueError, match="in flight"):
+        r.option_probe_close_terminal(CLOSE, at=AT, filled=True)            # cleared is finished
+    with pytest.raises(ValueError, match="pending_send"):
+        r.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=proof)
     r.option_probe_transition(REF, "open", at=AT)                            # its own proven transition
     assert intent(r, CLOSE2)["close"]["tries"] == 2
 
@@ -701,7 +792,7 @@ def test_a_working_close_at_boot_keeps_the_lane_open_and_the_clear_refuses_a_sen
     s = store(tmp_path)
     opened(s)
     intent(s)
-    s.option_probe_close_bind(CLOSE, order_id=77, at=AT)
+    s.option_probe_close_bind(CLOSE, at=AT)
     r = reopen(tmp_path, s)
     v = r.option_probe_boot(at=AT)
     assert v["status"] == "open" and v["close"]["status"] == "working"
@@ -709,6 +800,23 @@ def test_a_working_close_at_boot_keeps_the_lane_open_and_the_clear_refuses_a_sen
              "completed_orders": "none", "executions": "none"}
     with pytest.raises(ValueError, match="pending_send"):
         r.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=proof)
+
+
+def test_the_close_clear_is_refused_once_the_close_has_a_perm_id(tmp_path, monkeypatch):
+    s = store(tmp_path)
+    opened(s)
+    intent(s)
+    s.option_probe_transition(REF, "hold", at=AT)
+    c = dict(s.option_probe_state()["close"], perm_id=9100)     # pending_send + permId: no store verb writes
+    s._db.execute("UPDATE option_probe SET close=? WHERE id=1", (json.dumps(c),))   # it (bind -> working)
+    proof = {"by": "operator", "at": "2026-12-08T15:59:00+00:00", "open_orders": "none",
+             "completed_orders": "none", "executions": "none"}
+    with pytest.raises(SendRefused):                             # first line: the mirror differs
+        s.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=proof)
+    monkeypatch.setattr(s, "_lane_gate", lambda db: None)        # second line: the clear's own predicate
+    with pytest.raises(ValueError, match="permId"):
+        s.option_probe_close_clear(CLOSE, by="operator", at=AT, proof=proof)
+    assert s.option_probe_state()["close"]["status"] == "pending_send"
 
 
 def test_boot_reads_a_malformed_close_as_failure_and_rolled_back(tmp_path):
@@ -724,10 +832,11 @@ def test_boot_reads_a_malformed_close_as_failure_and_rolled_back(tmp_path):
         s.option_probe_close_terminal(CLOSE, at=AT, filled=False)
 
 
-@pytest.mark.parametrize("bad", [rec(status="active"), rec(prev_limit="0.10"), rec(tries=7), rec(tries=-1),
-                                 rec(session="2026-12-12"), rec(limit="-0.4"), rec(prev_limit="-.40"),
-                                 {**rec(), "active": True}, {k: v for k, v in rec().items() if k != "prev_limit"},
-                                 rec(limit=-0.4), rec(order_id=0), rec(session="2026-12-8")])
+@pytest.mark.parametrize("bad", [rec(status="active"), {**rec(), "prev_limit": None}, rec(tries=7), rec(tries=0),
+                                 rec(tries=-1), rec(session="2026-12-12"), rec(limit="-0.4"), rec(limit="0.10"),
+                                 {**rec(), "active": True}, {k: v for k, v in rec().items() if k != "client_id"},
+                                 rec(limit=-0.4), rec(order_id=0), rec(order_id=None), rec(client_id=None),
+                                 rec(client_id=-1), rec(status="cleared", perm_id=9100), rec(session="2026-12-8")])
 def test_a_close_record_of_any_other_shape_is_refused(tmp_path, bad):
     from stock_agent.ibkr.orders_store import load_close
     with pytest.raises((ValueError, TypeError)):
@@ -738,15 +847,15 @@ def test_every_close_record_the_store_writes_passes_the_hooks_read_contract(tmp_
     from stock_agent.ibkr.option_probe_hooks import close_record_problem
     s = store(tmp_path)
     opened(s)
-    seen = [intent(s, limit=D("-0"))["close"], s.option_probe_close_bind(CLOSE, order_id=77, at=AT)["close"],
+    seen = [intent(s, limit=D("-0"))["close"], s.option_probe_close_bind(CLOSE, at=AT)["close"],
             s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)["close"],
             s.option_probe_close_terminal(CLOSE, at=AT, filled=False)["close"], intent(s, CLOSE2, D("-1.25"))["close"]]
     seen.append(hw(tmp_path)["option_close"])
     seen.append(read_option_probe(tmp_path / "orders.sqlite3")["close"])
     for c in seen:
-        assert close_record_problem(c) == "" and set(c) == {"ref", "order_id", "perm_id", "limit", "prev_limit",
+        assert close_record_problem(c) == "" and set(c) == {"ref", "client_id", "order_id", "perm_id", "limit",
                                                             "status", "tries", "session"}
-    assert (seen[0]["limit"], seen[4]["limit"], seen[4]["prev_limit"]) == ("0.00", "-1.25", "0.00")
+    assert (seen[0]["limit"], seen[4]["limit"], seen[4]["tries"]) == ("0.00", "-1.25", 2)
 
 
 def test_a_weekend_session_close_is_refused(tmp_path):
@@ -765,7 +874,7 @@ def test_a_tampered_close_mirror_reads_as_rolled_back_and_refuses_close_writes(t
     intent(s)
     _tamper(tmp_path, option_close=rec(tries=6))
     assert "option_close" in (s.fence_rollback() or "")
-    for fn in (lambda: s.option_probe_close_bind(CLOSE, order_id=77, at=AT),
+    for fn in (lambda: s.option_probe_close_bind(CLOSE, at=AT),
                lambda: s.option_probe_close_terminal(CLOSE, at=AT, filled=True),
                lambda: intent(s, CLOSE2)):
         with pytest.raises(SendRefused):
@@ -774,14 +883,10 @@ def test_a_tampered_close_mirror_reads_as_rolled_back_and_refuses_close_writes(t
 
 def test_restoring_an_older_db_keeps_the_sidecar_order_id_and_close_lock_at_clear(tmp_path):
     s = store(tmp_path)
-    consume(s)
-    s.option_probe_transition(REF, "sent", at=AT, perm_id=9001)
-    s.option_probe_transition(REF, "open", at=AT)
-    backup(tmp_path)                                                # open, no orderId, no close
-    s.option_probe_transition(REF, "hold", at=AT, order_id=55)
-    s.option_probe_transition(REF, "open", at=AT)
+    opened(s)
+    backup(tmp_path)                                                # open, no close
     intent(s)
-    s.option_probe_close_bind(CLOSE, order_id=77, perm_id=9100, at=AT)
+    s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)
     want = s.option_probe_state()["close"]
     r = restore(tmp_path, s)
     assert r.fence_rollback() is not None and r.option_probe_state()["close"] is None
@@ -809,7 +914,7 @@ def test_a_pending_send_close_at_clear_puts_the_lane_on_hold(tmp_path):
 def test_two_order_ids_for_one_order_at_clear_put_the_lane_on_hold(tmp_path):
     s = store(tmp_path)
     opened(s)
-    _tamper(tmp_path, option_order_id=99)
+    _tamper(tmp_path, option_order_id=99, option_client_id=7)
     assert "option_order_id" in (s.fence_rollback() or "")
     s.fence_operator(by="operator", at=AT, clear_rollback=True)
     st = s.option_probe_state()
@@ -820,7 +925,7 @@ def test_clear_keeps_the_higher_tries_and_the_unfinished_status_of_the_same_clos
     s = store(tmp_path)
     opened(s)
     intent(s, "sa-opt-close-1")
-    s.option_probe_close_bind("sa-opt-close-1", order_id=71, at=AT)
+    s.option_probe_close_bind("sa-opt-close-1", at=AT)
     for n in range(2, 5):
         resend(s, f"sa-opt-close-{n - 1}", f"sa-opt-close-{n}", D("-0.40"), 70 + n)
     last = s.option_probe_state()["close"]
@@ -844,7 +949,7 @@ def test_an_option_lane_table_from_before_the_close_columns_is_migrated(tmp_path
     assert got["order_id"] is None and got["close"] is None and got["status"] == "idle"
     s = SqliteOrderStore(p)
     cols = {r[1] for r in s._db.execute("PRAGMA table_info(option_probe)")}
-    assert {"order_id", "close"} <= cols and s.option_probe_state()["close"] is None
+    assert {"close", "frozen"} <= cols and "order_id" not in cols and s.option_probe_state()["close"] is None
 
 
 # ------------------------------------------------------------------ options risk review S1-S4 + P1 (3 Dec)
@@ -909,11 +1014,13 @@ def test_s2_an_unknown_sidecar_over_an_idle_lane_freezes_until_the_audited_accou
         s.fence_operator(by="operator", at=AT, set_stage=2)
     with pytest.raises(ValueError, match="frozen"):
         s.option_probe_operator(by="operator", at=AT, revoke=True)
+    with pytest.raises(ValueError, match="frozen"):
+        s.option_probe_operator(by="operator", at=AT, clear_no_send=PROOF)    # only the account-wide unfreeze
     for bad in ({**PROOF, "positions": "1"}, {**PROOF, "by": "x"}, {**PROOF, "at": "2026-12-08T15:59:00"},
                 {k: v for k, v in PROOF.items() if k != "positions"}):
         with pytest.raises(ValueError):
-            s.option_probe_operator(by="operator", at=AT, clear_no_send=bad)
-    s.option_probe_operator(by="operator", at=AT, clear_no_send=PROOF)
+            s.option_probe_operator(by="operator", at=AT, unfreeze=bad)
+    s.option_probe_operator(by="operator", at=AT, unfreeze=PROOF)
     st = s.option_probe_state()
     assert (st["frozen"], st["status"], st["locked"]) == (0, "idle", 1) and hw(tmp_path)["option_frozen"] == 0
     assert op.m9_lane_freeze_reason(st) is None and s.fence_rollback() is None
@@ -1000,21 +1107,28 @@ def test_s4_an_unreadable_sidecar_reads_as_hold(tmp_path):
     assert got["rolled_back"] and got["status"] == "hold"
 
 
-def test_p1_clear_no_send_is_refused_once_a_broker_id_or_a_send_was_recorded(tmp_path):
+def test_p1_clear_no_send_is_refused_once_a_perm_id_or_a_send_was_recorded(tmp_path):
     s = store(tmp_path)
     consume(s)
-    s.option_probe_transition(REF, "hold", at=AT, order_id=55)
-    with pytest.raises(ValueError, match="broker id"):
-        s.option_probe_operator(by="operator", at=AT, clear_no_send=PROOF)
+    s.option_probe_transition(REF, "hold", at=AT)
+    proof = xproof(s)                                      # minted while never sent, no permId
+    t3 = tmp_path / "c"
+    t3.mkdir()
+    s3 = store(t3)
+    consume(s3)
+    s3.option_probe_transition(REF, "hold", at=AT, perm_id=9001)   # a lookup on hold found a permId
+    with pytest.raises(ValueError, match="permId or was sent"):
+        s3.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
     t = tmp_path / "b"
     t.mkdir()
     s2 = store(t)
     consume(s2)
     s2.option_probe_transition(REF, "sent", at=AT)
     s2.option_probe_transition(REF, "hold", at=AT)
-    with pytest.raises(ValueError, match="sent / open"):
-        s2.option_probe_operator(by="operator", at=AT, clear_no_send=PROOF)
-    assert s2.option_probe_state()["status"] == "hold" and REF in s2.open_intents()
+    with pytest.raises(ValueError, match="permId or was sent"):
+        s2.option_probe_operator(by="operator", at=AT, clear_no_send=proof)
+    for x in (s2, s3):
+        assert x.option_probe_state()["status"] == "hold" and REF in x.open_intents()
 
 
 def test_p1_a_pre_allocated_order_id_is_durable_in_the_consume(tmp_path):
@@ -1024,10 +1138,9 @@ def test_p1_a_pre_allocated_order_id_is_durable_in_the_consume(tmp_path):
     unconsumed(s)
     consume(s, order_id=55)
     assert s.option_probe_state()["order_id"] == 55 and s.lookup(REF).order_id == 55
-    assert hw(tmp_path)["option_order_id"] == 55
-    with pytest.raises(ValueError, match="different"):
-        s.option_probe_transition(REF, "sent", at=AT, order_id=56)
-    s.option_probe_transition(REF, "sent", at=AT, order_id=55, perm_id=9001)
+    assert hw(tmp_path)["option_order_id"] == 55 and hw(tmp_path)["option_client_id"] == 7
+    s.option_probe_transition(REF, "sent", at=AT, perm_id=9001)
+    assert s.option_probe_state()["sent_ever"] is True
 
 
 def test_p1_a_replacement_ticket_starts_without_the_old_order_id(tmp_path):
