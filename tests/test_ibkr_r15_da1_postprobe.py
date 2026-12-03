@@ -331,6 +331,7 @@ def test_r1_the_scheduler_monitor_runs_per_generation_event_and_60s_whatever_rth
                            _probe_monitor_mark=None, PROBE_MONITOR_REFRESH_S=60.0, mark=0,
                            engine=SimpleNamespace(recheck_probe_stops=recheck), _alert=alert)
     fake.broker = SimpleNamespace(post_probe_hold_reason=None, probe_event_mark=lambda: fake.mark)
+    fake._probe_monitor_invalidate = lambda why: StockAgentScheduler._probe_monitor_invalidate(fake, why)
     fake._session_broker = lambda: True
     fake._broker_read_generation = lambda: fake.gen               # ready; writable is NOT consulted
     mon = StockAgentScheduler._monitor_probe_stops

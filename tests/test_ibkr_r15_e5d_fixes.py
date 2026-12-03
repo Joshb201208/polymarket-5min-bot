@@ -268,7 +268,7 @@ def test_c_closed_is_quiet_only_on_an_exact_flat_proof(world, tmp_path, monkeypa
     assert eng.ledger.open_position_meta("SPYX") is None and meta is not None
     asked = []
 
-    async def verify_probe_flat(symbol):
+    async def verify_probe_flat(symbol, ref=None):
         asked.append(symbol)
         return flat
     eng.broker.verify_probe_flat = verify_probe_flat

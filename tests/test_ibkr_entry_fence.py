@@ -251,8 +251,11 @@ def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(t
         with pytest.raises(BrokerError, match="stage 1"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
         assert ib2.placed == []
-        await c2.submit_order(_exit())                                # exits are never fenced
-        assert len(ib2.placed) == 1
+        # risk on 335cbf1 (1): after a restart with the probe consumed, EVERY write is held for
+        # the staffed broker route (exits and own cancels too); the fence itself never blocks exits
+        with pytest.raises(BrokerError, match="own cancels too"):
+            await c2.submit_order(_exit())
+        assert ib2.placed == []
         await c2.aclose()
     run(go())
 
@@ -1034,7 +1037,7 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
             await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib2))
             await c2.entry_stage_action(by="operator", resubmit_off=True)
-        with pytest.raises(BrokerError, match="clear_rollback"):      # N4: no order of any kind
+        with pytest.raises(BrokerError, match="ambiguous.*own cancels too"):   # N4 + risk 335cbf1 (1)
             await c2.submit_order(_exit(cid="sa-exit-r"))
         assert ib2.placed == []
         st = await c2.entry_stage_action(by="operator", clear_rollback=True)
@@ -1047,8 +1050,11 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
         with pytest.raises(ValueError, match="not available in this release"):   # stage 1 only
             await c2.entry_stage_action(by="operator", set_stage=2)
-        await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits go again after the clear
-        assert len(ib2.placed) == 1
+        # risk on 335cbf1 (1): the probe was consumed (no refund): every write stays held after
+        # the clear, exits and own cancels too, for the staffed broker route
+        with pytest.raises(BrokerError, match="own cancels too"):
+            await c2.submit_order(_exit(cid="sa-exit-r"))
+        assert ib2.placed == []
         await c2.aclose()
     run(go())
 

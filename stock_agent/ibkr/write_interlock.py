@@ -210,6 +210,10 @@ def cas(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **
             raise RuntimeError("a record with a start proof in progress never returns to clean or cleared")
         if state in (HELD, FAULT):
             carried["proof_started"] = rec["proof_started"]      # kept for audit
+    if rec.get("post_probe"):                    # risk on 335cbf1 (1): the all-writes hold sticks
+        if state in (CLEAN, CLEARED, RUNNING):
+            raise RuntimeError("a post-probe hold never returns to clean, cleared or running")
+        carried["post_probe"] = True
     for k in IMMUTABLE:
         if k in extra and k in carried and extra[k] != carried[k]:
             raise RuntimeError(f"the interlock {k} is immutable within an epoch")

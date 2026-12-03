@@ -455,7 +455,9 @@ def test_a_spent_ticket_is_never_replayed(tmp_path, dress):
         ib, c, _s = await _boot(data)
         try:
             assert not c._interlock_armed and _rec(_p(data))["state"] == wil.HELD
-            assert "spent" in _rec(_p(data))["why"]
+            why = _rec(_p(data))["why"]                 # risk on 335cbf1 (1): a consumed probe holds at load
+            assert "spent" in why or "probe was sent on this orders DB" in why or "a probe may have been sent" in why
+            assert _rec(_p(data)).get("post_probe") is True
         finally:
             await c.aclose()
             c.orders.close()

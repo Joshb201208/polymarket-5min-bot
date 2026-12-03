@@ -24,6 +24,13 @@ from typing import Any
 
 from stock_agent.ibkr.ports import LatchDeferred, LatchWalFailed  # noqa: F401 - re-exported
 
+
+def _errno_tag(e: BaseException) -> str:
+    """Security S3: the errno name of an OSError, never its text (paths)."""
+    import errno as _errno
+    n = getattr(e, "errno", None) if isinstance(e, OSError) else None
+    return f" {_errno.errorcode.get(n, n)}" if n is not None else ""
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
   client_order_id TEXT PRIMARY KEY,
@@ -245,6 +252,12 @@ class _EntryIntents:
             out[ref] = (c0 + Decimal(cost), m0 + Decimal(margin))
         return out
 
+    def sell_refs(self, con_id: int) -> list[str]:
+        """Every own SELL reservation ref ever made for this conId (released or not)."""
+        return [r[0] for r in self._db.execute(  # type: ignore[attr-defined]
+            "SELECT DISTINCT client_order_id FROM sell_intents WHERE con_id=? ORDER BY client_order_id",
+            (int(con_id),))]
+
     def open_sell_intents(self) -> dict[str, tuple[str, Decimal, int]]:
         """M8: ref -> (symbol, full original quantity, conId) of every unreleased sell."""
         out: dict[str, tuple[str, Decimal, int]] = {}
@@ -306,7 +319,8 @@ class _EntryIntents:
         try:
             path = self._latch_wal_write(ev)
         except Exception as e:  # noqa: BLE001 - risk (b): typed for the write interlock
-            raise LatchWalFailed(f"sell-evidence write-ahead file not written ({type(e).__name__}: {e})") from e
+            raise LatchWalFailed("sell-evidence write-ahead file not written "
+                                 f"({type(e).__name__}{_errno_tag(e)})") from e
         got = self._latch_tx(perm=perm, client_id=client_id, order_id=order_id, filled=filled, terminal=terminal,
                              at=at, ref=ref, con_id=con_id, status=status, remaining=remaining,
                              invalid=invalid)                   # raises: the file stays (replayed later)

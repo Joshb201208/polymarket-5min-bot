@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import asyncio
+import time as _time
 import contextlib
 import logging
 import math
@@ -855,6 +856,7 @@ class ExecutionEngine:
             return res
 
     PROBE_PROOF_KEY = "ibkr_probe_stop_proven:"
+    PROBE_PROOF_MAX_AGE_S = 60.0     # risk on 335cbf1 (4): an older strict stop proof is no proof
     _PROBE_DONE_NO_FILL = frozenset({IntentStatus.REJECTED, IntentStatus.SKIPPED, IntentStatus.EXPIRED,
                                      IntentStatus.CANCELLED})
 
@@ -902,7 +904,15 @@ class ExecutionEngine:
         epoch = self._coverage_epoch()
         if epoch is None:
             return True
-        return isinstance(proof, dict) and proof.get("epoch") == epoch
+        if not (isinstance(proof, dict) and proof.get("epoch") == epoch):
+            return False
+        # risk on 335cbf1 (4): proof age is a hard validity limit, on this process's monotonic
+        # clock (the epoch already ties a proof to this process and connection generation)
+        mono = proof.get("mono")
+        if type(mono) not in (int, float):
+            return False
+        age = _time.monotonic() - float(mono)
+        return 0 <= age <= self.PROBE_PROOF_MAX_AGE_S
 
     def filled_probes(self) -> list[OrderIntent]:
         """Risk (c): every probe intent that may still hold a share (any fill, not proven
@@ -973,8 +983,11 @@ class ExecutionEngine:
         try:
             if self.ledger.open_position_meta(it.symbol) is not None:
                 return False
-            if await flat(it.symbol) is not None:
+            epoch = self._coverage_epoch()
+            if await flat(it.symbol, it.client_order_id) is not None:
                 return False
+            if self._coverage_epoch() != epoch or self.ledger.open_position_meta(it.symbol) is not None:
+                return False                    # risk on 335cbf1 (4): changed during the proof = discarded
             self._kv_set(self.PROBE_PROOF_KEY + str(it.client_order_id),
                          {"at": self.now().isoformat(), "symbol": it.symbol, "settled": True})
             return True
@@ -1042,10 +1055,12 @@ class ExecutionEngine:
             why = (await verify(symbol, stop) if verify is not None else "this broker cannot prove a probe stop")
         except Exception as e:  # noqa: BLE001 - unknown coverage = not protected
             why = f"the stop could not be verified ({type(e).__name__})"
+        if why is None and self._coverage_epoch() != epoch:   # risk on 335cbf1 (4): stale = discarded
+            why = "the connection changed during the stop proof"
         if why is None:
             try:
                 self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
-                                                          "epoch": epoch})
+                                                          "epoch": epoch, "mono": _time.monotonic()})
                 return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"

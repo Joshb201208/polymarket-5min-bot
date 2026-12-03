@@ -431,9 +431,10 @@ def test_n4_mf4_an_older_db_under_the_current_sidecar_sends_nothing_until_cleare
         await c2.get_account()
         assert c2.orders.fence_rollback() is not None
         assert any(a[0] == "critical" and "rolled back" in a[1] for a in alerts)
-        with pytest.raises(BrokerError, match="clear_rollback"):
+        # risk on 335cbf1 (1) addendum: a rollback at start holds EVERY write in this process
+        with pytest.raises(BrokerError, match="ambiguous.*own cancels too"):
             await c2.submit_order(_exit(qty=29, cid="sa-exit-29b"))
-        with pytest.raises(BrokerError, match="clear_rollback"):
+        with pytest.raises(BrokerError, match="ambiguous.*own cancels too"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-buy-1"))
         with pytest.raises(BrokerError, match="working order"):       # needs zero working orders
             await c2.entry_stage_action(by="operator", clear_rollback=True)
@@ -443,7 +444,7 @@ def test_n4_mf4_an_older_db_under_the_current_sidecar_sends_nothing_until_cleare
         assert st["stage"] == 1 and st["ticket"] is None
         # N4a: empty lists and positions do not release the lost identity
         assert [q["client_order_id"] for q in c2.orders.quarantined()] == ["sa-exit-29"]
-        with pytest.raises(BrokerError, match="quarantined"):
+        with pytest.raises(BrokerError, match="own cancels too"):    # held (the lost id stays quarantined)
             await c2.submit_order(_exit(qty=29, cid="sa-exit-29c"))
         assert ib2.placed == []
         # W9 (step-back): a lost-send identity is never auto-released from ref-only evidence;
@@ -453,9 +454,17 @@ def test_n4_mf4_an_older_db_under_the_current_sidecar_sends_nothing_until_cleare
         assert ib2.placed == []
         await c2.entry_stage_action(by="operator", clean_boundary=CLEAN)
         assert c2.orders.quarantined() == []
-        await c2.submit_order(_exit(qty=29, cid="sa-exit-29d"))
-        assert len(ib2.placed) == 1
-        await c2.aclose()
+        with pytest.raises(BrokerError, match="own cancels too"):       # still held in this process
+            await c2.submit_order(_exit(qty=29, cid="sa-exit-29d"))
+        assert ib2.placed == []
+        # risk on 335cbf1 (1) addendum: the ambiguous-DB hold is durable (post_probe in the
+        # record): a restart stays held; only a new empty epoch's bootstrap starts over
+        c3 = await _restart(tmp_path, c2, ib2)
+        assert "durable all-writes hold" in (c3.post_probe_hold_reason or "")
+        with pytest.raises(BrokerError, match="own cancels too"):
+            await c3.submit_order(_exit(qty=29, cid="sa-exit-29d"))
+        assert ib2.placed == []
+        await c3.aclose()
     run(go())
 
 

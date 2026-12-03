@@ -39,7 +39,7 @@ _BARE_KV_SECRET_RE = re.compile(
 )
 # Case-sensitive uppercase prefix so lowercase hex digests (e.g. fa0123456789) and
 # 21-char OCC symbols (e.g. U261218C00025000, no word boundary after date) never match.
-_IBKR_ACCOUNT_ID_RE = re.compile(r"\b(?:DU|DF|FA|U)\d{6,10}\b")
+_IBKR_ACCOUNT_ID_RE = re.compile(r"\b(?:DU|DF|FA|U|F|I)\d{6,10}\b")   # security S2: F/I subaccounts too
 _HEADER_SCHEME_KV_RE = re.compile(
     r"(?i)(\bauthorization\s*[:=]\s*)(?:(?:bearer|bot|basic|token)\s+)?([^\s,'\"<>};]+)"
 )

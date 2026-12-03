@@ -70,6 +70,17 @@ from stock_agent.trial_metrics import collect_trial_metrics, install_broker_quot
 
 logger = logging.getLogger(__name__)
 
+
+def _exc_text(exc: BaseException) -> str:
+    """Security S3 on 335cbf1: page text for an IBKR probe-path exception: our own typed
+    BrokerError / ExecutionError message, else only the class (and errno) name, never raw
+    SDK / OS text."""
+    from stock_agent.broker import BrokerError
+    from stock_agent.ibkr.session import exc_name
+    if isinstance(exc, BrokerError):
+        return f"{type(exc).__name__}: {exc}"
+    return exc_name(exc)
+
 try:
     ET = ZoneInfo("US/Eastern")
 except KeyError:
@@ -2044,19 +2055,39 @@ class StockAgentScheduler:
                or self._probe_monitor_at is None or now - self._probe_monitor_at >= self.PROBE_MONITOR_REFRESH_S)
         if not due:
             return
-        self._probe_monitor_generation, self._probe_monitor_at = generation, now
+        # risk on 335cbf1 (4): the mark from BEFORE the proof, so an event during it re-runs next tick
+        self._probe_monitor_generation, self._probe_monitor_at, self._probe_monitor_mark = generation, now, mark
+        failed: str | None = None
         try:
             async with asyncio.timeout(30):
                 await self.engine.recheck_probe_stops(refresh=True)
+        except asyncio.CancelledError:          # risk (3): revoked BEFORE the cancellation propagates
+            self._probe_monitor_invalidate("the probe stop re-check was cancelled")
+            raise
         except Exception as exc:  # noqa: BLE001 - unverified coverage pages; entries stay frozen
+            failed = type(exc).__name__
+            self._probe_monitor_invalidate(f"the probe stop re-check did not complete ({failed})")
+        else:
+            if self._broker_read_generation() != generation:     # (4): a stale result is never kept
+                failed = "the connection changed during it"
+                self._probe_monitor_generation = None
+                self._probe_monitor_invalidate("the connection changed during the probe stop re-check")
+        if failed is not None:
             await self._alert("critical", "IBKR probe stop re-check failed",
-                              f"The read-only stop check failed ({type(exc).__name__}); the probe stop is "
+                              f"The read-only stop check failed ({failed}); the probe stop is "
                               "unverified. New entries are paused; check IBKR now.",
                               key="ibkr-probe-monitor")
-        try:                                    # our own reads' events do not re-trigger
-            self._probe_monitor_mark = mark_fn() if callable(mark_fn) else None
-        except Exception:  # noqa: BLE001
-            self._probe_monitor_mark = object()
+
+    def _probe_monitor_invalidate(self, why: str) -> None:
+        """Risk on 335cbf1 (3): a re-check that timed out, was cancelled or went stale revokes
+        every stored stop proof (KV failed + entry freeze), whatever the generation."""
+        self._probe_monitor_at = None
+        invalidate = getattr(self.engine, "invalidate_probe_proofs", None)
+        try:
+            if callable(invalidate):
+                invalidate(why)
+        except Exception:  # noqa: BLE001 - the page still goes; the KV read fails closed
+            logger.exception("probe proof invalidation failed")
 
     async def _drive_order_lane(self, now: datetime):
         if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:
@@ -2401,7 +2432,7 @@ class StockAgentScheduler:
         try:      # risk (c): durable, every cycle and so every boot; never blocks exits
             await self.engine.recheck_probe_stops()
         except Exception as exc:  # noqa: BLE001 - the ledger state still blocks entries
-            await self._alert("critical", "IBKR probe stop check failed", f"{type(exc).__name__}: {exc}",
+            await self._alert("critical", "IBKR probe stop check failed", _exc_text(exc),
                               key="ibkr-probe-recheck")
         await self._maybe_send_probe()
         try:
@@ -2428,7 +2459,7 @@ class StockAgentScheduler:
         except Exception as exc:  # noqa: BLE001 - reported, never retried blindly
             self._broker_protection_key = None     # risk (4): it may have reached IBKR; never "not sent"
             await self._alert("critical", "IBKR stage 1 probe attempt failed",
-                              f"{type(exc).__name__}: {exc}. If it reached IBKR it is resolved every tick and "
+                              f"{_exc_text(exc)}. If it reached IBKR it is resolved every tick and "
                               "new entries stay frozen until its stop is proven; check IBKR.",
                               key="ibkr-probe-send")
             return
