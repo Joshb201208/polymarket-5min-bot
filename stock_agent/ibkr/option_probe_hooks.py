@@ -398,7 +398,7 @@ def _iso_day(v: Any) -> date | None:
 
 
 CLOSE_RECORD_KEYS = frozenset({"ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session"})
-CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal"})
+CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal", "cleared"})
 _PENNY_STR = re.compile(r"-?[0-9]+\.[0-9]{2}")
 
 
@@ -426,6 +426,8 @@ def close_record_problem(close: Any) -> str:
         return "close record order_id / client_id malformed"
     if close["perm_id"] is not None and _pos_int(close["perm_id"]) is None:
         return "close record perm_id malformed"
+    if close["status"] == "cleared" and close["perm_id"] is not None:
+        return "a cleared close record must never have had a permId"
     if not _penny_credit(close["limit"]):
         return "close record limit malformed"
     if type(close["status"]) is not str or close["status"] not in CLOSE_STATUSES:
@@ -508,6 +510,8 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
     if tries is None:
         return LadderStep("hold", "close record try counter or session malformed")
     if own.close_trade is not None:
+        if close is not None and close.get("status") == "cleared":
+            return LadderStep("hold", "a close audited as never sent is visible at the broker")
         if not want_reprice:
             return LadderStep("wait", "our close is working")
         if tries >= CLOSE_TRIES_PER_SESSION:
@@ -516,7 +520,11 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
         if oid is None or cid is None or cid != close.get("client_id") or oid != close.get("order_id"):
             return LadderStep("hold", "our working close cannot be cancelled by orderId from this client")
         return LadderStep("cancel", order_id=oid)
-    if close is not None:
+    if close is not None and close.get("status") != "cleared":
+        # "cleared" = the audited operator route (store option_probe_close_clear) proved a
+        # pending_send close never reached the broker (no permId; open/completed/executions
+        # all 'none'). Every fresh check below (no own/foreign order, journal, exact +1/-1,
+        # cap) still runs, so a close that did fill or is working still holds.
         why = _resend_proven(lane, close, evidence)
         if why:
             return LadderStep("hold", f"{why}; no second close")

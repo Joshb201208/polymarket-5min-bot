@@ -570,3 +570,13 @@ def test_sent_requires_a_bound_order_id():
     with pytest.raises(ValueError, match="bind the orderId"):
         op.transition(raw, "sent", ref=REF)
     assert op.transition(_lane("pending_send"), "sent", ref=REF)["sent_ever"] is True
+
+
+def test_audited_cleared_close_record_allows_a_fresh_close_but_every_fresh_check_still_runs():
+    cleared = dict(CLOSE_REC, status="cleared", perm_id=None)
+    assert step([], close=cleared).action == "send"                     # no broker evidence can exist
+    assert step([], close=dict(cleared, perm_id=55)).action == "hold"   # had a permId: never clearable
+    assert step([close_rb()], close=cleared).action == "hold"           # it did reach the broker
+    assert step([], close=cleared, positions=[]).action == "hold"       # it filled
+    assert step([], close=cleared, journal=False).action == "hold"
+    assert step([], close=dict(cleared, tries=6)).action == "exhausted"
