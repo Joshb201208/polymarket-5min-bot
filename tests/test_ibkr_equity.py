@@ -45,7 +45,8 @@ def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
     ib = MiniIB(accounts, **ib_kw)
     s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
                      gateway_mode_file=_MARKER["path"])
-    c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01)
+    # the client's local clock follows the fake gateway's (a skew test moves one of them)
+    c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
     return ib, c
 
 
@@ -660,10 +661,12 @@ def test_lookup_after_midnight_uses_the_recorded_qty():
 def test_accrued_cash_and_dividend_are_exposed():
     async def go():
         ib, c = make()
+        c._account_mapper = lambda rows, **kw: "ACCOUNT"
         await c.connect()
         ib.values += [AccountValue(LIVE, "AccruedCash", "-1.25", "USD"),
                       AccountValue(LIVE, "AccruedDividend", "3.50", "USD"),
                       AccountValue(LIVE, "AccruedCash", "9", "SGD")]
+        await c.get_account()                 # rows come from the last proven account read
         got = c.accrued_usd()
         assert str(got["AccruedCash"]) == "-1.25" and str(got["AccruedDividend"]) == "3.50"
         await c.aclose()

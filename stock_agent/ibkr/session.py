@@ -103,6 +103,8 @@ class IbkrSession:
         self._marker = marker
         self.marker_latched_generation = -1  # generation on which all markers were last seen valid
         self._marker_alerted: set[str] = set()
+        # key -> reason: new (non-risk-reducing) writes refused; exits and stops still go.
+        self.entry_blocks: dict[str, str] = {}
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         self.settings = settings
         self._sleep = sleep
@@ -235,6 +237,16 @@ class IbkrSession:
                               path=f"ibkr:{op}")
         return self.connection_generation
 
+    def block_entries(self, key: str, reason: str, title: str, body: str) -> None:
+        """Pause new trades only (exits, stops and own cancels still go) and alert once."""
+        self.entry_blocks[key] = reason
+        self._say("critical", title, body, key)
+
+    def unblock_entries(self, key: str) -> None:
+        if self.entry_blocks.pop(key, None) is not None:
+            logger.warning("IBKR new trades resumed: %s cleared", key)
+        self._marker_alerted.discard(key)
+
     def marker(self) -> MarkerState:
         """Current gateway health marker state; latches the generation it was valid on."""
         try:
@@ -283,6 +295,9 @@ class IbkrSession:
                           f"{m.reason}. New trades blocked; exits and stops still attempted.", "degraded")
         else:
             self._marker_alerted.discard("exits_blocked")
+        if not risk_reducing and self.entry_blocks:
+            raise BrokerError("guard", "IBKR new trades paused: " + "; ".join(sorted(self.entry_blocks.values())),
+                              path=f"ibkr:{op}")
         if not self.ready:
             raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",
                               path=f"ibkr:{op}")

@@ -58,6 +58,7 @@ DEFAULT_MAX_CONCURRENT_LINES = 32
 HARD_MAX_CONCURRENT_LINES = 80
 DEFAULT_MAX_MESSAGES_PER_SEC = 35.0
 DEFAULT_BATCH_SETTLE_TIMEOUT_S = 0.25
+DEFAULT_REQUEST_TIMEOUT_S = 15.0
 CONFIRMATION_MAX_AGE_S = 120.0
 OPEN_QUOTE_TTL_S = 30.0
 DELAYED_QUOTE_DELAY_S = 900
@@ -341,6 +342,7 @@ class IbkrOptionsData:
         max_concurrent_lines: int = DEFAULT_MAX_CONCURRENT_LINES,
         max_messages_per_sec: float = DEFAULT_MAX_MESSAGES_PER_SEC,
         settle_timeout_s: float = DEFAULT_BATCH_SETTLE_TIMEOUT_S,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     ) -> None:
         self._ib = ib
         self._broker = broker
@@ -352,6 +354,7 @@ class IbkrOptionsData:
         self.max_concurrent_lines = max(1, min(int(max_concurrent_lines), HARD_MAX_CONCURRENT_LINES))
         self.max_messages_per_sec = max(1.0, min(float(max_messages_per_sec), 45.0))
         self.settle_timeout_s = max(0.0, float(settle_timeout_s))
+        self.request_timeout_s = max(0.1, float(request_timeout_s))
 
         self._local_connection_epoch = 1
         self._active_connection_epoch = self._read_connection_epoch()
@@ -486,6 +489,16 @@ class IbkrOptionsData:
         return self._fallback_calendar.previous_session(day)
 
     # ------------------------------------------------------------------ pacing
+    async def _bounded(self, aw: Any, what: str) -> Any:
+        """Every Gateway request ends: the real Gateway has left contract-details, qualify
+        and history requests unanswered for 30 s+ (Phase B, 3 Dec 2026). A timeout raises
+        TimeoutError and caches nothing, so the caller sees "unavailable", never "none"."""
+        try:
+            return await asyncio.wait_for(aw, timeout=self.request_timeout_s)
+        except TimeoutError:
+            logger.warning("IBKR %s unanswered after %.0fs", what, self.request_timeout_s)
+            raise
+
     async def _pace_message(self, count: int = 1) -> None:
         async with self._rate_lock:
             for _ in range(max(1, count)):
@@ -730,7 +743,7 @@ class IbkrOptionsData:
             return cached
         want = underlying_contract(sym)
         await self._pace_message(1)
-        qualified = await self._ib.qualifyContractsAsync(want)
+        qualified = await self._bounded(self._ib.qualifyContractsAsync(want), "qualifyContracts")
         for c in qualified or ():
             cid = int(getattr(c, "conId", 0) or 0)
             if cid > 0 and str(getattr(c, "symbol", "")).upper() == sym:
@@ -751,7 +764,7 @@ class IbkrOptionsData:
             self._details_cache[(epoch, occ)] = None
             return None
         await self._pace_message(1)
-        rows = await self._ib.reqContractDetailsAsync(want)
+        rows = await self._bounded(self._ib.reqContractDetailsAsync(want), "reqContractDetails")
         matched: ContractDetails | None = None
         for d in rows or ():
             c = getattr(d, "contract", None)
@@ -825,7 +838,8 @@ class IbkrOptionsData:
         und_cid = int(getattr(und, "conId", 0))
 
         await self._pace_message(1)
-        chains = await self._ib.reqSecDefOptParamsAsync(sym, "", expected_sec_type, und_cid)
+        chains = await self._bounded(self._ib.reqSecDefOptParamsAsync(sym, "", expected_sec_type, und_cid),
+                                     "reqSecDefOptParams")
         exp_gte = self._parse_date_filter(filters.get("expiration_date_gte"))
         exp_lte = self._parse_date_filter(filters.get("expiration_date_lte"))
         exp_exact = self._parse_date_filter(filters.get("expiration_date"))
@@ -883,7 +897,7 @@ class IbkrOptionsData:
                 tradingClass=expected_tc,
             )
             await self._pace_message(1)
-            details_list = await self._ib.reqContractDetailsAsync(query)
+            details_list = await self._bounded(self._ib.reqContractDetailsAsync(query), "reqContractDetails")
             for d in details_list or ():
                 c = getattr(d, "contract", None)
                 if c is None or int(getattr(c, "conId", 0) or 0) <= 0:
@@ -1239,7 +1253,7 @@ class IbkrOptionsData:
         if unresolved:
             wants = [option_contract(s) for s in unresolved]
             await self._pace_message(max(1, len(wants)))
-            got = await self._ib.qualifyContractsAsync(*wants)
+            got = await self._bounded(self._ib.qualifyContractsAsync(*wants), "qualifyContracts")
             for sym, qc in zip(unresolved, got or (), strict=False):
                 cid = int(getattr(qc, "conId", 0) or 0)
                 if cid <= 0:
@@ -1326,7 +1340,7 @@ class IbkrOptionsData:
         await self._hist_pacer.acquire(pace_key, weight=weight)
         await self._pace_message(1)
         # CRITICAL TWS API RULE: ADJUSTED_LAST requires endDateTime="" (else error 321).
-        bars = await self._ib.reqHistoricalDataAsync(
+        bars = await self._bounded(self._ib.reqHistoricalDataAsync(
             contract,
             endDateTime="",
             durationStr="1 Y",
@@ -1335,7 +1349,7 @@ class IbkrOptionsData:
             useRTH=True,
             formatDate=1,
             keepUpToDate=False,
-        )
+        ), "reqHistoricalData")
         by_day: dict[date, float] = {}
         is_vol = what_to_show in {"OPTION_IMPLIED_VOLATILITY", "HISTORICAL_VOLATILITY"}
         for b in bars or ():

@@ -128,6 +128,19 @@ class IbkrBehaviour:
     # TWS limit is 50 msgs/s (code 100); ib_async throttles client side, so the
     # check is off unless a test turns it on.
     message_rate_limit: int | None = None
+    # Real Gateway 10.50 (Phase B, 3 Dec 2026): read-only API mode never answers
+    # reqCompletedOrders (error 321). True reproduces that no-answer.
+    completed_orders_unanswered: bool = False
+    # The connect-time account subscription stops updating (values stay as at connect).
+    account_stream_frozen: bool = False
+    # Real Gateway (Phase B): a second reqAccountUpdates for the account ib_async already
+    # subscribed at connect never sends accountDownloadEnd. Off by default only because
+    # the older first-contact probe on this branch still makes that call unbounded.
+    account_resubscribe_unanswered: bool = False
+    # The account summary request never ends (no accountSummaryEnd).
+    account_summary_unanswered: bool = False
+    # Contract-details requests for these symbols never answer (a too-broad query).
+    contract_details_unanswered: frozenset = frozenset()
     disconnect_on_rate_violation: bool = True
     # Synthetic fee schedule (round numbers; not IBKR's published table).
     stock_commission_per_share: float = 0.005
@@ -477,6 +490,14 @@ class FakeGateway:
         out.append(AccountValue(self.account, "CashBalance",
                                 _f(sum(v * self.fx.get(c, 1.0) for c, v in self.cash.items())), "BASE", ""))
         return out
+
+    def summary_rows(self) -> list[AccountValue]:
+        """reqAccountSummary("All", ib_async's tags incl. $LEDGER:ALL): the summary tags
+        and the per-currency ledger, never the -S segments, schedules or AccountReady."""
+        from stock_agent.ibkr.client import ACCOUNT_SUMMARY_TAGS
+
+        tags = set(ACCOUNT_SUMMARY_TAGS.split(",")) | {"CashBalance", "TotalCashBalance", "ExchangeRate"}
+        return [r for r in self.account_rows() if r.tag in tags]
 
     def _lookahead_next_change(self, init: float, maint: float) -> str:
         if not init and not maint:
@@ -1155,6 +1176,63 @@ def default_margin(gw: FakeGateway, positions: dict[int, list[float]]) -> tuple[
     return round(init, 2), round(maint, 2)
 
 
+class _FakeClient:
+    """The ib_async.Client subset the adapter touches: reqIds, one account summary."""
+
+    def __init__(self, ib: FakeIbkr):
+        self._ib = ib
+        self._next_req = 9000
+        self.active_summaries: set[int] = set()
+
+    def getReqId(self) -> int:
+        self._next_req += 1
+        return self._next_req
+
+    def reqAccountUpdates(self, subscribe: bool, acctCode: str) -> None:
+        self._ib._require()
+        if not subscribe:
+            self._ib.account_subscribed = False
+
+    def reqAccountSummary(self, reqId: int, groupName: str, tags: str) -> None:
+        ib = self._ib
+        ib._require()
+        ib.summary_requests += 1
+        if len(self.active_summaries) >= 2:  # IBKR: at most two live summary subscriptions
+            ib._deliver("error", reqId, 322, "Maximum number of account summary requests exceeded", None)
+            return
+        self.active_summaries.add(reqId)
+        if ib.gateway.behaviour.account_summary_unanswered:
+            return
+        for row in ib.gateway.summary_rows():
+            ib.accountSummaryEvent.emit(row)
+        ib.wrapper.end(reqId)
+
+    def cancelAccountSummary(self, reqId: int) -> None:
+        self.active_summaries.discard(reqId)
+
+
+class _FakeWrapper:
+    """ib_async.Wrapper.startReq / _endReq: a future per reqId."""
+
+    def __init__(self) -> None:
+        self.futures: dict[object, asyncio.Future] = {}
+
+    def startReq(self, key: object, contract: object = None, container: object = None) -> asyncio.Future:
+        fut = asyncio.get_running_loop().create_future()
+        self.futures[key] = fut
+        return fut
+
+    def end(self, key: object) -> None:
+        fut = self.futures.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.set_result(None)
+
+
+async def _never() -> None:
+    """A request the Gateway never answers (the caller's timeout must end it)."""
+    await asyncio.get_running_loop().create_future()
+
+
 class FakeIbkr:
     """One API connection. Same surface as the IbApi subset of ib_async.IB."""
 
@@ -1177,7 +1255,17 @@ class FakeIbkr:
         self.newOrderEvent = Event("newOrderEvent")
         self.execDetailsEvent = Event("execDetailsEvent")
         self.commissionReportEvent = Event("commissionReportEvent")
+        self.accountValueEvent = Event("accountValueEvent")
+        self.accountSummaryEvent = Event("accountSummaryEvent")
+        self.summary_requests = 0
+        self.wrapper = _FakeWrapper()
         self.errors: list[tuple[int, int, str]] = []  # every error delivered, for assertions
+        # Account-updates subscription, as on the real Gateway: ib_async subscribes inside
+        # connectAsync, and a second subscribe gets no accountDownloadEnd (Phase B finding).
+        self.account_subscribed = False
+        self.account_requests = 0
+        self._frozen_rows: list[AccountValue] = []
+        self.client = _FakeClient(self)
 
     # ---------------------------------------------------------- plumbing
     def _require(self) -> None:
@@ -1274,6 +1362,10 @@ class FakeIbkr:
                 self._trade_for(rec)
         for fl in self._executions_today():
             self._fills[fl.execution.execId] = fl
+        # ib_async connectAsync: reqAccountUpdatesAsync(account) when one account is known.
+        if account or len(gw.managed) == 1:
+            self.account_subscribed = True
+        self._frozen_rows = list(gw.account_rows()) if self.account_subscribed else []
         self.connectedEvent.emit()
         await asyncio.sleep(0)
         gw.pump()
@@ -1304,10 +1396,18 @@ class FakeIbkr:
 
     async def reqAccountUpdatesAsync(self, account: str = "") -> None:
         await self._io()
+        self.account_requests += 1
+        if self.account_subscribed and self.gateway.behaviour.account_resubscribe_unanswered:
+            await _never()  # already subscribed: no second accountDownloadEnd
+        self.account_subscribed = True
+        for row in self.gateway.account_rows():
+            if not account or row.account == account:
+                self.accountValueEvent.emit(row)
 
     def accountValues(self, account: str = "") -> list[AccountValue]:
         self._require()
-        return [r for r in self.gateway.account_rows() if not account or r.account == account]
+        rows = self._frozen_rows if self.gateway.behaviour.account_stream_frozen else self.gateway.account_rows()
+        return [r for r in rows if not account or r.account == account]
 
     def accountSummary(self, account: str = "") -> list[AccountValue]:
         return self.accountValues(account)
@@ -1412,6 +1512,9 @@ class FakeIbkr:
 
     async def reqCompletedOrdersAsync(self, apiOnly: bool = True) -> list[Trade]:
         await self._io()
+        if self.gateway.behaviour.completed_orders_unanswered:
+            self._deliver("error", -1, 321, "Error validating request: read-only API", None)
+            await _never()
         recs = [r for r in self.gateway.orders.values() if r.done and self._is_today(r.done_at)
                 and (r.client_id or not apiOnly)]
         return [self._trade_for(r) for r in recs]
@@ -1543,6 +1646,8 @@ class FakeIbkr:
 
     async def reqContractDetailsAsync(self, contract: Contract) -> list[ContractDetails]:
         await self._io()
+        if getattr(contract, "symbol", "") in self.gateway.behaviour.contract_details_unanswered:
+            await _never()
         hits = self._matches(contract)
         if not hits:
             self._deliver("error", -1, 200, "No security definition has been found for the request", contract)

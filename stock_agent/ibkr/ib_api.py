@@ -24,6 +24,11 @@ class IbApi(Protocol):
     orderStatusEvent: Any      # (trade)
     execDetailsEvent: Any      # (trade, fill)
     commissionReportEvent: Any  # (trade, fill, report)
+    accountSummaryEvent: Any   # (accountValue), one per accountSummary row
+    # ib_async internals for one cancellable, request-scoped account summary (2.1.0):
+    # client.getReqId / reqAccountSummary / cancelAccountSummary and wrapper.startReq.
+    client: Any
+    wrapper: Any
 
     # connection
     def connectAsync(self, host: str = ..., port: int = ..., clientId: int = ..., timeout: float | None = ...,

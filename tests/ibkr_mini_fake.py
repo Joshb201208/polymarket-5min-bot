@@ -6,8 +6,10 @@ the ib_async 2.1.0 surface, with synthetic account ids only (DU0000001 / U000000
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from stock_agent.ibkr.ib_types import Contract
@@ -120,6 +122,16 @@ class MiniIB:
     def __init__(self, accounts=("U0000001",), *, fail_connect: int = 0, ack: str = "PreSubmitted"):
         self.errorEvent, self.connectedEvent, self.disconnectedEvent = Event(), Event(), Event()
         self.orderStatusEvent, self.execDetailsEvent, self.commissionReportEvent = Event(), Event(), Event()
+        self.accountValueEvent, self.accountSummaryEvent = Event(), Event()
+        self.account_subscribed = False  # ib_async subscribes inside connectAsync
+        self.summary_answers = True      # False: accountSummaryEnd never arrives
+        self.summary_values: list[AccountValue] | None = None  # None: same as values
+        self._req_id = 9000
+        self._futures: dict[int, Any] = {}
+        self.active_summaries: set[int] = set()
+        self.client = SimpleNamespace(reqAccountUpdates=self._sub, getReqId=self._get_req_id,
+                                      reqAccountSummary=self._summary, cancelAccountSummary=self._cancel)
+        self.wrapper = SimpleNamespace(startReq=self._start_req)
         self.accounts = list(accounts)
         self.fail_connect = fail_connect
         self.connected = False
@@ -137,6 +149,9 @@ class MiniIB:
         self.placed: list[tuple[Any, Any]] = []
         self.cancelled: list[int] = []
         self.now = NOW
+        self.gateway_clock_offset = timedelta(0)  # gateway time minus local time (skew tests)
+        self.completed_answers = True    # False: reqCompletedOrders never answers (error 321)
+        self.account_requests = 0
         self.liquid_hours = ""
 
     # connection
@@ -147,6 +162,7 @@ class MiniIB:
             raise ConnectionRefusedError("502 synthetic")
         self.connected = True
         self.client_id = clientId
+        self.account_subscribed = bool(account) or len(self.accounts) == 1
 
     def disconnect(self):
         was = self.connected
@@ -161,11 +177,42 @@ class MiniIB:
         return list(self.accounts)
 
     async def reqCurrentTimeAsync(self):
-        return self.now
+        return self.now + self.gateway_clock_offset
 
     # account
+    def _get_req_id(self):
+        self._req_id += 1
+        return self._req_id
+
+    def _start_req(self, key, contract=None, container=None):
+        fut = asyncio.get_running_loop().create_future()
+        self._futures[key] = fut
+        return fut
+
+    def _summary(self, req_id, group, tags):
+        self.active_summaries.add(req_id)
+        if not self.summary_answers:
+            return
+        for v in (self.values if self.summary_values is None else self.summary_values):
+            self.accountSummaryEvent.emit(v)
+        fut = self._futures.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(None)
+
+    def _cancel(self, req_id):
+        self.active_summaries.discard(req_id)
+
+    def _sub(self, subscribe, account):
+        if not subscribe:
+            self.account_subscribed = False
+
     async def reqAccountUpdatesAsync(self, account):
-        return None
+        self.account_requests += 1
+        if self.account_subscribed:  # the real Gateway sends no second accountDownloadEnd
+            await asyncio.get_running_loop().create_future()
+        self.account_subscribed = True
+        for v in self.accountValues(account):
+            self.accountValueEvent.emit(v)
 
     def accountValues(self, account=""):
         return [v for v in self.values if not account or v.account == account]
@@ -190,6 +237,8 @@ class MiniIB:
         return [t for t in self.openTrades() if t.order.clientId == self.client_id]
 
     async def reqCompletedOrdersAsync(self, apiOnly):
+        if not self.completed_answers:
+            await asyncio.get_running_loop().create_future()
         return [t for t in self._trades if t.orderStatus.status in ("Filled", "Cancelled", "Inactive")]
 
     async def reqExecutionsAsync(self, execFilter=None):

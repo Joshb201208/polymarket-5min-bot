@@ -12,6 +12,7 @@ Sources:
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -19,6 +20,10 @@ from decimal import Decimal
 from typing import Any
 
 from stock_agent.ibkr.ib_types import ComboLeg, Contract
+
+# Bound on every Gateway request here: an unanswered request raises TimeoutError and caches
+# nothing (the real Gateway left contract-details requests unanswered, Phase B 3 Dec 2026).
+REQUEST_TIMEOUT_S = 15.0
 
 OCC_RE = re.compile(r"^([A-Z][A-Z0-9.]{0,5})(\d{6})([CP])(\d{8})$")
 
@@ -137,7 +142,7 @@ class ConIdCache:
         missing = [s for s in dict.fromkeys(symbols) if s not in self._by_occ]
         if missing:
             wanted = [option_contract(s) for s in missing]
-            got = await ib.qualifyContractsAsync(*wanted)
+            got = await asyncio.wait_for(ib.qualifyContractsAsync(*wanted), REQUEST_TIMEOUT_S)
             for sym, c in zip(missing, got or [], strict=False):
                 if c is None or not getattr(c, "conId", 0):
                     continue
@@ -155,7 +160,7 @@ class ConIdCache:
         """ContractDetails for one qualified conId (cached once found; None if unknown).
         https://www.interactivebrokers.com/docs/tws-api/ref/contract-details"""
         if con_id not in self._details:
-            rows = await ib.reqContractDetailsAsync(Contract(conId=int(con_id)))
+            rows = await asyncio.wait_for(ib.reqContractDetailsAsync(Contract(conId=int(con_id))), REQUEST_TIMEOUT_S)
             hit = next((r for r in rows or [] if getattr(getattr(r, "contract", None), "conId", 0) == con_id), None)
             if hit is None:
                 return None  # not cached: a later call may succeed
@@ -168,7 +173,8 @@ class ConIdCache:
         https://www.interactivebrokers.com/docs/tws-api/ref/contract-details"""
         if root in self._us_equity:
             return True
-        rows = await ib.reqContractDetailsAsync(Contract(secType="STK", symbol=root, exchange="SMART", currency="USD"))
+        rows = await asyncio.wait_for(ib.reqContractDetailsAsync(
+            Contract(secType="STK", symbol=root, exchange="SMART", currency="USD")), REQUEST_TIMEOUT_S)
         hits = {int(getattr(getattr(r, "contract", None), "conId", 0) or 0) for r in rows or []
                 if getattr(getattr(r, "contract", None), "secType", "") == "STK"
                 and getattr(getattr(r, "contract", None), "currency", "") == "USD"
