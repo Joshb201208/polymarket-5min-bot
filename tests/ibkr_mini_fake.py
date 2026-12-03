@@ -160,6 +160,18 @@ class _MiniWrapper:
     def accountSummaryEnd(self, reqId):
         self._endReq(reqId)
 
+    def orderStatus(self, orderId, status, filled, remaining, avgFillPrice, permId, parentId=0,  # noqa: N803
+                    lastFillPrice=0.0, clientId=0, whyHeld="", mktCapPrice=0.0):
+        """The raw server orderStatus message, applied to the Trade as ib_async does."""
+        for t in self._ib._trades:
+            perm = t.order.permId or t.orderStatus.permId
+            if (permId and perm == permId) or (t.order.orderId == orderId and t.order.clientId == clientId):
+                t.orderStatus.status, t.orderStatus.filled, t.orderStatus.remaining = status, filled, remaining
+                if permId:
+                    t.orderStatus.permId = permId
+                t.log.append(LogEntry(self._ib.now, status))
+                return
+
     def updateAccountValue(self, tag, val, currency, account):
         self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency))
 
@@ -328,9 +340,30 @@ class MiniIB:
         return [t for t in self.openTrades() if t.order.clientId == self.client_id]
 
     async def reqCompletedOrdersAsync(self, apiOnly):
+        """ib_async's completed-orders shape: fresh objects, the cumulative only in
+        Order.filledQuantity, a synthesized OrderStatus(orderId, status) with filled 0."""
+        import dataclasses
+
         if not self.completed_answers:
             await asyncio.get_running_loop().create_future()
-        return [t for t in self._trades if t.orderStatus.status in ("Filled", "Cancelled", "Inactive")]
+        out = []
+        for t in self._trades:
+            if t.orderStatus.status in ("Filled", "Cancelled", "ApiCancelled", "Inactive") \
+                    and (t.order.permId or t.orderStatus.permId):
+                fq = getattr(t.order, "filledQuantity", None)
+                if fq is None or fq > 1e300:       # a live Trade: the fake's server state
+                    fq = float(t.orderStatus.filled)
+                o = dataclasses.replace(t.order, filledQuantity=fq)
+                out.append(Trade(t.contract, o, OrderStatus(o.orderId, t.orderStatus.status, permId=o.permId)))
+        return out
+
+    def status(self, trade, status, filled=None):
+        """Deliver a raw server orderStatus for ``trade`` (through the wrapper)."""
+        st = trade.orderStatus
+        f = st.filled if filled is None else filled
+        self.wrapper.orderStatus(trade.order.orderId, status, f, max(float(trade.order.totalQuantity) - f, 0.0),
+                                 st.avgFillPrice, trade.order.permId or st.permId, 0, 0.0, trade.order.clientId,
+                                 "", 0.0)
 
     async def reqExecutionsAsync(self, execFilter=None):
         return list(self.executions)
@@ -386,16 +419,14 @@ class MiniIB:
         elif self.ack:
             order.permId = t.orderStatus.permId = self.next_perm
             self.next_perm += 1
-            t.orderStatus.status = self.ack
-            t.log.append(LogEntry(self.now, self.ack))
+            self.status(t, self.ack)
         return t
 
     def cancelOrder(self, order, manualCancelOrderTime=""):
         self.cancelled.append(order.orderId)
         for t in self._trades:
             if t.order is order:
-                t.orderStatus.status = "Cancelled"
-                t.log.append(LogEntry(self.now, "Cancelled"))
+                self.status(t, "Cancelled")
                 return t
 
     def fill(self, trade, qty, price, exec_id):
@@ -409,7 +440,6 @@ class MiniIB:
         trade.fills.append(f)
         self.executions.append(f)
         if trade.orderStatus.remaining <= 0:
-            trade.orderStatus.status = "Filled"
-            trade.log.append(LogEntry(self.now, "Filled"))
+            self.status(trade, "Filled")
         self.execDetailsEvent.emit(trade, f)
         return f

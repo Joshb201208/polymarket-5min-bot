@@ -13,9 +13,9 @@ with no ticket, i.e. no entries.
 - Stage 1: exactly one pinned probe ticket, stored by an operator action (account,
   symbol, conId, BUY, quantity 1, order type, limit ceiling, all-in ceiling <=
   PROBE_ALL_IN_MAX, order ref, TIF DAY, outsideRth false, one NY regular session, expiry
-  at or after that session's calendar close). It is sent only inside that session's
-  regular hours, so IBKR's own DAY expiry is the execution deadline (M10a). No ticket =
-  no send; the ticket is consumed by its one send; any stage change revokes an unused
+  at or after that session's calendar close). It is sent only from 5 minutes after that
+  session's calendar open to 5 minutes before its close, so IBKR's own DAY expiry is the
+  execution deadline (M10a). No ticket = no send; the ticket is consumed by its one send; any stage change revokes an unused
   ticket (2 -> 1 never re-arms a probe).
 - Stages 1-2 (M10): qualified STK, USD, primary exchange in US_PRIMARY_EXCHANGES only.
 - Stage 2: US stock opening longs only (no shorts, options or non-USD); each order at
@@ -23,15 +23,16 @@ with no ticket, i.e. no entries.
   (resets only on a forward NY-day change of the gateway-checked clock); and the
   cumulative entry notional at most the cumulative cap, which never replenishes from
   fills, cancels, broker reads or dates: only an operator stage action resets or raises it.
-- Stage 3: the policy caps (F1, enforced by the entry permit); every debit is still
-  recorded (day and cumulative counters, log row).
+- Stage 3 is not reachable in this release (STAGE_CAP = 2, N3). When lifted: the policy
+  caps (F1, enforced by the entry permit); every debit is still recorded (day and
+  cumulative counters, log row).
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -40,6 +41,14 @@ DAY_USD = Decimal(3000)
 CUMULATIVE_USD = Decimal(6000)
 PROBE_ALL_IN_MAX = Decimal("37.50")     # risk-approved all-in ceiling of the stage 1 probe
 STAGES = (1, 2, 3)
+# N3 (lead, 3 Dec 2026): stage 3 is unreachable in this release. A hard cap in code, not
+# config: effective stage = min(DB, config, STAGE_CAP); a stage action above it is refused,
+# and stock modify, option orders, exercise and do-not-exercise are refused while it is
+# below 3. Lifting it is a code change that is part of the Stage 3 review.
+STAGE_CAP = 2
+# M10a/(e): the stage 1 ticket is sent only from this long after the calendar open to this
+# long before the calendar close (clear of the open/close and gateway-skew windows)
+TICKET_EDGE = timedelta(minutes=5)
 # M10: the code-pinned US primary listing venues for stages 1-2 (anything else refused)
 US_PRIMARY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS", "IEX"})
 _TICKET_KEYS = ("account", "symbol", "con_id", "side", "qty", "order_type", "limit", "max_cost", "ref", "tif",
@@ -91,7 +100,7 @@ class FenceOrder:
 
 
 def effective_stage(state: dict[str, Any], config_stage: Any) -> int:
-    return min(entry_stage(config_stage), int(state["stage"]))
+    return min(entry_stage(config_stage), int(state["stage"]), STAGE_CAP)
 
 
 def _check_shape(o: FenceOrder, stage: int, state: dict[str, Any]) -> None:
@@ -127,7 +136,7 @@ def _check_ticket(o: FenceOrder, t: dict[str, Any] | None, used: bool) -> None:
         ("account", o.account == t["account"]), ("symbol", o.symbol == t["symbol"]),
         ("conId", o.con_id is not None and str(o.con_id) == t["con_id"]),
         ("tif", o.tif == "DAY" == t["tif"]), ("outsideRth", o.outside_rth is False and t["outside_rth"] == "false"),
-        ("session", hours is not None and hours[0] <= o.at < hours[1]),
+        ("session", hours is not None and hours[0] + TICKET_EDGE <= o.at < hours[1] - TICKET_EDGE),
         ("side", o.buy and t["side"] == "BUY"), ("quantity", o.qty == 1 == Decimal(t["qty"])),
         ("order type", o.order_type == t["order_type"]),
         ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["limit"])),
@@ -212,6 +221,8 @@ def operator_action(state: dict[str, Any], *, set_stage: int | None = None, appr
     if set_stage is not None:
         if set_stage not in STAGES or isinstance(set_stage, bool):
             raise ValueError("the stage must be 1, 2 or 3")
+        if set_stage > STAGE_CAP:
+            raise ValueError(f"stage {set_stage} is not available in this release (hard cap: stage {STAGE_CAP})")
         if set_stage != state["stage"]:
             new.update(stage=set_stage, ticket=None)          # a stage change revokes an unused ticket
     if revoke_probe:

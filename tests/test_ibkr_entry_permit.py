@@ -39,7 +39,7 @@ async def _connected(prep=None, *, regime="cash", **kw):
     own_lot(c, ib, 2)                     # 2 SPYX the bot bought (exits are real)
     assert await c.connect()
 
-    async def held(symbol):
+    async def held(symbol, con=None):
         return 2.0                                   # the bot's journal: 2 own shares
     c.own_held_qty = held
     return ib, c

@@ -107,7 +107,11 @@ def _ibkr_entry_stage(monkeypatch):
     def stage_3_state():
         return {**production(), "stage": 3}
     stage_3_state.production = production  # type: ignore[attr-defined]
+    # N3: production caps the stage at 2 in code (entry_fence.STAGE_CAP); the pre-F6 tests of
+    # the stage 3 paths (options, modify) lift it here only. Undone in test_ibkr_entry_fence.
+    stage_3_state.production_cap = entry_fence.STAGE_CAP  # type: ignore[attr-defined]
     monkeypatch.setattr(entry_fence, "fresh_state", stage_3_state)
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", 3)
 
 
 @pytest.fixture

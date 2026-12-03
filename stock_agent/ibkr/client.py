@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from stock_agent.broker import (
@@ -122,7 +122,11 @@ def _default_fill_journal(config: Any) -> Any:
     from stock_agent.ibkr.fills import FillJournal as DurableJournal
 
     path = _data_path(config, "ibkr_fills.sqlite3")
-    return DurableJournal(path if path is not None else ":memory:")
+    try:
+        return DurableJournal(path if path is not None else ":memory:")
+    except Exception as e:  # noqa: BLE001 - U1: the client will not start, with an alert at connect
+        logger.critical("IBKR fill journal unavailable: %s", type(e).__name__)
+        return UnavailableFillJournal(f"{type(e).__name__}: {e}")
 
 
 def _default_order_store(config: Any) -> Any:
@@ -149,6 +153,20 @@ class UnavailableOrderStore:
 
     def __getattr__(self, name: str) -> Any:
         raise OSError(f"IBKR orders DB unavailable ({self.unavailable})")
+
+
+class UnavailableFillJournal:
+    """U1: the fill journal could not be opened (e.g. a read-only DATA_DIR). Every use
+    raises, and connect() alerts and refuses to start."""
+
+    persistent = True
+    our_client_id = 0
+
+    def __init__(self, reason: str) -> None:
+        self.unavailable = reason
+
+    def __getattr__(self, name: str) -> Any:
+        raise OSError(f"IBKR fill journal unavailable ({self.unavailable})")
 
 
 # ib_async 2.1.0's reqAccountSummaryAsync tags without DayTradesRemainingT+1..T+4, plus the
@@ -187,6 +205,9 @@ _PROVEN_TERMINAL = frozenset({"Filled", "Cancelled", "ApiCancelled"})
 SELL_SAVE_ATTEMPTS = 3
 SELL_SAVE_PAUSE_S = 0.7
 PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
+# N1a: a sell proof (terminal -> executions -> positions) restarted when the contract's
+# fills/orders or the connection change during its awaits; the send itself is never retried
+PROOF_ATTEMPTS = 3
 PERMIT_BUDGET_S = 20.0
 
 
@@ -197,6 +218,19 @@ def _last_code(t: Any) -> int:
 
 class _NotSaved(BrokerError):
     """The id map / sell reservation write failed: known not sent."""
+
+
+class _ProofStale(BrokerError):
+    """N1a: the contract changed between the sell proof and the socket write: prove again."""
+
+
+def _strict_list(got: Any, what: str) -> list[Any]:
+    """N5: an inventory read is only evidence when it is a positive list (an empty list is
+    "none"); None / any other answer is unknown, never empty."""
+    if isinstance(got, (list, tuple)):
+        return list(got)
+    raise BrokerError("timeout", f"IBKR {what} gave no list answer: unknown, not empty", uncertain=True,
+                      path=f"ibkr:{what}")
 
 
 class IbkrClient:
@@ -248,6 +282,7 @@ class IbkrClient:
         if getattr(ib, "wrapper", None) is not None:
             self.stream.install(ib.wrapper)
             self._rows.install(ib.wrapper)
+            self._install_raw_status(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
         self.stream.on_recover = lambda: self._reconnect_for_proof("AccountReady true after a loss")
         if getattr(ib, "errorEvent", None) is not None:
@@ -258,6 +293,13 @@ class IbkrClient:
         self._holds_store: Any = None      # the order store the hold book was loaded from
         self._holds_bad: str | None = None
         self._capital_epoch = 0
+        self._con_epoch: dict[int, int] = {}   # N1a: per-conId fills / order changes / corrections
+        self._inactive_cancelled: dict[str, int] = {}   # U3: ref -> generation of its cancel
+        # N1: raw server orderStatus callbacks (never the mutable SDK status), kept across
+        # reconnects: ("p", permId) / ("o", clientId, orderId) -> latest raw status
+        self._raw: dict[tuple, dict[str, Any]] = {}
+        self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
+        self._completed_at: float | None = None                # monotonic: last positive answer
         self._last_capital_cb: float | None = None   # monotonic: last execution/commission callback
         self._fees_seen: set[tuple[str, str, str]] = set()
         self._refusals_logged: set[str] = set()
@@ -280,12 +322,15 @@ class IbkrClient:
 
     async def _started(self) -> None:
         """Lazy first connect for callers that never call connect() (CLI tools, the broker
-        contract suite). Bounded and never raises; later calls are a cheap check."""
-        if not self.session.started or (self.session.connected() and not self.session.ready):
+        contract suite). Bounded and never raises; later calls are a cheap check. The first
+        connect goes through the checked connect() (orders DB / rollback checks)."""
+        if not self.session.started:
+            await self.connect()
+        elif self.session.connected() and not self.session.ready:
             await self.session.connect()  # also runs a pending resync inline (bounded)
 
     async def connect(self) -> bool:
-        if why := getattr(self.orders, "unavailable", None):
+        if why := self._storage_unavailable():
             self.session._say("critical", "IBKR orders DB unavailable: client not started",
                               f"{why}. No orders, cancels or exits are sent by the bot (resting stops at IBKR "
                               "stay); fix the file (permissions / disk) and restart.", "orders-db")
@@ -299,6 +344,23 @@ class IbkrClient:
                               f"{rolled}. New entries are at stage 1 with no ticket until an operator "
                               "clear_rollback stage action; exits still go.", "orders-rollback")
         return await self.session.connect()
+
+    def _storage_unavailable(self) -> str | None:
+        """U1/U2: every DATA_DIR file the client writes (orders DB + its high-water sidecar,
+        fill journal) must open AND take a real write now; else nothing starts."""
+        for name, obj in (("orders DB", self.orders), ("fill journal", self.fills)):
+            if why := getattr(obj, "__dict__", {}).get("unavailable"):
+                return f"{name}: {why}"
+            probe = getattr(type(obj), "storage_probe", None) or getattr(type(obj), "write_probe", None)
+            if probe is None or not getattr(obj, "persistent", False):
+                continue
+            try:
+                probe(obj)
+            except Exception as e:  # noqa: BLE001
+                if type(e).__name__ == "SendRefused":   # a rollback is alerted (and gated) separately
+                    continue
+                return f"{name} not writable ({type(e).__name__}: {e})"
+        return None
 
     async def aclose(self) -> None:
         await self.session.aclose()
@@ -387,18 +449,68 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001
             raise BrokerError("network", f"IBKR {what} failed: {type(e).__name__}: {e}", path=f"ibkr:{what}") from e
 
+    def _install_raw_status(self, wrapper: Any) -> None:
+        """N1: record each raw orderStatus callback before ib_async applies it."""
+        orig = getattr(wrapper, "orderStatus", None)
+        if orig is None or getattr(orig, "_sa_raw", False):
+            return
+
+        def hook(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw):  # noqa: N803
+            try:
+                cid = rest[2] if len(rest) > 2 else kw.get("clientId", 0)
+                rec = {"status": str(status), "filled": filled, "perm": int(permId or 0),
+                       "client_id": int(cid or 0), "order_id": int(orderId or 0),
+                       "gen": self.session.connection_generation}
+                if rec["perm"]:
+                    self._raw[("p", rec["perm"])] = rec
+                if rec["order_id"]:
+                    self._raw[("o", rec["client_id"], rec["order_id"])] = rec
+            except Exception:  # noqa: BLE001 - never break the SDK callback
+                logger.exception("raw orderStatus record failed")
+            return orig(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw)
+
+        hook._sa_raw = True  # type: ignore[attr-defined]
+        wrapper.orderStatus = hook
+
+    def _raw_of(self, perm: int, client_id: int, order_id: int) -> dict[str, Any] | None:
+        r = self._raw.get(("p", int(perm))) if perm else None
+        if r is None and order_id:
+            r = self._raw.get(("o", int(client_id), int(order_id)))
+            if r is not None and perm and r["perm"] and r["perm"] != int(perm):
+                return None
+        return r
+
+    def _raw_terminal(self, t: Any) -> bool:
+        perm = int(t.order.permId or t.orderStatus.permId or 0)
+        r = self._raw_of(perm, t.order.clientId, t.order.orderId)
+        return r is not None and r["status"] in _PROVEN_TERMINAL
+
+    def _completed_terminal(self, t: Any) -> bool:
+        """A positive completed-orders row (with its cumulative) says this order is done."""
+        perm = int(t.order.permId or t.orderStatus.permId or 0)
+        row = self._completed_rows.get(perm) if perm else None
+        return (row is not None and row["status"] in _PROVEN_TERMINAL and row["account"] == self.account
+                and row["con"] == int(getattr(t.contract, "conId", 0) or 0))
+
+    def _bump_con(self, contract: Any) -> None:
+        con = int(getattr(contract, "conId", 0) or 0)
+        self._con_epoch[con] = self._con_epoch.get(con, 0) + 1
+
+    def _mark(self, con: int) -> tuple[int, int]:
+        return self.session.connection_generation, self._con_epoch.get(int(con), 0)
+
+    async def _positions(self, what: str = "reqPositions") -> list[Any]:
+        """N5: a newly requested positions snapshot; unknown raises."""
+        return _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+
     async def _refresh_open(self) -> list[Any]:
         """Server re-read of every open order in the account (all clients; does not bind):
-        https://interactivebrokers.github.io/tws-api/open_orders.html"""
+        https://interactivebrokers.github.io/tws-api/open_orders.html. N5: no list = raise."""
         gen = self.session.connection_generation
-        # T3/M8a: orders whose IBKR 202 "Order Canceled" had arrived BEFORE this request; one
-        # this read then does not list is proven cancelled (see _broker_terminal)
-        had_202 = [t for t in self.ib.trades() if _last_code(t) == 202]
-        trades = await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders")
-        listed = {order_id_of(t.order, t.orderStatus) for t in trades or []}
-        self._cancel_proof = (gen, {id(t) for t in had_202 if order_id_of(t.order, t.orderStatus) not in listed})
+        trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
+                              "reqAllOpenOrders")
         out = []
-        for t in trades or []:
+        for t in trades:
             if not self._in_account(t.order):
                 continue
             self._seen[order_id_of(t.order, t.orderStatus)] = gen
@@ -424,12 +536,32 @@ class IbkrClient:
         await self._refresh_open()
         self._completed_known, self._completed_retry_at = False, None
         await self._load_completed()
-        for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
-            self._journal(fill)
-        await self._req(self.ib.reqPositionsAsync, "reqPositions")
+        await self._journal_executions()
+        await self._positions()
         await self._check_clock()
+        await self._settle_all()
         # No account request here: ib_async subscribed during connectAsync, and a second
         # subscribe never completes on the real Gateway. get_account proves freshness.
+
+    async def _settle_all(self) -> None:
+        """After a (re)connect: try the N1 proof for every unreleased own SELL (completed
+        orders included), so a sell that ended while we were away is released without an
+        operator. Never sends; skipped while an order write holds the lock; unknown = kept."""
+        if self._write_lock.locked():
+            return
+        try:
+            intents = self.orders.open_sell_intents()
+        except Exception:  # noqa: BLE001 - stays reserved
+            return
+        cons = {int(c or 0): sym for sym, _q, c in intents.values() if int(c or 0)}
+        if not cons:
+            return
+        async with self._write_lock:
+            for con, sym in sorted(cons.items()):
+                try:
+                    await self._settle_sells(sym, con)
+                except Exception as e:  # noqa: BLE001 - stays reserved (fail closed)
+                    logger.info("IBKR sell proof after reconnect not available for %s: %s", sym, e)
 
     async def _load_completed(self) -> bool:
         """Today's completed orders, bounded by request_timeout. The real Gateway never
@@ -442,9 +574,40 @@ class IbkrClient:
         except BrokerError as e:
             logger.warning("IBKR completed orders unavailable (%s); missing orders stay unknown", e)
             return False
-        self._completed = list(got or [])
+        if not isinstance(got, (list, tuple)):     # N5: no answer is not "no completed orders"
+            logger.warning("IBKR completed orders gave no list; missing orders stay unknown")
+            return False
+        self._completed = list(got)
+        for t in self._completed:      # N1: snapshot proof rows as served (terminal is final)
+            row = self._completed_row(t)
+            if row is not None:
+                self._completed_rows[row["perm"]] = row
         self._completed_known = True
+        self._completed_at = self.session._mono()
         return True
+
+    @staticmethod
+    def _completed_row(t: Any) -> dict[str, Any] | None:
+        """A completed-orders row is proof only with its authoritative cumulative
+        (Order.filledQuantity; ib_async's completed OrderStatus.filled is always 0)."""
+        o = t.order
+        perm = int(getattr(o, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
+        try:
+            fq = Decimal(str(getattr(o, "filledQuantity", None)))
+            total = Decimal(str(o.totalQuantity))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if not perm or not fq.is_finite() or fq < 0 or fq > total:
+            return None
+        return {"perm": perm, "status": str(t.orderStatus.status or ""), "filled": fq,
+                "con": int(getattr(t.contract, "conId", 0) or 0), "account": getattr(o, "account", "") or "",
+                "ref": getattr(o, "orderRef", "") or "", "client_id": int(o.clientId or 0),
+                "action": str(o.action or "")}
+
+    async def _journal_executions(self) -> None:
+        """N5: today's executions into the journal; no list answer raises."""
+        for fill in _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions"):
+            self._journal(fill)
 
     async def _require_completed(self, what: str) -> None:
         """A lookup miss only means "not today" once completed orders are known. An
@@ -596,7 +759,9 @@ class IbkrClient:
             if getattr(fill.contract, "secType", "") == "BAG":
                 return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
             self.fills.record_execution(fill.contract, ex)
+            self._bump_con(fill.contract)    # N1a/N6: a fill or correction voids sell proofs in flight
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
+            self._bump_con(fill.contract)
             logger.exception("IBKR fill journal failed: %s", e)
         try:
             mult = _dec(getattr(fill.contract, "multiplier", "") or 1) or Decimal(1)
@@ -641,6 +806,7 @@ class IbkrClient:
                      status, str(st.filled))
             if self._order_state.get(key) != state:   # re-reads of an unchanged order are no event
                 self._order_state[key] = state
+                self._bump_con(trade.contract)
                 self._capital_event(f"order {status or 'update'}")
             if status in _TERMINAL_STATUSES and self._ours(ref, o.clientId, getattr(o, "permId", 0)
                                                           or getattr(st, "permId", 0)):
@@ -899,6 +1065,11 @@ class IbkrClient:
         stock BUY (all clients), and no unresolved write-ahead entry intent, so no stage 3
         option send or stock modify crosses the downgrade unaccounted."""
         stage = action.get("set_stage")
+        if stage is not None and (not isinstance(stage, int) or stage > entry_fence.STAGE_CAP):
+            raise ValueError(f"stage {stage} is not available in this release (hard cap: stage "
+                             f"{entry_fence.STAGE_CAP})")
+        if action.get("clear_rollback") or action.get("clean_boundary") is not None:
+            return await self._rollback_action(by, action)
         try:
             current = self.orders.fence_state()["stage"]
         except Exception:  # noqa: BLE001 - unknown: treat as a transition (gated)
@@ -924,6 +1095,50 @@ class IbkrClient:
                                       "clear after checking IBKR)", path="ibkr:stage_action")
                 return self._fence_action(by, action)
         return self._fence_action(by, action)
+
+    async def _rollback_action(self, by: str, action: dict[str, Any]) -> dict[str, Any]:
+        """N4: clear_rollback needs, under the write lock, a fresh positive all-client open
+        orders read with zero working orders on the account, a completed-orders answer,
+        today's executions journaled and a positions read (unknown = refused). N4a: the
+        clean-boundary declaration is passed to the store, which audits it."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required for a stage action")
+        await self._started()
+        self.session.require_read("stage_action")
+        async with self._write_lock:
+            working = [t for t in await self._refresh_open() if self._in_account(t.order)
+                       and server_status(t) not in _TERMINAL_STATUSES]
+            if working:
+                raise BrokerError("guard", f"IBKR {sorted(action)} refused: {len(working)} working order(s) on the "
+                                  "account (all clients); cancel them at IBKR first", path="ibkr:stage_action")
+            if not await self._load_completed():
+                raise BrokerError("guard", "IBKR completed orders unavailable: rollback action refused",
+                                  path="ibkr:stage_action")
+            await self._journal_executions()
+            await self._positions()
+            return self._fence_action(by, action)
+
+    async def resolve_sell(self, client_order_id: str, *, by: str) -> bool:
+        """U3 audited operator resolve of a blocked own SELL (e.g. Inactive, cancelled by the
+        operator at IBKR): succeeds only if N1 proof now exists; never on say-so alone."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to resolve a sell")
+        await self._started()
+        self.session.require_read("resolve_sell")
+        intents = self.orders.open_sell_intents()
+        if client_order_id not in intents:
+            raise ValueError(f"{client_order_id} has no open sell reservation")
+        sym, _q, con = intents[client_order_id]
+        async with self._write_lock:
+            self._completed_at = None                # a fresh completed-orders read
+            await self._settle_sells(sym, int(con or 0))
+        ok = client_order_id not in self.orders.open_sell_intents()
+        logger.warning("IBKR resolve_sell by %s: %s %s", by, client_order_id, "proven" if ok else "NOT proven")
+        if not ok:
+            self.session._say("critical", f"IBKR {sym}: resolve_sell refused",
+                              f"{client_order_id}: no broker terminal proof yet (raw status or completed-orders "
+                              "row with reconciled fills); the contract stays blocked.", f"sell-proof:{client_order_id}")
+        return ok
 
     def _fence_action(self, by: str, action: dict[str, Any]) -> dict[str, Any]:
         st = self.orders.fence_operator(by=by, at=datetime.now(timezone.utc), **action)
@@ -1340,11 +1555,13 @@ class IbkrClient:
             return 1
 
     def _option_write_gate(self, op: str) -> None:
-        """M5: every option write (open, close, combo, replace, exercise, lapse) is refused
-        below stage 3, synchronously before the socket write."""
-        if (stage := self._stage()) < 3:
-            raise BrokerError("guard", f"IBKR entry stage {stage}: options are off below stage 3; not sent",
-                              path=f"ibkr:{op}")
+        """M5/N3: every option write (open, close, combo, replace, exercise, lapse) is refused
+        below stage 3 and while this release caps the stage below 3, synchronously before the
+        socket write; N4: no order of any kind while rolled back / quarantined."""
+        if entry_fence.STAGE_CAP < 3 or self._stage() < 3:
+            raise BrokerError("guard", f"IBKR entry stage {self._stage()} (release cap {entry_fence.STAGE_CAP}): "
+                              "options are off below stage 3; not sent", path=f"ibkr:{op}")
+        self._order_gate(op)
 
     def _fence_order(self, ref: str, order: Any, contract: Any, cost: Decimal | None) -> Any:
         """F6 inputs from the order as built for the socket (never the caller's intent)."""
@@ -1429,16 +1646,29 @@ class IbkrClient:
         sell = req.side == "sell"      # M1: a sell is only ever a reduction (no shorts in scope)
         if not sell:
             await self._renew_permit()  # outside the write lock (it may wait for a settle)
-        for attempt in range(1, (SELL_SAVE_ATTEMPTS if sell else 1) + 1):
+        stale = 0
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 async with self._write_lock:
                     sent = await self._submit_stock_locked(req, sell=sell, skip_guard=skip_guard)
                 break
+            except _ProofStale as e:
+                # N1a: the contract changed between the proof and the socket: prove again
+                # (bounded); the send itself was never made
+                stale += 1
+                attempt -= 1
+                if stale >= PROOF_ATTEMPTS:
+                    self.session._say("critical", f"IBKR {req.symbol} exit not sent: sell proof not stable",
+                                      f"{req.client_order_id}: {e.message}; nothing sent, any resting stop stays",
+                                      f"sell-proof:{req.client_order_id}")
+                    raise BrokerError("guard", e.message, path="ibkr:submit") from e
             except _NotSaved as e:
                 # T1: a protective exit refused because its sell intent could not be saved
                 # (e.g. a locked orders DB) is retried, bounded (about 2 s in all), with every
                 # check re-run; never sent without the intent; then an alert
-                if not sell or attempt == SELL_SAVE_ATTEMPTS:
+                if not sell or attempt >= SELL_SAVE_ATTEMPTS:
                     if sell:
                         self.session._say("critical", f"IBKR {req.symbol} exit not sent: orders DB not writable",
                                           f"{req.client_order_id}: {e.message} after {attempt} attempts; nothing "
@@ -1450,8 +1680,36 @@ class IbkrClient:
             return sent
         return await self._await_ack(*sent)
 
+    def _order_gate(self, op: str, *, sell_con: int | None = None) -> None:
+        """N4/N4a, synchronous: no order of any kind while the orders DB is rolled back or the
+        whole account is quarantined; no SELL of a contract whose lost sell is quarantined.
+        The store re-checks atomically with the id-map write."""
+        try:
+            rolled = getattr(self.orders, "fence_rollback", lambda: None)()
+            rows = list(getattr(self.orders, "quarantined", lambda: [])())
+        except Exception as e:  # noqa: BLE001 - unknown = refused
+            rolled, rows = f"rollback check failed ({type(e).__name__})", []
+        why = None
+        if rolled:
+            why = f"{rolled}: no orders until an operator clear_rollback"
+        elif any(r.get("client_order_id") == "*" for r in rows):    # orders_store.WHOLE_ACCOUNT
+            why = "orders sent before a rollback are unknown (quarantined): no orders until a clean-boundary declaration"
+        elif sell_con is not None and any(r.get("side") == "sell" and int(r.get("con_id") or 0) == int(sell_con)
+                                          for r in rows):
+            why = "a lost SELL of this contract is quarantined (outcome unknown): no SELL of it until resolved"
+        if why:
+            self.session._say("critical", "IBKR orders refused: rollback / quarantine", why, "orders-rollback")
+            raise BrokerError("guard", f"IBKR {op}: {why}; not sent", path=f"ibkr:{op}")
+
     async def _submit_stock_locked(self, req: OrderRequest, *, sell: bool, skip_guard: bool) -> Any:
-        held = await self._reduction_snapshot(req.symbol, float(req.qty), req.client_order_id) if sell else None
+        self._order_gate("submit")
+        # N2: qualify first; holdings, blockers, sizing and ownership are keyed to conId + account
+        contract = await self._stock_contract(req.symbol)
+        con = int(getattr(contract, "conId", 0) or 0)
+        proof = None
+        if sell:
+            self._order_gate("submit", sell_con=con)
+            proof = await self._reduction_snapshot(req.symbol, con, float(req.qty), req.client_order_id)
         gen = self.session.require_write("submit", risk_reducing=sell)
         fields = stock_order_fields(req, account=self.account)
         if not skip_guard:
@@ -1461,138 +1719,237 @@ class IbkrClient:
         existing = await self.get_order_by_client_id(req.client_order_id)
         if existing is not None:
             return existing
-        contract = await self._stock_contract(req.symbol)
         if not sell:
             await self._no_option_inventory("submit")
         order = Order(**fields)
         cid = req.client_order_id
         cost = self._order_cost(order)
         if sell:      # no await from here to the socket write
-            self._one_live_sell(req.symbol, "submit")
-            self._within_own(req.symbol, float(order.totalQuantity), held, "submit")
+            held, snap, mark = proof
+            if self._mark(con) != mark:      # N1a: fills/orders of the contract changed since the proof
+                raise _ProofStale("guard", f"IBKR {req.symbol}: the contract changed after the sell proof; "
+                                  "not sent (proving again)", path="ibkr:submit")
+            self._one_live_sell(req.symbol, con, "submit", snap)
+            self._within_own(req.symbol, con, float(order.totalQuantity), held, "submit")
+        self._order_gate("submit", sell_con=con if sell else None)
         self._final_admission(gen, "submit", risk_reducing=sell, cost=cost, order=order, symbol=req.symbol,
                               contract=contract)
         # S3/S5: the id-map row and a sell's durable reservation, in one transaction, only
         # once every check has passed: a refusal leaves no "outcome unknown" id, and a failed
         # write (known not sent) leaves no phantom sell reservation; never a raw error (S2)
-        sell_res = (req.symbol, _dec(order.totalQuantity), int(getattr(contract, "conId", 0) or 0)) if sell else None
-        self._record_intent(cid, float(order.totalQuantity), op="submit", sell=sell_res)
+        sell_res = (req.symbol, _dec(order.totalQuantity), con) if sell else None
+        self._record_intent(cid, float(order.totalQuantity), op="submit", sell=sell_res, symbol=req.symbol,
+                            con_id=con)
         trade = self.ib.placeOrder(contract, order)
         self._note_ids(cid, order_id=trade.order.orderId)
         return trade, cid
 
-    async def _reduction_snapshot(self, symbol: str, qty: float, cid: str) -> float:
-        """M8/M8a, under the write lock: release sells with broker terminal proof, then take
-        a NEWLY requested positions snapshot; the new sell must be the only live SELL of the
-        contract and fit in min(fresh broker long, reconciled own long)."""
-        held = await self._settle_sells(symbol)
-        self._one_live_sell(symbol, "submit")
+    async def _reduction_snapshot(self, symbol: str, con: int, qty: float, cid: str
+                                  ) -> tuple[float, list[Any], tuple[int, int]]:
+        """M8/M8a/N1a, under the write lock: release sells with one coherent broker proof,
+        then a NEWLY requested positions snapshot; the new sell must be the only live SELL of
+        the contract (fresh all-client open orders, never the cache) and fit in
+        min(fresh broker long, reconciled own long) of that conId in this account."""
+        held, snap, mark = await self._settle_sells(symbol, con)
+        self._one_live_sell(symbol, con, "submit", snap)
         try:
-            self._within_own(symbol, qty, held, "submit")
+            self._within_own(symbol, con, qty, held, "submit")
         except BrokerError:
-            await self._latch_unexplained_long(symbol)
+            await self._latch_unexplained_long(symbol, con)
             raise
-        return held
+        return held, snap, mark
 
     def _broker_terminal(self, t: Any) -> bool:
         """Terminal on broker evidence only: the server's own last status, never ib_async's
-        local Cancelled after any other error, and never mere absence from an open-order
-        list. A cancel IBKR confirms with its error 202 ("Order Canceled"), which ib_async
-        records as an error entry, counts once a server open-orders read on this
-        connection, taken after that 202, no longer lists the order."""
+        local Cancelled after any error (202 included), and never absence from an open-order
+        list (N1)."""
         st = server_status(t)
         status = str(getattr(t.orderStatus, "status", ""))
-        if st in _PROVEN_TERMINAL and not locally_cancelled_after_error(t) and status == st:
-            return True
-        gen, ids = getattr(self, "_cancel_proof", (None, set()))
-        return (status == "Cancelled" and _last_code(t) == 202 and gen == self.session.connection_generation
-                and id(t) in ids)
+        return st in _PROVEN_TERMINAL and not locally_cancelled_after_error(t) and status == st
 
-    def _terminal_proof(self, ref: str, con_id: int) -> str | None:
-        """M8a: the proof that releases a sell reservation, tied to the same broker order
-        (permId where delivered, else orderId + clientId), conId and account: a broker
-        terminal status and every executed share journaled to the broker's cumulative fill
-        (or a broker-confirmed zero fill). None = not proven (stays reserved)."""
+    def _terminal_proof(self, ref: str, con_id: int, listed: set[str]) -> str | None:
+        """N1: the proof that releases an own SELL reservation, tied to the exact broker order
+        (permId, else orderId + clientId), conId and account: a RAW server orderStatus
+        Cancelled/ApiCancelled/Filled (or a positive completed-orders row with its
+        authoritative cumulative), and every executed share journaled (same perm, conId and
+        account) to exactly that cumulative. None = not proven (stays reserved)."""
         rec = self.orders.lookup(ref)
         if rec is None or not con_id:
             return None
-        hits = []
-        for t in self.ib.trades():
-            o = t.order
-            perm = int(o.permId or t.orderStatus.permId or 0)
-            same = (perm == rec.perm_id) if rec.perm_id else (bool(rec.order_id) and o.orderId == rec.order_id)
-            if ((o.orderRef or "") == ref and o.clientId == rec.client_id and same and o.action == "SELL"
-                    and getattr(o, "account", "") in ("", self.account)
-                    and int(getattr(t.contract, "conId", 0) or 0) == con_id):
-                hits.append(t)
-        if len(hits) != 1 or not self._broker_terminal(hits[0]):
+        perm, oid = int(rec.perm_id or 0), int(rec.order_id or 0)
+        cands = [t for t in list(self.ib.trades()) + list(self._completed)
+                 if (t.order.orderRef or "") == ref and t.order.clientId == rec.client_id]
+        if not perm and not oid:      # a quarantined identity: one broker order under its ref
+            ids = {(int(t.order.permId or t.orderStatus.permId or 0), int(t.order.orderId or 0)) for t in cands}
+            if len(ids) != 1:
+                return None
+            perm, oid = ids.pop()
+
+        def same(t: Any) -> bool:
+            p = int(t.order.permId or t.orderStatus.permId or 0)
+            return p == perm if perm and p else (bool(oid) and int(t.order.orderId or 0) == oid)
+        hits = [t for t in cands if same(t)]
+        if not perm:          # the id map has the orderId only: the broker's permId of that order
+            perms = {int(t.order.permId or t.orderStatus.permId or 0) for t in hits} - {0}
+            if len(perms) > 1:
+                return None
+            perm = perms.pop() if perms else 0
+        if not hits or any(t.order.action != "SELL" or int(getattr(t.contract, "conId", 0) or 0) != con_id
+                           or (getattr(t.order, "account", "") or "") != self.account for t in hits):
             return None
-        t = hits[0]
-        broker = _dec(t.orderStatus.filled)
-        perm = int(t.order.permId or t.orderStatus.permId or 0)
-        if broker is None or broker < 0:
+        if any(order_id_of(t.order, t.orderStatus) in listed for t in hits):
+            return None                         # still listed as working by the fresh read
+        raw = self._raw_of(perm, rec.client_id, oid)
+        if raw is not None and raw["status"] in _PROVEN_TERMINAL:
+            cum, src = _dec(raw["filled"]), f"raw {raw['status']}"
+            perm = perm or raw["perm"]
+        else:
+            row = self._completed_rows.get(perm) if perm else None
+            if (row is None or row["status"] not in _PROVEN_TERMINAL or row["con"] != con_id
+                    or row["account"] != self.account or row["ref"] != ref or row["client_id"] != rec.client_id
+                    or row["action"] != "SELL"):
+                return None
+            cum, src = row["filled"], f"completed {row['status']}"
+        if cum is None or not cum.is_finite() or cum < 0:
             return None
         journaled = Decimal(0)
         for a in self.fills.activities():
             a = self._classify(a)
             if a.get("client_order_id") == ref and not a.get("foreign"):
-                if a.get("side") != "sell" or (perm and str(a.get("order_id")) != str(perm)):
+                if (a.get("side") != "sell" or not perm or str(a.get("order_id")) != str(perm)
+                        or int(a.get("con_id") or 0) != con_id or a.get("account") != self.account):
                     return None
                 journaled += _dec(a["qty"]) or Decimal(0)
-        if journaled != broker:
+        if journaled != cum:
             return None
-        return f"broker {server_status(t)}, {broker:g} filled and journaled (perm {perm or 'n/a'})"
+        return f"broker {src}, {cum:g} filled and journaled (perm {perm or 'n/a'})"
 
-    async def _settle_sells(self, symbol: str) -> float:
-        try:
-            intents = self.orders.open_sell_intents()
-        except Exception as e:  # noqa: BLE001 - unknown = no send
-            raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
-                              path="ibkr:submit") from e
-        if any(sym == symbol for sym, _q, _c in intents.values()):
+    async def _settle_sells(self, symbol: str, con: int) -> tuple[float, list[Any], tuple[int, int]]:
+        """N1a: one coherent proof under the account write lock - fresh open orders, raw
+        terminal / completed attribution, matching execution cumulative, then NEWLY requested
+        positions. A change of connection or of the contract's fills/orders during the
+        awaits restarts the proof (bounded); nothing is released from a torn read."""
+        for _ in range(PROOF_ATTEMPTS):
+            mark = self._mark(con)
             try:
-                await self._refresh_open()     # a server read after any 202 cancel (see _broker_terminal)
-            except Exception as e:  # noqa: BLE001 - no read = no 202 proof (fail closed)
-                logger.info("IBKR open-order read for sell proof failed: %s", e)
-        proven = {ref: why for ref, (sym, _q, con) in intents.items()
-                  if sym == symbol and (why := self._terminal_proof(ref, con))}
-        held = await self.own_held_qty(symbol)     # newly requested, after the proof
-        for ref, why in proven.items():
-            try:
-                self.orders.resolve_sell_intent(ref, why=why, at=datetime.now(timezone.utc))
-            except Exception as e:  # noqa: BLE001 - stays reserved (fail closed)
-                logger.exception("IBKR sell reservation release failed: %s", e)
-        return held
+                intents = self.orders.open_sell_intents()
+            except Exception as e:  # noqa: BLE001 - unknown = no send
+                raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
+                                  path="ibkr:submit") from e
+            mine = {ref: c for ref, (sym, _q, c) in intents.items() if int(c or 0) == con or (not c and sym == symbol)}
+            snap = await self._refresh_open()    # N2/N5: fresh, all clients, consumed below
+            listed = {order_id_of(t.order, t.orderStatus) for t in snap}
+            self._cancel_inactive(symbol, con, mine)
+            if mine and any(not self._raw_proven(ref) for ref in mine):
+                await self._fresh_completed()     # N1: the search includes the completed collection
+            proven = {ref: why for ref, c in mine.items() if (why := self._terminal_proof(ref, con, listed))}
+            held = await self.own_held_qty(symbol, con)     # newly requested, after the proof
+            if self._mark(con) != mark:
+                continue
+            for ref, why in proven.items():
+                try:
+                    self.orders.resolve_sell_intent(ref, why=why, at=datetime.now(timezone.utc))
+                except Exception as e:  # noqa: BLE001 - stays reserved (fail closed)
+                    logger.exception("IBKR sell reservation release failed: %s", e)
+            return held, snap, mark
+        raise _ProofStale("guard", f"IBKR {symbol}: fills or orders of the contract kept changing during the "
+                          "sell proof; not sent", path="ibkr:submit")
 
-    def _one_live_sell(self, symbol: str, op: str, *, exclude_ref: str = "") -> None:
-        """M8: one live SELL per contract. Any other unreleased own sell reservation, or any
-        SELL of the stock (any client) without broker terminal proof, refuses this one."""
+    def _cancel_inactive(self, symbol: str, con: int, mine: dict[str, Any]) -> None:
+        """U3: Inactive is not terminal (IBKR can reinstate it). An own reserved SELL seen
+        Inactive gets one cancel per connection (cancels stay allowed); its reservation is
+        released only by N1 proof (raw Cancelled/ApiCancelled or a completed-orders row)."""
+        gen = self.session.connection_generation
+        for t in list(self.ib.trades()):
+            ref = t.order.orderRef or ""
+            if ref not in mine or t.order.clientId != self.settings.client_id or t.order.action != "SELL" \
+                    or int(getattr(t.contract, "conId", 0) or 0) != con or self._raw_terminal(t):
+                continue
+            perm = int(t.order.permId or t.orderStatus.permId or 0)
+            raw = self._raw_of(perm, t.order.clientId, t.order.orderId)
+            status = raw["status"] if raw is not None else str(t.orderStatus.status or "")
+            if status != "Inactive" or self._inactive_cancelled.get(ref) == gen:
+                continue
+            self._inactive_cancelled[ref] = gen
+            try:
+                self._final_admission(gen, "cancel", risk_reducing=True)
+                self.ib.cancelOrder(t.order)
+            except Exception as e:  # noqa: BLE001 - stays blocked (fail closed)
+                logger.warning("IBKR cancel of Inactive SELL %s failed: %s", ref, e)
+            self.session._say("critical", f"IBKR {symbol}: own SELL {ref} is Inactive",
+                              f"{ref} is Inactive at IBKR (not terminal: it can be reinstated). A cancel was sent; "
+                              "the contract stays blocked for new SELLs until IBKR confirms the cancel. If it "
+                              "does not: cancel it at IBKR, then run the audited resolve_sell action.",
+                              f"sell-inactive:{ref}")
+
+    def _raw_proven(self, ref: str) -> bool:
+        rec = self.orders.lookup(ref)
+        if rec is None:
+            return False
+        r = self._raw_of(int(rec.perm_id or 0), rec.client_id, int(rec.order_id or 0))
+        return r is not None and r["status"] in _PROVEN_TERMINAL
+
+    async def _fresh_completed(self) -> None:
+        """A completed-orders read for a sell proof: reused for 2 s, an unanswered one is not
+        re-asked for 60 s (reads stay bounded); unknown just means no completed proof."""
+        mono = self.session._mono()
+        if self._completed_at is not None and mono - self._completed_at < 2.0:
+            return
+        if self._completed_retry_at is not None and self.now() < self._completed_retry_at \
+                and not self._completed_known:
+            return
+        if not await self._load_completed():
+            self._completed_retry_at = self.now() + timedelta(seconds=60)
+
+    def _one_live_sell(self, symbol: str, con: int, op: str, snap: list[Any], *, exclude_ref: str = "") -> None:
+        """M8/N1/N2: one live SELL per contract (conId). Any other unreleased own sell
+        reservation, any SELL the fresh all-client read lists, any own SELL without a raw
+        terminal, or any foreign SELL without a server terminal refuses this one."""
         try:
-            live = [ref for ref, (sym, _q, _c) in self.orders.open_sell_intents().items()
-                    if sym == symbol and ref != exclude_ref]
+            live = [ref for ref, (sym, _q, c) in self.orders.open_sell_intents().items()
+                    if (int(c or 0) == con or (not c and sym == symbol)) and ref != exclude_ref]
         except Exception as e:  # noqa: BLE001 - unknown = no send
             raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
                               path=f"ibkr:{op}") from e
+        listed = {order_id_of(t.order, t.orderStatus) for t in snap}
         seen: dict[int, Any] = {}
-        for t in list(self.ib.trades()) + list(self.ib.openTrades()):
+        for t in list(snap) + list(self.ib.trades()) + list(self.ib.openTrades()):
             seen[id(t)] = t
+        foreign = []
         for t in seen.values():
-            if (getattr(t.contract, "secType", "") == "STK" and bot_symbol(t.contract) == symbol
-                    and t.order.action == "SELL" and self._in_account(t.order)
-                    and (t.order.orderRef or "") != exclude_ref and not self._broker_terminal(t)):
-                live.append(t.order.orderRef or f"order {t.order.permId or t.order.orderId}")
+            c = int(getattr(t.contract, "conId", 0) or 0)
+            if (getattr(t.contract, "secType", "") != "STK" or t.order.action != "SELL"
+                    or not self._in_account(t.order) or (exclude_ref and (t.order.orderRef or "") == exclude_ref)
+                    or not (c == con or (not c and bot_symbol(t.contract) == symbol))):
+                continue
+            ours = self._ours(getattr(t.order, "orderRef", ""), t.order.clientId, t.order.permId or t.orderStatus.permId)
+            if order_id_of(t.order, t.orderStatus) in listed:
+                blocked = True
+            elif ours:
+                blocked = not (self._raw_terminal(t) or self._completed_terminal(t))
+            else:
+                blocked = not self._broker_terminal(t)
+            if blocked:
+                name = t.order.orderRef or f"order {t.order.permId or t.order.orderId}"
+                live.append(name)
+                if not ours:
+                    foreign.append(name)
+        if foreign:
+            self.session._say("critical", f"IBKR {symbol}: a foreign SELL blocks the bot's exit",
+                              f"{sorted(set(foreign))} (not from this bot) is working on the same contract; the "
+                              "bot sends no second SELL. Resolve it at IBKR.", f"foreign-sell:{con}")
         if live:
             raise BrokerError("guard", f"IBKR {symbol}: another SELL is live or unresolved ({sorted(set(live))}); "
                               "one live SELL per contract: cancel it, wait for a confirmed terminal, then "
                               "resend; not sent", path=f"ibkr:{op}")
 
-    def _within_own(self, symbol: str, qty: float, held: float | None, op: str) -> None:
+    def _within_own(self, symbol: str, con: int, qty: float, held: float | None, op: str) -> None:
         """Synchronous, immediately before the socket write: at most min(the fresh broker
-        long snapshot, the reconciled own journal now). Beyond = an opening short."""
-        own = min(held or 0.0, max(0.0, self._journal_net(symbol, foreign=False)))
+        long snapshot, the reconciled own journal now) of this conId. Beyond = an opening short."""
+        own = min(held or 0.0, max(0.0, self._journal_net(symbol, foreign=False, con=con)))
         if not 0 < qty <= own + 1e-9:
             raise BrokerError("guard", f"IBKR sell of {qty:g} {symbol} is beyond the shares the bot owns "
-                              f"({own:g}): an opening short; not sent", path=f"ibkr:{op}")
+                              f"({own:g}) of contract {con}: an opening short; not sent", path=f"ibkr:{op}")
 
     async def _no_option_inventory(self, op: str, *, always: bool = False) -> None:
         """M9/M9a: below stage 3 (or for a stage action) a stock opening needs a fresh read
@@ -1603,7 +1960,7 @@ class IbkrClient:
             return
         why = []
         try:
-            for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+            for p in await self._positions():
                 if (getattr(p, "account", self.account) in ("", self.account)
                         and getattr(p.contract, "secType", "") != "STK" and float(p.position or 0) != 0):
                     why.append(f"position {bot_symbol(p.contract)}")
@@ -1712,52 +2069,59 @@ class IbkrClient:
                 raise BrokerError("guard", f"refused: cover {req.qty:g} exceeds short {abs(pos.qty):g}",
                                   path="ibkr:placeOrder")
 
-    def _journal_net(self, symbol: str, *, foreign: bool) -> float:
+    def _journal_net(self, symbol: str, *, foreign: bool, con: int | None = None) -> float:
+        """Signed journal net of a symbol; with ``con`` (N2) only that exact contract."""
         net = 0.0
         for a in self.fills.activities():
             a = self._classify(a)
+            if con is not None and int(a.get("con_id") or 0) != int(con):
+                continue
             if bool(a.get("foreign")) == foreign and a.get("symbol") == symbol:
                 q = float(a["qty"])
                 net += q if a.get("side") == "buy" else -q
         return net
 
-    def foreign_net_qty(self, symbol: str) -> float:
+    def foreign_net_qty(self, symbol: str, con: int | None = None) -> float:
         """Signed net from executions the id map does not own (TWS/mobile/other API)."""
-        return self._journal_net(symbol, foreign=True)
+        return self._journal_net(symbol, foreign=True, con=con)
 
-    async def own_net_qty(self, symbol: str) -> float:
+    async def own_net_qty(self, symbol: str, con: int | None = None) -> float:
         """The bot's own signed quantity in a stock or OCC option, from its journal (I22):
         bounded by the broker position and by (position - foreign net); 0 when the signs
-        disagree. Never larger in size than what the broker holds."""
+        disagree. Never larger in size than what the broker holds. With ``con`` (N2): that
+        exact contract in this exact account. N5: no positions list = raise."""
         held = 0.0
-        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
-            if p.account == self.account and getattr(p.contract, "secType", "") in ("STK", "OPT") \
-                    and bot_symbol(p.contract) == symbol:
+        for p in await self._positions():
+            if p.account != self.account or getattr(p.contract, "secType", "") not in ("STK", "OPT"):
+                continue
+            c = int(getattr(p.contract, "conId", 0) or 0)
+            if (c == int(con) if con is not None else bot_symbol(p.contract) == symbol):
                 held += float(p.position)
-        own = self._journal_net(symbol, foreign=False)
-        rest = held - self.foreign_net_qty(symbol)
+        own = self._journal_net(symbol, foreign=False, con=con)
+        rest = held - self.foreign_net_qty(symbol, con)
         if held > 0:
             return max(0.0, min(own, rest, held))
         if held < 0:
             return min(0.0, max(own, rest, held))
         return 0.0
 
-    async def _latch_unexplained_long(self, symbol: str) -> None:
+    async def _latch_unexplained_long(self, symbol: str, con: int | None = None) -> None:
         """Lead (F6/R3): a close of shares IBKR holds but the bot did not buy cannot happen
         under exclusive mode; it is foreign activity (durable latch, no entries)."""
         held = 0.0
-        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+        for p in await self._positions():
+            c = int(getattr(p.contract, "conId", 0) or 0)
             if p.account == self.account and getattr(p.contract, "secType", "") == "STK" \
-                    and bot_symbol(p.contract) == symbol:
+                    and (c == int(con) if con is not None else bot_symbol(p.contract) == symbol):
                 held += float(p.position)
-        own = await self.own_held_qty(symbol)
+        own = await self.own_held_qty(symbol, con)
         if held > own + 1e-9:
             self._foreign_seen(f"position:{symbol}",
                                f"IBKR holds {held:g} {symbol} but the bot's own record is {own:g}")
 
-    async def own_held_qty(self, symbol: str) -> float:
+    async def own_held_qty(self, symbol: str, con: int | None = None) -> float:
         """The bot's own long shares (0 when it is not long)."""
-        return max(0.0, await self.own_net_qty(symbol))
+        return max(0.0, await self.own_net_qty(symbol, con))
 
     async def raw_is_risk_reducing(self, body: dict[str, Any]) -> bool:
         """An options body is risk-reducing when every leg is *_to_close and no larger than
@@ -1802,11 +2166,13 @@ class IbkrClient:
                               f"{cid}: {type(e).__name__}; the order was sent", f"ids:{cid}")
 
     def _record_intent(self, cid: str, qty: float, *, op: str = "submit",
-                       sell: tuple[str, Any, int] | None = None) -> None:
+                       sell: tuple[str, Any, int] | None = None, symbol: str = "", con_id: int = 0) -> None:
         kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": self.now()}
         send = getattr(self.orders, "record_send", None)
         try:
             if send is not None:
+                if "con_id" in inspect.signature(send).parameters:
+                    kw.update(symbol=symbol, con_id=con_id)
                 send(cid, qty=qty, sell=sell, **kw)
                 return
             if sell is not None:
@@ -1815,6 +2181,9 @@ class IbkrClient:
                 kw["qty"] = qty
             self.orders.record_intent(cid, **kw)
         except Exception as e:  # noqa: BLE001 - write failure (e.g. a locked DB) = no send
+            if type(e).__name__ == "SendRefused":     # N4: rolled back / quarantined: never retried
+                self.session._say("critical", "IBKR orders refused: rollback / quarantine", str(e), "orders-rollback")
+                raise BrokerError("guard", f"IBKR {op}: {e}; not sent", path=f"ibkr:{op}") from e
             raise _NotSaved("guard", f"IBKR order id map / sell reservation not saved ({type(e).__name__}); "
                               "not sent",
                               path=f"ibkr:{op}") from e
@@ -1838,6 +2207,8 @@ class IbkrClient:
         if self._view(trade).is_terminal and not locally_cancelled_after_error(trade):
             return
         if getattr(trade.contract, "secType", "") == "STK" and trade.order.action == "SELL":
+            # N4: no cancel of a resting SELL while no new SELL could follow it
+            self._order_gate("cancel", sell_con=int(getattr(trade.contract, "conId", 0) or 0))
             await self._sell_write_ready(trade.order.orderRef or order_id)
         self._final_admission(gen, "cancel", risk_reducing=True)
         self.ib.cancelOrder(trade.order)
@@ -1886,10 +2257,15 @@ class IbkrClient:
         new_qty = whole_shares(float(fields["qty"])) if fields.get("qty") is not None else None
         qty_after = float(new_qty if new_qty is not None else trade.order.totalQuantity)
         ref = getattr(trade.order, "orderRef", "") or ""
+        con = int(getattr(trade.contract, "conId", 0) or 0)
+        self._modify_gate(stock, "replace")
+        snap: list[Any] = []
+        mark = None
         if stock and sell:   # stage 3 only (M7); replace re-enable is a stage 3 must-fix
-            held: float | None = await self._settle_sells(symbol)
-            self._one_live_sell(symbol, "replace", exclude_ref=ref)
-            self._within_own(symbol, qty_after, held, "replace")
+            self._order_gate("replace", sell_con=con)
+            held, snap, mark = await self._settle_sells(symbol, con)
+            self._one_live_sell(symbol, con, "replace", snap, exclude_ref=ref)
+            self._within_own(symbol, con, qty_after, held, "replace")
             reducing = True
         else:
             held = None
@@ -1909,10 +2285,15 @@ class IbkrClient:
         # M4: the whole new order, priced from the fields actually sent (conservative)
         cost = self._order_cost(after)
         if stock and sell:      # no await from here to the socket write
-            self._one_live_sell(symbol, "replace", exclude_ref=ref)
-            self._within_own(symbol, qty_after, held, "replace")
+            if self._mark(con) != mark:
+                raise BrokerError("guard", f"IBKR {symbol}: the contract changed after the sell proof; not "
+                                  "modified", path="ibkr:replace")
+            self._one_live_sell(symbol, con, "replace", snap, exclude_ref=ref)
+            self._within_own(symbol, con, qty_after, held, "replace")
+        self._order_gate("replace", sell_con=con if stock and sell else None)
         self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
                               symbol=symbol, contract=trade.contract)  # before mutating anything
+        self._modify_gate(stock, "replace")      # N3: again immediately before the socket (no await after)
         if new_qty is not None:
             order.totalQuantity = new_qty
         if fields.get("limit_price") is not None:
@@ -1922,6 +2303,15 @@ class IbkrClient:
         n_log = len(trade.log)
         self.ib.placeOrder(trade.contract, order)
         return n_log
+
+    def _modify_gate(self, stock: bool, op: str) -> None:
+        """N3: no stock modify (and no option write) while this release caps the stage below 3."""
+        if not stock:
+            self._option_write_gate(op)
+        elif entry_fence.STAGE_CAP < 3 or self._stage() < 3:
+            raise BrokerError("guard", f"IBKR entry stage {self._stage()} (release cap {entry_fence.STAGE_CAP}): "
+                              "order modification is off below stage 3 (cancel, wait for a confirmed terminal, "
+                              "then send a new order); not sent", path=f"ibkr:{op}")
 
     async def wait_terminal(self, order_id: str, *, timeout_s: float, poll_s: float = 2.0) -> BrokerOrder:
         """T3: an own stock SELL is terminal here only with M8a proof (broker terminal for
@@ -1933,6 +2323,12 @@ class IbkrClient:
             await asyncio.sleep(poll_s)
             waited += poll_s
             order = await self._proven(order_id, await self.get_order(order_id))
+        if order.status == "pending_proof":
+            # N1: no proof = stays pending, critical alert, nothing new sent for that conId
+            self.session._say("critical", f"IBKR {order.symbol} SELL not proven terminal",
+                              f"{order.client_order_id}: no raw broker terminal / completed-orders proof with "
+                              "reconciled fills yet; no new SELL of the contract is sent until it is proven.",
+                              f"sell-proof:{order.client_order_id}")
         return order
 
     async def _proven(self, order_id: str, order: BrokerOrder) -> BrokerOrder:
@@ -1942,10 +2338,11 @@ class IbkrClient:
         ref = (trade.order.orderRef or "") if trade is not None else order.client_order_id
         pending = order.model_copy(update={"status": "pending_proof"})
         try:
-            if ref not in self.orders.open_sell_intents():
+            intents = self.orders.open_sell_intents()
+            if ref not in intents:
                 return order
             async with self._write_lock:
-                await self._settle_sells(order.symbol)
+                await self._settle_sells(order.symbol, int(intents[ref][2] or 0))
             return pending if ref in self.orders.open_sell_intents() else order
         except Exception as e:  # noqa: BLE001 - unknown = not proven
             logger.info("IBKR %s sell proof not available yet: %s", ref, e)
@@ -1962,6 +2359,11 @@ class IbkrClient:
                 probe()
                 return
             except Exception as e:  # noqa: BLE001
+                if type(e).__name__ == "SendRefused":   # N4: rolled back: no retry, stays resting
+                    self.session._say("critical", "IBKR sell not cancelled: orders DB rolled back", f"{ref}: {e}",
+                                      "orders-rollback")
+                    raise BrokerError("guard", f"IBKR {e}; {ref} stays resting (not cancelled)",
+                                      path="ibkr:cancel") from e
                 if attempt == SELL_SAVE_ATTEMPTS:
                     self.session._say("critical", "IBKR sell not cancelled: orders DB not writable",
                                       f"{ref}: {type(e).__name__} after {attempt} attempts; the resting SELL "

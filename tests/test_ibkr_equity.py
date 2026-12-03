@@ -68,8 +68,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def stock(sym="SPYX"):
-    return Contract(secType="STK", symbol=sym, localSymbol=sym, conId=5)
+def stock(sym="SPYX", con=None):
+    """N2: the conId MiniIB.qualifyContractsAsync gives the symbol (SPYX = 1340)."""
+    return Contract(secType="STK", symbol=sym, localSymbol=sym,
+                    conId=con if con is not None else 1000 + sum(map(ord, sym)))
 
 
 def own_lot(c, ib, qty, sym="SPYX", *, perm=900900):
@@ -225,13 +227,13 @@ def test_admission_and_generation_checked_right_before_send():
         assert e.value.kind == "guard" and "scan stale" in e.value.message and ib.placed == []
         c.set_write_admission(None)
 
-        orig = c._stock_contract
+        orig = c.get_order_by_client_id     # N2: qualification now precedes require_write
 
-        async def bump_then(sym):
-            ct = await orig(sym)
+        async def bump_then(ref):
+            got = await orig(ref)
             ib.errorEvent.emit(-1, 1101, "restored, data lost", None)
-            return ct
-        c._stock_contract = bump_then
+            return got
+        c.get_order_by_client_id = bump_then
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req(client_order_id="sa-2"))
         assert e.value.kind == "guard" and "connection changed" in e.value.message and ib.placed == []
@@ -305,7 +307,8 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
             await c.submit_order(req(side="sell", qty=2, position_intent="sell_to_close"))
         # not reducing (over the free shares): refused as an entry, and R3 latches the
         # phone stop as foreign activity, so the entry path refuses first
-        assert "opening short" in e.value.message or "foreign activity" in e.value.message
+        # (N2: a live foreign SELL on the contract also refuses any own SELL first)
+        assert any(m in e.value.message for m in ("opening short", "foreign activity", "one live SELL"))
         with pytest.raises(BrokerError):
             await c.submit_order(req(symbol="ZZZ", side="sell", position_intent="sell_to_close"))
         with pytest.raises(BrokerError):

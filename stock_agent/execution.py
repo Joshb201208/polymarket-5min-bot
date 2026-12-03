@@ -1580,6 +1580,16 @@ class ExecutionEngine:
                     confirmed = last
                 filled += _f(last.filled_qty)
                 notional += _f(last.filled_qty) * _f(last.filled_avg_price)
+            else:
+                # Deliberate exception for protective exits: with no quote the sell goes straight
+                # to a market order (an exit is never blocked by a missing quote). Always alerted.
+                try:   # the alert never stands between the position and its exit
+                    await self._alert_once(f"sell-no-quote:{symbol}:{cid}", "critical",
+                                           f"{symbol}: protective sell sent as MARKET (no quote)",
+                                           f"No order-sizing quote for {symbol}; {whole} share(s) go as a "
+                                           f"market order ({reason}). Check the fill price.")
+                except Exception:  # noqa: BLE001
+                    logger.exception("no-quote sell alert failed")
             remaining = whole - (_f(last.filled_qty) if last else 0)
             if remaining >= 1:
                 pos = await self.broker.get_position(symbol)

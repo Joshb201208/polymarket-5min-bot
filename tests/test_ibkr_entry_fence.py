@@ -34,6 +34,7 @@ DAY1, DAY2, DAY3 = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)
 
 def _production_defaults(monkeypatch):
     """Undo the test-suite defaults (conftest): a fresh DB is durable stage 1."""
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 2))
     monkeypatch.setattr(entry_fence, "fresh_state",
                         getattr(entry_fence.fresh_state, "production", entry_fence.fresh_state))
     monkeypatch.delenv("IBKR_ENTRY_STAGE", raising=False)
@@ -156,7 +157,7 @@ def test_m3_an_unreadable_stage_means_stage_1_and_no_sends(tmp_path):
         ib, c = await _client(tmp_path, stage=3)
         c.orders._db.execute("UPDATE entry_fence SET state='{bad' WHERE id=1")
         assert c._stage() == 1
-        with pytest.raises(BrokerError, match="budget not saved"):
+        with pytest.raises(BrokerError, match="budget not saved|rollback check failed"):
             await c.submit_order(req(qty=1, client_order_id="sa-bad-1"))
         assert ib.placed == []
         await c.aclose()
@@ -436,14 +437,13 @@ def test_m8_risk_1b_a_filled_status_before_the_executions_releases_nothing():
         t.orderStatus.filled, t.orderStatus.remaining = 28, 1        # status only, no executions yet
         with pytest.raises(BrokerError, match="one live SELL per contract"):
             await c.submit_order(_exit(qty=28, cid="sa-exit-28"))
-        t.orderStatus.status = "Cancelled"                             # broker terminal, 28 unjournaled
-        t.log.append(SimpleNamespace(time=ib.now, status="Cancelled", message="", errorCode=0))
+        ib.status(t, "Cancelled", 28)                  # raw broker terminal, 28 unjournaled
         with pytest.raises(BrokerError, match="one live SELL per contract"):
             await c.submit_order(_exit(qty=1, cid="sa-exit-1b"))
         assert len(ib.placed) == 1
         t.orderStatus.filled, t.orderStatus.remaining, t.orderStatus.status = 0, 29, "Submitted"
         ib.fill(t, 28, 50.0, "0000ex.28")                              # the executions arrive
-        t.orderStatus.status = "Cancelled"
+        ib.status(t, "Cancelled")
         ib.positions = [Position(LIVE, stock(), 1, 40.0)]
         with pytest.raises(BrokerError, match="opening short"):        # released; sized by the fresh 1
             await c.submit_order(_exit(qty=2, cid="sa-exit-2b"))
@@ -981,18 +981,24 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         ib2, c2, alerts = await _restore_and_restart(tmp_path, c)
         st = c2.orders.fence_state()
         assert st["stage"] == 1 and st["ticket"] is None
-        with pytest.raises(BrokerError, match="behind its high-water"):
+        with pytest.raises(BrokerError, match="does not match its high-water"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
         assert ib2.placed == []
         assert [a[0] for a in alerts if "rolled back" in a[1]] == ["critical"]
         with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
             await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib2))
-        await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits still go
-        assert len(ib2.placed) == 1
+        with pytest.raises(BrokerError, match="clear_rollback"):      # N4: no order of any kind
+            await c2.submit_order(_exit(cid="sa-exit-r"))
+        assert ib2.placed == []
         st = await c2.entry_stage_action(by="operator", clear_rollback=True)
         assert st["stage"] == 1 and st["ticket"] is None and c2.orders.fence_rollback() is None
-        with pytest.raises(BrokerError, match="probe ticket"):         # still no ticket: operator re-arm
+        # N4a: the lost probe identity stays quarantined (outcome unknown), never resent
+        assert "sa-probe-1" in {q["client_order_id"] for q in c2.orders.quarantined()}
+        with pytest.raises(BrokerError):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        with pytest.raises(BrokerError, match="probe was already sent"):   # N4b: the used probe is kept
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
+        await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits go again after the clear
         assert len(ib2.placed) == 1
         await c2.aclose()
     run(go())

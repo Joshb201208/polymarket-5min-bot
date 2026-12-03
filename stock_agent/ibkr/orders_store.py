@@ -85,6 +85,31 @@ CREATE TABLE IF NOT EXISTS entry_fence_log (
   state TEXT NOT NULL,
   at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS send_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  client_order_id TEXT NOT NULL,
+  client_id INTEGER NOT NULL DEFAULT 0,
+  side TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL DEFAULT '',
+  con_id INTEGER NOT NULL DEFAULT 0,
+  qty TEXT NOT NULL DEFAULT '',
+  cost TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quarantine (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seq INTEGER NOT NULL,
+  client_order_id TEXT NOT NULL,
+  client_id INTEGER NOT NULL DEFAULT 0,
+  side TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL DEFAULT '',
+  con_id INTEGER NOT NULL DEFAULT 0,
+  qty TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL,
+  resolved_by TEXT,
+  resolved_at TEXT
+);
 CREATE TABLE IF NOT EXISTS foreign_activity (
   key TEXT PRIMARY KEY,
   detail TEXT NOT NULL,
@@ -218,12 +243,21 @@ class _EntryIntents:
                 "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
                 (why, at.isoformat(), client_order_id)).rowcount
 
-    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
-        """M8a: only after broker terminal proof, reconciled fills and a fresh positions read."""
+    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime, proven: bool = True) -> int:
+        """M8a: only after broker terminal proof, reconciled fills and a fresh positions read.
+        N4a: a quarantined (lost) identity is released only by that proof (proven=True)."""
         with self._lock:  # type: ignore[attr-defined]
+            if proven:
+                self._unquarantine(client_order_id, "sell", why, at)
             return self._db.execute(  # type: ignore[attr-defined]
                 "UPDATE sell_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
                 (why, at.isoformat(), client_order_id)).rowcount
+
+    def _unquarantine(self, ref: str, side: str, why: str, at: datetime) -> None:
+        """N4a: a lost identity is released only with the positive proof of its own order."""
+        self._db.execute(  # type: ignore[attr-defined]
+            "UPDATE quarantine SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND side=?"
+            " AND resolved_at IS NULL", (why, at.isoformat(), ref, side))
 
     def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
         """Operator clear (the operator has checked the orders at IBKR)."""
@@ -231,7 +265,7 @@ class _EntryIntents:
             raise ValueError("an operator name is required to clear an intent")
         if client_order_id:
             return (self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
-                    + self.resolve_sell_intent(client_order_id, why=f"operator {by}", at=at))
+                    + self.resolve_sell_intent(client_order_id, why=f"operator {by}", at=at, proven=False))
         with self._lock:  # type: ignore[attr-defined]
             return sum(self._db.execute(  # type: ignore[attr-defined]
                 f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
@@ -248,43 +282,126 @@ class _EntryIntents:
         return None if r is None else str(r[0])
 
 
+class SendRefused(Exception):
+    """N4/N4a: the orders DB refuses to record a send (known not sent): rolled back, or a
+    quarantined identity of a lost send blocks it."""
+
+
+HW_VERSION = 2
+HW_KEEP = 2000              # identities kept in the sidecar (older gaps: account-wide quarantine)
+BUDGET_RESET_KEY = "budget_reset_required"
+WHOLE_ACCOUNT = "*"         # quarantine row: identities unknown (no order of any kind)
+
+
 class _EntryFence:
     """Lead ruling F6: the staged entry budget, checked and debited in one IMMEDIATE
     transaction (other processes on the same file wait), committed before the send.
 
-    T2(b): a fsynced high-water sidecar (``<db>.hw``, outside the DB) holds the fence
-    log sequence, cum_usd and probe_used, written inside every debit / stage action's
-    transaction (before the send). A DB behind it (a restore or rollback of the orders
-    file) reads as stage 1 with no ticket and refuses every debit and stage action until
-    an operator ``clear_rollback`` (which forces stage 1 and re-syncs the sidecar)."""
+    T2(b)/N4/N6: a fsynced high-water sidecar (``<db>.hw``, outside the DB) carries the
+    durable sequence of every send, fence debit and stage action (``send_log``), the
+    identity of each (ref, side, symbol, conId, qty, cost) and the fence dollars
+    (cum_usd, NY day and its usage, probe_used). It is written inside the same IMMEDIATE
+    transaction, before COMMIT, so the order of durability is sidecar fsync -> DB commit
+    -> socket write. Any mismatch of state (sequence or dollars, either direction), a
+    missing sidecar with history, or an unreadable one = rolled back: stage 1, no ticket,
+    and no order of any kind (buy or sell; a SELL cancel neither) until an operator
+    ``clear_rollback``. That clear keeps the higher dollars of DB and sidecar (never
+    forgets them), requires a separate budget reset before stage 2, and quarantines every
+    sidecar identity the DB lacks (N4a): a lost SELL keeps a sell reservation on its
+    conId, a lost BUY its entry reservation, until positively resolved per order or an
+    operator clean-boundary declaration. A matching older DB + sidecar pair restored
+    together is undetectable (runbook: never restore them together)."""
 
     _hw: Path | None = None
 
-    def _fence_seq(self, db: Any) -> int:
-        return int(db.execute("SELECT COUNT(*) FROM entry_fence_log").fetchone()[0])
+    @staticmethod
+    def _seq(db: Any) -> int:
+        return int(db.execute("SELECT COALESCE(MAX(seq), 0) FROM send_log").fetchone()[0])
 
-    def fence_rollback(self) -> str | None:
-        """None, or why the orders DB is behind its high-water (restored / rolled back)."""
-        if self._hw is None:
-            return None
-        seq = self._fence_seq(self._db)  # type: ignore[attr-defined]
+    @staticmethod
+    def _fence_row(db: Any) -> dict[str, Any]:
+        from stock_agent.ibkr import entry_fence
+
+        r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
+        return entry_fence.load(None if r is None else r[0])
+
+    def _read_hw(self) -> dict[str, Any] | None:
+        """None = no sidecar file; raises when unreadable or of another version."""
+        assert self._hw is not None
         try:
             hw = json.loads(self._hw.read_text())
-            want = int(hw["seq"])
         except FileNotFoundError:
-            return None if seq == 0 else f"the entry high-water file is missing ({seq} fence entries in the DB)"
+            return None
+        if not isinstance(hw, dict) or hw.get("v") != HW_VERSION:
+            raise ValueError("unknown high-water format")
+        int(hw["seq"])
+        Decimal(hw["cum_usd"])
+        Decimal(hw["day_usd"])
+        if not isinstance(hw["sends"], list):
+            raise ValueError("high-water identities malformed")
+        return hw
+
+    def _rollback_reason(self, db: Any) -> str | None:
+        if self._hw is None:
+            return None
+        seq = self._seq(db)
+        try:
+            hw = self._read_hw()
         except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
-            return f"the entry high-water file is unreadable ({type(e).__name__})"
-        if want > seq:
-            return (f"the orders DB is behind its high-water (fence entry {seq} < {want}, cum_usd "
-                    f"{hw.get('cum_usd')}, probe_used {hw.get('probe_used')}): restored or rolled back")
+            return f"the orders high-water file is unreadable ({type(e).__name__})"
+        if hw is None:
+            return None if seq == 0 else f"the orders high-water file is missing ({seq} sends in the DB)"
+        st = self._fence_row(db)
+        mine = (seq, Decimal(st["cum_usd"]), st["day"], Decimal(st["day_usd"]), bool(st["probe_used"]))
+        theirs = (int(hw["seq"]), Decimal(hw["cum_usd"]), hw.get("day"), Decimal(hw["day_usd"]),
+                  bool(hw.get("probe_used")))
+        if mine != theirs:
+            return (f"the orders DB does not match its high-water (DB send {seq}, cum_usd {st['cum_usd']}, "
+                    f"probe_used {st['probe_used']}; high-water send {hw['seq']}, cum_usd {hw['cum_usd']}, "
+                    f"probe_used {hw.get('probe_used')}): restored or rolled back")
         return None
 
-    def _write_hw(self, db: Any, state: dict[str, Any]) -> None:
+    def fence_rollback(self) -> str | None:
+        """None, or why the orders DB does not match its high-water (restored / rolled
+        back). A mismatch seen outside a transaction is re-checked under the write lock
+        (another handle may be between its sidecar write and its commit)."""
         if self._hw is None:
-            return
-        body = json.dumps({"seq": self._fence_seq(db), "cum_usd": str(state["cum_usd"]),
-                           "probe_used": bool(state["probe_used"])}, sort_keys=True)
+            return None
+        why = self._rollback_reason(self._db)  # type: ignore[attr-defined]
+        if why is None:
+            return None
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except Exception:  # noqa: BLE001 - cannot settle it now: rolled back (fail closed)
+                return why
+            try:
+                return self._rollback_reason(db)
+            finally:
+                db.execute("ROLLBACK")
+
+    def _log_send(self, db: Any, kind: str, ref: str, *, at: datetime, client_id: int = 0, side: str = "",
+                  symbol: str = "", con_id: int = 0, qty: Any = "", cost: Any = "",
+                  reset_window: bool = False) -> int:
+        """Inside an IMMEDIATE transaction, before COMMIT: one durable sequence number and
+        the sidecar written (fsynced) with it. A failed commit leaves the sidecar ahead:
+        that identity then reads as outcome unknown (fail closed)."""
+        db.execute("INSERT INTO send_log (kind, client_order_id, client_id, side, symbol, con_id, qty, cost, at)"
+                   " VALUES (?,?,?,?,?,?,?,?,?)", (kind, ref, int(client_id), side, symbol, int(con_id or 0),
+                                                   "" if qty is None else str(qty),
+                                                   "" if cost is None else str(cost), at.isoformat()))
+        seq = self._seq(db)
+        if self._hw is None:
+            return seq
+        prev = [] if reset_window else list((self._read_hw() or {}).get("sends", []))
+        prev.append({"seq": seq, "kind": kind, "ref": ref, "client_id": int(client_id), "side": side,
+                     "symbol": symbol, "con_id": int(con_id or 0), "qty": "" if qty is None else str(qty),
+                     "cost": "" if cost is None else str(cost), "at": at.isoformat()})
+        st = self._fence_row(db)
+        body = json.dumps({"v": HW_VERSION, "seq": seq, "cum_usd": str(st["cum_usd"]), "day": st["day"],
+                           "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]),
+                           "sends": prev[-HW_KEEP:]}, sort_keys=True)
         tmp = self._hw.with_name(f"{self._hw.name}.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(body)
@@ -296,6 +413,26 @@ class _EntryFence:
             os.fsync(fd)
         finally:
             os.close(fd)
+        return seq
+
+    def _send_gate(self, db: Any, *, sell_con: int | None = None) -> None:
+        """Raises SendRefused while rolled back, while the whole account is quarantined,
+        or (a sell) while a lost send of the same conId is quarantined."""
+        if why := self._rollback_reason(db):
+            raise SendRefused(f"{why}; no orders until an operator clear_rollback")
+        for ref, side, con in db.execute("SELECT client_order_id, side, con_id FROM quarantine"
+                                         " WHERE resolved_at IS NULL"):
+            if ref == WHOLE_ACCOUNT:
+                raise SendRefused("orders sent before a rollback are unknown (quarantined): no orders until "
+                                  "an operator clean-boundary declaration")
+            if sell_con is not None and side == "sell" and int(con or 0) == int(sell_con):
+                raise SendRefused(f"a {side} of this contract ({ref}) was lost from the orders DB and is "
+                                  "quarantined (outcome unknown): no SELL of it until it is resolved")
+
+    def quarantined(self) -> list[dict[str, Any]]:
+        cols = ("seq", "client_order_id", "client_id", "side", "symbol", "con_id", "qty", "at")
+        return [dict(zip(cols, r)) for r in self._db.execute(  # type: ignore[attr-defined]
+            f"SELECT {', '.join(cols)} FROM quarantine WHERE resolved_at IS NULL ORDER BY id")]
 
     def fence_debit(self, order: Any, *, at: datetime) -> None:
         from stock_agent.ibkr import entry_fence
@@ -304,35 +441,35 @@ class _EntryFence:
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             try:
-                if why := self.fence_rollback():
-                    raise entry_fence.FenceRefused(f"{why}; forced stage 1, ticket revoked, operator "
-                                                   "clear_rollback needed")
-                r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
-                new = entry_fence.apply(entry_fence.load(None if r is None else r[0]), order)
+                try:
+                    self._send_gate(db)
+                except SendRefused as e:
+                    raise entry_fence.FenceRefused(f"{e}; forced stage 1, ticket revoked") from e
+                new = entry_fence.apply(self._fence_row(db), order)
                 text = entry_fence.dump(new)
                 db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
                            " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
                 db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
                            (order.ref, order.stage, str(order.cost), text, at.isoformat()))
-                self._write_hw(db, new)   # before COMMIT: a failed commit leaves it ahead (fail closed)
+                self._log_send(db, "fence", order.ref, at=at, side="buy" if order.buy else "sell",
+                               symbol=order.symbol, con_id=order.con_id or 0, qty=order.qty, cost=order.cost)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
 
     def fence_state(self) -> dict[str, Any]:
-        from stock_agent.ibkr import entry_fence
-
-        r = self._db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()  # type: ignore[attr-defined]
-        st = entry_fence.load(None if r is None else r[0])
+        st = self._fence_row(self._db)  # type: ignore[attr-defined]
         if self.fence_rollback():
             st.update(stage=1, ticket=None)      # T2(b): a rolled-back DB is stage 1, no ticket
         return st
 
-    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False, **action: Any) -> dict[str, Any]:
-        """Operator stage action (reset_cumulative / cumulative_cap / reset_probe), logged.
-        While the DB is behind its high-water only ``clear_rollback`` is accepted: it forces
-        stage 1, revokes the ticket and re-syncs the high-water to this DB."""
+    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False,
+                       clean_boundary: dict[str, Any] | None = None, **action: Any) -> dict[str, Any]:
+        """Operator stage action (set_stage / approve_probe / revoke_probe / reset_cumulative /
+        caps), logged with who. While the DB does not match its high-water only
+        ``clear_rollback`` is accepted (see the class doc); ``clean_boundary`` releases every
+        quarantined identity on an audited operator declaration."""
         from stock_agent.ibkr import entry_fence
 
         if not str(by or "").strip():
@@ -341,24 +478,126 @@ class _EntryFence:
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             try:
-                why = self.fence_rollback()
+                why = self._rollback_reason(db)
                 if why and not clear_rollback:
                     raise ValueError(f"{why}: only an operator clear_rollback is accepted (forces stage 1)")
-                r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
-                new = entry_fence.operator_action(entry_fence.load(None if r is None else r[0]), **action)
-                if clear_rollback:
-                    new.update(stage=1, ticket=None)
-                text = entry_fence.dump(new)
-                db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
-                           " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
-                db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
-                           (f"operator {by}" + (" clear_rollback" if clear_rollback else ""), 0, "0", text,
-                            at.isoformat()))
-                self._write_hw(db, new)
+                if clear_rollback and not why:
+                    raise ValueError("the orders DB matches its high-water: nothing to clear")
+                if clean_boundary is not None:
+                    new = self._clean_boundary(db, by, clean_boundary, action, at)
+                elif clear_rollback:
+                    new = self._clear_rollback(db, by, at)
+                else:
+                    new = self._operator(db, by, action, at)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+        return new
+
+    def _write_fence(self, db: Any, new: dict[str, Any], label: str, at: datetime, **log: Any) -> None:
+        from stock_agent.ibkr import entry_fence
+
+        text = entry_fence.dump(new)
+        db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                   " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+        db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                   (label, 0, "0", text, at.isoformat()))
+        self._log_send(db, "operator", label, at=at, **log)
+
+    def _operator(self, db: Any, by: str, action: dict[str, Any], at: datetime) -> dict[str, Any]:
+        from stock_agent.ibkr import entry_fence
+
+        reset_due = db.execute("SELECT 1 FROM adapter_state WHERE key=?", (BUDGET_RESET_KEY,)).fetchone()
+        if action.get("reset_cumulative") and action.get("set_stage") is not None:
+            raise ValueError("a budget reset is its own operator action (not combined with a stage change)")
+        if reset_due and action.get("set_stage") == 2 and not action.get("reset_cumulative"):
+            raise ValueError("after a rollback clear, stage 2 needs a separate operator budget reset "
+                             "(reset_cumulative) first")
+        new = entry_fence.operator_action(self._fence_row(db), **action)
+        if action.get("reset_cumulative"):
+            db.execute("DELETE FROM adapter_state WHERE key=?", (BUDGET_RESET_KEY,))
+        self._write_fence(db, new, f"operator {by}", at)
+        return new
+
+    def _clear_rollback(self, db: Any, by: str, at: datetime) -> dict[str, Any]:
+        """N4/N4a/N4b: keep the higher dollars, quarantine every lost identity, stage 1."""
+        st = self._fence_row(db)
+        seq = self._seq(db)
+        try:
+            hw = self._read_hw()
+        except Exception:  # noqa: BLE001 - unreadable: dollars and identities unknown
+            hw = {"unknown": True}
+        new = dict(st, stage=1, ticket=None)
+        lost: list[dict[str, Any]] = []
+        whole = False
+        if hw is None or hw.get("unknown"):
+            whole = seq > 0 or hw is not None
+            if hw is not None:
+                new["cum_usd"] = max(Decimal(st["cum_usd"]), Decimal(st["cum_cap"]))   # unknown: exhausted
+        else:
+            new["cum_usd"] = max(Decimal(st["cum_usd"]), Decimal(hw["cum_usd"]))
+            new["probe_used"] = bool(st["probe_used"]) or bool(hw.get("probe_used"))
+            if hw.get("day") and (st["day"] is None or hw["day"] > st["day"]):
+                new["day"], new["day_usd"] = hw["day"], Decimal(hw["day_usd"])
+            elif hw.get("day") == st["day"]:
+                new["day_usd"] = max(Decimal(st["day_usd"]), Decimal(hw["day_usd"]))
+            want = set(range(seq + 1, int(hw["seq"]) + 1))
+            lost = [x for x in hw["sends"] if int(x.get("seq", 0)) > seq]
+            whole = not want <= {int(x.get("seq", 0)) for x in lost}
+        for x in lost:
+            ref, side = str(x.get("ref") or ""), str(x.get("side") or "")
+            if x.get("kind") == "fence" and ref:
+                cost = str(x.get("cost") or "0")
+                db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
+                           (ref, cost, cost, at.isoformat()))
+            if x.get("kind") != "send" or not ref:
+                continue
+            db.execute("INSERT INTO quarantine (seq, client_order_id, client_id, side, symbol, con_id, qty, at)"
+                       " VALUES (?,?,?,?,?,?,?,?)", (int(x["seq"]), ref, int(x.get("client_id") or 0), side,
+                                                     str(x.get("symbol") or ""), int(x.get("con_id") or 0),
+                                                     str(x.get("qty") or ""), at.isoformat()))
+            db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty) VALUES (?,?,?,?)",
+                       (ref, int(x.get("client_id") or 0), str(x.get("at") or at.isoformat()),
+                        float(x["qty"]) if x.get("qty") else None))
+            if side == "sell":
+                db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at) VALUES (?,?,?,?,?)",
+                           (ref, str(x.get("symbol") or ""), str(x.get("qty") or "0"), int(x.get("con_id") or 0),
+                            at.isoformat()))
+        if whole:
+            db.execute("INSERT INTO quarantine (seq, client_order_id, side, at) VALUES (0,?,?,?)",
+                       (WHOLE_ACCOUNT, "unknown", at.isoformat()))
+        db.execute("INSERT INTO adapter_state (key, value, at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET"
+                   " value=excluded.value, at=excluded.at", (BUDGET_RESET_KEY, f"operator {by}", at.isoformat()))
+        from stock_agent.ibkr import entry_fence
+
+        text = entry_fence.dump(new)
+        db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                   " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+        db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                   (f"operator {by} clear_rollback ({len(lost)} lost, whole account {whole})", 0, "0", text,
+                    at.isoformat()))
+        # past the sequence the sidecar had reached, so a later compare stays monotonic
+        if hw and not hw.get("unknown") and int(hw["seq"]) > seq:
+            if db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='send_log'", (int(hw["seq"]),)).rowcount == 0:
+                db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('send_log', ?)", (int(hw["seq"]),))
+        self._log_send(db, "operator", f"operator {by} clear_rollback", at=at, reset_window=True)
+        return new
+
+    def _clean_boundary(self, db: Any, by: str, decl: dict[str, Any], action: dict[str, Any],
+                        at: datetime) -> dict[str, Any]:
+        need = ("resubmit_off", "no_queued_orders", "session_reconciled")
+        if action or any(decl.get(k) is not True for k in need) or set(decl) - set(need):
+            raise ValueError(f"a clean-boundary declaration is exactly {list(need)} all true, on its own")
+        refs = [r[0] for r in db.execute("SELECT client_order_id FROM quarantine WHERE resolved_at IS NULL")]
+        why = f"operator {by} clean boundary ({', '.join(need)})"
+        db.execute("UPDATE quarantine SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL", (why, at.isoformat()))
+        for ref in refs:
+            for table in ("sell_intents", "entry_intents"):
+                db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
+                           " AND resolved_at IS NULL", (why, at.isoformat(), ref))
+        new = self._fence_row(db)
+        self._write_fence(db, new, f"{why}: {len(refs)} released", at)
         return new
 
 
@@ -387,11 +626,41 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
     def close(self) -> None:
         self._db.close()
 
-    def write_probe(self) -> None:
-        """T1: raises when the file cannot take a write lock now (locked / read-only)."""
+    def storage_probe(self) -> None:
+        """U2: raises unless the DB takes a real write now and the sidecar directory takes an
+        fsynced file (read-only file / directory, locked DB, full disk)."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
-            self._db.execute("ROLLBACK")
+            try:
+                self._db.execute("INSERT OR REPLACE INTO adapter_state (key, value, at) VALUES (?,?,?)",
+                                 ("__write_probe__", "1", datetime.now(UTC).isoformat()))
+            finally:
+                self._db.execute("ROLLBACK")
+        probe = Path(str(self._hw) + ".probe")
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, b"1")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+            probe.unlink(missing_ok=True)
+
+    def write_probe(self) -> None:
+        """T1: raises when the file cannot take a write now (locked / read-only); N4:
+        SendRefused while rolled back or the whole account is quarantined."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("INSERT OR REPLACE INTO adapter_state (key, value, at) VALUES (?,?,?)",
+                                 ("__write_probe__", "1", datetime.now(UTC).isoformat()))
+                if why := self._rollback_reason(self._db):
+                    raise SendRefused(f"{why}; no orders until an operator clear_rollback")
+                if self._db.execute("SELECT 1 FROM quarantine WHERE client_order_id=? AND resolved_at IS NULL",
+                                    (WHOLE_ACCOUNT,)).fetchone():
+                    raise SendRefused("orders sent before a rollback are unknown (quarantined): no orders "
+                                      "until an operator clean-boundary declaration")
+            finally:
+                self._db.execute("ROLLBACK")
 
     def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
                       qty: float | None = None, fee_cap: float | None = None, route: str | None = None) -> None:
@@ -405,10 +674,12 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                               None if fee_cap is None else float(fee_cap), route))
 
     def record_send(self, client_order_id: str, *, client_id: int, submitted_at: datetime, qty: float | None = None,
-                    sell: tuple[str, Any, int] | None = None) -> None:
+                    sell: tuple[str, Any, int] | None = None, symbol: str = "", con_id: int = 0) -> None:
         """S5: the id-map row and (for a sell) its durable reservation in ONE transaction,
         immediately before the socket write: either both are saved or neither (and then
-        nothing is sent, so there is nothing to release)."""
+        nothing is sent, so there is nothing to release). N4/N6: refused (SendRefused) while
+        rolled back or quarantined; its sequence and identity reach the fsynced sidecar
+        before COMMIT."""
         if not client_order_id:
             raise ValueError("client_order_id is required")
         if sell is not None and (not sell[0] or not int(sell[2] or 0)):
@@ -417,6 +688,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                self._send_gate(self._db, sell_con=int(sell[2]) if sell is not None else None)
                 self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty)"
                                  " VALUES (?,?,?,?)", (client_order_id, int(client_id), at.isoformat(),
                                                        None if qty is None else float(qty)))
@@ -424,6 +696,10 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                     self._db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at)"
                                      " VALUES (?,?,?,?,?)",
                                      (client_order_id, sell[0], str(sell[1]), int(sell[2]), at.isoformat()))
+                self._log_send(self._db, "send", client_order_id, at=at, client_id=int(client_id),
+                               side="sell" if sell is not None else "buy",
+                               symbol=sell[0] if sell is not None else symbol,
+                               con_id=int(sell[2]) if sell is not None else int(con_id or 0), qty=qty)
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -458,4 +734,4 @@ def make_order_store(config: object) -> SqliteOrderStore:
     return SqliteOrderStore(Path(d) / "ibkr_orders.sqlite3" if d else ":memory:")
 
 
-__all__ = ["OrderRecord", "SqliteOrderStore", "make_order_store"]
+__all__ = ["OrderRecord", "SendRefused", "SqliteOrderStore", "make_order_store"]

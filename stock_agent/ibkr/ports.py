@@ -88,7 +88,7 @@ class MemoryOrderStore:
         return out
 
     def record_send(self, client_order_id: str, *, client_id: int, submitted_at: datetime, qty: float | None = None,
-                    sell: tuple[str, Any, int] | None = None) -> None:
+                    sell: tuple[str, Any, int] | None = None, symbol: str = "", con_id: int = 0) -> None:
         if sell is not None and (not sell[0] or not int(sell[2] or 0)):
             raise ValueError("a sell reservation needs a symbol and a qualified conId")
         self.record_intent(client_order_id, client_id=client_id, submitted_at=submitted_at, qty=qty)
@@ -105,7 +105,7 @@ class MemoryOrderStore:
                 row[3], n = why, n + 1
         return n
 
-    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime, proven: bool = True) -> int:
         n = 0
         for row in self.__dict__.get("sell_intents", []):
             if row[0] == client_order_id and row[3] is None:
@@ -138,16 +138,22 @@ class MemoryOrderStore:
 
         return dict(self.__dict__.get("fence") or entry_fence.fresh_state())
 
-    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False, **action: Any) -> dict[str, Any]:
+    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False,
+                       clean_boundary: dict[str, Any] | None = None, **action: Any) -> dict[str, Any]:
         from stock_agent.ibkr import entry_fence
 
         if not str(by or "").strip():
             raise ValueError("an operator name is required for a stage action")
+        if clear_rollback:   # process memory has no high-water to disagree with
+            raise ValueError("the orders DB matches its high-water: nothing to clear")
+        if clean_boundary is not None:
+            return self.fence_state()      # nothing is ever quarantined in process memory
         new = entry_fence.operator_action(self.fence_state(), **action)
-        if clear_rollback:   # nothing to roll back in process memory; same forced stage 1
-            new.update(stage=1, ticket=None)
         self.__dict__["fence"] = new
         return self.fence_state()
+
+    def quarantined(self) -> list[dict[str, Any]]:
+        return []                          # N4a: nothing is ever restored in process memory
 
     def clear_foreign(self, *, by: str, at: datetime) -> int:
         if not str(by or "").strip():

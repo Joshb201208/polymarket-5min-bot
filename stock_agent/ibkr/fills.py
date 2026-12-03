@@ -27,6 +27,7 @@ OUR_PREFIX = "sa-"
 LIQUIDATION_SOURCE = "ibkr::auto_liquidate"  # BrokerOrder.source when any execution has liquidation != 0
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS write_probe (x INTEGER);
 CREATE TABLE IF NOT EXISTS execs (
   exec_id TEXT PRIMARY KEY,
   correction_key TEXT NOT NULL,
@@ -101,11 +102,24 @@ class FillJournal:
         self._db.executescript(_SCHEMA)
         if "currency" not in {r[1] for r in self._db.execute("PRAGMA table_info(execs)")}:
             self._db.execute("ALTER TABLE execs ADD COLUMN currency TEXT")  # journals made before currency
+        if "account" not in {r[1] for r in self._db.execute("PRAGMA table_info(execs)")}:
+            self._db.execute("ALTER TABLE execs ADD COLUMN account TEXT")  # N1: fills validated by account
         self._lock = threading.Lock()
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def close(self) -> None:
         self._db.close()
+
+    def write_probe(self) -> None:
+        """U2: raises unless the journal file takes a real write now (read-only / locked)."""
+        if not self.persistent:
+            return
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("INSERT INTO write_probe (x) VALUES (1)")
+            finally:
+                self._db.execute("ROLLBACK")
 
     # ---------------------------------------------------------------- write side
     def record_execution(self, contract: Any, execution: Any) -> bool:
@@ -125,15 +139,16 @@ class FillJournal:
                int(getattr(contract, "conId", 0) or 0), str(contract.secType), sym, side, float(execution.shares),
                float(execution.price), _num(getattr(execution, "cumQty", None)), _aware(execution.time).isoformat(),
                1 if int(getattr(execution, "liquidation", 0) or 0) else 0, self._clock().isoformat(),
-               str(getattr(contract, "currency", "") or "").upper() or None)
+               str(getattr(contract, "currency", "") or "").upper() or None,
+               str(getattr(execution, "acctNumber", "") or "") or None)
         with self._lock:
             self._db.execute(
                 "INSERT INTO execs (exec_id, correction_key, rank, perm_id, api_order_id, client_id, order_ref,"
                 " con_id, sec_type, symbol, side, shares, price, cum_qty, exec_time, liquidation, received_at,"
-                " currency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exec_id) DO UPDATE SET"
+                " currency, account) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exec_id) DO UPDATE SET"
                 " perm_id=excluded.perm_id, shares=excluded.shares, price=excluded.price,"
                 " cum_qty=excluded.cum_qty, exec_time=excluded.exec_time, liquidation=excluded.liquidation,"
-                " currency=COALESCE(excluded.currency, currency)",
+                " currency=COALESCE(excluded.currency, currency), account=COALESCE(excluded.account, account)",
                 row)
         return True
 
@@ -208,6 +223,8 @@ class FillJournal:
                 "foreign": r["perm_id"] == 0 or not ours, "liquidation": bool(r["liquidation"]),
                 "asset_class": "us_option" if r["sec_type"] == "OPT" else "us_equity",
                 "currency": r["currency"],   # Contract.currency (None on rows journalled before this column)
+                "con_id": int(r["con_id"] or 0),   # N2: the exact contract
+                "account": r["account"],           # None: journalled without an account (never proof)
             })
         return out
 

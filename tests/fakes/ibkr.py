@@ -1271,6 +1271,10 @@ class _FakeWrapper:
     def accountDownloadEnd(self, _account: str) -> None:
         pass
 
+    def orderStatus(self, orderId, status, filled, remaining, avgFillPrice, permId, parentId=0,  # noqa: N803
+                    lastFillPrice=0.0, clientId=0, whyHeld="", mktCapPrice=0.0) -> None:
+        pass   # the Trade is synced from the gateway record by _deliver
+
     def updateAccountTime(self, _timestamp: str) -> None:
         pass
 
@@ -1383,7 +1387,11 @@ class FakeIbkr:
             self.errors.append((req_id, code, msg))
             self.errorEvent.emit(req_id, code, msg, contract)
         elif event == "status":
-            tr = self._trade_for(args[0])
+            rec = args[0]
+            # the raw server message first (ib_async: decoder -> wrapper.orderStatus)
+            self.wrapper.orderStatus(rec.order.orderId, rec.status, rec.filled, rec.remaining, rec.avg_price,
+                                     rec.perm_id, 0, rec.last_price, rec.client_id, rec.why_held, 0.0)
+            tr = self._trade_for(rec)
             self.orderStatusEvent.emit(tr)
         elif event == "exec":
             rec, fl = args

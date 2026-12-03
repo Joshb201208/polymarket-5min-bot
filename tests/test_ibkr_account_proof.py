@@ -167,7 +167,7 @@ def test_account_ready_false_after_a_refresh_revokes_before_send():
         ib.push("AccountReady", "false")
         with pytest.raises(BrokerError, match="paused"):
             await c.submit_order(req())                        # proven a moment ago: refused
-        async def held(symbol):
+        async def held(symbol, con=None):
             return 2.0
         c.own_held_qty = held
         await c.submit_order(_sell())                          # exits still go
@@ -368,7 +368,7 @@ def test_summary_timeout_latches_an_entry_only_block_that_exits_pass():
         with pytest.raises(BrokerError, match="paused"):
             c.session.require_write("submit")                     # direct BUY via the session
         assert c.session.require_write("submit", risk_reducing=True) == c.session.connection_generation
-        async def held(symbol):
+        async def held(symbol, con=None):
             return 2.0                                            # the bot's journal: 2 own shares
         c.own_held_qty = held
         sell = await c.submit_order(_sell())                      # SELL for a held position goes

@@ -69,6 +69,7 @@ except ImportError:
         whatIf: bool = False
         smartComboRoutingParams: list = field(default_factory=list)
         orderComboLegs: list = field(default_factory=list)
+        filledQuantity: float = 1.7976931348623157e308   # completedOrder's cumulative (UNSET = none)
 
 
 # Result objects (orders, executions, account, market data). Field names follow
