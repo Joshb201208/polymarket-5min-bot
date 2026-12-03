@@ -9,6 +9,7 @@ input = not exempt / not permitted (fail closed).
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -138,40 +139,172 @@ def working_from_trade(t: Any) -> op.WorkingOption | None:
 
 def m9_probe_explains(lane: Mapping[str, Any], positions: Iterable[Any], trades: Iterable[Any], *, account: str,
                       in_account: Callable[[Any], bool], terminal: Callable[[Any], bool], days_left: int | None,
-                      underlying_unexplained: Decimal | None, close_refs: frozenset[str] = frozenset(),
-                      journal_matches: bool) -> str | None:
-    """B2 hook for client._no_option_inventory: None if EVERY non-STK position and
-    working non-STK order in the account is exactly the probe lane's (the caller then
-    skips them); otherwise the freeze reason. The caller still refuses on any
-    unresolved option intent (M9a): this never exempts open_intents().
-    ``journal_matches``: FillJournal own_net_qty under the probe ref/permId equals the
-    broker legs and foreign_net_qty is 0 (computed by the caller from its journal)."""
+                      underlying_unexplained: Decimal | None, journal_matches: bool) -> str | None:
+    """B2 hook for client._no_option_inventory (lead ruling 3 Dec, 21:33): None ONLY for the
+    settled held state - lane ``open``, broker non-STK positions exactly {long: +1, short:
+    -1} with fill-journal proof, days_left > 1, underlying explained, and NO working
+    non-STK order of any kind in the account (ours included: the working-order exemptions
+    B2 (i)/(ii) are dropped for this release, so stocks pause while any option order
+    works). Otherwise the freeze reason. The caller still refuses on any unresolved
+    option intent (M9a): this never exempts open_intents()."""
     why = op.m9_lane_freeze_reason(lane)
     if why:
         return why
-    if lane.get("status") not in ("sent", "open"):
-        return "no live option probe"
+    if lane.get("status") != "open":
+        return "option probe is not in the settled held state"
     held = held_non_stk(positions, account)
     if held is None:
         return "option position rows malformed"
-    working = []
-    for t in trades:
-        try:
+    try:
+        for t in trades:
             if _str(getattr(t.contract, "secType", "")) == "STK" or not in_account(t.order) or terminal(t):
                 continue
-        except Exception:  # noqa: BLE001
-            return "working order rows malformed"
-        w = working_from_trade(t)
-        if w is None:
-            return "a working non-probe option order"
-        working.append(w)
+            return "an option order is working"
+    except Exception:  # noqa: BLE001
+        return "working order rows malformed"
     if not journal_matches:
         return "fill journal does not prove the probe legs"
     if not op.positions_match(lane, held, days_left=days_left, underlying_unexplained=underlying_unexplained):
         return "option positions are not exactly the probe spread"
-    if not op.working_match(lane, working, held, close_refs=close_refs):
-        return "working option orders are not exactly the probe's"
     return None
+
+
+# --- lifecycle identity (lead ruling 3 Dec, 21:33 (3)) -----------------------------------
+# Exits never depend on shape-matching a readback. Our own working open / close BAG is
+# recognised by durable identity only - the recorded orderId / permId by exact positive
+# association plus orderRef - and then cross-checked on semantic fields (leg conIds,
+# ratios, actions; BAG action; quantity; limit; tif). A semantic mismatch, or our ref
+# without a positive id match, is "mismatch" (hold + critical alert). Broker-filled
+# fields (auxPrice, openClose, clearingIntent, filledQuantity, BAG conId ...) are ignored.
+
+def _pos_int(v: Any) -> int | None:
+    return v if type(v) is int and 0 < v < _UNSET_INTEGER else None
+
+
+def _legs_semantic(c: Any) -> list[tuple[int, str, Decimal]] | None:
+    try:
+        out = []
+        for cl in c.comboLegs:
+            con, r = _pos_int(cl.conId), _num(cl.ratio)
+            if con is None or r is None or not isinstance(cl.action, str):
+                return None
+            out.append((con, cl.action, r))
+        return sorted(out)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _associated(o: Any, rec_ref: str, order_id: Any, perm_id: Any) -> str:
+    """'yes' (our ref and a positive id match, no id conflict), 'no' (not ours) or
+    'conflict' (our ref or one of our ids, but not a clean positive association)."""
+    ref = _str(getattr(o, "orderRef", ""))
+    oid, pid = _pos_int(getattr(o, "orderId", None)), _pos_int(getattr(o, "permId", None))
+    want_oid, want_pid = _pos_int(order_id), _pos_int(perm_id)
+    id_hit = (want_pid is not None and pid == want_pid) or (want_oid is not None and oid == want_oid)
+    id_clash = (want_pid is not None and pid is not None and pid != want_pid)
+    if ref != rec_ref:
+        return "conflict" if id_hit else "no"
+    return "yes" if id_hit and not id_clash else "conflict"
+
+
+def _semantic_ok(t: Any, legs: list[tuple[int, str, Decimal]], limit: Any) -> bool:
+    try:
+        c, o = t.contract, t.order
+        lim, want = _num(getattr(o, "lmtPrice", None)), _num(limit)
+        return (_str(getattr(c, "secType", "")) == "BAG" and _legs_semantic(c) == legs
+                and _str(o.action) == "BUY" and _num(o.totalQuantity) == 1 and _str(o.orderType) == "LMT"
+                and lim is not None and want is not None and lim == want and _str(o.tif) == "DAY")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@dataclass(frozen=True)
+class OwnOrders:
+    open_trade: Any = None       # our working open BAG (semantics verified), if any
+    close_trade: Any = None      # our working close BAG (semantics verified), if any
+    foreign: int = 0             # other working non-STK orders in the account
+    mismatch: str = ""           # non-empty = hold + critical alert
+
+
+def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any], *,
+               in_account: Callable[[Any], bool], terminal: Callable[[Any], bool]) -> OwnOrders:
+    """Classify the working non-STK orders by durable identity (never by shape).
+    ``close`` is the durable close record: {ref, order_id, perm_id, limit} of the LAST
+    close sent (None if no close was ever sent)."""
+    rec = lane.get("record") or {}
+    pins = op._pins(lane)  # noqa: SLF001 - same module family
+    if pins is None:
+        return OwnOrders(mismatch="probe lane has no record")
+    long_c, short_c = pins
+    open_legs = sorted([(long_c, "BUY", Decimal(1)), (short_c, "SELL", Decimal(1))])
+    close_legs = sorted([(long_c, "SELL", Decimal(1)), (short_c, "BUY", Decimal(1))])
+    found_open, found_close, foreign = [], [], 0
+    try:
+        for t in trades:
+            if _str(getattr(t.contract, "secType", "")) == "STK" or not in_account(t.order) or terminal(t):
+                continue
+            a_open = _associated(t.order, _str(rec.get("ref")), lane.get("order_id"), lane.get("perm_id"))
+            a_close = ("no" if not close else
+                       _associated(t.order, _str(close.get("ref")), close.get("order_id"), close.get("perm_id")))
+            if a_open == "conflict" or a_close == "conflict":
+                return OwnOrders(mismatch="a working order carries a probe ref or id without a clean match")
+            if a_open == "yes":
+                if not _semantic_ok(t, open_legs, rec.get("limit")):
+                    return OwnOrders(mismatch="the working probe open BAG differs from the record")
+                found_open.append(t)
+            elif a_close == "yes":
+                if not _semantic_ok(t, close_legs, close.get("limit")):
+                    return OwnOrders(mismatch="the working probe close BAG differs from the close record")
+                found_close.append(t)
+            else:
+                foreign += 1
+    except Exception:  # noqa: BLE001
+        return OwnOrders(mismatch="working order rows malformed")
+    if len(found_open) > 1 or len(found_close) > 1 or (found_open and found_close):
+        return OwnOrders(mismatch="more than one probe order is working")
+    return OwnOrders(found_open[0] if found_open else None, found_close[0] if found_close else None, foreign)
+
+
+CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close sends (first + replacements) per session
+
+
+@dataclass(frozen=True)
+class LadderStep:
+    action: str                  # "hold" | "wait" | "send" | "replace" | "exhausted"
+    why: str = ""
+    order_id: int | None = None  # the working close to modify (replace)
+
+
+def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any], *,
+                      in_account: Callable[[Any], bool], terminal: Callable[[Any], bool],
+                      tries_this_session: int, want_close: bool, want_reprice: bool) -> LadderStep:
+    """X1/B1 close ladder decision (RTH, lmt <= 0). Recognition is identity-based
+    (own_orders), so a working close read back after a restart with broker-filled fields
+    is OUR close: no second close is sent; a reprice modifies that orderId and counts as a
+    try. Any mismatch or a foreign working option order = no send (hold / alert)."""
+    if lane.get("status") != "open":
+        return LadderStep("wait", f"lane is {lane.get('status')}")
+    own = own_orders(lane, close, trades, in_account=in_account, terminal=terminal)
+    if own.mismatch:
+        return LadderStep("hold", own.mismatch)
+    if own.foreign or own.open_trade is not None:
+        return LadderStep("hold", "a non-probe or open option order is working while closing")
+    if type(tries_this_session) is not int or tries_this_session < 0:
+        return LadderStep("hold", "close try counter malformed")
+    if own.close_trade is not None:
+        if not want_reprice:
+            return LadderStep("wait", "our close is working")
+        if tries_this_session >= CLOSE_TRIES_PER_SESSION:
+            return LadderStep("exhausted", "6 close tries used this session")
+        oid = _pos_int(getattr(own.close_trade.order, "orderId", None))
+        if oid is None:
+            return LadderStep("hold", "our working close has no orderId to modify")
+        return LadderStep("replace", order_id=oid)
+    if not want_close:
+        return LadderStep("wait")
+    if tries_this_session >= CLOSE_TRIES_PER_SESSION:
+        return LadderStep("exhausted", "6 close tries used this session")
+    return LadderStep("send")
 
 
 def close_permitted(lane: Mapping[str, Any], contract: Any, order: Any, positions: Iterable[Any], *,
@@ -212,5 +345,6 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
     return op.working_match(as_sent, [w], {})
 
 
-__all__ = ["close_permitted", "held_non_stk", "m9_probe_explains", "open_permitted", "shape_violations",
+__all__ = ["CLOSE_TRIES_PER_SESSION", "LadderStep", "OwnOrders", "close_ladder_step", "close_permitted",
+           "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]

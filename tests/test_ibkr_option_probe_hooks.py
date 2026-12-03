@@ -77,10 +77,11 @@ def test_held_non_stk():
         assert h.held_non_stk(bad, ACCT) is None
 
 
-def test_sent_working_open_bag_is_explained():
+def test_only_the_settled_held_state_is_exempt():
+    assert explain(_lane("open"), HELD, []) is None
     lane = _lane("sent")
-    assert explain(lane, [], [trade(bag(OPEN_LEGS), order())]) is None
-    assert explain(lane, [], []) is None
+    assert explain(lane, [], []) == "option probe is not in the settled held state"
+    assert explain(lane, [], [trade(bag(OPEN_LEGS), order())]) is not None   # B2 (i) dropped
 
 
 @pytest.mark.parametrize("mutate", [
@@ -105,7 +106,7 @@ def test_mutated_open_bag_freezes(mutate):
 
 def test_single_leg_or_foreign_option_order_freezes():
     single = trade(Contract(secType="OPT", symbol="SMH", conId=LONG, exchange="SMART"), order())
-    assert explain(_lane("sent"), [], [single]) == "a working non-probe option order"
+    assert explain(_lane("open"), HELD, [single]) == "an option order is working"
     foreign = trade(bag(OPEN_LEGS), order(ref="josh-tws-1", perm=99))
     assert explain(_lane("sent"), [], [foreign]) is not None
 
@@ -115,15 +116,14 @@ def test_stock_and_terminal_and_other_account_rows_ignored():
     done = trade(bag(OPEN_LEGS), order(ref="x", perm=7))
     other = trade(bag(OPEN_LEGS), order(ref="y", perm=8))
     other.order.account = "U9"
-    assert explain(_lane("sent"), [], [stk, done, other], terminal=lambda t: t is done) is None
+    assert explain(_lane("open"), HELD, [stk, done, other], terminal=lambda t: t is done) is None
 
 
 def test_open_held_and_close_bag():
     lane = _lane("open")
     close = trade(bag(CLOSE_LEGS), order(ref="sa-opt-close-1", perm=55, lmt=-0.40))
     assert explain(lane, HELD, []) is None
-    assert explain(lane, HELD, [close], close_refs=frozenset({"sa-opt-close-1"})) is None
-    assert explain(lane, HELD, [close]) is not None                                   # unrecorded close
+    assert explain(lane, HELD, [close]) == "an option order is working"              # B2 (ii) dropped
     assert explain(lane, [pos(LONG, 1.0)], []) is not None                            # broken leg
     assert explain(lane, [], []) is not None                                          # open + nothing held
     assert explain(lane, HELD, [], days_left=1) is not None                           # X1
@@ -214,3 +214,108 @@ def test_open_permitted_is_the_m9_shape_at_send_time():
     assert not h.open_permitted(lane, bag(OPEN_LEGS), o, account=ACCT)
     assert not h.open_permitted(_lane("sent"), bag(OPEN_LEGS), order(perm=0), account=ACCT)
     assert not h.open_permitted(lane, bag(OPEN_LEGS), order(perm=0), account="U9")
+
+
+# --- lifecycle identity and the close ladder (lead ruling 3 Dec 21:33 (3)) ----------------
+
+CLOSE_REC = {"ref": "sa-oprobe-close-1", "order_id": 31, "perm_id": 55, "limit": "-0.40"}
+YES, NO = (lambda o: True), (lambda o: False)
+
+
+def readback(legs, *, ref, oid, perm, lmt):
+    """A working BAG as ib_async rebuilds it after a restart / reqAllOpenOrders: the
+    semantic fields as sent plus broker-filled fields that a default-diff would reject."""
+    c, o = bag(legs), order(ref=ref, perm=perm, lmt=lmt)
+    o.orderId = oid
+    for k, v in {"auxPrice": 0.0, "openClose": "", "clearingIntent": "IB", "filledQuantity": 0.0,
+                 "deltaNeutralOrderType": "None", "dontUseAutoPriceForHedge": True}.items():
+        setattr(o, k, v)
+    c.conId = 28812380
+    for cl in c.comboLegs:
+        cl.openClose = 0
+    assert h.shape_violations(c, o)          # the strict send-time shape would NOT match it
+    return trade(c, o)
+
+
+def close_rb(**kw):
+    args = dict(ref=CLOSE_REC["ref"], oid=31, perm=55, lmt=-0.40)
+    args.update(kw)
+    return readback(CLOSE_LEGS, **args)
+
+
+def step(trades, *, tries=0, want_close=True, want_reprice=False, lane=None, close=CLOSE_REC, terminal=NO):
+    return h.close_ladder_step(lane or _lane("open"), close, trades, in_account=YES, terminal=terminal,
+                               tries_this_session=tries, want_close=want_close, want_reprice=want_reprice)
+
+
+def test_restart_working_close_with_broker_fields_recognised_no_second_close():
+    rb = close_rb()
+    own = h.own_orders(_lane("open"), CLOSE_REC, [rb], in_account=YES, terminal=NO)
+    assert own.close_trade is rb and not own.mismatch and own.foreign == 0
+    assert step([rb]).action == "wait"                                   # never a second close
+
+
+def test_restart_close_reprice_within_six_try_cap():
+    rb = close_rb()
+    for tries in range(h.CLOSE_TRIES_PER_SESSION):
+        s = step([rb], tries=tries, want_reprice=True)
+        assert (s.action, s.order_id) == ("replace", 31)
+    assert step([rb], tries=6, want_reprice=True).action == "exhausted"
+    assert step([], tries=6).action == "exhausted"
+    assert step([]).action == "send"
+    assert step([], close=None).action == "send"
+
+
+def test_stocks_stay_paused_until_the_close_is_terminal():
+    rb = close_rb()
+    assert explain(_lane("open"), HELD, [rb]) == "an option order is working"
+    assert explain(_lane("open"), HELD, [rb], terminal=lambda t: t is rb) is None
+
+
+def test_restart_working_open_bag_recognised_and_stocks_paused():
+    lane = _lane("sent")
+    rb = readback(OPEN_LEGS, ref=REF, oid=12, perm=42, lmt=1.80)
+    own = h.own_orders(lane, None, [rb], in_account=YES, terminal=NO)
+    assert own.open_trade is rb and not own.mismatch
+    assert explain(lane, [], [rb]) is not None
+    assert explain(lane, [], [rb], terminal=lambda t: t is rb) is not None   # sent is never settled
+    assert step([rb], lane=lane).action == "wait"                          # no close while not open
+
+
+@pytest.mark.parametrize("bad", [
+    dict(lmt=-0.35),                     # limit differs from the close record
+    dict(perm=56),                       # our ref, another permId
+    dict(perm=0, oid=0),                 # our ref, no positive id
+    dict(ref="sa-something-else"),       # our ids, another ref
+])
+def test_close_identity_or_semantic_mismatch_is_hold(bad):
+    s = step([close_rb(**bad)])
+    assert s.action == "hold"
+
+
+def test_close_semantic_leg_or_qty_mismatch_is_hold():
+    rb = close_rb()
+    rb.contract.comboLegs[0].action = "BUY"
+    assert step([rb]).action == "hold"
+    rb = close_rb()
+    rb.order.totalQuantity = 2.0
+    assert step([rb]).action == "hold"
+    rb = close_rb()
+    rb.order.tif = "GTC"
+    assert step([rb]).action == "hold"
+
+
+def test_open_identity_mismatch_is_hold():
+    lane = _lane("sent")
+    assert h.own_orders(lane, None, [readback(OPEN_LEGS, ref=REF, oid=12, perm=43, lmt=1.80)],
+                        in_account=YES, terminal=NO).mismatch
+    assert h.own_orders(lane, None, [readback(OPEN_LEGS, ref=REF, oid=12, perm=42, lmt=1.85)],
+                        in_account=YES, terminal=NO).mismatch
+
+
+def test_foreign_or_duplicate_working_option_order_blocks_the_ladder():
+    foreign = readback(CLOSE_LEGS, ref="josh-tws", oid=900, perm=901, lmt=-0.40)
+    assert step([foreign]).action == "hold"
+    assert step([close_rb(), close_rb()]).action == "hold"
+    assert step([close_rb()], lane=_lane("hold")).action == "wait"
+    assert step([], tries=True).action == "hold"
