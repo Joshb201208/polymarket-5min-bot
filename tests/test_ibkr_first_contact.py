@@ -22,10 +22,9 @@ ACCT = "U0000001"
 EXP = date(2026, 12, 18)
 
 
-@pytest.fixture
-def world(tmp_path, monkeypatch):
+def _build(tmp_path, monkeypatch, cash=10_000.0):
     clock = SimClock.at_et(2026, 11, 24, 10, 0)
-    gw = FakeGateway(clock, cash=10_000.0, account=ACCT)
+    gw = FakeGateway(clock, cash=cash, account=ACCT)
     spy = gw.add_stock("SPY", primary="ARCA")
     gw.price(spy, 600.00, 600.02)
     xsp = gw.add_index("XSP")
@@ -48,18 +47,25 @@ def world(tmp_path, monkeypatch):
     return clock, gw
 
 
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    return _build(tmp_path, monkeypatch)
+
+
 def _settings(**kw):
     import os
 
-    base = dict(account=ACCT, client_id=17, mode_file=os.environ["IBKR_GATEWAY_MODE_FILE"], tick_wait=0)
+    base = dict(account=ACCT, client_id=17, mode_file=os.environ["IBKR_GATEWAY_MODE_FILE"], tick_wait=0,
+                step_timeout=0.3, completed_timeout=0.3, deadline_s=30)
     base.update(kw)
     return fc.Settings(**base)
 
 
-def _run(world, **kw):
+def _run(world, wrap=None, sink=None, **kw):
     clock, gw = world
     ib = FakeIbkr(gw)
-    rep = asyncio.run(fc.run_checks(ib, _settings(**kw), now=clock.now))
+    raw = wrap(ib) if wrap else ib
+    rep = asyncio.run(fc.run_checks(raw, _settings(**kw), now=clock.now, sink=sink))
     return rep, ib, gw
 
 
@@ -82,25 +88,27 @@ def test_a_healthy_read_only_run_sends_nothing_and_never_prints_the_account(worl
     rep, ib, gw = _run(world)
     assert ib.readonly is True and not gw.orders and not gw.what_if_requests
     assert not rep.stopped, rep.lines()
+    assert not {r.status for r in rep.rows} & {"TIMEOUT", "NOT_CHECKED"}
+    assert {r.step for r in rep.rows if r.status == "FAIL"} <= {"S12"}  # the fake sends no tick 106
     for step in ("S1", "S2", "S6", "S7", "S8", "S9", "S13"):
         assert _status(rep, step) and set(_status(rep, step)) == {"PASS"}, (step, rep.lines())
     assert set(_status(rep, "S10")) == {"PASS"}, rep.lines()
     assert set(_status(rep, "S11")) == {"PASS"}, rep.lines()
     assert set(_status(rep, "S15")) == {"MANUAL"}
     text = "\n".join(rep.lines())
-    assert ACCT not in text and fc.fingerprint(ACCT) in text
+    assert ACCT not in text and fc.fingerprint(ACCT) not in text  # neither id nor fingerprint
     assert "10000" not in text.replace(",", "")  # no balances, only tag names
 
 
 def test_main_exit_codes_and_scrubbed_output(world, monkeypatch, capsys):
     clock, gw = world
     monkeypatch.setenv("IBKR_ACCOUNT", ACCT)
-    monkeypatch.setattr(fc, "run_checks", lambda ib, s: _fixed(fc.Report(rows=[fc.Row("S2", "E-1", "PASS", ACCT)])))
+    monkeypatch.setattr(fc, "run_checks", lambda ib, s, **kw: _fixed(fc.Report(rows=[fc.Row("S2", "E-1", "PASS", ACCT)])))
     assert fc.main(["--tick-wait", "0"], ib_factory=lambda: None) == 0
     assert ACCT not in capsys.readouterr().out
-    monkeypatch.setattr(fc, "run_checks", lambda ib, s: _fixed(fc.Report(rows=[fc.Row("S4", "E-3", "FAIL")])))
+    monkeypatch.setattr(fc, "run_checks", lambda ib, s, **kw: _fixed(fc.Report(rows=[fc.Row("S4", "E-3", "FAIL")])))
     assert fc.main([], ib_factory=lambda: None) == 1
-    monkeypatch.setattr(fc, "run_checks", lambda ib, s: _fixed(fc.Report(rows=[fc.Row("S7", "E-11", "STOP")])))
+    monkeypatch.setattr(fc, "run_checks", lambda ib, s, **kw: _fixed(fc.Report(rows=[fc.Row("S7", "E-11", "STOP")])))
     assert fc.main([], ib_factory=lambda: None) == 2
 
 
@@ -162,3 +170,236 @@ def test_never_imported_at_boot():
     code = "import sys, stock_agent.scheduler, stock_agent.ibkr; print('stock_agent.ibkr.first_contact' in sys.modules)"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert out.stdout.strip().splitlines()[-1] == "False", out.stderr[-500:]
+
+
+# ------------------------------------------------------------------ live fixes 2026-12-03
+
+
+class _Wrap:
+    """Passes everything to the fake, except chosen async calls, which never answer
+    (optionally after emitting an error), and an optional accountValues/summary filter."""
+
+    def __init__(self, ib, hang=(), error_on=None, drop_tags=()):
+        self._ib, self._hang, self._error_on, self._drop = ib, set(hang), error_on or {}, set(drop_tags)
+        self.calls = []
+
+    def __getattr__(self, name):
+        real = getattr(self._ib, name)
+        if name == "reqMktData":                    # the fake has no generic tick 106: supply IV
+            def mkt(*a, **k):
+                t = real(*a, **k)
+                return t if fc._finite(getattr(t, "impliedVolatility", None)) else \
+                    type("T", (), {"impliedVolatility": 0.2})()
+            return mkt
+        if name in self._hang:
+            async def never(*a, **k):
+                self.calls.append(name)
+                if name in self._error_on:
+                    code, msg = self._error_on[name]
+                    self._ib.errorEvent.emit(-1, code, msg, None)
+                await asyncio.Event().wait()
+            return never
+        if name in ("accountValues", "accountSummaryAsync") and self._drop:
+            if name == "accountValues":
+                return lambda *a, **k: [v for v in real(*a, **k) if v.tag not in self._drop]
+
+            async def summ(*a, **k):
+                return [v for v in await real(*a, **k) if v.tag not in self._drop]
+            return summ
+        return real
+
+
+STEP_OF = {
+    "reqCurrentTimeAsync": "S3", "accountSummaryAsync": "S5", "reqPositionsAsync": "S6",
+    "reqAllOpenOrdersAsync": "S7", "reqExecutionsAsync": "S8", "reqCompletedOrdersAsync": "S8",
+    "reqContractDetailsAsync": "S9", "qualifyContractsAsync": "S13", "reqHistoricalDataAsync": "S13",
+    "reqSecDefOptParamsAsync": "S10", "reqTickersAsync": "S11",
+}
+
+
+@pytest.mark.parametrize("name", sorted(STEP_OF))
+def test_a_request_that_never_answers_times_out_and_the_run_still_completes(world, name):
+    import time as _t
+
+    t0 = _t.monotonic()
+    rep, ib, gw = _run(world, wrap=lambda ib: _Wrap(ib, hang={name}))
+    assert _t.monotonic() - t0 < 20
+    step = STEP_OF[name]
+    hit = [r for r in rep.rows if r.step == step and r.status == "TIMEOUT"]
+    assert hit and all("unanswered" in r.detail or "deadline" in r.detail for r in hit), rep.lines()
+    assert rep.exit_code() == 1 and not gw.orders and not gw.what_if_requests
+    assert _status(rep, "S14") and set(_status(rep, "S15")) == {"MANUAL"}  # the report is complete
+    assert ib.isConnected() is False
+
+
+def test_connect_that_never_answers_stops_without_hanging(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"connectAsync"}))
+    assert _status(rep, "S1") == ["STOP"] and "unanswered" in rep.rows[-1].detail and rep.exit_code() == 2
+
+
+def test_spy_option_query_is_fully_specified_and_history_runs_before_it(world):
+    seen = []
+
+    class Spy(_Wrap):
+        def __getattr__(self, name):
+            real = super().__getattr__(name)
+            if name in ("reqContractDetailsAsync", "reqHistoricalDataAsync"):
+                async def rec(*a, **k):
+                    seen.append((name, a[0] if a else None, k.get("timeout")))
+                    return await real(*a, **k)
+                return rec
+            return real
+
+    rep, *_ = _run(world, wrap=lambda ib: Spy(ib))
+    spy_opts = [c for n, c, _ in seen if n == "reqContractDetailsAsync" and c.secType == "OPT" and c.symbol == "SPY"]
+    assert spy_opts and all(c.lastTradeDateOrContractMonth and c.strike and c.right == "P"
+                            and c.exchange == "SMART" and c.tradingClass == "SPY" for c in spy_opts)
+    names = [n if n != "reqContractDetailsAsync" or c.secType != "OPT" else "opt" for n, c, _ in seen]
+    assert names.index("opt") > max(i for i, n in enumerate(names) if n == "reqHistoricalDataAsync")
+    assert all(t is not None and t > 0 for n, _, t in seen if n == "reqHistoricalDataAsync")  # ib_async cancels
+
+
+def test_a_hung_spy_option_request_cannot_starve_s13(world):
+    class SlowOpt(_Wrap):
+        def __getattr__(self, name):
+            real = super().__getattr__(name)
+            if name == "reqContractDetailsAsync":
+                async def maybe(c, *a, **k):
+                    if c.secType == "OPT" and c.symbol == "SPY":
+                        await asyncio.Event().wait()
+                    return await real(c, *a, **k)
+                return maybe
+            return real
+
+    rep, *_ = _run(world, wrap=lambda ib: SlowOpt(ib))
+    assert set(_status(rep, "S13")) == {"PASS"} and len(_status(rep, "S13")) == 3, rep.lines()
+    assert "TIMEOUT" in _status(rep, "S10", "route pin")
+
+
+def test_read_only_321_on_completed_orders_is_not_checked_and_executions_stay_separate(world):
+    msg = "Error validating request.-'bW' : cause - The API interface is currently in Read-Only mode."
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"reqCompletedOrdersAsync"},
+                                                 error_on={"reqCompletedOrdersAsync": (321, msg)}))
+    rows = {r.refs: r for r in rep.rows if r.step == "S8"}
+    assert rows["D-7"].status == "PASS" and "execution" in rows["D-7"].detail
+    assert rows["FK-5"].status == "NOT_CHECKED" and "read-only API mode" in rows["FK-5"].detail
+    assert "321" in rows["FK-5"].detail and "Read-Only mode" not in "\n".join(rep.lines())  # codes only
+    assert rep.exit_code() == 3 and 321 in [c for c, _ in rep.errors]
+
+
+def test_completed_orders_silence_without_321_is_a_timeout_not_a_pass(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"reqCompletedOrdersAsync"}))
+    assert _status(rep, "S8", "FK-5") == ["TIMEOUT"] and rep.exit_code() == 1
+
+
+def test_s4_never_resubscribes_and_proves_freshness(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"reqAccountUpdatesAsync"}))
+    s4 = [r for r in rep.rows if r.step == "S4"]
+    assert s4[0].status == "PASS" and "connect-time subscription" in s4[0].detail
+    assert any(r.status == "PASS" and r.detail.startswith("freshness") for r in s4)
+    assert rep.exit_code() == 0, rep.lines()
+
+
+def test_no_account_values_after_connect_is_a_timeout(world):
+    class Empty(_Wrap):
+        def __getattr__(self, name):
+            return (lambda *a, **k: []) if name == "accountValues" else super().__getattr__(name)
+
+    rep, *_ = _run(world, wrap=lambda ib: Empty(ib))
+    assert _status(rep, "S4") == ["TIMEOUT"] and rep.exit_code() == 1
+
+
+LEDGER = ("CashBalance", "TotalCashBalance", "ExchangeRate")
+
+
+def test_absent_ledger_on_an_unfunded_account_is_not_checked_and_says_why(tmp_path, monkeypatch):
+    w = _build(tmp_path, monkeypatch, cash=0.0)
+    rep, *_ = _run(w, wrap=lambda ib: _Wrap(ib, drop_tags=LEDGER))
+    row = next(r for r in rep.rows if r.refs == "SG-01A")
+    assert row.status == "NOT_CHECKED" and "unfunded" in row.detail
+    fx = [r for r in rep.rows if r.refs == "I17 FX" and "ExchangeRate" in r.detail]
+    assert fx[0].status == "NOT_CHECKED" and "same cause" in fx[0].detail
+
+
+def test_absent_ledger_on_a_funded_account_is_a_real_gap(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags=LEDGER))
+    row = next(r for r in rep.rows if r.refs == "SG-01A")
+    assert row.status == "FAIL" and "real gap" in row.detail and rep.exit_code() == 1
+
+
+def test_absent_exchange_rate_on_a_usd_only_ledger_is_not_checked_not_a_gap(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"ExchangeRate"}))
+    assert next(r for r in rep.rows if r.refs == "SG-01A").status == "PASS"
+    fx = next(r for r in rep.rows if r.refs == "I17 FX" and "ExchangeRate" in r.detail)
+    assert fx.status == "NOT_CHECKED" and "single-currency" in fx.detail
+
+
+def test_absent_exchange_rate_with_foreign_cash_is_a_real_gap(world):
+    clock, gw = world
+    gw.set_fx("SGD", 0.75)
+    gw.cash["SGD"] = 1000.0
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"ExchangeRate"}))
+    fx = next(r for r in rep.rows if r.refs == "I17 FX" and "ExchangeRate" in r.detail)
+    assert fx.status == "FAIL" and "SGD" in fx.detail
+
+
+def test_rows_stream_as_produced_and_a_killed_run_leaves_evidence(world):
+    clock, gw = world
+    got = []
+
+    async def killed():
+        ib = _Wrap(FakeIbkr(gw), hang={"reqPositionsAsync"})
+        task = asyncio.ensure_future(fc.run_checks(ib, _settings(step_timeout=60, deadline_s=600),
+                                                   now=clock.now, sink=got.append))
+        await asyncio.sleep(0.5)
+        task.cancel()                       # the runner's kill
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(killed())
+    assert [ln.split()[1] for ln in got][:4] == ["S0", "S0", "S1", "S2"] and any(" S5 " in ln for ln in got)
+    assert all(ACCT not in ln and fc.fingerprint(ACCT) not in ln for ln in got)
+
+
+def test_run_deadline_turns_the_rest_into_timeouts_with_every_row_present(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"reqExecutionsAsync"}), step_timeout=2,
+                   deadline_s=1.0)
+    assert any("deadline" in r.detail for r in rep.rows if r.status == "TIMEOUT"), rep.lines()
+    assert _status(rep, "S14") and rep.exit_code() == 1
+
+
+def test_main_streams_each_row_flushed_and_prints_the_rest(world, monkeypatch, capsys):
+    clock, gw = world
+    monkeypatch.setenv("IBKR_ACCOUNT", ACCT)
+    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", _settings().mode_file)
+    real_run = fc.run_checks
+    monkeypatch.setattr(fc, "run_checks", lambda ib, s, **kw: real_run(ib, s, now=clock.now, **kw))
+    flushed = []
+    real_print = print
+    monkeypatch.setattr("builtins.print", lambda *a, **k: (flushed.append(k.get("flush")), real_print(*a, **k)))
+    code = fc.main(["--tick-wait", "0", "--step-timeout", "0.3", "--deadline", "30"],
+                   ib_factory=lambda: _Wrap(FakeIbkr(gw)))
+    out = capsys.readouterr().out.splitlines()
+    assert code == 0 and out[-1] == "RESULT PASS (exit 0)" and all(flushed)
+    assert out[0].startswith("PASS") and " S0 " in out[0] and ACCT not in "\n".join(out)
+    assert fc.fingerprint(ACCT) not in "\n".join(out)
+
+
+def test_exit_code_3_when_only_not_checked_rows_remain():
+    rep = fc.Report(rows=[fc.Row("S1", "GW-1", "PASS"), fc.Row("S8", "FK-5", "NOT_CHECKED")])
+    assert rep.exit_code() == 3 and fc.RESULT_WORD[3] == "INCOMPLETE"
+
+
+def test_pin_not_in_account_format_stops(world):
+    assert _run(world, account="not-an-account")[0].exit_code() == 2
+
+
+def test_map_account_failure_never_echoes_the_message(world, monkeypatch):
+    import stock_agent.ibkr.account_map as am
+
+    def boom(*a, **k):
+        raise ValueError("NetLiquidation 12345.67 for U0000001")
+    monkeypatch.setattr(am, "map_account", boom)
+    rep, *_ = _run(world)
+    row = next(r for r in rep.rows if r.refs == "FK-15" and "map_account" in r.detail)
+    assert row.status == "FAIL" and "12345" not in row.detail and row.detail.endswith("ValueError")
