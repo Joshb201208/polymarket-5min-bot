@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS option_probe (
   locked INTEGER NOT NULL DEFAULT 0,
   at TEXT NOT NULL,
   close TEXT,
-  frozen INTEGER NOT NULL DEFAULT 0
+  frozen INTEGER NOT NULL DEFAULT 0,
+  close_placed_at TEXT
 );
 CREATE TABLE IF NOT EXISTS option_probe_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -504,11 +505,20 @@ HW_VERSION = 2
 _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state": "idle", "option_replaces_used": 0,
                                      "option_ticket_rev": 0, "option_perm_id": 0, "option_locked": 0,
                                      "option_order_id": 0, "option_client_id": None, "option_sent_ever": False,
-                                     "option_close": None, "option_record": None, "option_frozen": 0}
+                                     "option_close": None, "option_record": None, "option_frozen": 0,
+                                     "option_close_placed_at": None}
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
 _TICK = Decimal("0.01")
+
+
+def _utc_or_none(v: Any) -> datetime | None:
+    try:
+        d = datetime.fromisoformat(v)
+    except (TypeError, ValueError):
+        return None
+    return d if d.utcoffset() == timedelta(0) else None
 
 
 def _pos_id(v: Any) -> bool:
@@ -638,7 +648,22 @@ class _EntryFence:
         """The lane as the hooks read it (order_id / client_id / sent_ever from the lane JSON)
         plus "close"."""
         lane, used, locked = cls._lane_row(db)
-        return dict(lane, close=cls._lane_close(db), used=used, locked=locked, frozen=cls._lane_frozen(db))
+        return dict(lane, close=cls._lane_close(db), used=used, locked=locked, frozen=cls._lane_frozen(db),
+                    close_placed_at=cls._close_placed_at(db))
+
+    @staticmethod
+    def _close_placed_at(db: Any) -> str | None:
+        """Lead ruling (3 Dec): placeOrder returned for the recorded close but no broker permId
+        is bound yet. The record stays pending_send (perm_id None, the hooks' read contract:
+        an unproven state - no resend, no cancel-replace, no terminal; boot = hold; exits
+        only by the close-clear proof or fill proof); this stamp (UTC ISO, None = placeOrder
+        not known to have returned) is the close's sent marker and the start of the bind
+        window the ladder bounds. Reset by a new close intent; never goes backwards."""
+        r = db.execute("SELECT close_placed_at FROM option_probe WHERE id=1").fetchone()
+        v = None if r is None else r[0]
+        if v is not None and (type(v) is not str or _utc_or_none(v) is None):
+            raise ValueError("the close placed-at stamp is malformed")
+        return v
 
     @classmethod
     def _lane_hw(cls, db: Any) -> dict[str, Any]:
@@ -651,7 +676,7 @@ class _EntryFence:
                 "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked,
                 "option_order_id": int(lane["order_id"] or 0), "option_client_id": lane["client_id"],
                 "option_sent_ever": lane["sent_ever"], "option_close": close, "option_record": lane["record"],
-                "option_frozen": cls._lane_frozen(db)}
+                "option_frozen": cls._lane_frozen(db), "option_close_placed_at": cls._close_placed_at(db)}
 
     def _read_hw(self) -> dict[str, Any] | None:
         """None = no sidecar file; raises when unreadable or of another version."""
@@ -1054,8 +1079,9 @@ class _EntryFence:
             note += " (orderId / close identity conflict -> hold)"
         self._write_lane(db, lane, 1, 1, f"operator {by} clear_rollback exhausts the option probe{note}", at,
                          log=False)
-        db.execute("UPDATE option_probe SET close=?, frozen=? WHERE id=1",
-                   (None if close is None else json.dumps(close, sort_keys=True), frozen))
+        db.execute("UPDATE option_probe SET close=?, frozen=?, close_placed_at=? WHERE id=1",
+                   (None if close is None else json.dumps(close, sort_keys=True), frozen,
+                    self._merge_placed(db, side, close)))
 
     @staticmethod
     def _merge_lane_ids(lane: dict[str, Any], side: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -1085,6 +1111,26 @@ class _EntryFence:
             return option_probe.load(option_probe.dump(new)), conflict
         except ValueError:            # the merged ids do not fit the lane status: keep it, hold
             return lane, True
+
+    def _merge_placed(self, db: Any, side: dict[str, Any], close: dict[str, Any] | None) -> str | None:
+        """The placed-at stamp never goes backwards: for the merged close, the earliest stamp
+        either side holds for that same ref."""
+        if close is None:
+            return None
+        got = []
+        try:
+            db_close, db_at = self._lane_close(db), self._close_placed_at(db)
+        except Exception:  # noqa: BLE001
+            db_close, db_at = None, None
+        try:
+            hw_close = load_close(side.get("option_close"))
+        except Exception:  # noqa: BLE001
+            hw_close = None
+        hw_at = side.get("option_close_placed_at")
+        for c, v in ((db_close, db_at), (hw_close, hw_at)):
+            if c is not None and c["ref"] == close["ref"] and _utc_or_none(v) is not None:
+                got.append(v)
+        return min(got, key=lambda v: _utc_or_none(v)) if got else None  # type: ignore[arg-type,return-value]
 
     def _merge_close(self, db: Any, side: dict[str, Any], by: str,
                      at: datetime) -> tuple[dict[str, Any] | None, bool]:
@@ -1116,8 +1162,9 @@ class _EntryFence:
             a, b = hw_close["perm_id"], db_close["perm_id"]
             conflict |= bool(a and b and a != b)
             close["perm_id"] = a or b
-            if "working" in (hw_close["status"], db_close["status"]) and close["status"] == "pending_send":
-                close["status"] = "working"
+            if close["perm_id"] is not None and close["status"] in ("pending_send", "cleared"):
+                close["status"] = "working"             # a bound permId = it reached IBKR (round 4 rule)
+                conflict = True
         conflict |= close is not None and close["status"] == "pending_send"
         return close, conflict
 
@@ -1348,14 +1395,18 @@ class _EntryFence:
             n = self._next_try(c, session)
             new = {"ref": ref, "client_id": client_id, "order_id": order_id, "perm_id": None, "limit": lim,
                    "status": "pending_send", "tries": n, "session": session}
+            db.execute("UPDATE option_probe SET close_placed_at=NULL WHERE id=1")   # before the mirror write
             self._write_close(db, new, f"close intent {ref} limit {lim} try {n} session {session} "
                               f"orderId {order_id} clientId {client_id}", at)
         return self._close_tx(fn)
 
     def option_probe_close_bind(self, ref: str, *, perm_id: int | None = None, at: datetime) -> dict[str, Any]:
-        """placeOrder returned for the recorded close (or the broker reported it): a
-        pending_send close becomes working; its permId (when known) is bound once (a
-        different value is refused). The orderId was bound at the intent."""
+        """placeOrder returned for the recorded close (or the broker reported it). With no
+        permId the record STAYS pending_send (the hooks require perm_id None exactly for
+        pending_send / cleared) and close_placed_at is stamped (lead ruling: the unproven
+        placed-awaiting-permId transient, distinguishable from never-placed). With a
+        positive permId it becomes working, bound once (a different value is refused) and
+        the stamp is set if missing. The orderId was bound at the intent."""
         if perm_id is not None and not _pos_id(perm_id):
             raise ValueError("a permId is a positive int")
 
@@ -1374,7 +1425,14 @@ class _EntryFence:
                         "SELECT 1 FROM option_probe_log WHERE substr(label, 1, 11) = 'close bind ' AND label LIKE ?",
                         (f"% permId {perm_id}",)).fetchone():
                     raise ValueError(f"permId {perm_id} is already bound to another order: never a close's")
-            new = dict(c, status="working", perm_id=c["perm_id"] if perm_id is None else perm_id)
+            if self._close_placed_at(db) is None:
+                db.execute("UPDATE option_probe SET close_placed_at=? WHERE id=1",
+                           (at.astimezone(UTC).isoformat(),))
+            if perm_id is None:
+                self._write_close(db, c, f"close placed {ref} orderId {c['order_id']} permId "
+                                  f"{c['perm_id'] or 'none'} (awaiting the broker permId)", at)
+                return
+            new = dict(c, status="working", perm_id=perm_id)
             self._write_close(db, new, f"close bind {ref} orderId {new['order_id']} permId {new['perm_id']}", at)
         return self._close_tx(fn)
 
@@ -1651,7 +1709,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
             if col not in cols:  # forward migration of an existing id map
                 self._db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(option_probe)")}
-        for col, typ in (("close", "TEXT"), ("frozen", "INTEGER NOT NULL DEFAULT 0")):
+        for col, typ in (("close", "TEXT"), ("frozen", "INTEGER NOT NULL DEFAULT 0"), ("close_placed_at", "TEXT")):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE option_probe ADD COLUMN {col} {typ}")
         self._lock = threading.Lock()

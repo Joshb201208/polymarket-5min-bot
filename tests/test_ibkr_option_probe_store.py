@@ -851,12 +851,52 @@ def test_a_working_close_at_boot_keeps_the_lane_open_and_the_clear_refuses_a_sen
     s = store(tmp_path)
     opened(s)
     intent(s)
-    s.option_probe_close_bind(CLOSE, at=AT)
+    s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)
     r = reopen(tmp_path, s)
     v = r.option_probe_boot(at=AT)
-    assert v["status"] == "open" and v["close"]["status"] == "working"
+    assert v["status"] == "open" and v["close"]["status"] == "working" and v["close_placed_at"] == AT.isoformat()
     with pytest.raises(ValueError):                              # the hooks mint no proof for a working close
         ccproof(r)
+
+
+def test_placed_without_a_perm_id_stays_pending_send_stamped_and_boot_holds_it(tmp_path):
+    """Lead ruling (3 Dec): placeOrder returned, no permId yet = an unproven transient, kept
+    pending_send (hooks: perm_id None exactly for pending_send / cleared) with a placed-at
+    stamp; no terminal; across a restart = hold; exit only by the close-clear or fill proof."""
+    s = store(tmp_path)
+    opened(s)
+    v = intent(s)
+    assert v["close_placed_at"] is None                         # never placed
+    v = s.option_probe_close_bind(CLOSE, at=AT)
+    assert v["close"] == rec() and v["close_placed_at"] == AT.isoformat()
+    assert hw(tmp_path)["option_close_placed_at"] == AT.isoformat()
+    later = AT + timedelta(seconds=5)
+    assert s.option_probe_close_bind(CLOSE, at=later)["close_placed_at"] == AT.isoformat()   # never moves
+    for filled in (False, True):
+        with pytest.raises(ValueError, match="close_clear"):
+            s.option_probe_close_terminal(CLOSE, at=AT, filled=filled, evidence=None)
+    with pytest.raises(ValueError, match="terminal"):
+        intent(s, CLOSE2)                                        # no resend while unproven
+    r = reopen(tmp_path, s)
+    v = r.option_probe_boot(at=AT)
+    assert v["status"] == "hold" and v["close"]["status"] == "pending_send" and v["close_placed_at"]
+    v = r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r))
+    assert v["close"]["status"] == "cleared" and v["close_placed_at"] == AT.isoformat()   # the audit keeps it
+    r.option_probe_transition(REF, "open", at=AT)
+    assert intent(r, CLOSE2)["close_placed_at"] is None          # a new record starts unplaced
+
+
+def test_the_placed_stamp_survives_a_rollback_clear_and_is_mirrored(tmp_path):
+    s = store(tmp_path)
+    opened(s)
+    intent(s)
+    s.option_probe_close_bind(CLOSE, at=AT)
+    s._db.execute("UPDATE option_probe SET close_placed_at=NULL WHERE id=1")   # a DB restore loses it
+    assert s.fence_rollback() is not None
+    s.fence_operator(by="operator", at=AT, clear_rollback=True)
+    st = s.option_probe_state()
+    assert st["close_placed_at"] == AT.isoformat() and st["close"]["status"] == "pending_send"
+    assert st["status"] == "hold"
 
 
 def test_the_close_clear_is_refused_once_the_close_has_a_perm_id(tmp_path, monkeypatch):
