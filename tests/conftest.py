@@ -80,6 +80,16 @@ def _empty_owner_focus(monkeypatch, tmp_path_factory):
     monkeypatch.setitem(research_focus.load_focus.__kwdefaults__, "path", empty)
 
 
+@pytest.fixture(autouse=True)
+def _ibkr_expected_regime(monkeypatch):
+    """The FakeGateway account is REGT; the operator pin (IBKR_EXPECTED_REGIME) matches it
+    unless a test sets its own. Config loads once at import with no pin, so the client
+    reads this from the environment."""
+    import os
+    if not os.environ.get("IBKR_EXPECTED_REGIME"):
+        monkeypatch.setenv("IBKR_EXPECTED_REGIME", "regt")
+
+
 @pytest.fixture
 def world(request, monkeypatch, tmp_path):
     """The simulated outside world (clock, broker, providers), installed.

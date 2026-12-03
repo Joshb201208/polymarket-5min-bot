@@ -186,6 +186,33 @@ def test_ibkr_mode_rejects_open_if_reconcile_did_not_provide_capacity(monkeypatc
     assert manager.evaluate_trade(book, live_buy()).reasons == ("broker_margin_evidence_unavailable",)
 
 
+def test_ibkr_reserves_candidate_and_outstanding_stock_fees(monkeypatch):
+    """Lead item (1): on IBKR the candidate's fee is at least the provisional reserve and
+    every open stock buy (the bot's, manual or another client's) still owes its fee; both
+    spend funds and erode equity and excess."""
+    from stock_agent.ibkr.entry_permit import stock_fee_reserve
+    book = live_sized_book()
+    alpaca = RiskManager(Config()).evaluate_trade(book, live_buy())
+    assert alpaca.after.free_cash == D(-701)                     # the intent's fee only
+    monkeypatch.setenv("BROKER", "ibkr")
+    monkeypatch.setattr(Config, "BROKER", "ibkr", raising=False)
+    manager = RiskManager(Config())
+    candidate = stock_fee_reserve(D(5), D(100), D(1))
+    result = manager.evaluate_trade(book, live_buy())
+    assert result.ok, result.reasons
+    assert result.after.free_cash == D(-700) - candidate
+    manual = replace(book, open_orders=(order("BETA", qty="4", done="0", order_id="manual-0001"),),
+                     foreign_order_ids=frozenset({"manual-0001"}))
+    with_manual = manager.evaluate_trade(manual, live_buy())
+    assert with_manual.after.free_cash == D(-700) - candidate - D(400) - stock_fee_reserve(D(4), D(100), D(1))
+
+
+def test_an_open_buy_with_no_executable_bound_refuses_entries():
+    """Lead item (3): an unknown debit fails closed for entries (exits are separate)."""
+    book = replace(live_sized_book(), open_orders=(order("BETA", qty="4", done="0", limit=None),))
+    assert not RiskManager(Config()).evaluate_trade(book, live_buy()).ok
+
+
 def test_missing_settled_tag_uses_only_proved_usd_ledger_and_settlement_debits():
     raw = [row for row in rows() if row.tag != "SettledCash"]
     assert map_account(raw, at=NOW, usd_ledger_cash=D(400)).margin_capacity.settled_cash is None

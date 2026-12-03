@@ -44,7 +44,7 @@ def _gateway_marker(tmp_path):
 def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
     ib = MiniIB(accounts, **ib_kw)
     s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
-                     gateway_mode_file=_MARKER["path"])
+                     gateway_mode_file=_MARKER["path"], expected_regime="cash")
     # the client's local clock follows the fake gateway's (a skew test moves one of them)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
     ib.values = proven_rows(pin)        # entries need a proven account read (account_proof)

@@ -22,6 +22,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from stock_agent.broker import BrokerError
@@ -57,6 +58,9 @@ class IbkrSettings:
     pacing_per_s: float = 40.0
     # Gateway health marker (lead ruling): must read write_enabled/verified_by_operator/ready.
     gateway_mode_file: str = str(DEFAULT_MODE_FILE)
+    # The account's expected securities regime (cash | regt | portfolio), pinned by the
+    # operator: entries need the stream's TradingType-S to equal it. Unset: no entries.
+    expected_regime: str = ""
 
     @classmethod
     def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
@@ -80,6 +84,7 @@ class IbkrSettings:
             account=str(pick("ibkr_account", "IBKR_ACCOUNT", "")).strip(),
             allow_live=allow if isinstance(allow, bool) else str(allow).strip().lower() in _TRUE,
             gateway_mode_file=str(pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)),
+            expected_regime=str(pick("ibkr_expected_regime", "IBKR_EXPECTED_REGIME", "")).strip().lower(),
         )
 
     def problem(self) -> str | None:
@@ -109,9 +114,13 @@ class IbkrSession:
         self._marker_alerted: set[str] = set()
         # key -> reason: new (non-risk-reducing) writes refused; exits and stops still go.
         self.entry_blocks: dict[str, str] = {}
-        # (generation, monotonic time) of the last fully verified account refresh; entries
-        # need one on this generation within ACCOUNT_PROOF_TTL_S (None: never / latched off).
-        self.account_proof: tuple[int, float] | None = None
+        # The one entry permit (entry_permit.EntryPermit) of the last fully verified account
+        # refresh; every non-reducing write needs it valid and spends from it (None: never /
+        # latched off). permit_spent: all-in cost already sent against it.
+        self.permit: Any = None
+        self.permit_spent = Decimal(0)
+        # The client's stream readiness incarnation (a permit carries the value it captured).
+        self.incarnation: Callable[[], int] = lambda: 0
         # Extra entry evidence checked at every non-reducing write (the client's account
         # stream proof): each returns why entries are not proven, or None.
         self.entry_evidence: list[Callable[[], str | None]] = []
@@ -253,18 +262,22 @@ class IbkrSession:
         self.entry_blocks[key] = reason
         self._say("critical", title, body, key)
 
-    def account_proven(self, generation: int) -> None:
-        """A refresh proved every permissive account input: renew the entry proof."""
-        if generation != self.connection_generation:
+    @property
+    def account_proof(self) -> Any:
+        return self.permit
+
+    def account_proven(self, permit: Any) -> None:
+        """A refresh proved every permissive input and issued this permit."""
+        if permit.generation != self.connection_generation:
             return
-        self.account_proof = (generation, self._mono())
+        self.permit, self.permit_spent = permit, Decimal(0)
         self.unblock_entries("account_proof")
         self._marker_alerted.discard("account_evidence")
 
     def account_unproven(self, reason: str, *, quiet: bool = False) -> None:
-        """Latch the entry-only block until a fully verified refresh (account_proven).
+        """Void the permit; the entry-only block latches until a fully verified refresh.
         quiet: another block already alerted for the same cause (clock skew)."""
-        self.account_proof = None
+        self.permit = None
         if quiet:
             self.entry_blocks["account_proof"] = reason
             return
@@ -272,13 +285,16 @@ class IbkrSession:
                            f"{reason}. New trades paused; exits and stops still attempted.")
 
     def account_proof_reason(self) -> str | None:
-        """Why entries lack a current account proof (None: proven)."""
-        p = self.account_proof
-        if p is None:
+        """Why entries lack a valid permit (None: the permit is valid now)."""
+        p = self.permit
+        if p is None or p.generation != self.connection_generation:
             return "account not proven on this connection"
-        gen, t = p
-        if gen != self.connection_generation:
-            return "account not proven on this connection"
+        try:
+            current = self.incarnation()
+        except Exception as e:  # noqa: BLE001 - fail closed
+            return f"account readiness check failed ({type(e).__name__})"
+        if current != p.incarnation:
+            return "account readiness changed since the last verified refresh"
         for check in self.entry_evidence:
             try:
                 why = check()
@@ -289,9 +305,22 @@ class IbkrSession:
                           f"{why}. New trades paused until the account stream proves the account "
                           "again; exits and stops still attempted.", "account_evidence")
                 return why
-        if not 0 <= self._mono() - t <= ACCOUNT_PROOF_TTL_S:
+        if not p.issued <= self._mono() <= p.expires:
             return f"account proof older than {ACCOUNT_PROOF_TTL_S:.0f} s"
         return None
+
+    def spend(self, op: str, cost: Decimal | None) -> None:
+        """At send time, with nothing awaited before the send: the permit must still be
+        valid and cover this order's all-in cost; then it is charged."""
+        if (why := self.account_proof_reason()) is not None:
+            raise BrokerError("guard", f"IBKR new trades paused: {why}", path=f"ibkr:{op}")
+        if cost is None or not cost.is_finite() or cost < 0:
+            raise BrokerError("guard", "IBKR opening order has no bounded all-in cost; not sent", path=f"ibkr:{op}")
+        left = self.permit.funds - self.permit_spent
+        if cost > left:
+            raise BrokerError("guard", f"IBKR opening order costs {cost} USD all-in; the account refresh "
+                              f"permits {max(left, Decimal(0))} USD; not sent", path=f"ibkr:{op}")
+        self.permit_spent += cost
 
     def unblock_entries(self, key: str) -> None:
         if self.entry_blocks.pop(key, None) is not None:

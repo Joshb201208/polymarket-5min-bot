@@ -116,7 +116,9 @@ class Details:
 
 
 def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) -> list[AccountValue]:
-    """A complete, flat, USD cash-account view every proof check accepts (round numbers)."""
+    """A complete USD cash-account view every proof check accepts (round numbers). Its
+    LookAheadNextChange is a fixed future time (1 Jan 2030), so the projection also
+    holds when a test gives the account a position (a "0" only projects when flat)."""
     cash = nlv if cash is None else cash
     usd = {"NetLiquidation": nlv, "TotalCashValue": cash, "SettledCash": cash, "BuyingPower": cash,
            "EquityWithLoanValue": nlv, "InitMarginReq": "0", "MaintMarginReq": "0", "AvailableFunds": cash,
@@ -126,7 +128,7 @@ def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) ->
            "SMA": cash, "CashBalance": cash}
     rows = [AccountValue(account, t, v, "USD") for t, v in usd.items()]
     rows += [AccountValue(account, t, v, "") for t, v in (
-        ("Cushion", "1"), ("LookAheadNextChange", "0"), ("AccountReady", "true"), ("TradingType-S", "cash"),
+        ("Cushion", "1"), ("LookAheadNextChange", "1893456000"), ("AccountReady", "true"), ("TradingType-S", "cash"),
         ("DayTradesRemaining", "-1"))]
     return rows
 

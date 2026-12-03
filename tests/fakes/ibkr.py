@@ -164,6 +164,9 @@ class IbkrBehaviour:
     # https://www.interactivebrokers.com/docs/tws-api/ref/account-summary-tags
     # https://www.interactivebrokers.com/support/faq/content/non-u-s-residents-subject-28216926
     entity: str = "IBSG"
+    # SettledCash in the summary: None follows the entity (IBLLC only); True/False forces it
+    # (a test whose account should be able to buy without borrowing supplies it).
+    settled_cash_reported: bool | None = None
     gst_rate: float = 0.09  # applied when entity == "IBSG" (synthetic rate per brief I17)
     # None = unlimited (-1). "auto": 3 for IBLLC, None for IBSG.
     day_trade_limit: int | None | str = "auto"
@@ -469,7 +472,8 @@ class FakeGateway:
             "Cushion": (f"{(excess / nl) if nl else 0.0:.4f}", ""),
             "DayTradesRemaining": (str(self.day_trades_remaining()), ""),
         }
-        if self.behaviour.entity != "IBLLC":
+        reported = self.behaviour.settled_cash_reported
+        if not (self.behaviour.entity == "IBLLC" if reported is None else reported):
             rows.pop("SettledCash")
         b = self.behaviour
         rows["AccountReady"] = (b.account_ready, "")
@@ -1905,7 +1909,7 @@ def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None 
 
 _IBKR_KEYS = {"IBKR_HOST": str, "IBKR_PORT": int, "IBKR_CLIENT_ID": int, "IBKR_ACCOUNT": str,
               "IBKR_ALLOW_LIVE": bool, "IBKR_READ_ONLY": bool, "IBKR_MARKET_DATA_TYPE": str,
-              "IBKR_GATEWAY_MODE_FILE": str, "IBKR_OPTIONS_LEVEL": str,
+              "IBKR_GATEWAY_MODE_FILE": str, "IBKR_OPTIONS_LEVEL": str, "IBKR_EXPECTED_REGIME": str,
               "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": str, "IBKR_OPTIONS_LEVEL_EPOCH_ID": str}
 
 

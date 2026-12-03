@@ -92,7 +92,7 @@ def test_fresh_summary_overrides_stream_amounts():
     async def go():
         ib, c, seen = _client()
         await c.connect()
-        fresh = _with(CASH, NetLiquidation="9000", TotalCashValue="9000")
+        fresh = proven_rows(LIVE, nlv="9000")        # a consistent 9000 view
         ib.summary_values = fresh
         await c.get_account()                          # stream still says 10000: never used
         assert seen[-1][0][("TotalCashValue", "USD")] == "9000"

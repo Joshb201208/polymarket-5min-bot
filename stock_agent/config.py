@@ -771,6 +771,9 @@ class Settings(BaseModel):
     IBKR_READ_ONLY: bool = False
     IBKR_MARKET_DATA_TYPE: Literal["auto", "realtime"] = "realtime"
     IBKR_GATEWAY_MODE_FILE: str = DEFAULT_IBKR_GATEWAY_MODE_FILE
+    # The account's securities regime as the operator expects it (cash | regt |
+    # portfolio). Entries need TradingType-S to equal it; unset = no new trades.
+    IBKR_EXPECTED_REGIME: Literal["", "cash", "regt", "portfolio"] = ""
     IBKR_OPTIONS_LEVEL: IbkrAttestedOptionsLevel = "unknown"
     IBKR_OPTIONS_LEVEL_ACCOUNT_FP: str = ""
     IBKR_OPTIONS_LEVEL_EPOCH_ID: str = ""
@@ -1003,6 +1006,7 @@ class Settings(BaseModel):
 
     @field_validator(
         "BROKER",
+        "IBKR_EXPECTED_REGIME",
         "IBKR_MARKET_DATA_TYPE",
         "OPTIONS_MODE",
         "OPTIONS_RISK_PROFILE",

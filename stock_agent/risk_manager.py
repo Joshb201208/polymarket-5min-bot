@@ -482,6 +482,18 @@ class _Projection:
         if self.options_buying_power is not None:
             self.options_buying_power -= amount
 
+    def reserve_fee(self, amount: Decimal) -> None:
+        """A commission (outstanding or candidate): paid from cash, and it erodes equity
+        and excess as well as spending funds."""
+        self.cash -= amount
+        self.equity -= amount
+        if self.capital is not None:
+            self.capital = self.capital.reserve(funding=amount, maintenance=_ZERO, equity_drag=amount)
+        if self.regt_buying_power is not None:
+            self.regt_buying_power -= amount
+        if self.options_buying_power is not None:
+            self.options_buying_power -= amount
+
     def reserve_option(self, cash: Decimal, buying_power: Decimal, maintenance: Decimal) -> None:
         self.cash -= cash
         if self.capital is not None:
@@ -929,9 +941,10 @@ class RiskManager:
             before = self._breaches(projection)
             equity_before = projection.equity
             projection.add_buy(symbol, c, qty, price, mark)
-            projection.reserve(fee)
-            # Known fee and a fill at the unfavorable bound erode marked equity.
-            projection.equity -= fee + qty * max(Decimal(0), price - mark)
+            # The candidate's fee: at least the provisional IBKR reserve (entry_permit).
+            projection.reserve_fee(max(fee, self._fee_reserve(qty, price)))
+            # A fill at the unfavorable bound erodes marked equity.
+            projection.equity -= qty * max(Decimal(0), price - mark)
             if projection.equity <= 0:
                 return RiskVerdict(False, ("nonpositive_projected_equity",))
             if (self.config.MARGIN_ENABLED and controls.drawdown.is_throttled(self.config)
@@ -1464,6 +1477,8 @@ class RiskManager:
                 if not symbol:
                     raise ValueError("open stock buy has no symbol")
                 held = book.stocks.get(symbol)
+                # every open stock buy (the bot's, manual or another client's) still owes its fee
+                book.reserve_fee(self._fee_reserve(quantity, limit))
                 if position_intent == "buy_to_close" or (held is not None and held.qty < 0):
                     book.reserve(quantity * limit)
                     continue
@@ -1479,6 +1494,15 @@ class RiskManager:
                 if c.sector == CanonicalSector.UNKNOWN:
                     book.unknown_pending += quantity * limit
         return book
+
+    def _fee_reserve(self, qty: Decimal, price: Decimal) -> Decimal:
+        """Provisional commission for one IBKR stock order (0 elsewhere: Alpaca is commission
+        free and its fees come from the intent)."""
+        if broker_name(self.config) != "ibkr":
+            return _ZERO
+        from stock_agent.ibkr.entry_permit import stock_fee_reserve
+        from stock_agent.performance import live_min_stock_fee_per_order
+        return stock_fee_reserve(qty, price, live_min_stock_fee_per_order())
 
     def _breaches(self, book: _Projection, *, include_at_limit: bool = False) -> tuple[Breach, ...]:
         totals = book.totals()

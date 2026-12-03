@@ -34,6 +34,7 @@ def _client_cls():
 @pytest.fixture
 def gw(world):
     g = FakeGateway(world.clock, account=ACCOUNT, cash=10_000.0)
+    g.behaviour.settled_cash_reported = True   # these tests buy before checking exits
     g.add_stock("AAA")
     g.price(g.stock("AAA"), 49.99, 50.01)
     return g

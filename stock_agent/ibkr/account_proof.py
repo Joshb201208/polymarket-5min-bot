@@ -157,10 +157,14 @@ class StreamProof:
     def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
         self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
         self._hooked: Any = None
+        # Readiness incarnation: bumped on every reset and every change of readiness or
+        # regime state. A permit carries the value captured before its summary was sent.
+        self.incarnation = 0
         self.reset()
 
     def reset(self) -> None:
         """A new socket connection: nothing from the previous one counts."""
+        self.incarnation += 1
         self._accts: dict[str, _Acct] = {}
         self.account_times: list[str] = []   # updateAccountTime payloads (instrumented only)
 
@@ -199,19 +203,30 @@ class StreamProof:
             return
         a = self._accts.setdefault(account, _Acct())
         a.last_row = self._mono()
+        prior = a.rows.get((tag, currency))
         a.rows[(tag, currency)] = Row(account, tag, val, currency)
         pinned = account == self._account()
-        if tag == "AccountReady" and str(val).strip().casefold() != "true":
-            if pinned:
+        if tag == "AccountReady":
+            ready = str(val).strip().casefold() == "true"
+            if (pinned or not self._account()) and (
+                    prior is None or (prior.value.strip().casefold() == "true") != ready):
+                self.incarnation += 1                  # false->true needs a refresh sent after it
+            if not ready and pinned:
                 self._revoke(f"AccountReady {str(val).strip() or 'empty'}")
         elif tag == "TradingType-S":
             regime = TRADING_TYPES.get("".join(ch for ch in str(val).lower() if ch.isalnum()))
             if regime is None or (a.regime is not None and regime != a.regime):
                 a.regime_conflict = True
+                if pinned or not self._account():
+                    self.incarnation += 1
                 if pinned:
                     self._revoke(f"TradingType-S {val!r} on this connection")
             else:
                 a.regime = regime
+
+    def regime(self) -> str | None:
+        a = self._pinned()
+        return None if a.regime_conflict else a.regime
 
     def reason(self) -> str | None:
         """Why the stream does not (or no longer) prove readiness and regime (None: it does)."""

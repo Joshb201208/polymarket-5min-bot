@@ -178,10 +178,10 @@ def test_account_ready_false_between_final_check_inputs_is_seen_at_write_time():
         ib, c = await _connected()
         await c.get_account()
         gen = c.session.connection_generation
-        c._final_admission(gen, "submit")                      # proven
+        c._final_admission(gen, "submit", cost=Decimal(100))                      # proven
         ib.push("AccountReady", "false")
         with pytest.raises(BrokerError):
-            c._final_admission(gen, "submit")
+            c._final_admission(gen, "submit", cost=Decimal(100))
         c._final_admission(gen, "submit", risk_reducing=True)
         await c.aclose()
     run(go())
