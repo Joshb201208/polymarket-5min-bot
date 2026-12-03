@@ -512,7 +512,9 @@ async def _clock(run: _Runner) -> bool:
     """S3. reqCurrentTime `clock_samples` times, about `clock_gap_s` apart, each bounded.
     Per sample: monotonic round trip and the SIGNED delta (gateway minus host at the
     midpoint of the round trip). The verdict uses the worst |delta| with the unchanged
-    thresholds. Returns False when the run must stop. currentTime is "TWS's current time.
+    thresholds, and only when every planned sample landed. The first missing reply ends
+    sampling and the run (no PASS/FAIL from a subset; a landed sample over the stop
+    threshold is still a STOP). Returns False when the run must stop. currentTime is "TWS's current time.
     TWS is synchronized with the server (not local computer) using NTP"
     (https://interactivebrokers.github.io/tws-api/interfaceIBApi_1_1EWrapper.html); ib_async
     builds it from whole epoch seconds (Wrapper.currentTime), hence 1 s resolution."""
@@ -533,17 +535,30 @@ async def _clock(run: _Runner) -> bool:
                                           f"{m1 - m0:.3f} s (currentTime has whole-second resolution)")
         except WriteRefused:
             raise
-        except StepTimeout as e:  # a missing sample is TIMEOUT/FAIL, never a PASS
+        except StepTimeout as e:  # a missing sample is never a PASS; and stop sampling (below)
             rep.add("S3", "Boot-4", TIMEOUT, f"clock sample {i}/{n}: {e}")
+            break
         except Exception as e:  # noqa: BLE001
             rep.add("S3", "Boot-4", FAIL, f"clock sample {i}/{n}: reqCurrentTime failed: {type(e).__name__}")
+            break
     _account_time_note(run)
-    if not deltas:
-        return True
+    if len(deltas) < n:
+        # ib_async keys every reqCurrentTime future as "currentTime" (no request id), so a
+        # late reply could be credited to the next sample: sampling ended at the first
+        # missing reply, nothing more is sent on this socket, and a subset proves nothing.
+        over = [d for d in deltas if abs(d) > s.stop_skew_s]
+        if over:
+            worst = max(over, key=abs)
+            rep.add("S3", "Boot-4", STOP, f"gateway clock skew {abs(worst):.1f} s ({len(deltas)}/{n} samples, "
+                                          f"gateway minus host {worst:+.1f} s, 1 s resolution)")
+        else:
+            rep.add("S3", "Boot-4", NOTE, f"clock not established ({len(deltas)}/{n} samples); "
+                                          "sampling stopped at the first missing reply; run ended")
+        return False
     worst = max(deltas, key=abs)
     skew = abs(worst)
     status = PASS if skew <= s.max_skew_s else STOP if skew > s.stop_skew_s else FAIL
-    rep.add("S3", "Boot-4", status, f"gateway clock skew {skew:.1f} s (worst of {len(deltas)}/{n} samples, "
+    rep.add("S3", "Boot-4", status, f"gateway clock skew {skew:.1f} s (worst of {n}/{n} samples, "
                                     f"gateway minus host {worst:+.1f} s, 1 s resolution)")
     return status != STOP
 

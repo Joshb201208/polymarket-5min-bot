@@ -210,7 +210,7 @@ class _Wrap:
 
 
 STEP_OF = {
-    "reqCurrentTimeAsync": "S3", "accountSummaryAsync": "S5", "reqPositionsAsync": "S6",
+    "accountSummaryAsync": "S5", "reqPositionsAsync": "S6",
     "reqAllOpenOrdersAsync": "S7", "reqExecutionsAsync": "S8", "reqCompletedOrdersAsync": "S8",
     "reqContractDetailsAsync": "S9", "qualifyContractsAsync": "S13", "reqHistoricalDataAsync": "S13",
     "reqSecDefOptParamsAsync": "S10", "reqTickersAsync": "S11",
@@ -585,13 +585,52 @@ def test_clock_verdict_uses_the_worst_sample(world):
     assert v.status == "STOP" and "gateway minus host +40.0 s" in v.detail and rep.exit_code() == 2
 
 
-def test_a_missing_clock_sample_is_a_timeout_never_a_pass(world):
+@pytest.mark.parametrize("offsets,landed", [([None], 0), ([+3, None, 0], 1), ([0, -2, None], 2)])
+def test_a_missing_clock_sample_ends_sampling_and_the_run(world, offsets, landed):
     w = {}
-    rep, *_ = _run(world, wrap=lambda ib: w.setdefault("x", _Skew(ib, [0, None, 0])))
+    rep, *_ = _run(world, wrap=lambda ib: w.setdefault("x", _Skew(ib, offsets)))
     rows = _s3(rep)
-    assert w["x"].time_calls == 3
-    assert [r.status for r in rows if r.detail.startswith("clock sample")] == ["NOTE", "TIMEOUT", "NOTE"]
-    assert rows[-1].status == "PASS" and "2/3 samples" in rows[-1].detail and rep.exit_code() == 1
+    assert w["x"].time_calls == landed + 1             # no request after the missing reply
+    samples = [r for r in rows if r.detail.startswith("clock sample")]
+    assert [r.status for r in samples] == ["NOTE"] * landed + ["TIMEOUT"]
+    for r, off in zip(samples, offsets[:landed]):
+        assert f"gateway minus host {off:+.1f} s" in r.detail     # landed samples still reported, signed
+    assert rows[-1].status == "NOTE" and rows[-1].detail.startswith(f"clock not established ({landed}/3 samples)")
+    assert not any(r.status in ("PASS", "FAIL") for r in rows)
+    assert not _status(rep, "S4") and rep.rows[-1].step == "S14" and rep.exit_code() == 1
+
+
+def test_a_late_reply_cannot_be_credited_to_another_sample(world):
+    """ib_async resolves the single "currentTime" future with whatever reply comes next; after
+    a timeout no further reqCurrentTime is sent, so a late reply has nothing to land on."""
+    w = {}
+    rep, *_ = _run(world, wrap=lambda ib: w.setdefault("x", _Skew(ib, [None, 0, 0])))
+    assert w["x"].time_calls == 1 and not any(r.status == "PASS" for r in _s3(rep))
+
+
+def test_a_landed_sample_over_the_stop_threshold_stops_even_if_one_is_missing(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Skew(ib, [-1031, None]))
+    v = _s3(rep)[-1]
+    assert v.status == "STOP" and "gateway minus host -1031.0 s" in v.detail and "1/3 samples" in v.detail
+    assert rep.exit_code() == 2
+
+
+def test_a_failed_clock_sample_also_ends_the_run(world):
+    class Boom(_Skew):
+        def __getattr__(self, name):
+            if name == "reqCurrentTimeAsync" and self.time_calls == 1:
+                async def bad():
+                    self.time_calls += 1
+                    raise ConnectionError("reset")
+                return bad
+            return super().__getattr__(name)
+    w = {}
+    rep, *_ = _run(world, wrap=lambda ib: w.setdefault("x", Boom(ib, [0, 0, 0])))
+    rows = _s3(rep)
+    assert w["x"].time_calls == 2
+    fail = [r for r in rows if r.status == "FAIL"]
+    assert len(fail) == 1 and "ConnectionError" in fail[0].detail and "reset" not in fail[0].detail
+    assert rows[-1].detail.startswith("clock not established (1/3 samples)") and rep.exit_code() == 1
 
 
 def test_s14_is_emitted_on_stop_before_result_with_codes_only(world, monkeypatch, capsys):
