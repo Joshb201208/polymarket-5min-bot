@@ -398,3 +398,41 @@ def test_foreign_or_duplicate_working_option_order_blocks_the_ladder():
     assert step([close_rb(), close_rb()]).action == "hold"
     assert step([close_rb()], lane=_lane("hold")).action == "wait"
     assert step([], tries=True).action == "hold"
+
+
+@pytest.mark.parametrize("rec_session", [None, "", 20261208, "2026-12-8", "2026-12-09", "2026-12-08 ", "20261208"])
+def test_try_cap_not_bypassable_by_a_malformed_or_future_record_session(rec_session):
+    rec = dict(CLOSE_REC, session=rec_session, tries=6)
+    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+    assert step([close_rb()], close=rec, want_reprice=True).action == "hold"
+
+
+@pytest.mark.parametrize("session", [None, "", 20261208, "2026-12-8", "2026-13-01"])
+def test_malformed_caller_session_is_hold(session):
+    assert step([], close=None, session=session).action == "hold"
+
+
+def test_earlier_record_session_resets_the_cap():
+    rec = dict(CLOSE_REC, session="2026-12-07", tries=6)     # Monday before
+    assert step([], close=rec, evidence=CANCELLED).action == "send"
+
+
+@pytest.mark.parametrize("bad", [
+    dict(ref=""), dict(ref=None), dict(order_id=0), dict(order_id=True), dict(order_id="31"), dict(perm_id=-1),
+    dict(perm_id=1.0), dict(limit=-0.40), dict(limit="0.10"), dict(limit="-0.405"), dict(limit="nan"),
+    dict(prev_limit="0.05"), dict(prev_limit=-0.4), dict(status="filled"), dict(status=None), dict(tries=7),
+    dict(tries=-1), dict(tries=1.0), dict(tries=True), dict(session="2026-12-05"),   # a Saturday
+])
+def test_malformed_close_record_field_is_hold(bad):
+    rec = dict(CLOSE_REC, **bad)
+    assert h.close_record_problem(rec)
+    assert step([close_rb()], close=rec).action == "hold"
+    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+
+
+def test_close_record_extra_or_missing_key_is_hold():
+    assert step([], close=dict(CLOSE_REC, extra=1), evidence=CANCELLED).action == "hold"
+    rec = dict(CLOSE_REC)
+    del rec["prev_limit"]
+    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+    assert h.close_record_problem(CLOSE_REC) == ""

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -308,8 +309,66 @@ class CloseEvidence:
     executions_since_record: Any  # executions for the close ids OR either leg conId since the record
 
 
+def _iso_day(v: Any) -> date | None:
+    """A strict ISO YYYY-MM-DD string -> date; anything else None."""
+    if type(v) is not str or len(v) != 10:
+        return None
+    try:
+        d = date.fromisoformat(v)
+    except ValueError:
+        return None
+    return d if d.isoformat() == v and d.weekday() < 5 else None   # a trading date is a weekday
+
+
+CLOSE_RECORD_KEYS = frozenset({"ref", "order_id", "perm_id", "limit", "prev_limit", "status", "tries", "session"})
+CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal"})
+
+
+def _penny_credit(v: Any) -> bool:
+    if type(v) is not str:
+        return False
+    d = _num(v)
+    try:
+        return d is not None and d <= 0 and d == d.quantize(op.TICK)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def close_record_problem(close: Any) -> str:
+    """'' if the durable close record is well formed on read (lead ruling L4: a record that
+    fails validation is a hold, never a default); else what is wrong."""
+    if not isinstance(close, Mapping) or set(close) != CLOSE_RECORD_KEYS:
+        return "close record keys malformed"
+    if type(close["ref"]) is not str or not close["ref"]:
+        return "close record ref malformed"
+    for k in ("order_id", "perm_id"):
+        if close[k] is not None and _pos_int(close[k]) is None:
+            return f"close record {k} malformed"
+    if not _penny_credit(close["limit"]) or (close["prev_limit"] is not None and not _penny_credit(close["prev_limit"])):
+        return "close record limit malformed"
+    if close["status"] not in CLOSE_STATUSES or type(close["status"]) is not str:
+        return "close record status malformed"
+    t = close["tries"]
+    if type(t) is not int or not 0 <= t <= CLOSE_TRIES_PER_SESSION:
+        return "close record tries malformed"
+    if _iso_day(close["session"]) is None:
+        return "close record session is not an ISO trading date"
+    return ""
+
+
 def _tries(close: Mapping[str, Any] | None, session: str) -> int | None:
-    if close is None or close.get("session") != session:
+    """Close records used in ``session``: the record's tries if its session is the same
+    day, 0 if strictly earlier; None (hold) if either session is missing or malformed or
+    the record's session is LATER than ours (clock / restart skew; harness cap bypass)."""
+    today = _iso_day(session)
+    if today is None:
+        return None
+    if close is None:
+        return 0
+    rec_day = _iso_day(close.get("session"))
+    if rec_day is None or rec_day > today:
+        return None
+    if rec_day < today:
         return 0
     t = close.get("tries")
     return t if type(t) is int and t >= 0 else None
@@ -351,13 +410,17 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
     - The six-try cap counts close RECORDS in this session (close["tries"])."""
     if lane.get("status") != "open":
         return LadderStep("wait", f"lane is {lane.get('status')}")
+    if close is not None:
+        bad = close_record_problem(close)
+        if bad:
+            return LadderStep("hold", bad)
     own = own_orders(lane, close, trades, in_account=in_account, terminal=terminal)
     if own.mismatch:
         return LadderStep("hold", own.mismatch)
     if own.foreign or own.open_trade is not None:
         return LadderStep("hold", "a non-probe or open option order is working while closing")
     tries = _tries(close, session)
-    if tries is None or not isinstance(session, str) or not session:
+    if tries is None:
         return LadderStep("hold", "close record try counter or session malformed")
     if own.close_trade is not None:
         if not want_reprice:
@@ -423,5 +486,5 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
 
 
 __all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
-           "close_ladder_step", "close_permitted", "held_non_stk", "m9_probe_explains", "open_permitted",
+           "close_ladder_step", "close_permitted", "close_record_problem", "held_non_stk", "m9_probe_explains", "open_permitted",
            "own_orders", "shape_violations", "working_from_trade"]
