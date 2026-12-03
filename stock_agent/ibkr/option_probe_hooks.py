@@ -9,6 +9,7 @@ input = not exempt / not permitted (fail closed).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import date
 from collections.abc import Callable, Iterable, Mapping
@@ -324,8 +325,12 @@ CLOSE_RECORD_KEYS = frozenset({"ref", "order_id", "perm_id", "limit", "prev_limi
 CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal"})
 
 
+_PENNY_STR = re.compile(r"-?[0-9]+\.[0-9]{2}")
+
+
 def _penny_credit(v: Any) -> bool:
-    if type(v) is not str:
+    """A canonical whole-cent string <= 0, e.g. "-0.40" / "0.00" (no exponent, no spaces)."""
+    if type(v) is not str or not _PENNY_STR.fullmatch(v):
         return False
     d = _num(v)
     try:

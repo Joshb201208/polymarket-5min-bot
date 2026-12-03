@@ -419,7 +419,8 @@ def test_earlier_record_session_resets_the_cap():
 
 @pytest.mark.parametrize("bad", [
     dict(ref=""), dict(ref=None), dict(order_id=0), dict(order_id=True), dict(order_id="31"), dict(perm_id=-1),
-    dict(perm_id=1.0), dict(limit=-0.40), dict(limit="0.10"), dict(limit="-0.405"), dict(limit="nan"),
+    dict(perm_id=1.0), dict(limit=-0.40), dict(limit="0.10"), dict(limit="-0.405"), dict(limit="nan"), dict(limit="-0.4e0"), dict(limit=" -0.40"),
+    dict(limit="-0.4"), dict(limit="-0.40\n"),
     dict(prev_limit="0.05"), dict(prev_limit=-0.4), dict(status="filled"), dict(status=None), dict(tries=7),
     dict(tries=-1), dict(tries=1.0), dict(tries=True), dict(session="2026-12-05"),   # a Saturday
 ])
