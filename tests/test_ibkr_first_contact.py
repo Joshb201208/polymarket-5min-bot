@@ -403,3 +403,120 @@ def test_map_account_failure_never_echoes_the_message(world, monkeypatch):
     rep, *_ = _run(world)
     row = next(r for r in rep.rows if r.refs == "FK-15" and "map_account" in r.detail)
     assert row.status == "FAIL" and "12345" not in row.detail and row.detail.endswith("ValueError")
+
+
+# ------------------------------------------------------------------ opt-in S5R (lead ruling B)
+
+
+class _Ev:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, h):
+        self.handlers.append(h)
+        return self
+
+    def __isub__(self, h):
+        self.handlers.remove(h)
+        return self
+
+    def emit(self, *a):
+        for h in list(self.handlers):
+            h(*a)
+
+
+class _Resub(_Wrap):
+    """Adds ib_async's `client.reqAccountUpdates` and `accountValueEvent` to the fake.
+    mode: 'resend' (values + accountDownloadEnd), 'silent' (never ends), 'refuse' (client raises)."""
+
+    def __init__(self, ib, mode="resend", **kw):
+        super().__init__(ib, **kw)
+        self.mode, self.sent, self.accountValueEvent = mode, [], _Ev()
+        outer = self
+
+        class Client:
+            def reqAccountUpdates(self, subscribe, acct):
+                if outer.mode == "refuse":
+                    raise OSError("socket closed")
+                outer.sent.append((subscribe, acct))
+
+        self.client = Client()
+
+    def __getattr__(self, name):
+        if name == "reqAccountUpdatesAsync":
+            def req(acct):
+                self.sent.append((True, acct))
+                fut = asyncio.get_event_loop().create_future()
+                if self.mode == "resend":
+                    for v in self._ib.accountValues(acct):
+                        self.accountValueEvent.emit(v)
+                    fut.set_result(None)
+                return fut
+            return req
+        return super().__getattr__(name)
+
+
+def test_resubscribe_is_unreachable_without_the_flag(world):
+    holder = {}
+    rep, *_ = _run(world, wrap=lambda ib: holder.setdefault("w", _Resub(ib)))
+    assert holder["w"].sent == [] and not [r for r in rep.rows if r.step == "S5R"]
+    plain, *_ = _run(world, wrap=lambda ib: _Wrap(ib))
+    assert rep.lines() == plain.lines()                  # flag off: same rows as without the client hook
+    ro = fc.ReadOnlyIb(holder["w"])
+    for bad in (lambda: ro.account_updates_unsubscribe(ACCT), lambda: ro.account_value_event, lambda: ro.client):
+        with pytest.raises(fc.WriteRefused):
+            bad()
+    on = fc.ReadOnlyIb(holder["w"], unsubscribe_account=ACCT)
+    with pytest.raises(fc.WriteRefused):
+        on.account_updates_unsubscribe("U0000002")      # only the pinned account
+    with pytest.raises(fc.WriteRefused):
+        on.client                                        # nothing broader on ib.client
+    assert holder["w"].sent == []
+
+
+def test_resubscribe_resend_passes_and_leaves_the_subscription_on(world):
+    holder = {}
+    rep, *_ = _run(world, wrap=lambda ib: holder.setdefault("w", _Resub(ib)), probe_resubscribe=True)
+    rows = [r for r in rep.rows if r.step == "S5R"]
+    assert [r.status for r in rows] == ["NOTE", "PASS", "NOTE"], rep.lines()
+    assert "accountDownloadEnd arrived True" in rows[1].detail and " 0 rows" not in rows[1].detail
+    assert rows[-1].detail.endswith("left subscribed: True")
+    assert holder["w"].sent == [(False, ACCT), (True, ACCT)]
+    i = [r.step for r in rep.rows]
+    assert i.index("S5R") > max(n for n, st in enumerate(i) if st == "S5") and i.index("S6") > i.index("S5R")
+    assert ACCT not in "\n".join(rep.lines())
+
+
+def test_resubscribe_silence_is_a_timeout_bounded_and_still_resubscribed(world):
+    import time as _t
+
+    holder = {}
+    t0 = _t.monotonic()
+    rep, *_ = _run(world, wrap=lambda ib: holder.setdefault("w", _Resub(ib, mode="silent")),
+                   probe_resubscribe=True, resubscribe_timeout=0.3)
+    assert _t.monotonic() - t0 < 20
+    rows = [r for r in rep.rows if r.step == "S5R"]
+    assert rows[1].status == "TIMEOUT" and "arrived False" in rows[1].detail
+    assert rows[-1].detail.endswith("left subscribed: True") and holder["w"].sent[-1] == (True, ACCT)
+    assert _status(rep, "S6") and _status(rep, "S14")      # the run went on
+    assert rep.exit_code() == 1
+
+
+def test_resubscribe_unsubscribe_failure_never_leaves_it_unsubscribed(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Resub(ib, mode="refuse"), probe_resubscribe=True)
+    rows = [r for r in rep.rows if r.step == "S5R"]
+    assert rows[0].status == "FAIL" and rows[0].detail.endswith("OSError")
+    assert rows[-1].detail.endswith("left subscribed: True")
+
+
+def test_main_passes_the_flag_only_when_given(world, monkeypatch):
+    seen = []
+    monkeypatch.setenv("IBKR_ACCOUNT", ACCT)
+
+    async def fake(ib, s, **kw):
+        seen.append(s.probe_resubscribe)
+        return fc.Report(rows=[fc.Row("S1", "GW-1", "PASS")])
+    monkeypatch.setattr(fc, "run_checks", fake)
+    fc.main([], ib_factory=lambda: None)
+    fc.main(["--probe-resubscribe"], ib_factory=lambda: None)
+    assert seen == [False, True]

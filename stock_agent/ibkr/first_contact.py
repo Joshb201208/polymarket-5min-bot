@@ -1,7 +1,7 @@
 """IBKR first-contact read-only handshake (lead ruling D; live fixes 2026-12-03).
 
     python -m stock_agent.ibkr.first_contact [--client-id 17] [--tick-wait 3]
-        [--step-timeout 15] [--deadline 160]
+        [--step-timeout 15] [--deadline 160] [--probe-resubscribe]
 
 Runs the ordered read-only checks of notes/ibkr/FIRST_CONTACT.md against the local IB
 Gateway and prints one line per ASSUMPTIONS row as soon as it is decided (flushed), so a
@@ -115,10 +115,31 @@ class Refused(Exception):
 
 
 class ReadOnlyIb:
-    """Allowlist wrapper: only ALLOWED attributes are reachable on the wrapped IB."""
+    """Allowlist wrapper: only ALLOWED attributes are reachable on the wrapped IB.
 
-    def __init__(self, ib: Any) -> None:
+    The one exception (lead ruling B, opt-in --probe-resubscribe only): when built with
+    `unsubscribe_account` set, `account_updates_unsubscribe(account)` sends exactly
+    `ib.client.reqAccountUpdates(False, account)` for that pinned account, and
+    `account_value_event` exposes the passive accountValueEvent to count the resent rows.
+    Without it both raise WriteRefused; nothing else on `ib.client` is reachable."""
+
+    def __init__(self, ib: Any, *, unsubscribe_account: str | None = None) -> None:
         object.__setattr__(self, "_ib", ib)
+        object.__setattr__(self, "_unsub", unsubscribe_account or None)
+
+    def account_updates_unsubscribe(self, account: str) -> None:
+        pinned = object.__getattribute__(self, "_unsub")
+        if pinned is None:
+            raise WriteRefused("first_contact is read-only: account-updates unsubscribe needs --probe-resubscribe")
+        if account != pinned:
+            raise WriteRefused("first_contact is read-only: unsubscribe is only for the pinned account")
+        object.__getattribute__(self, "_ib").client.reqAccountUpdates(False, account)
+
+    @property
+    def account_value_event(self) -> Any:
+        if object.__getattribute__(self, "_unsub") is None:
+            raise WriteRefused("first_contact is read-only: accountValueEvent needs --probe-resubscribe")
+        return object.__getattribute__(self, "_ib").accountValueEvent
 
     def __getattr__(self, name: str) -> Any:
         if name not in ALLOWED:
@@ -200,15 +221,17 @@ class Settings:
     step_timeout: float = 15.0       # bound on every awaited broker request
     completed_timeout: float = 8.0   # reqCompletedOrders: no answer in read-only mode
     deadline_s: float = 160.0        # whole run, under the runner's RuntimeMaxSec=180
+    probe_resubscribe: bool = False  # opt-in S5R (lead ruling B); off = 9ad3b2b behaviour
+    resubscribe_timeout: float = 10.0
 
     @classmethod
     def from_env(cls, *, client_id: int, tick_wait: float, step_timeout: float = 15.0,
-                 deadline_s: float = 160.0) -> Settings:
+                 deadline_s: float = 160.0, probe_resubscribe: bool = False) -> Settings:
         env = os.environ
         return cls(account=env.get("IBKR_ACCOUNT", "").strip(), host=env.get("IBKR_HOST", "127.0.0.1"),
                    port=int(env.get("IBKR_PORT", "4001") or 4001), client_id=client_id,
                    mode_file=env.get("IBKR_GATEWAY_MODE_FILE") or None, tick_wait=tick_wait,
-                   step_timeout=step_timeout, deadline_s=deadline_s)
+                   step_timeout=step_timeout, deadline_s=deadline_s, probe_resubscribe=probe_resubscribe)
 
 
 def _finite(v: Any) -> bool:
@@ -251,10 +274,12 @@ class _Runner:
         return self.s.deadline_s - (self.mono() - self.t0)
 
     async def call(self, label: str, fn: Callable[..., Any], *args: Any, bound: float | None = None,
-                   refuse: frozenset[int] = frozenset(), **kw: Any) -> Any:
+                   refuse: frozenset[int] = frozenset(), own_bound: bool = False, **kw: Any) -> Any:
         """Await fn(*args, **kw) for at most the bound. Raises StepTimeout, or Refused when
-        an error code in `refuse` arrives while the request is pending."""
-        t = min(bound if bound is not None else self.s.step_timeout, self.left())
+        an error code in `refuse` arrives while the request is pending. `own_bound` (an
+        already-sent request that must be awaited) ignores the run deadline."""
+        t = bound if bound is not None else self.s.step_timeout
+        t = t if own_bound else min(t, self.left())
         if t <= 0:
             raise StepTimeout(f"{label}: not attempted, run deadline of {self.s.deadline_s:g} s reached")
         mark = len(self.rep.errors)
@@ -290,7 +315,7 @@ async def run_checks(ib_raw: Any, s: Settings, *, now: Callable[[], datetime] | 
 
     clock = now or (lambda: datetime.now(UTC))
     rep = Report(sink=sink)
-    ib = ReadOnlyIb(ib_raw)
+    ib = ReadOnlyIb(ib_raw, unsubscribe_account=s.account if s.probe_resubscribe else None)
 
     # S0 local preflight ------------------------------------------------------------
     if not s.account:
@@ -396,6 +421,8 @@ async def _after_connect(run: _Runner, Contract: Any) -> None:
     if values:
         _freshness(rep, values, summ)
         _ledger(rep, values, summ)
+    if s.probe_resubscribe:
+        await _probe_resubscribe(run, acct)
 
     # S6 positions -----------------------------------------------------------------
     try:
@@ -593,6 +620,59 @@ def _ledger(rep: Report, values: list[Any], summ: list[Any] | None) -> None:
     else:
         rep.add("S4", "I17 FX", FAIL, f"ExchangeRate absent while cash is held in "
                                       f"{', '.join(sorted(cash_ccys))} (base {base or 'unknown'}): real gap")
+
+
+async def _probe_resubscribe(run: _Runner, acct: str) -> None:
+    """S5R (opt-in): after reqAccountUpdates(False, acct), does reqAccountUpdates(True, acct)
+    resend the values and accountDownloadEnd? (ib_async's reqAccountUpdatesAsync future
+    resolves on accountDownloadEnd: ib_async wrapper.py accountDownloadEnd -> _endReq.)
+    The unsubscribe has no reply in the API, so its side is the send; the resubscribe is
+    bounded by resubscribe_timeout. The finally block always leaves a subscribe sent."""
+    ib, rep, s = run.ib, run.rep, run.s
+    refs = "E-3 resubscribe"
+    count = [0]
+
+    def on_value(v: Any) -> None:
+        if getattr(v, "account", acct) == acct:
+            count[0] += 1
+
+    ev = None
+    unsubscribed = resubscribe_sent = False
+    try:
+        ev = ib.account_value_event
+        ev += on_value
+        ib.account_updates_unsubscribe(acct)
+        unsubscribed = True
+        rep.add("S5R", refs, NOTE, "account-updates unsubscribe sent (the API sends no reply)")
+        await asyncio.sleep(min(0.5, max(0.0, run.left())))
+        count[0] = 0
+        fut = ib.reqAccountUpdatesAsync(acct)   # sends reqAccountUpdates(True, acct) now
+        resubscribe_sent = True
+        try:
+            await run.call("reqAccountUpdatesAsync (resubscribe)", lambda: fut, bound=s.resubscribe_timeout,
+                           own_bound=True)
+            rep.add("S5R", refs, PASS, f"resubscribe: accountDownloadEnd arrived True, {count[0]} rows resent")
+        except StepTimeout as e:
+            rep.add("S5R", refs, TIMEOUT, f"resubscribe: accountDownloadEnd arrived False ({e}), "
+                                          f"{count[0]} rows resent")
+    except Exception as e:  # noqa: BLE001
+        rep.add("S5R", refs, FAIL, f"resubscribe probe failed: {type(e).__name__}")
+    finally:
+        if unsubscribed and not resubscribe_sent:
+            try:
+                fut = ib.reqAccountUpdatesAsync(acct)
+                resubscribe_sent = True
+                await run.call("reqAccountUpdatesAsync (restore)", lambda: fut, bound=s.resubscribe_timeout,
+                           own_bound=True)
+            except Exception:  # noqa: BLE001 - the subscribe was sent even if no download end came
+                pass
+        subscribed = resubscribe_sent or not unsubscribed
+        if ev is not None:
+            try:
+                ev -= on_value
+            except Exception:  # noqa: BLE001
+                pass
+        rep.add("S5R", refs, NOTE, f"account-updates subscription left subscribed: {subscribed}")
 
 
 async def _completed_orders(run: _Runner) -> None:
@@ -805,9 +885,11 @@ def main(argv: list[str] | None = None, *, ib_factory: Callable[[], Any] | None 
     ap.add_argument("--tick-wait", type=float, default=3.0, help="seconds to wait for generic tick 106")
     ap.add_argument("--step-timeout", type=float, default=15.0, help="bound on every broker request (s)")
     ap.add_argument("--deadline", type=float, default=160.0, help="bound on the whole run (s)")
+    ap.add_argument("--probe-resubscribe", action="store_true",
+                    help="opt-in S5R: unsubscribe/resubscribe account updates once (lead ruling B)")
     args = ap.parse_args(argv)
     s = Settings.from_env(client_id=args.client_id, tick_wait=args.tick_wait, step_timeout=args.step_timeout,
-                          deadline_s=args.deadline)
+                          deadline_s=args.deadline, probe_resubscribe=args.probe_resubscribe)
     if ib_factory is None:
         from stock_agent.ibkr.ib_api import make_ib
 
