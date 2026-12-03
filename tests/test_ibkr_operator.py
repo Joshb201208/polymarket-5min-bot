@@ -102,9 +102,12 @@ class Env:
         return SqliteOrderStore(self.dir / op.ORDER_DB)
 
 
-def _probe(*extra, session=DAY3):
-    return ("approve-probe", "--symbol", "SPYX", "--con-id", str(SPYX_CON), "--limit", "30",
-            "--ref", "sa-probe-1", "--session", session.isoformat(), *extra)
+NOT_AFTER = "2026-12-03T20:00:00+00:00"                      # DAY3: open 14:30, close 21:00 UTC
+
+
+def _probe(*extra, session=DAY3, not_after=NOT_AFTER, exchange="ARCA"):
+    return ("approve-probe", "--symbol", "SPYX", "--con-id", str(SPYX_CON), "--primary-exchange", exchange,
+            "--limit", "30", "--session", session.isoformat(), "--not-after", not_after, *extra)
 
 
 # ================================================================ exclusivity / preconditions
@@ -204,6 +207,26 @@ def test_status_leaves_a_queued_alert_queued(tmp_path):
     assert env.alert_factories == 0
 
 
+def test_status_reads_back_the_consumed_probe_record_by_fingerprint(tmp_path):
+    """After the bot's consume_probe: no live ticket, probe_used, and the consumed record."""
+    from datetime import datetime, timezone
+
+    env = Env(tmp_path)
+    assert env("--by", "operator", *_probe())[0] == 0
+    store = env.store()
+    st = store.fence_state()
+    rec = entry_fence.probe_record(st["ticket"], "sa-probe-00000000000a", datetime(2026, 12, 3, 14, 40, tzinfo=timezone.utc))
+    store._db.execute("UPDATE entry_fence SET state=? WHERE id=1",       # test fixture: as consume_probe leaves it
+                      (entry_fence.dump(dict(st, ticket=None, probe_used=True, probe=rec)),))
+    store._db.commit()
+    store.close()
+    code, body = env("--by", "operator", "status")
+    d = body["result"]["durable"]
+    assert code == 0 and d["ticket"] is None and d["probe_used"] is True
+    assert d["probe"]["ref"] == "sa-probe-00000000000a" and d["probe"]["account"] == FP
+    assert d["probe"]["primary_exchange"] == "ARCA" and d["probe"]["at"].startswith("2026-12-03T14:40:00")
+
+
 def test_status_never_writes_the_orders_db(tmp_path):
     env = Env(tmp_path)
     ro = op._read_only_store(tmp_path / op.ORDER_DB)
@@ -224,25 +247,44 @@ def test_status_reports_a_rolled_back_db_as_stage_1_without_a_ticket(tmp_path):
 
 # ================================================================ offline actions
 
-def test_approve_probe_stores_the_pinned_ticket_through_the_audited_action(tmp_path):
+def test_approve_probe_stores_the_p1_ticket_through_the_audited_action(tmp_path):
     env = Env(tmp_path)
-    code, body = env("--by", "operator", *_probe())
+    code, body = env("--by", "operator", *_probe(exchange="arca"))
     assert code == 0 and not env.clients[-1][0].isConnected()
     t = env.store().fence_state()["ticket"]
-    close = entry_fence.session_hours(DAY3)[1]
-    assert t == dict(account=LIVE, symbol="SPYX", con_id=str(SPYX_CON), side="BUY", qty="1", order_type="LMT",
-                     limit="30", max_cost="37.50", ref="sa-probe-1", tif="DAY", outside_rth="false",
-                     session=DAY3.isoformat(), expires=close.isoformat())
+    assert t == dict(account=LIVE, symbol="SPYX", con_id=str(SPYX_CON), primary_exchange="ARCA", side="BUY", qty="1",
+                     order_type="LMT", limit="30", max_cost="37.50", tif="DAY", outside_rth="false",
+                     session=DAY3.isoformat(), not_after=NOT_AFTER)
+    assert "ref" not in t and body["result"]["ticket"]["account"] == FP
     log = env.store()._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
     assert ("operator operator",) in log
 
 
-@pytest.mark.parametrize("extra,why", [(("--max-cost", "37.51"), "all-in ceiling"),
-                                       (("--max-cost", "0"), "all-in ceiling"),
-                                       (("--expires", "2026-12-03T11:00:00-05:00"), "expires before")])
-def test_a_bad_probe_ticket_is_refused_and_nothing_is_stored(tmp_path, extra, why):
+@pytest.mark.parametrize("argv", [
+    ("--ref", "sa-probe-1"),                                    # P1: the operator never names the order ref
+    ("--expires", "2026-12-03T20:00:00+00:00"),
+])
+def test_the_retired_ticket_options_are_usage_errors(tmp_path, argv):
     env = Env(tmp_path)
-    code, body = env("--by", "operator", *_probe(*extra))
+    assert env.main(["--by", "operator", *_probe(*argv)]) == 2 and env.clients == []
+
+
+def test_an_unlisted_primary_exchange_is_a_usage_error(tmp_path):
+    env = Env(tmp_path)
+    assert env.main(["--by", "operator", *_probe(exchange="OTC")]) == 2 and env.clients == []
+
+
+@pytest.mark.parametrize("extra,not_after,why", [
+    (("--max-cost", "37.51"), NOT_AFTER, "all-in ceiling"),
+    (("--max-cost", "0"), NOT_AFTER, "all-in ceiling"),
+    ((), "2026-12-03T20:56:00+00:00", "close - 5 min"),          # after close - 5 min
+    ((), "2026-12-03T14:35:00+00:00", "open + 5 min"),           # not after open + 5 min
+    ((), "2026-12-03T15:00:00-05:00", "UTC"),                    # needs an explicit UTC offset
+    ((), "2026-12-03T20:00:00", "UTC"),
+])
+def test_a_bad_probe_ticket_is_refused_and_nothing_is_stored(tmp_path, extra, not_after, why):
+    env = Env(tmp_path)
+    code, body = env("--by", "operator", *_probe(*extra, not_after=not_after))
     assert code == 1 and why in body["error"] and env.store().fence_state()["ticket"] is None
 
 
@@ -402,8 +444,9 @@ def test_each_state_change_sends_one_scrubbed_alert_and_prints_the_same_line(tmp
     assert code == 0 and body["alerts_pending"] == 0
     assert env.alerts.sent == [("warning", "IBKR operator action", body["alert"], env.alerts.sent[0][3])]
     assert env.alerts.kw[-1] == {"mirror_telegram": True}         # alerts: a Telegram audit copy
-    assert body["alert"].startswith("IBKR operator (operator): stage 1 probe ticket stored: BUY 1 SPYX (conId 1340) "
-                                    "LMT 30, all-in <= 37.50 USD, DAY, RTH only")
+    assert body["alert"] == ("IBKR operator (operator): stage 1 probe ticket stored: BUY 1 SPYX (conId 1340, ARCA) "
+                             "LMT <= 30, all-in <= 37.50 USD, DAY, RTH only, session 2026-12-03, not after "
+                             "2026-12-03T20:00:00+00:00; the running bot sends it")
     assert LIVE not in repr(env.alerts.sent)
     env("--by", "operator", "revoke-probe")
     env("--by", "operator", "reset-cumulative")

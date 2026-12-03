@@ -62,6 +62,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
+from stock_agent.ibkr import entry_fence
+
 logger = logging.getLogger(__name__)
 
 ORDER_DB = "ibkr_orders.sqlite3"
@@ -184,9 +186,11 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--con-id", required=True, help="the qualified IBKR conId the ticket pins")
     a.add_argument("--limit", required=True, help="limit price, USD")
     a.add_argument("--max-cost", default="37.50", help="all-in ceiling, USD (<= 37.50)")
-    a.add_argument("--ref", required=True, help="the client order id the probe will be sent with")
+    a.add_argument("--primary-exchange", required=True, type=str.upper,
+                   choices=sorted(entry_fence.US_PRIMARY_EXCHANGES), help="the conId's primary exchange")
     a.add_argument("--session", required=True, help="NY trading day, YYYY-MM-DD")
-    a.add_argument("--expires", help="ISO time with zone (default: that session's close)")
+    a.add_argument("--not-after", required=True,
+                   help="ISO UTC time with zone: no probe send after it (open+5min < it <= close-5min)")
     sub.add_parser("revoke-probe", help="revoke an unused probe ticket (offline)")
     sub.add_parser("reset-cumulative", help="reset the cumulative budget, after clear-rollback (offline)")
     s = sub.add_parser("set-stage", help="lower the durable entry stage to 1 (connects; reads only); 2 is refused")
@@ -198,18 +202,16 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _ticket(args: argparse.Namespace, account: str) -> dict[str, Any]:
-    from stock_agent.ibkr import entry_fence
+    """The P1 probe ticket: no order ref (the bot mints and binds it when it consumes the
+    ticket). Strings only; the store's approve_probe validates every field and the window."""
     from datetime import date
 
-    expires = args.expires
-    if not expires:
-        hours = entry_fence.session_hours(date.fromisoformat(args.session))
-        if hours is None:
-            raise ValueError(f"the probe ticket session {args.session} is not a NY trading day")
-        expires = hours[1].isoformat()
-    return dict(account=account, symbol=args.symbol.strip().upper(), con_id=args.con_id, side="BUY", qty=1,
-                order_type="LMT", limit=args.limit, max_cost=args.max_cost, ref=args.ref, tif="DAY",
-                outside_rth="false", session=args.session, expires=expires)
+    if entry_fence.session_hours(date.fromisoformat(args.session)) is None:
+        raise ValueError(f"the probe ticket session {args.session} is not a NY trading day")
+    return dict(account=account, symbol=args.symbol.strip().upper(), con_id=str(args.con_id).strip(),
+                primary_exchange=args.primary_exchange, side="BUY", qty="1", order_type="LMT",
+                limit=str(args.limit).strip(), max_cost=str(args.max_cost).strip(), tif="DAY", outside_rth="false",
+                session=args.session, not_after=str(args.not_after).strip())
 
 
 def _read_only_store(path: Path) -> Any:
@@ -280,9 +282,9 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
     st = result if isinstance(result, dict) else {}
     if action == "approve-probe":
         t = st.get("ticket") or {}
-        return (f"stage 1 probe ticket stored: BUY 1 {t.get('symbol')} (conId {t.get('con_id')}) LMT "
-                f"{t.get('limit')}, all-in <= {t.get('max_cost')} USD, DAY, RTH only, session {t.get('session')}, "
-                f"ref {t.get('ref')}; the running bot sends it")
+        return (f"stage 1 probe ticket stored: BUY 1 {t.get('symbol')} (conId {t.get('con_id')}, "
+                f"{t.get('primary_exchange')}) LMT <= {t.get('limit')}, all-in <= {t.get('max_cost')} USD, DAY, "
+                f"RTH only, session {t.get('session')}, not after {t.get('not_after')}; the running bot sends it")
     if action == "revoke-probe":
         return "stage 1 probe ticket revoked"
     if action == "reset-cumulative":
