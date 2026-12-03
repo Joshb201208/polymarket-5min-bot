@@ -134,11 +134,12 @@ class IbkrBehaviour:
     # The connect-time account subscription stops updating (values stay as at connect).
     account_stream_frozen: bool = False
     # Real Gateway (Phase B): a second reqAccountUpdates for the account ib_async already
-    # subscribed at connect never sends accountDownloadEnd. Off by default only because
-    # the older first-contact probe on this branch still makes that call unbounded.
-    account_resubscribe_unanswered: bool = False
+    # subscribed at connect never sends accountDownloadEnd.
+    account_resubscribe_unanswered: bool = True
     # The account summary request never ends (no accountSummaryEnd).
     account_summary_unanswered: bool = False
+    # reqAccountUpdatesMulti never ends (no accountUpdateMultiEnd).
+    account_updates_multi_unanswered: bool = False
     # Contract-details requests for these symbols never answer (a too-broad query).
     contract_details_unanswered: frozenset = frozenset()
     disconnect_on_rate_violation: bool = True
@@ -1194,38 +1195,79 @@ class _FakeClient:
             self._ib.account_subscribed = False
 
     def reqAccountSummary(self, reqId: int, groupName: str, tags: str) -> None:
+        """Rows arrive as the real decoder dispatches them: wrapper.accountSummary(reqId, ...)
+        then wrapper.accountSummaryEnd(reqId), looked up by name at call time."""
         ib = self._ib
         ib._require()
         ib.summary_requests += 1
         if len(self.active_summaries) >= 2:  # IBKR: at most two live summary subscriptions
             ib._deliver("error", reqId, 322, "Maximum number of account summary requests exceeded", None)
+            ib.wrapper._endReq(reqId)        # ib_async's error() ends that request's future
             return
         self.active_summaries.add(reqId)
         if ib.gateway.behaviour.account_summary_unanswered:
             return
         for row in ib.gateway.summary_rows():
-            ib.accountSummaryEvent.emit(row)
-        ib.wrapper.end(reqId)
+            ib.wrapper.accountSummary(reqId, row.account, row.tag, row.value, row.currency)
+        ib.wrapper.accountSummaryEnd(reqId)
 
     def cancelAccountSummary(self, reqId: int) -> None:
         self.active_summaries.discard(reqId)
 
+    def reqAccountUpdatesMulti(self, reqId: int, account: str, modelCode: str, ledgerAndNLV: bool) -> None:
+        """All account-updates values for one account under their own reqId, then
+        accountUpdateMultiEnd(reqId)."""
+        ib = self._ib
+        ib._require()
+        ib.multi_requests += 1
+        if ib.gateway.behaviour.account_updates_multi_unanswered:
+            return
+        for row in ib.gateway.account_rows():
+            if row.account == account:
+                ib.wrapper.accountUpdateMulti(reqId, row.account, modelCode, row.tag, row.value, row.currency)
+        ib.wrapper.accountUpdateMultiEnd(reqId)
+
+    def cancelAccountUpdatesMulti(self, reqId: int) -> None:
+        pass
+
 
 class _FakeWrapper:
-    """ib_async.Wrapper.startReq / _endReq: a future per reqId."""
+    """ib_async.Wrapper subset: startReq/_endReq futures per reqId, and the account
+    callbacks as in ib_async 2.1.0 (which drop the reqId before emitting the event)."""
 
-    def __init__(self) -> None:
+    def __init__(self, ib: "FakeIbkr | None" = None) -> None:
         self.futures: dict[object, asyncio.Future] = {}
+        self.ib = ib
+        self.acctSummary: dict[tuple, AccountValue] = {}
 
     def startReq(self, key: object, contract: object = None, container: object = None) -> asyncio.Future:
         fut = asyncio.get_running_loop().create_future()
         self.futures[key] = fut
         return fut
 
-    def end(self, key: object) -> None:
+    def _endReq(self, key: object) -> None:
         fut = self.futures.pop(key, None)
         if fut is not None and not fut.done():
             fut.set_result(None)
+
+    end = _endReq
+
+    def accountSummary(self, _reqId: int, account: str, tag: str, value: str, currency: str) -> None:
+        v = AccountValue(account, tag, value, currency, "")
+        self.acctSummary[(account, tag, currency)] = v
+        if self.ib is not None:
+            self.ib.accountSummaryEvent.emit(v)
+
+    def accountSummaryEnd(self, reqId: int) -> None:
+        self._endReq(reqId)
+
+    def accountUpdateMulti(self, reqId: int, account: str, modelCode: str, tag: str, val: str,
+                           currency: str) -> None:
+        if self.ib is not None:
+            self.ib.accountValueEvent.emit(AccountValue(account, tag, val, currency, modelCode))
+
+    def accountUpdateMultiEnd(self, reqId: int) -> None:
+        self._endReq(reqId)
 
 
 async def _never() -> None:
@@ -1258,7 +1300,8 @@ class FakeIbkr:
         self.accountValueEvent = Event("accountValueEvent")
         self.accountSummaryEvent = Event("accountSummaryEvent")
         self.summary_requests = 0
-        self.wrapper = _FakeWrapper()
+        self.multi_requests = 0
+        self.wrapper = _FakeWrapper(self)
         self.errors: list[tuple[int, int, str]] = []  # every error delivered, for assertions
         # Account-updates subscription, as on the real Gateway: ib_async subscribes inside
         # connectAsync, and a second subscribe gets no accountDownloadEnd (Phase B finding).
@@ -1806,6 +1849,34 @@ def client_kwargs(gw: FakeGateway, config: object) -> dict[str, object]:
     # the client's local (NTP) clock is the simulated clock: the gateway reports the same time
     # unless a test skews it, whatever import order the world fixture's datetime patch saw
     return {"order_store": store, "clock": gw.clock.now}
+
+
+def reads_account_before_writes(client: object) -> object:
+    """Test-driver stand-in for the bot's pre-trade ledger refresh: before a write, if the
+    session has no current account proof, read the account once (as reconcile does). The
+    adapter still decides; a failed read leaves entries refused."""
+    import functools
+
+    from stock_agent.broker import BrokerError
+
+    for name in ("submit_order", "replace_order", "submit_raw_order", "exercise"):
+        fn = getattr(client, name, None)
+        if fn is None:
+            continue
+
+        @functools.wraps(fn)
+        async def wrapped(*a, __fn=fn, **kw):
+            sess = client.session  # type: ignore[attr-defined]
+            why = getattr(sess, "account_proof_reason", lambda: None)()
+            if why is not None:
+                try:
+                    await client.get_account()  # type: ignore[attr-defined]
+                except BrokerError:
+                    pass
+            return await __fn(*a, **kw)
+
+        setattr(client, name, wrapped)
+    return client
 
 
 def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None = "write_enabled\n",

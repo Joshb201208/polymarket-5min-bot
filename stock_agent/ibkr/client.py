@@ -9,6 +9,7 @@ there; the main ones inline below.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import logging
 from pathlib import Path
@@ -56,6 +57,7 @@ from stock_agent.ibkr.mapping import (
 )
 from stock_agent.ibkr.ports import FillJournal, MemoryOrderStore, OrderStore
 from stock_agent.ibkr.session import IbkrSession, IbkrSettings
+from stock_agent.ibkr.account_proof import RequestRows, proof_gaps, regime_of
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +91,8 @@ def _default_order_store(config: Any) -> Any:
     return make_order_store(config)
 
 
-# The tags ib_async's reqAccountSummaryAsync asks for (2.1.0), including the per-currency
-# ledger ($LEDGER:ALL: CashBalance, ExchangeRate, TotalCashValue, ...).
+# ib_async 2.1.0's reqAccountSummaryAsync tags without DayTradesRemainingT+1..T+4, plus the
+# per-currency ledger ($LEDGER:ALL: CashBalance, ExchangeRate, TotalCashValue, ...).
 ACCOUNT_SUMMARY_TAGS = (
     "AccountType,NetLiquidation,TotalCashValue,SettledCash,AccruedCash,BuyingPower,"
     "EquityWithLoanValue,PreviousDayEquityWithLoanValue,GrossPositionValue,RegTEquity,RegTMargin,"
@@ -106,9 +108,10 @@ ACCOUNT_SUMMARY_TAGS = (
 # mid-session. https://interactivebrokers.github.io/tws-api/interfaceIBApi_1_1EWrapper.html
 MAX_CLOCK_SKEW_S = 5.0
 CLOCK_SAMPLES = 3
-# The connect-time account stream pushes changes about every 3 minutes; a cash total that
-# still disagrees with a fresh account summary after this long means the stream is stale.
-ACCOUNT_STREAM_LAG_S = 240.0
+# The connect-time account stream pushes changed values at most every 3 minutes (IBKR); a
+# cash total that still disagrees with a fresh summary after 3 min + 30 s alerts. Equal to
+# margin_capacity.ACCOUNT_MAX_AGE. The stream never enables entries.
+ACCOUNT_STREAM_LAG_S = 210.0
 
 
 class IbkrClient:
@@ -154,6 +157,10 @@ class IbkrClient:
         self._account_rows: list[Any] = []    # rows of the last proven account download
         self.clock_skew_s: float | None = None  # worst signed gateway-minus-local, last check
         self._stream_mismatch_since: datetime | None = None
+        self._rows = RequestRows(lambda: self.account)   # per-reqId account rows
+        self._config_regime: dict[int, str] = {}         # generation -> TradingType-S proven on it
+        self._clock_lock = asyncio.Lock()                # reqCurrentTime uses one fixed key
+        self._completed_lock = asyncio.Lock()            # so does reqCompletedOrders
         self._contracts: dict[str, Any] = {}
         self.options: Any = None                  # attached by broker_execution (combos / options data)
         for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission),
@@ -301,7 +308,8 @@ class IbkrClient:
         error is not "no completed orders": it leaves ``_completed_known`` False, a resync
         still finishes, and every lookup that would read a miss as "gone" refuses instead."""
         try:
-            got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders")
+            async with self._completed_lock:  # ib_async keys it "completedOrders": one at a time
+                got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders")
         except BrokerError as e:
             logger.warning("IBKR completed orders unavailable (%s); missing orders stay unknown", e)
             return False
@@ -330,7 +338,12 @@ class IbkrClient:
         clock at its midpoint; the worst signed delta is kept in ``clock_skew_s``. Beyond
         MAX_CLOCK_SKEW_S (+1 s rounding, + half the round trip) new trades pause with a
         critical alert and the local clock is used; exits still go. Back within bounds the
-        pause clears. The gateway time is never silently trusted."""
+        pause clears. The gateway time is never silently trusted. Serialized: ib_async keys
+        every reqCurrentTime future "currentTime", so overlapping samples would orphan one."""
+        async with self._clock_lock:
+            return await self._check_clock_locked()
+
+    async def _check_clock_locked(self) -> datetime:
         worst: float | None = None
         gw_last = mid_last = None
         allowance = 0.0
@@ -358,73 +371,76 @@ class IbkrClient:
         self.session.unblock_entries("clock_skew")
         return gw_last.astimezone(timezone.utc)
 
-    def _check_stream(self, live: list[Any], fresh: dict[tuple[str, str], Any]) -> None:
-        """Cross-check the connect-time stream against the fresh summary on cash totals.
-        A disagreement younger than ACCOUNT_STREAM_LAG_S is normal stream lag; older means
-        the stream is stale, so the stream-only tags (AccountReady, -S segments, settlement
-        schedule) are unproven: new trades pause with an alert until they agree again."""
-        stream = {(v.tag, v.currency): v.value for v in live if v.tag == "TotalCashValue"}
-        diff = sorted(cur for (tag, cur), v in fresh.items()
-                      if tag == "TotalCashValue" and (tag, cur) in stream and stream[(tag, cur)] != v.value)
-        if not diff:
+    def _check_stream(self, fresh: dict[tuple[str, str], Any]) -> None:
+        """Reporting check of the connect-time stream against this refresh's summary on the
+        USD cash total. The stream never enables entries (they need this refresh's
+        request-scoped reads), so a lasting disagreement, or a missing stream row, only
+        alerts after ACCOUNT_STREAM_LAG_S: IBKR pushes changed values at most every 3 min."""
+        live = {(v.tag, v.currency): v.value for v in self.ib.accountValues(self.account)
+                if v.account == self.account and not (getattr(v, "modelCode", "") or "")}
+        key = ("TotalCashValue", "USD")
+        if key in fresh and live.get(key) == fresh[key].value:
             self._stream_mismatch_since = None
-            self.session.unblock_entries("account_stream")
+            self.session._marker_alerted.discard("account_stream")
             return
         now = self.now()
         if self._stream_mismatch_since is None:
             self._stream_mismatch_since = now
         age = (now - self._stream_mismatch_since).total_seconds()
         if age >= ACCOUNT_STREAM_LAG_S:
-            self.session.block_entries(
-                "account_stream", f"account stream stale {age:.0f} s",
-                "IBKR account updates have stopped",
-                f"The account stream's cash total has disagreed with a fresh account summary for "
-                f"{age:.0f} s ({', '.join(diff)}). New trades paused; exits and stops still attempted.")
+            self.session._say("critical", "IBKR account updates have stopped",
+                              f"The account stream's USD cash total has not matched a fresh account "
+                              f"summary for {age:.0f} s. Entries do not depend on the stream; "
+                              "reports from it may be stale.", "account_stream")
 
-    async def _account_view(self) -> list[Any]:
-        """The account view: the live connect-time subscription, proven current by a
-        request-scoped account summary that overrides every tag it carries.
+    async def _capture(self, what: str, gen: int, send: Callable[[int], None],
+                       cancel: Callable[[int], None]) -> Any:
+        """One request-scoped read: rows for this reqId only, until its own end marker."""
+        self._rows.install(self.ib.wrapper)
+        await self.session.throttle()
+        req_id = self.ib.client.getReqId()
+        cap = self._rows.open(req_id, gen)
+        try:
+            send(req_id)
+            await self._req(lambda: cap.done, what)
+        finally:
+            self._rows.close(cap)        # later rows for this id are discarded
+            try:
+                cancel(req_id)
+            except Exception as e:  # noqa: BLE001 - a failed cancel never hides the read result
+                logger.warning("IBKR cancel %s failed: %s", what, e)
+        return cap
 
-        ib_async subscribes to account updates inside connectAsync, and the real Gateway
-        sends no second accountDownloadEnd for a repeated subscribe (Phase B, 3 Dec 2026),
-        so the adapter never re-subscribes. A summary request has its own reqId and ends
-        at accountSummaryEnd; only rows received for that reqId count, and the request is
-        cancelled afterwards (IBKR allows two live summary subscriptions). No answer, or no
-        values on either side, means the view is unknown: BrokerError, never the cache.
-        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/summary
-        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+    async def _account_view(self) -> tuple[list[Any], Any, Any, datetime]:
+        """This refresh's account bundle: a reqAccountSummary (summary tags + $LEDGER:ALL)
+        and a reqAccountUpdatesMulti(account, "") snapshot, each captured by its own reqId
+        up to its own end (see account_proof). The summary's rows override the snapshot's.
+        The connect-time stream is not used: ib_async subscribes during connectAsync and
+        the real Gateway sends no second accountDownloadEnd (Phase B, 3 Dec 2026), and it
+        resends only changed values. No answer means unknown: BrokerError, never a cache.
+        Returns rows, both captures and the send time of the first request."""
         async with self._account_lock:
             self._account_rows = []           # unknown until this read is proven
-            fresh: dict[tuple[str, str], Any] = {}
-
-            def on_summary(v: Any) -> None:
-                if getattr(v, "account", None) == self.account:
-                    fresh[(v.tag, v.currency)] = v
-
-            await self.session.throttle()
-            req_id = self.ib.client.getReqId()
-            done = self.ib.wrapper.startReq(req_id)
-            self.ib.accountSummaryEvent += on_summary
-            try:
-                self.ib.client.reqAccountSummary(req_id, "All", ACCOUNT_SUMMARY_TAGS)
-                await self._req(lambda: done, "reqAccountSummary")
-            finally:
-                self.ib.accountSummaryEvent -= on_summary
-                try:
-                    self.ib.client.cancelAccountSummary(req_id)
-                except Exception as e:  # noqa: BLE001 - a failed cancel never hides the read result
-                    logger.warning("IBKR cancelAccountSummary failed: %s", e)
-            live = [v for v in self.ib.accountValues(self.account)
-                    if v.account == self.account and not (getattr(v, "modelCode", "") or "")]
-            if not fresh or not live:
+            gen = self.session.connection_generation
+            sent_at = self.now()
+            c = self.ib.client
+            summary = await self._capture(
+                "reqAccountSummary", gen, lambda r: c.reqAccountSummary(r, "All", ACCOUNT_SUMMARY_TAGS),
+                c.cancelAccountSummary)
+            snapshot = await self._capture(
+                "reqAccountUpdatesMulti", gen, lambda r: c.reqAccountUpdatesMulti(r, self.account, "", False),
+                c.cancelAccountUpdatesMulti)
+            if self.session.connection_generation != gen:
+                raise BrokerError("network", "connection changed during the account read", path="ibkr:account")
+            if not summary.rows or not snapshot.rows:
                 raise BrokerError("bad_response", "account view incomplete: "
-                                  + ("no summary values" if not fresh else "no subscription values"),
-                                  path="ibkr:accountValues")
-            self._check_stream(live, fresh)
-            merged = {(v.tag, v.currency): v for v in live}
-            merged.update(fresh)
+                                  + ("no summary values" if not summary.rows else "no account-updates values"),
+                                  path="ibkr:accountSummary")
+            self._check_stream(summary.rows)
+            merged = dict(snapshot.rows)
+            merged.update(summary.rows)
             self._account_rows = list(merged.values())
-            return self._account_rows
+            return self._account_rows, summary, snapshot, sent_at
 
     def _journal(self, fill: Any) -> None:
         try:
@@ -519,17 +535,47 @@ class IbkrClient:
     # ------------------------------------------------------------ account
 
     async def get_account(self):
-        """One proven account view (see _account_view), then `at` from gateway time
-        once it agrees with the local clock (_check_clock), else the local clock:
-        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        """One proven account view (see _account_view). Entries need this refresh to prove
+        every permissive input (account_proof.proof_gaps), the mapper to accept it with a
+        ready capacity and a regime, and the gateway clock in bounds; then the session's
+        entry proof is renewed for this connection generation. Any failure, timeout or
+        cancellation latches the entry-only block (exits still go). ``at`` is the oldest
+        permissive input: the send time of this refresh's first request.
+        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/summary"""
         await self._started()
         self.session.require_read("account")
-        rows = await self._account_view()
-        at = await self._check_clock()
+        gen = self.session.connection_generation
+        try:
+            rows, summary, snapshot, sent_at = await self._account_view()
+            at = min(await self._check_clock(), sent_at).astimezone(timezone.utc)
+            account = self._map(rows, at)
+            gaps = proof_gaps(summary, snapshot, config_regime=self._config_regime.get(gen))
+            cap = getattr(account, "margin_capacity", None)
+            if cap is None or not cap.ready or cap.regime is None:
+                gaps.append("mapper: capacity not ready")
+            if "clock_skew" in self.session.entry_blocks:
+                gaps.append("gateway clock out of bounds")
+            if self.session.connection_generation != gen:
+                gaps.append("connection changed during the account read")
+            if summary.conflict is False and snapshot.conflict is False and regime_of(snapshot) is not None:
+                self._config_regime.setdefault(gen, regime_of(snapshot))
+        except BaseException as e:
+            self.session.account_unproven(f"account read failed: {type(e).__name__}")
+            raise
+        if gaps:
+            self.session.account_unproven("account not proven: " + ", ".join(gaps),
+                                          quiet=gaps == ["gateway clock out of bounds"])
+            if cap is not None and cap.ready:   # reporting and exits only; never sizes an entry
+                account = account.model_copy(update={"margin_capacity": dataclasses.replace(cap, ready=False)})
+        else:
+            self.session.account_proven(gen)
+        return account
+
+    def _map(self, rows: list[Any], at: datetime):
         mapper = self._account_mapper
         if mapper is None:
             from stock_agent.ibkr.account_map import map_account as mapper
-        kw: dict[str, Any] = {"at": at.astimezone(timezone.utc)}
+        kw: dict[str, Any] = {"at": at}
         params = inspect.signature(mapper).parameters
         if "usd_ledger_cash" in params:
             usd = [v for v in rows if v.tag == "TotalCashValue" and v.currency == "USD"]

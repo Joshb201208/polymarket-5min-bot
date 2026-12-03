@@ -27,10 +27,14 @@ from typing import Any
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, MarkerState, marker_state
 from stock_agent.ibkr.errors import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
+from stock_agent.margin_capacity import ACCOUNT_MAX_AGE
 
 logger = logging.getLogger(__name__)
 
 LOCALHOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# An entry needs a fully verified account refresh on this connection no older than the
+# account view's own maximum age (margin_capacity.ACCOUNT_MAX_AGE).
+ACCOUNT_PROOF_TTL_S = ACCOUNT_MAX_AGE.total_seconds()
 # marker states in which risk-reducing writes stay allowed after a latch (lead rulings)
 _REDUCING_OK = frozenset({"degraded", "unverified"})
 HEALTH_CLIENT_ID = 90  # reserved by gateway ops for the health probe
@@ -105,6 +109,9 @@ class IbkrSession:
         self._marker_alerted: set[str] = set()
         # key -> reason: new (non-risk-reducing) writes refused; exits and stops still go.
         self.entry_blocks: dict[str, str] = {}
+        # (generation, monotonic time) of the last fully verified account refresh; entries
+        # need one on this generation within ACCOUNT_PROOF_TTL_S (None: never / latched off).
+        self.account_proof: tuple[int, float] | None = None
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         self.settings = settings
         self._sleep = sleep
@@ -242,6 +249,35 @@ class IbkrSession:
         self.entry_blocks[key] = reason
         self._say("critical", title, body, key)
 
+    def account_proven(self, generation: int) -> None:
+        """A refresh proved every permissive account input: renew the entry proof."""
+        if generation != self.connection_generation:
+            return
+        self.account_proof = (generation, self._mono())
+        self.unblock_entries("account_proof")
+
+    def account_unproven(self, reason: str, *, quiet: bool = False) -> None:
+        """Latch the entry-only block until a fully verified refresh (account_proven).
+        quiet: another block already alerted for the same cause (clock skew)."""
+        self.account_proof = None
+        if quiet:
+            self.entry_blocks["account_proof"] = reason
+            return
+        self.block_entries("account_proof", reason, "IBKR account not proven",
+                           f"{reason}. New trades paused; exits and stops still attempted.")
+
+    def account_proof_reason(self) -> str | None:
+        """Why entries lack a current account proof (None: proven)."""
+        p = self.account_proof
+        if p is None:
+            return "account not proven on this connection"
+        gen, t = p
+        if gen != self.connection_generation:
+            return "account not proven on this connection"
+        if not 0 <= self._mono() - t <= ACCOUNT_PROOF_TTL_S:
+            return f"account proof older than {ACCOUNT_PROOF_TTL_S:.0f} s"
+        return None
+
     def unblock_entries(self, key: str) -> None:
         if self.entry_blocks.pop(key, None) is not None:
             logger.warning("IBKR new trades resumed: %s cleared", key)
@@ -298,6 +334,8 @@ class IbkrSession:
         if not risk_reducing and self.entry_blocks:
             raise BrokerError("guard", "IBKR new trades paused: " + "; ".join(sorted(self.entry_blocks.values())),
                               path=f"ibkr:{op}")
+        if not risk_reducing and (why := self.account_proof_reason()) is not None:
+            raise BrokerError("guard", f"IBKR new trades paused: {why}", path=f"ibkr:{op}")
         if not self.ready:
             raise BrokerError("network", f"IBKR not ready for {op}: {self.status_reason or 'unreconciled'}",
                               path=f"ibkr:{op}")

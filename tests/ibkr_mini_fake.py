@@ -115,6 +115,50 @@ class Details:
     timeZoneId: str = "US/Eastern"
 
 
+def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) -> list[AccountValue]:
+    """A complete, flat, USD cash-account view every proof check accepts (round numbers)."""
+    cash = nlv if cash is None else cash
+    usd = {"NetLiquidation": nlv, "TotalCashValue": cash, "SettledCash": cash, "BuyingPower": cash,
+           "EquityWithLoanValue": nlv, "InitMarginReq": "0", "MaintMarginReq": "0", "AvailableFunds": cash,
+           "ExcessLiquidity": cash, "FullInitMarginReq": "0", "FullMaintMarginReq": "0",
+           "FullAvailableFunds": cash, "FullExcessLiquidity": cash, "LookAheadInitMarginReq": "0",
+           "LookAheadMaintMarginReq": "0", "LookAheadAvailableFunds": cash, "LookAheadExcessLiquidity": cash,
+           "SMA": cash, "CashBalance": cash}
+    rows = [AccountValue(account, t, v, "USD") for t, v in usd.items()]
+    rows += [AccountValue(account, t, v, "") for t, v in (
+        ("Cushion", "1"), ("LookAheadNextChange", "0"), ("AccountReady", "true"), ("TradingType-S", "cash"),
+        ("DayTradesRemaining", "-1"))]
+    return rows
+
+
+class _MiniWrapper:
+    """ib_async 2.1.0 Wrapper subset: startReq/_endReq, and account callbacks that drop the
+    reqId before emitting the event (wrapper.accountSummary / accountUpdateMulti)."""
+
+    def __init__(self, ib):
+        self._ib = ib
+
+    def startReq(self, key, contract=None, container=None):
+        return self._ib._start_req(key, contract, container)
+
+    def _endReq(self, key):
+        fut = self._ib._futures.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.set_result(None)
+
+    def accountSummary(self, _reqId, account, tag, value, currency):
+        self._ib.accountSummaryEvent.emit(AccountValue(account, tag, value, currency))
+
+    def accountSummaryEnd(self, reqId):
+        self._endReq(reqId)
+
+    def accountUpdateMulti(self, reqId, account, modelCode, tag, val, currency):
+        self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency, modelCode))
+
+    def accountUpdateMultiEnd(self, reqId):
+        self._endReq(reqId)
+
+
 NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 
 
@@ -129,9 +173,18 @@ class MiniIB:
         self._req_id = 9000
         self._futures: dict[int, Any] = {}
         self.active_summaries: set[int] = set()
+        self.multi_answers = True        # False: accountUpdateMultiEnd never arrives
+        self.multi_values: list[AccountValue] | None = None    # None: same as values
+        # before/after/after_end(kind, req_id): run inside a request before its rows, after
+        # its rows (before the end marker), and after its end marker (interleaving tests)
+        self.before: Any = None
+        self.after: Any = None
+        self.after_end: Any = None
+        self.summary_ids: list[int] = []
         self.client = SimpleNamespace(reqAccountUpdates=self._sub, getReqId=self._get_req_id,
-                                      reqAccountSummary=self._summary, cancelAccountSummary=self._cancel)
-        self.wrapper = SimpleNamespace(startReq=self._start_req)
+                                      reqAccountSummary=self._summary, cancelAccountSummary=self._cancel,
+                                      reqAccountUpdatesMulti=self._multi, cancelAccountUpdatesMulti=lambda r: None)
+        self.wrapper = _MiniWrapper(self)
         self.accounts = list(accounts)
         self.fail_connect = fail_connect
         self.connected = False
@@ -190,14 +243,34 @@ class MiniIB:
         return fut
 
     def _summary(self, req_id, group, tags):
+        """Rows go through wrapper.accountSummary(reqId, ...) as the real decoder sends them."""
         self.active_summaries.add(req_id)
+        self.summary_ids.append(req_id)
+        if self.before is not None:
+            self.before("summary", req_id)
         if not self.summary_answers:
             return
         for v in (self.values if self.summary_values is None else self.summary_values):
-            self.accountSummaryEvent.emit(v)
-        fut = self._futures.pop(req_id, None)
-        if fut is not None and not fut.done():
-            fut.set_result(None)
+            self.wrapper.accountSummary(req_id, v.account, v.tag, v.value, v.currency)
+        if self.after is not None:
+            self.after("summary", req_id)
+        self.wrapper.accountSummaryEnd(req_id)
+        if self.after_end is not None:
+            self.after_end("summary", req_id)
+
+    def _multi(self, req_id, account, model, ledger_and_nlv):
+        if self.before is not None:
+            self.before("multi", req_id)
+        if not self.multi_answers:
+            return
+        for v in (self.values if self.multi_values is None else self.multi_values):
+            if v.account == account:
+                self.wrapper.accountUpdateMulti(req_id, v.account, model, v.tag, v.value, v.currency)
+        if self.after is not None:
+            self.after("multi", req_id)
+        self.wrapper.accountUpdateMultiEnd(req_id)
+        if self.after_end is not None:
+            self.after_end("multi", req_id)
 
     def _cancel(self, req_id):
         self.active_summaries.discard(req_id)

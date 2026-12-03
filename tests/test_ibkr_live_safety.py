@@ -64,6 +64,9 @@ def make(world, gw, monkeypatch, **env):
 
     sync_ibkr_config(monkeypatch, Config)
     client = cls(config=Config, ib=FakeIbkr(gw), **client_kwargs(gw, Config))
+    from tests.fakes.ibkr import reads_account_before_writes
+
+    reads_account_before_writes(client)   # the bot's pre-trade account refresh
     try:  # broker_execution's options desk, as the factory attaches it
         from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
     except ImportError:
@@ -482,3 +485,94 @@ def test_starter_close_proof_links_ibkr_perm_id_and_bot_sld_sides(world, gw, mon
         assert not led._starter_close_proven("AAA", s.id, Decimal(2))   # a sell id never anchors an entry
         assert not led._starter_close_proven("AAA", o.id, Decimal(3))   # entry fills must cover filled_qty
     run(go())
+
+
+# ---------------------------------------------------------------- Phase B gateway knobs (FakeGateway)
+
+
+def _quick(b):
+    """Bound unanswered requests at 0.5 s so a knob test does not wait 15 s."""
+    import dataclasses
+
+    b.settings = b.session.settings = dataclasses.replace(b.settings, request_timeout=0.5)
+    return b
+
+
+def test_knob_account_resubscribe_unanswered_connect_and_account_need_no_resubscribe(world, gw, monkeypatch):
+    async def go():
+        assert gw.behaviour.account_resubscribe_unanswered        # the real Gateway's behaviour
+        b = make(world, gw, monkeypatch)
+        assert await asyncio.wait_for(b.connect(), 10)
+        assert (await asyncio.wait_for(b.get_account(), 10)).equity == 10_000
+        assert b.session.account_proof_reason() is None
+    run(go())
+
+
+def test_knob_account_summary_unanswered_latches_entries_but_exits_pass(world, gw, monkeypatch):
+    async def go():
+        b = _quick(make(world, gw, monkeypatch))
+        await _own_aaa(b, world, gw, 2, 31)
+        gw.behaviour.account_summary_unanswered = True
+        with pytest.raises(BrokerError, match="timed out"):
+            await b.get_account()
+        n = len(gw.orders)
+        with pytest.raises(BrokerError, match="paused"):
+            await b.submit_order(buy("sa-open-31"))
+        ex = await b.submit_order(sell("sa-exit-31", 2))             # the bot's own exit still goes
+        assert ex.client_order_id == "sa-exit-31" and len(gw.orders) == n + 1
+        gw.behaviour.account_summary_unanswered = False
+        await b.get_account()                                        # verified refresh clears it
+        assert "account_proof" not in b.session.entry_blocks
+    run(go())
+
+
+def test_knob_account_updates_multi_unanswered_latches_entries(world, gw, monkeypatch):
+    async def go():
+        b = _quick(make(world, gw, monkeypatch))
+        await b.connect()
+        gw.behaviour.account_updates_multi_unanswered = True
+        with pytest.raises(BrokerError, match="timed out"):
+            await b.get_account()
+        with pytest.raises(BrokerError, match="paused"):
+            b.session.require_write("submit")
+    run(go())
+
+
+def test_knob_completed_orders_unanswered_keeps_a_miss_uncertain(world, gw, monkeypatch):
+    async def go():
+        gw.behaviour.completed_orders_unanswered = True
+        b = _quick(make(world, gw, monkeypatch))
+        assert await b.connect()
+        with pytest.raises(BrokerError) as e:
+            await b.get_order("123456")
+        assert e.value.uncertain and e.value.kind != "not_found"
+    run(go())
+
+
+def test_knob_account_stream_frozen_does_not_feed_entries(world, gw, monkeypatch):
+    async def go():
+        gw.behaviour.account_stream_frozen = True
+        b = make(world, gw, monkeypatch)
+        alerts = _alerts(b)
+        await _own_aaa(b, world, gw, 2, 32)                          # cash moves; the stream does not
+        acct = await b.get_account()
+        assert acct.cash < 10_000                                    # from this refresh, not the stream
+        assert b.session.account_proof_reason() is None
+        world.clock.advance(211)
+        await b.get_account()
+        assert any("account updates have stopped" in a[1] for a in alerts)
+        assert b.session.account_proof_reason() is None
+    run(go())
+
+
+def test_knob_contract_details_unanswered_is_bounded(world, gw, monkeypatch):
+    async def go():
+        from stock_agent.ibkr import contracts as contracts_mod
+
+        monkeypatch.setattr(contracts_mod, "REQUEST_TIMEOUT_S", 0.2)
+        gw.behaviour.contract_details_unanswered = frozenset({"AAA"})
+        b = make(world, gw, monkeypatch)
+        await b.connect()
+        with pytest.raises(TimeoutError):
+            await contracts_mod.ConIdCache().us_equity_underlying(b.ib, "AAA")
+    run(asyncio.wait_for(go(), 10))

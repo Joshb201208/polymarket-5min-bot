@@ -106,10 +106,11 @@ class IbkrDriver:
         from stock_agent.ibkr.client import IbkrClient
 
         from stock_agent.config import Config  # the class; the world fixture patches it
-        from tests.fakes.ibkr import client_kwargs, sync_ibkr_config
+        from tests.fakes.ibkr import client_kwargs, reads_account_before_writes, sync_ibkr_config
 
         sync_ibkr_config(self.monkeypatch, Config)
         client = IbkrClient(config=Config, ib=self._fake_ibkr(self.gw), **client_kwargs(self.gw, Config))
+        reads_account_before_writes(client)   # the bot's pre-trade account refresh
         try:  # broker_execution's options desk, as the factory attaches it
             from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
         except ImportError:

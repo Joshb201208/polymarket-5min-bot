@@ -19,12 +19,11 @@ import pytest
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr import contracts as contracts_mod
 from stock_agent.ibkr.options_data import IbkrOptionsData
-from tests.ibkr_mini_fake import AccountValue
+from stock_agent.ibkr.account_map import map_account
+from tests.ibkr_mini_fake import AccountValue, proven_rows
 from tests.test_ibkr_equity import LIVE, _gateway_marker, make, req, run  # noqa: F401 - fixture
 
-CASH = [AccountValue(LIVE, "NetLiquidation", "10000", "USD"),
-        AccountValue(LIVE, "TotalCashValue", "10000", "USD"),
-        AccountValue(LIVE, "AccountReady", "true", "")]
+CASH = proven_rows(LIVE)
 
 
 def _client(**kw):
@@ -34,10 +33,16 @@ def _client(**kw):
 
     def mapper(rows, *, at, usd_ledger_cash=None):
         seen.append(({(v.tag, v.currency): v.value for v in rows}, at))
-        return "ACCOUNT"
+        return map_account(rows, at=at, usd_ledger_cash=usd_ledger_cash)
 
     c._account_mapper = mapper
     return ib, c, seen
+
+
+def _with(rows, **tags):
+    """rows with these USD tags replaced (round numbers)."""
+    out = [r for r in rows if r.tag not in tags]
+    return out + [AccountValue(LIVE, t, v, "USD") for t, v in tags.items()]
 
 
 # ------------------------------------------------------------------ a. account view
@@ -47,7 +52,7 @@ def test_connect_and_get_account_never_resubscribe_to_account_updates():
     async def go():
         ib, c, seen = _client()
         assert await c.connect()                       # resync must not hang on a re-subscribe
-        assert await c.get_account() == "ACCOUNT"
+        assert (await c.get_account()).equity == 10000
         assert ib.account_requests == 0
         assert seen[-1][0][("TotalCashValue", "USD")] == "10000"
         await c.aclose()
@@ -83,27 +88,21 @@ def test_every_summary_request_is_cancelled():
     run(go())
 
 
-def test_fresh_summary_overrides_the_stream_and_a_stale_stream_pauses_entries_only():
+def test_fresh_summary_overrides_the_stream_and_a_stale_stream_only_alerts():
     async def go():
         ib, c, seen = _client()
         alerts = []
         c.session.alert = lambda *a: alerts.append(a)
         await c.connect()
-        ib.summary_values = [AccountValue(LIVE, "NetLiquidation", "9000", "USD"),
-                             AccountValue(LIVE, "TotalCashValue", "9000", "USD")]
+        fresh = _with(CASH, NetLiquidation="9000", TotalCashValue="9000")
+        ib.summary_values = ib.multi_values = fresh
         await c.get_account()                          # stream still says 10000: normal lag
         assert seen[-1][0][("TotalCashValue", "USD")] == "9000"
-        assert c.session.entry_blocks == {}
-        ib.now += timedelta(seconds=240)
-        await c.get_account()                          # still disagreeing: stream is stale
-        assert "account_stream" in c.session.entry_blocks
+        assert c.session.entry_blocks == {} and alerts == []
+        ib.now += timedelta(seconds=210)
+        await c.get_account()                          # still disagreeing after 3.5 min: alert
         assert [a[3] for a in alerts] == ["ibkr:account_stream"]
-        with pytest.raises(BrokerError, match="paused"):
-            await c.submit_order(req())
-        assert ib.placed == []
-        ib.values[1] = AccountValue(LIVE, "TotalCashValue", "9000", "USD")
-        await c.get_account()                          # stream caught up: entries resume
-        assert c.session.entry_blocks == {}
+        assert c.session.entry_blocks == {}            # entries never depended on the stream
         await c.submit_order(req())
         assert len(ib.placed) == 1
         await c.aclose()

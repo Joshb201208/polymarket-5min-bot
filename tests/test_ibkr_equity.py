@@ -14,7 +14,7 @@ from stock_agent.ibkr.ib_types import Contract
 from stock_agent.ibkr.mapping import StopExpectation, correction_key
 from stock_agent.ibkr.ports import MemoryOrderStore
 from stock_agent.ibkr.session import IbkrSettings
-from tests.ibkr_mini_fake import AccountValue, Execution, Fill, MiniIB, Position
+from tests.ibkr_mini_fake import AccountValue, Execution, Fill, MiniIB, Position, proven_rows
 
 LIVE = "U0000001"
 PAPER = "DU0000001"
@@ -47,6 +47,7 @@ def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
                      gateway_mode_file=_MARKER["path"])
     # the client's local clock follows the fake gateway's (a skew test moves one of them)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
+    ib.values = proven_rows(pin)        # entries need a proven account read (account_proof)
     return ib, c
 
 
@@ -66,7 +67,13 @@ def req(**kw):
 
 
 async def connected(c):
+    """Connect, then one account read so entries have this connection's account proof."""
     ok = await c.connect()
+    if ok:
+        try:
+            await c.get_account()
+        except BrokerError:
+            pass
     return ok
 
 
@@ -93,7 +100,7 @@ def test_settings_from_env_and_problems():
 def test_live_gate(accounts, pin, allow, writable, reason):
     async def go():
         ib, c = make(accounts, pin=pin, allow=allow)
-        assert await c.connect() is True
+        assert await connected(c) is True
         assert c.ready and c.writable is writable
         assert c.is_paper is accounts[0].startswith("DU")
         assert c.account_fingerprint and len(c.account_fingerprint) == 12
@@ -112,7 +119,7 @@ def test_memory_id_map_keeps_client_read_only():
     async def go():
         ib = MiniIB()
         c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True))
-        await c.connect()
+        await connected(c)
         assert c.ready and not c.writable and "id map" in c.write_reason
         await c.aclose()
     run(go())
@@ -126,7 +133,7 @@ def test_gateway_down_never_raises_and_supervisor_retries():
         ib, c = make(fail_connect=2)
         c.session._rng = lambda: 0.0
         c.session.settings = IbkrSettings(account=LIVE, allow_live=True, max_backoff=0.01, ack_timeout=0.2)
-        assert await c.connect() is False
+        assert await connected(c) is False
         assert not c.ready and "connect failed" in c.status_reason
         with pytest.raises(BrokerError) as e:
             await c.get_positions()
@@ -143,7 +150,7 @@ def test_gateway_down_never_raises_and_supervisor_retries():
 def test_1100_bumps_generation_and_blocks_until_resync():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         g = c.connection_generation
         ib.errorEvent.emit(-1, 1100, "lost", None)
         assert c.connection_generation == g + 1 and not c.ready
@@ -166,7 +173,7 @@ def test_1100_bumps_generation_and_blocks_until_resync():
 def test_socket_drop_reconnects_and_info_codes_ignored():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         ib.errorEvent.emit(-1, 2104, "farm ok", None)
         assert c.ready
         ib.disconnect()  # e.g. daily gateway restart
@@ -184,7 +191,7 @@ def test_socket_drop_reconnects_and_info_codes_ignored():
 def test_admission_and_generation_checked_right_before_send():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         c.set_write_admission(lambda: "scan stale")
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req())
@@ -211,7 +218,7 @@ def test_admission_and_generation_checked_right_before_send():
 def test_whole_shares_and_hours_guards():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         for bad in (req(qty=1.5), req(type="stop", stop_price=40.0, limit_price=None, extended_hours=True),
                     req(type="market", limit_price=None, extended_hours=True), req(time_in_force="cls")):
             with pytest.raises(BrokerError) as e:
@@ -225,7 +232,7 @@ def test_whole_shares_and_hours_guards():
 def test_submit_limit_maps_fields_and_ids():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         o = await c.submit_order(req(extended_hours=True, limit_price=50.004))
         contract, order = ib.placed[0]
         assert (order.orderType, order.tif, order.outsideRth, order.lmtPrice) == ("LMT", "DAY", True, 50.0)
@@ -245,7 +252,7 @@ def test_submit_limit_maps_fields_and_ids():
 def test_reject_and_ack_timeout():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         ib.reject_code = 201
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req())
@@ -263,7 +270,7 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
     async def go():
         ib, c = make()
         ib.positions = [Position(LIVE, stock(), 3, 40.0)]
-        await c.connect()
+        await connected(c)
         ib.add_foreign(symbol="SPYX", action="SELL", qty=2, client_id=0)  # Josh's phone stop
         p = await c.get_position("SPYX")
         assert p.qty == 3 and p.qty_available == 1 and await c.free_shares("SPYX") == 1
@@ -282,7 +289,7 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
 def test_foreign_orders_are_watch_only_and_never_look_ours():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         manual = ib.add_foreign(symbol="SPYX", action="SELL", qty=1, client_id=0, ref="sa-9")
         api = ib.add_foreign(symbol="SPYX", action="SELL", qty=1, client_id=33, order_id=4)
         views = {o.id: o for o in await c.list_orders()}
@@ -302,7 +309,7 @@ def test_modify_error_does_not_fake_a_cancel():
     async def go():
         ib, c = make()
         ib.positions = [Position(LIVE, stock(), 1, 40.0)]
-        await c.connect()
+        await connected(c)
         o = await c.submit_order(req(side="sell", type="stop", stop_price=30.0, limit_price=None,
                                      time_in_force="gtc", position_intent="sell_to_close"))
         ib.modify_error = 10148
@@ -329,7 +336,7 @@ def test_verify_stops_proof():
     async def go():
         ib, c = make()
         ib.positions = [Position(LIVE, stock(), 1, 40.0)]
-        await c.connect()
+        await connected(c)
         stop = req(side="sell", type="stop", stop_price=30.0, limit_price=None, time_in_force="gtc",
                    position_intent="sell_to_close", client_order_id="sa-stop")
         await c.submit_order(stop)
@@ -351,7 +358,7 @@ def test_verify_stops_proof():
 def test_fills_journal_commission_and_corrections():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         o = await c.submit_order(req(qty=3))
         t = ib._trades[0]
         f1 = ib.fill(t, 1, 50.0, "0001.01")
@@ -390,7 +397,7 @@ def test_get_account_passes_one_capture_to_mapper():
                      AccountValue(LIVE, "CashBalance", "20", "SGD"),
                      AccountValue(LIVE, "CashBalance", "1015", "BASE"),
                      AccountValue("U0000002", "CashBalance", "5", "USD")]
-        await c.connect()
+        await connected(c)
         assert await c.get_account() == "ACCOUNT"
         assert seen["at"] == ib.now and str(seen["usd"]) == "1000.5"
         assert seen["unsettled"] == "x"   # not passed: risk's schedule + ledger evidence own it (no double count)
@@ -431,7 +438,7 @@ def test_clock_and_liquid_hours_cross_check():
 
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         ib.now = wed_evening
         assert (await c.get_clock()).next_open == clk.next_open
         ib.liquid_hours = ok
@@ -529,7 +536,7 @@ def test_marker_split_degraded_allows_only_risk_reducing(tmp_path):
         ib, c = make()
         alerts = []
         c.session.alert = lambda *a: alerts.append(a)
-        await c.connect()
+        await connected(c)
         await _own_shares(ib, c, 3, foreign=5)
         assert c.session.health()["marker_latched"]
         _stale(tmp_path)
@@ -554,7 +561,7 @@ def test_marker_split_fresh_read_only_blocks_exits_too(tmp_path):
         ib, c = make()
         alerts = []
         c.session.alert = lambda *a: alerts.append(a)
-        await c.connect()
+        await connected(c)
         await _own_shares(ib, c, 2)
         write_marker(tmp_path, mode="read_only\n")
         n = len(ib._trades)
@@ -571,11 +578,11 @@ def test_marker_split_needs_a_latch_on_this_generation(tmp_path):
     """Stale from the start of this connection: nothing was ever proven, so exits are refused."""
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         await _own_shares(ib, c, 2)
         ib.disconnect()                       # new generation on reconnect
         _stale(tmp_path)
-        await c.connect()
+        await connected(c)
         assert c.ready and not c.session.health()["marker_latched"]
         with pytest.raises(BrokerError):
             await c.submit_order(sell(2, cid="sa-exit-nolatch"))
@@ -586,7 +593,7 @@ def test_marker_split_needs_a_latch_on_this_generation(tmp_path):
 def test_marker_split_invalid_blocks_exits(tmp_path):
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         await _own_shares(ib, c, 2)
         (tmp_path / "mode").chmod(0o666)
         with pytest.raises(BrokerError):
@@ -602,7 +609,7 @@ def test_marker_split_unverified_after_latch_allows_exits_only(tmp_path):
         ib, c = make()
         alerts = []
         c.session.alert = lambda *a: alerts.append(a)
-        await c.connect()
+        await connected(c)
         await _own_shares(ib, c, 2)
         write_marker(tmp_path, settings="unverified\n")
         assert not c.writable and c.exits_writable
@@ -612,7 +619,7 @@ def test_marker_split_unverified_after_latch_allows_exits_only(tmp_path):
         assert o.client_order_id == "sa-exit-u"
         assert len(alerts) == 1 and "no longer verified" in alerts[0][2]
         ib.disconnect()
-        await c.connect()                         # new generation, still unverified: no latch
+        await connected(c)                         # new generation, still unverified: no latch
         assert not c.exits_writable
         with pytest.raises(BrokerError):
             await c.submit_order(sell(1, cid="sa-exit-u2"))
@@ -646,7 +653,7 @@ def test_combo_order_view_carries_leg_fills():
 def test_lookup_after_midnight_uses_the_recorded_qty():
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         await c.submit_order(req(qty=3, client_order_id="sa-mid-1"))
         t = ib._trades[-1]
         ib.fill(t, 3, 50.0, "0200.01")
@@ -662,7 +669,7 @@ def test_accrued_cash_and_dividend_are_exposed():
     async def go():
         ib, c = make()
         c._account_mapper = lambda rows, **kw: "ACCOUNT"
-        await c.connect()
+        await connected(c)
         ib.values += [AccountValue(LIVE, "AccruedCash", "-1.25", "USD"),
                       AccountValue(LIVE, "AccruedDividend", "3.50", "USD"),
                       AccountValue(LIVE, "AccruedCash", "9", "SGD")]
@@ -693,7 +700,7 @@ def test_closing_a_bot_spread_is_risk_reducing_while_stale(tmp_path):
         ib, c = make()
         desk = Desk()
         c.attach_options(desk)
-        await c.connect()
+        await connected(c)
         c.orders.record_intent("sa-spread-open", client_id=17, submitted_at=datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc))
         c.orders.record_ids("sa-spread-open", order_id=7, perm_id=777)
         for eid, con, side in (("0300.01", long_c, "BOT"), ("0301.01", short_c, "SLD")):
@@ -731,7 +738,7 @@ def test_pending_id_resolves_after_perm_id_and_202_cancel():
 
     async def go():
         ib, c = make()
-        await c.connect()
+        await connected(c)
         ib.ack = ""
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req(client_order_id="sa-pend"))
