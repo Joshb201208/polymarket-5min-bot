@@ -78,6 +78,10 @@ class OwnerThesisDraft(ThesisDraft):
     veto_claim_index: int | None = Field(ge=0, le=7)
 
 
+class ScheduledEntryUpdateDraft(ThesisDraft):
+    scheduled_entry_effect: Literal["neutral", "negative", "positive", "unclear"] | None = None
+
+
 class ExitConfirmation(StrictModel):
     symbol: str = Field(min_length=1, max_length=15)
     verdict: Literal["CONFIRM_BREAK", "DISAGREE", "INSUFFICIENT_EVIDENCE"]
@@ -116,7 +120,7 @@ def _normalize_thesis(value_type: type[ThesisDraft], value: dict) -> dict[str, i
             removed[name] = len(items) - limit
             value[name] = items[:limit]
     claims = value.get("claims")
-    if (value_type is ThesisDraft and value.get("direction") in _NON_ACTIONABLE_DIRECTIONS
+    if (value_type in (ThesisDraft, ScheduledEntryUpdateDraft) and value.get("direction") in _NON_ACTIONABLE_DIRECTIONS
             and isinstance(claims, list) and len(claims) <= _CLAIMS_MAX):
         kept = []
         for claim in claims:
@@ -150,7 +154,8 @@ def strict_json(value_type: type[StrictModel], text: str, *, normalization_notes
         raise ValueError("non-finite JSON constant")
 
     value = json.loads(text, object_pairs_hook=object_pairs, parse_constant=invalid_constant)
-    if normalization_notes is not None and value_type in (ThesisDraft, OwnerThesisDraft) and isinstance(value, dict):
+    if (normalization_notes is not None
+            and value_type in (ThesisDraft, OwnerThesisDraft, ScheduledEntryUpdateDraft) and isinstance(value, dict)):
         removed = _normalize_thesis(value_type, value)
         if removed:
             result = value_type.model_validate_json(json.dumps(value, allow_nan=False))
@@ -201,7 +206,7 @@ def thesis_output_limits(value_type: type[ThesisDraft]) -> str:
 
 def transport_schema(value_type: type[StrictModel], *, provider: str = "", best_ideas: bool = False) -> dict:
     """Portable strict transport schema. Pydantic checks all local bounds."""
-    thesis = value_type in (ThesisDraft, OwnerThesisDraft)
+    thesis = value_type in (ThesisDraft, OwnerThesisDraft, ScheduledEntryUpdateDraft)
 
     def preserve_bound(key, value):
         if not thesis:

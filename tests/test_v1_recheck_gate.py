@@ -58,7 +58,8 @@ def research_buy(eng, symbol="AAA", *, origin="prescan", thesis=None, ref=50, ke
 
 def wired(world, tmp_path, monkeypatch, **gate_kw):
     eng = make_engine(world, tmp_path, monkeypatch)
-    eng.thesis_id = eng.ledger.record_thesis("AAA", {"conviction": 8, "draft": {"symbol": "AAA", "direction": "BUY"}},
+    eng.thesis_id = eng.ledger.record_thesis("AAA", {"conviction": 8, "raw_conviction": 8, "effective_conviction": 8,
+                                                  "draft": {"symbol": "AAA", "direction": "BUY"}},
                                              ThesisRole.ENTRY_CANDIDATE, source="test", activate=True)
     gate = ProofGate(world.clock.now, thesis_id=eng.thesis_id, **gate_kw)
     eng._research_gate = gate
@@ -409,7 +410,8 @@ def test_superseded_buy_does_not_page_when_the_newer_thesis_buy_is_live(world, t
 
     eng._notifier = Notifier()
     old = research_buy(eng, key="old")
-    t2 = eng.ledger.record_thesis("AAA", {"conviction": 9, "draft": {"symbol": "AAA", "direction": "BUY"}},
+    t2 = eng.ledger.record_thesis("AAA", {"conviction": 9, "raw_conviction": 9, "effective_conviction": 9,
+                                         "draft": {"symbol": "AAA", "direction": "BUY"}},
                                   ThesisRole.ENTRY_CANDIDATE, source="test", activate=True)
     gate.thesis_id = t2
     research_buy(eng, key="new", thesis=t2)  # live newer buy

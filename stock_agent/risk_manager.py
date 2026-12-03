@@ -3,10 +3,10 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
 
-from stock_agent.config import Config
+from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
 from stock_agent.ibkr_options_risk import enabled as ibkr_tier_enabled
 from stock_agent.ibkr_options_risk import tier_policy
 from stock_agent.broker_factory import broker_name
@@ -93,7 +93,7 @@ class TradeIntent:
     raw_conviction: int | None = None
     effective_conviction: int | None = None
     last_filled_conviction: int | None = None
-    minimum_conviction: int = 7
+    minimum_conviction: int = 1  # extra per-intent floor; the config floors always apply
     stop_distance: Decimal | None = None
     analysis_price: Decimal | None = None
     signal_at: datetime | None = None
@@ -366,6 +366,18 @@ class OwnerOptionScope:
 
 
 @dataclass(frozen=True)
+class StarterBook:
+    """Starter (below full-size conviction) stock exposure already committed.
+
+    ``commitments``: ``(symbol, state, grade)`` from ``Ledger.starter_commitments``; state is
+    ``open``, ``in_flight``, ``unlinked_fill`` or ``closed_unproven``. ``staged``: queued or handoff-waiting starter
+    buys, symbol -> grade, valued at their size tier.
+    """
+    commitments: tuple[tuple[str, str, int | None], ...] = ()
+    staged: Mapping[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class RiskControls:
     pause_new_buys: bool = False
     drawdown: DrawdownState = field(default_factory=DrawdownState)
@@ -375,6 +387,7 @@ class RiskControls:
     options_desk: DeskRiskContext | None = None
     owner_entry: OwnerEntryProof | None = None
     owner_option_scope: OwnerOptionScope | None = None
+    starter_book: StarterBook | None = None  # required for a starter buy; None refuses it
 
 
 @dataclass(frozen=True)
@@ -906,6 +919,10 @@ class RiskManager:
             entry_value = qty * (max(price, mark) if kind == TradeKind.ADD else price)
             if entry_value > target - held:
                 return RiskVerdict(False, ("sizing_limit",), projection.totals())
+            if kind == TradeKind.BUY and is_starter(self._sizing_grade(intent, kind, controls), self.config):
+                over = self._starter_exposure_over(projection, symbol, entry_value, controls)
+                if over:
+                    return RiskVerdict(False, (over,), projection.totals())
             before = self._breaches(projection)
             equity_before = projection.equity
             projection.add_buy(symbol, c, qty, price, mark)
@@ -932,6 +949,60 @@ class RiskManager:
                                allowed_existing_breaches=unchanged if not reasons else ())
         except (ValueError, TypeError, ArithmeticError, AttributeError):
             return RiskVerdict(False, ("invalid_risk_input",))
+
+    def _starter_exposure_over(self, book: _Projection, symbol: str, entry_value: Decimal,
+                               controls: RiskControls) -> str | None:
+        """Open + in-flight + staged starter exposure plus this buy must fit STARTER_MAX_EXPOSURE_PCT.
+
+        Each committed symbol counts at the larger of its live value (holding plus pending
+        orders) and its reserved value. In-flight and unlinked-filled starters always reserve
+        their tier size (absence from a snapshot is not proof of a sale; the ledger drops
+        them only on attributable sell-to-flat evidence); an open starter reserves it when
+        the live book shows nothing for it. An unknown grade fails closed.
+        """
+        starters = controls.starter_book
+        if starters is None:
+            return "starter_exposure_unknown"
+        if any(sym.strip().upper() == symbol for sym, _state, _grade in starters.commitments):
+            # an earlier durable starter of this symbol is unresolved (the candidate's own row is
+            # excluded by intent id upstream): refuse a second opening starter rather than guess
+            return "starter_prior_commitment_unresolved"
+        live: dict[str, Decimal] = {}
+        reserved: dict[str, Decimal] = {}
+        for sym, state, grade in starters.commitments:
+            sym = sym.strip().upper()  # same symbol counts too: an unresolved earlier fill is not this buy
+            tier = self.config.CONVICTION_SIZE_MAP.get(grade) if type(grade) is int else None
+            if tier is None:
+                return "starter_exposure_unknown"
+            if sym not in live:
+                value = Decimal(0)
+                stock = book.stocks.get(sym)
+                if stock is not None and stock.qty > 0:
+                    value += stock.qty * stock.mark
+                pending = book.pending_values.get(sym)
+                if pending is not None:
+                    value += pending[1]
+                live[sym] = value
+            if state != "open" or live[sym] <= 0:
+                reserved[sym] = reserved.get(sym, Decimal(0)) + _decimal(tier) * book.equity
+        used = sum((max(value, reserved.get(sym, Decimal(0))) for sym, value in live.items()), Decimal(0))
+        for sym, grade in starters.staged.items():
+            sym = sym.strip().upper()
+            if sym == symbol or sym in live:
+                continue
+            tier = self.config.CONVICTION_SIZE_MAP.get(grade)
+            if tier is None:
+                return "starter_exposure_unknown"
+            used += _decimal(tier) * book.equity
+        if used + entry_value > self._ratio("STARTER_MAX_EXPOSURE_PCT") * book.equity:
+            return "starter_exposure_cap"
+        return None
+
+    def _sizing_grade(self, intent: TradeIntent, kind: TradeKind, controls: RiskControls) -> Any:
+        """Ordinary stock buys: a raw grade below full size is sized as a starter."""
+        if kind == TradeKind.BUY and controls.owner_entry is None:
+            return sizing_grade(intent.raw_conviction, intent.effective_conviction, self.config)
+        return intent.effective_conviction
 
     def propose_equity_qty(
         self, snapshot: "BookSnapshot", intent: TradeIntent, *,
@@ -1321,10 +1392,15 @@ class RiskManager:
                 position_intent = getattr(order, "position_intent", None)
                 if is_option:
                     if order_id not in reserved_orders and order.client_order_id not in reserved_orders:
-                        closing = position_intent in {"buy_to_close", "sell_to_close"} or (
-                            bool(order.legs) and all(getattr(leg, "position_intent", None)
-                                                     in {"buy_to_close", "sell_to_close"} for leg in order.legs)
-                        )
+                        # With legs, every leg must say it closes (a parent intent never
+                        # blesses mixed or missing leg intents); an mleg with no legs is not a
+                        # proven close; a true single-leg order uses its own intent.
+                        if order.legs:
+                            closing = all(getattr(leg, "position_intent", None)
+                                          in {"buy_to_close", "sell_to_close"} for leg in order.legs)
+                        else:
+                            closing = (order.order_class != "mleg"
+                                       and position_intent in {"buy_to_close", "sell_to_close"})
                         if desk:
                             if not closing:
                                 # No wing/order association proven. Never treat an untracked credit as cash.
@@ -1333,8 +1409,11 @@ class RiskManager:
                                 continue
                             if limit <= 0:
                                 continue
-                        if limit < 0 and closing:
-                            continue  # Credit not usable before fill.
+                        if limit <= 0 and closing:
+                            # A closing credit (< 0) or a zero-price close (the worthless
+                            # near-expiry ladder sends 0.00) can never require cash: nothing
+                            # to reserve, and its credit is not usable before the fill.
+                            continue
                         if limit <= 0:
                             raise ValueError("open option debit has no executable upper bound")
                         reserve = quantity * limit * 100
@@ -1469,8 +1548,13 @@ class RiskManager:
         if status and str(status).lower() != "active":
             reasons.append("broker_account_inactive")
         raw, effective = intent.raw_conviction, intent.effective_conviction
-        floor = self.config.MIN_CONVICTION
-        effective_floor = max(8 if option else floor, intent.minimum_conviction)
+        floor = conviction_setting(self.config, "MIN_CONVICTION")
+        if option:
+            floor = max(floor, conviction_setting(self.config, "OPTIONS_MIN_RAW_CONVICTION"))
+        effective_floor = max(
+            conviction_setting(self.config, "OPTIONS_MIN_EFFECTIVE_CONVICTION") if option else floor,
+            intent.minimum_conviction,
+        )
         now = now or snapshot.as_of
         equity_authority = True
         if desk:
@@ -1495,7 +1579,8 @@ class RiskManager:
                 and owner.generated_at == intent.signal_at and now.utcoffset() is not None
                 and owner.added <= now.astimezone(UTC).date() <= owner.expires
                 and type(raw) is int and 1 <= raw <= 10 and owner.raw_conviction == raw
-                and type(effective) is int and max(floor, effective_floor, 7) <= effective <= 9
+                and type(effective) is int and max(floor, effective_floor, conviction_setting(
+                    self.config, "OWNER_OPTION_MIN_CONVICTION" if option else "OWNER_MIN_CONVICTION")) <= effective <= 9
                 and owner.effective_conviction == effective
             )
             if valid and lane == "stock":
@@ -1543,7 +1628,7 @@ class RiskManager:
                                  else intent.stop_distance)
         if not self._ratio("STOP_LOSS_PCT_MIN") <= stop_distance <= self._ratio("STOP_LOSS_PCT_MAX"):
             return Decimal(0), Decimal(0), "invalid_stop_distance"
-        tier = self.config.CONVICTION_SIZE_MAP.get(intent.effective_conviction)
+        tier = self.config.CONVICTION_SIZE_MAP.get(self._sizing_grade(intent, kind, controls))
         if tier is None:
             return Decimal(0), Decimal(0), "invalid_sizing_tier"
         pct = min(self._ratio("MAX_POSITION_PCT"), _decimal(tier),
@@ -1557,7 +1642,7 @@ class RiskManager:
             if stock is None or stock.qty <= 0:
                 return target, held, "top_up_requires_holding"
             prior = intent.last_filled_conviction
-            if intent.effective_conviction < 8 or (
+            if intent.effective_conviction < conviction_setting(self.config, "TOP_UP_MIN_CONVICTION") or (
                 prior is None and not intent.initial_reaffirmation
             ) or (
                 prior is not None

@@ -282,6 +282,7 @@ _DEFAULT_SECTOR_MAP: dict[str, str] = {
 }
 
 _DEFAULT_CONVICTION_SIZE_MAP: dict[int, float] = {
+    6: 0.03,  # starter: below CONVICTION_FULL_SIZE_MIN
     7: 0.05,
     8: 0.07,
     9: 0.08,
@@ -866,7 +867,25 @@ class Settings(BaseModel):
     RISK_OPTION_MAX_STRUCTURES: int = Field(
         default=6, ge=1, le=OPTIONS_HARD_MAX_STRUCTURES
     )
-    MIN_CONVICTION: int = Field(default=7, ge=1, le=10)
+    # Conviction floors (release 15). Every entry floor is read from here (stocks) or from
+    # OptionsSettings via the OPTIONS_* fields below; nothing else hard-codes a grade.
+    MIN_CONVICTION: int = Field(default=6, ge=1, le=10)  # stock raw + effective floor
+    CONVICTION_FULL_SIZE_MIN: int = Field(default=7, ge=1, le=10)  # grades below are "starter" buys
+    CONVICTION_RISK_OFF_STEP: int = Field(default=1, ge=0, le=4)  # cautious regime: floor + this
+    MIN_CONVICTION_EVENT: int = Field(default=7, ge=1, le=10)  # news/earnings/bearish theses
+    TOP_UP_MIN_CONVICTION: int = Field(default=8, ge=1, le=10)
+    OWNER_MIN_CONVICTION: int = Field(default=7, ge=1, le=10)
+    OPTIONS_MIN_EFFECTIVE_CONVICTION: int = Field(default=7, ge=1, le=10)
+    OPTIONS_MIN_RAW_CONVICTION: int = Field(default=7, ge=1, le=10)
+    OPTIONS_SINGLE_MIN_CONVICTION: int = Field(default=9, ge=1, le=10)  # a lone option is preferred
+    OPTIONS_SINGLE_FALLBACK_MIN_CONVICTION: int = Field(default=8, ge=1, le=10)  # below: spreads only
+    OWNER_OPTION_MIN_CONVICTION: int = Field(default=8, ge=1, le=10)
+    STARTER_MAX_PER_SESSION: int = Field(default=2, ge=0, le=100)
+    STARTER_MAX_EXPOSURE_PCT: float = Field(default=0.09, gt=0.0, le=1.0)
+    # LIVE-mode isolation: with these off, LIVE keeps the pre-release floors (stock 7, spreads 8).
+    STARTER_ALLOW_LIVE: bool = False
+    OPTIONS_SPREAD_7_ALLOW_LIVE: bool = False
+    OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION: int = Field(default=8, ge=1, le=10)
     CONVICTION_SIZE_MAP: dict[int, float] = Field(
         default_factory=lambda: dict(_DEFAULT_CONVICTION_SIZE_MAP)
     )
@@ -1263,6 +1282,13 @@ class Settings(BaseModel):
             raise ValueError(
                 "CONVICTION_SIZE_MAP tiers must not exceed MAX_POSITION_PCT."
             )
+        missing = [g for g in range(self.MIN_CONVICTION, 11) if g not in self.CONVICTION_SIZE_MAP]
+        if missing:
+            raise ValueError(
+                f"CONVICTION_SIZE_MAP has no size for conviction {missing} at or above MIN_CONVICTION."
+            )
+        if self.MIN_CONVICTION > self.CONVICTION_FULL_SIZE_MIN:
+            raise ValueError("MIN_CONVICTION must not exceed CONVICTION_FULL_SIZE_MIN.")
         if self.MARGIN_TRIM_EXCESS_PCT >= self.MARGIN_MIN_EXCESS_PCT:
             raise ValueError("MARGIN_TRIM_EXCESS_PCT must be less than MARGIN_MIN_EXCESS_PCT.")
 
@@ -1506,6 +1532,10 @@ class Settings(BaseModel):
                 "max_positions": self.MAX_POSITIONS,
                 "max_new_stock_positions_per_session": self.MAX_NEW_STOCK_POSITIONS_PER_SESSION,
                 "min_conviction": self.MIN_CONVICTION,
+                "conviction_full_size_min": self.CONVICTION_FULL_SIZE_MIN,
+                "starter_max_per_session": self.STARTER_MAX_PER_SESSION,
+                "starter_max_exposure_pct": self.STARTER_MAX_EXPOSURE_PCT,
+                "options_min_effective_conviction": self.OPTIONS_MIN_EFFECTIVE_CONVICTION,
                 "research_weekly_budget_usd": self.RESEARCH_WEEKLY_BUDGET_USD,
                 "options_risk_profile": self.OPTIONS_RISK_PROFILE,
             },
@@ -2348,6 +2378,57 @@ def _sync_config_class(settings: Settings) -> None:
         setattr(Config, name, val)
 
 
+def _raw_conviction_setting(config: Any, name: str) -> int:
+    value = getattr(config, name, None)
+    if type(value) is int:
+        return value
+    return int(Settings.model_fields[name].default)
+
+
+def is_paper(config: Any) -> bool:
+    """Only an explicit PAPER mode counts as paper; anything else gets the LIVE guards."""
+    return str(getattr(config, "MODE", "") or "").strip().upper() == "PAPER"
+
+
+def conviction_setting(config: Any, name: str) -> int:
+    """A conviction floor from `config`, falling back to the code default for fakes.
+
+    LIVE isolation: outside PAPER, unless STARTER_ALLOW_LIVE, the stock floor is the
+    full-size floor (no starters); unless OPTIONS_SPREAD_7_ALLOW_LIVE, the spread floor is
+    OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION.
+    """
+    value = _raw_conviction_setting(config, name)
+    if not is_paper(config):
+        if name == "MIN_CONVICTION" and getattr(config, "STARTER_ALLOW_LIVE", False) is not True:
+            value = max(value, _raw_conviction_setting(config, "CONVICTION_FULL_SIZE_MIN"))
+        elif (name == "OPTIONS_MIN_EFFECTIVE_CONVICTION"
+              and getattr(config, "OPTIONS_SPREAD_7_ALLOW_LIVE", False) is not True):
+            value = max(value, _raw_conviction_setting(config, "OPTIONS_LIVE_MIN_EFFECTIVE_CONVICTION"))
+    return value
+
+
+def sizing_grade(raw: Any, effective: Any, config: Any) -> Any:
+    """The grade an ordinary stock buy is sized and tagged at: a raw grade below the
+    full-size floor is never promoted to full size by the +/-1 adjustment."""
+    full_min = conviction_setting(config, "CONVICTION_FULL_SIZE_MIN")
+    if type(raw) is int and type(effective) is int and raw < full_min:
+        return min(effective, full_min - 1)
+    return effective
+
+
+def is_starter(grade: Any, config: Any) -> bool:
+    """A stock buy below the full-size tier is a smaller "starter" position."""
+    return type(grade) is int and conviction_setting(config, "MIN_CONVICTION") <= grade < conviction_setting(
+        config, "CONVICTION_FULL_SIZE_MIN")
+
+
+def conviction_label(grade: Any, config: Any) -> str:
+    """Plain wording for reports: "starter (conviction 6)" or "conviction 8/10"."""
+    if is_starter(grade, config):
+        return f"starter (conviction {grade})"
+    return f"conviction {grade}/10"
+
+
 _DEFAULT_SETTINGS = load_settings()
 _sync_config_class(_DEFAULT_SETTINGS)
 
@@ -2375,12 +2456,17 @@ __all__ = [
     "WAVE1_OPEN_FAMILIES",
     "acknowledged_loss_bug_breach_ids",
     "apply_operator_stage_override",
+    "conviction_label",
+    "conviction_setting",
     "ibkr_account_fingerprint",
     "ibkr_family_min_options_level",
     "is_options_paused",
+    "is_paper",
+    "is_starter",
     "latest_family_stage_record",
     "load_settings",
     "normalize_option_family",
     "resolve_family_stage_override",
     "resolve_ibkr_options_level",
+    "sizing_grade",
 ]

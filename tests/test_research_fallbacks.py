@@ -109,7 +109,7 @@ def test_owner_fallback_reuses_returned_and_local_ids_and_repairs_only_claude_su
 
 
 @pytest.mark.parametrize("document", [False, True])
-def test_owner_fallback_after_primary_outage_uses_real_dated_filing_not_index(document):
+def test_owner_fallback_after_primary_outage_requires_web_evidence_even_with_supplied_filing(document):
     url = FILING if document else FILING.replace(".htm", "-index.htm")
     local = Evidence(evidence_id="sec-abc-001", url=url, title="10-Q", publisher="SEC EDGAR",
                      published_at=NOW - timedelta(days=1), retrieved_at=NOW, snippet="Issuer text.")
@@ -123,26 +123,15 @@ def test_owner_fallback_after_primary_outage_uses_real_dated_filing_not_index(do
         calls.append(body)
         if req.url.host == "api.perplexity.ai":
             return httpx.Response(503)
-        if body.get("tools"):
-            assert not document
-            return httpx.Response(503)
-        packet = json.loads(body["input"].split("INPUT_JSON:\n")[1])
-        assert packet["web_evidence"] == [] and packet["original_input"]["evidence"][0]["evidence_id"] == local.evidence_id
-        wire = response(body, cite=local.evidence_id).json()
-        item = wire["output"][1]["content"][0]
-        draft = json.loads(item["text"])
-        item["text"] = json.dumps(draft | {"stop_price": 17, "veto_claim_index": None})
-        return httpx.Response(200, json=wire)
+        assert body.get("tools")
+        return httpx.Response(200, json={"status": "completed", "output": []})
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
             analyst = Analyst(LLMClient(settings(), client=http, now=lambda: NOW))
-            if document:
-                result = await analyst.evaluate(data, owner=owner)
-                assert result.record.draft.claims[0].evidence_ids == [local.evidence_id]
-            else:
-                with pytest.raises(ProviderUnavailable):
-                    await analyst.evaluate(data, owner=owner)
+            with pytest.raises(ProviderUnavailable) as exc:
+                await analyst.evaluate(data, owner=owner)
+            assert exc.value.failure_codes == {"failure_codes": ["openai:missing_web_evidence"]}
 
     asyncio.run(run())
     assert len(calls) == 2

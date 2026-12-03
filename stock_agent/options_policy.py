@@ -274,7 +274,8 @@ def build_proposal(
 ) -> Proposal | Rejection:
     """Choose a structure for a view. `shapes` limits what the account level allows. Conviction >= single_option_min_conviction
     prefers a single long option; otherwise a vertical debit spread. If the
-    preferred shape cannot be built from good quotes the other is tried."""
+    preferred shape cannot be built from good quotes the other is tried. Below
+    single_fallback_min_conviction no single option is ever tried."""
     if spot <= 0:
         return Rejection(underlying, "no underlying price")
     kind = "call" if direction is Direction.BULLISH else "put"
@@ -286,6 +287,11 @@ def build_proposal(
         return Rejection(underlying, "empty chain")
     order = ("single", "spread") if conviction >= s.single_option_min_conviction else ("spread", "single")
     order = tuple(x for x in order if x in shapes)
+    if conviction < s.single_fallback_min_conviction:
+        # below the single-leg fallback floor (conviction 7) only a defined-risk spread may open
+        order = tuple(x for x in order if x == "spread")
+        if not order:
+            return Rejection(underlying, f"conviction {conviction} allows a spread only and none is permitted")
     reasons = []
     for shape in order:
         out = (_spread(underlying, direction, spot, legs, now, s) if shape == "spread"

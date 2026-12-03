@@ -189,6 +189,51 @@ def test_handoff_rechecks_new_material_news_only(world, monkeypatch, headline, n
     _run(world, monkeypatch, body, anchored=True)
 
 
+@pytest.mark.parametrize("new_material_story", [False, True])
+def test_retained_scheduled_thesis_only_reanchors_for_new_material_news(world, monkeypatch, new_material_story):
+    async def body(h):
+        baseline = h.scheduler.ledger.current_thesis("AAPL")
+        await h.advance(17, 9, 35)
+        h.fresh_quote(100)
+        world.news(["AAPL"], "Semiconductor suppliers confirm previously announced quarterly revenue figures",
+                   at=world.clock.now() - timedelta(minutes=5), summary="No update to results or outlook.")
+
+        def responder(payload):
+            raw = h._draft(payload)
+            schema = (payload.get("text") or {}).get("format", {}).get("schema", {})
+            if "scheduled_entry_effect" in schema.get("properties", {}):
+                raw["scheduled_entry_effect"] = "neutral"
+            return raw
+
+        world.openai.respond_with(responder)
+        h.reply = Reply(direction="HOLD", conviction=5, thesis_change="unchanged")
+        await h.scheduler.research.run("news")
+        assert h.scheduler.ledger.current_thesis("AAPL").thesis_id == baseline.thesis_id
+        reactions = list(h.scheduler.ledger.journal.read({"news_reaction"}))
+        assert reactions[-1]["retained_scheduled_thesis_id"] == baseline.thesis_id
+        assert reactions[-1]["issuer_specific"] is False
+
+        if not new_material_story:
+            calls = len(h.calls)
+            assert (await _sweep(h)).detail["handoff_outcomes"] == {"handoff_promoted": 1}
+            assert len(h.calls) == calls
+            return
+
+        world.news(["AAPL"], "AAPL cuts revenue guidance after revised quarterly results",
+                   at=world.clock.now() - timedelta(minutes=1))
+        h.reply = Reply()
+        assert (await _sweep(h)).detail["handoff_outcomes"] == {"handoff_reanchored": 1}
+        calls = len(h.calls)
+        await h.advance(17, 9, 36)
+        h.fresh_quote(100)
+        world.news(["AAPL"], "AAPL cuts operating profit guidance after new quarterly results", at=world.clock.now())
+        assert (await _sweep(h)).detail["handoff_outcomes"] == {"handoff_reanchor_unavailable": 1}
+        assert h.intents()[-1].meta["handoff_reasons"] == ["new_material_news_after_single_review"]
+        assert len(h.calls) == calls and not h.buys()
+
+    _run(world, monkeypatch, body, anchored=True)
+
+
 @pytest.mark.parametrize("material", [False, True], ids=["missing-anchor", "material-news"])
 @pytest.mark.parametrize("recovers", [False, True], ids=["expires", "recovers"])
 def test_handoff_waits_for_review_route_before_spending_its_attempt(world, monkeypatch, material, recovers):

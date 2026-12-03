@@ -174,6 +174,15 @@ class ResearchStore:
         rows = self.store.query("SELECT * FROM research_work WHERE work_key=?", (work_key,))
         return rows[0] if rows else None
 
+    def retained_news_fingerprints(self, symbol: str, thesis_id: str, since: datetime) -> frozenset[str]:
+        rows = self.store.query(
+            """SELECT json_extract(payload_json, '$.retained_news_fingerprint') FROM theses
+               WHERE symbol=? AND created_at>=? AND json_extract(payload_json, '$.job')='news'
+               AND json_extract(payload_json, '$.retained_scheduled_thesis_id')=?""",
+            (symbol, since.isoformat(), thesis_id),
+        )
+        return frozenset(row[0] for row in rows if isinstance(row[0], str))
+
     def retry_story_payloads(self, now: datetime, kind: str) -> list[dict]:
         rows = self.store.query(
             """SELECT details_json FROM research_work

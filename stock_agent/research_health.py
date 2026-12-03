@@ -40,10 +40,11 @@ class ResearchInputHealth:
                 blockers.append("exit_confirmation_pending")
         return tuple(blockers)
 
-    def extra_conviction_floor(self, now: datetime) -> int:
+    def risk_off(self, now: datetime) -> bool:
+        """A fresh (<= 1 day) "cautious" research regime: entry floors rise by CONVICTION_RISK_OFF_STEP."""
         if self.research_store is not None:
             market = self.research_store.store.kv_get("research_market_regime") or {}
             stamp = utc_datetime(market.get("as_of"))
             if stamp is not None and timedelta() <= now - stamp <= timedelta(days=1) and market.get("regime") == "cautious":
-                return 8
-        return 7
+                return True
+        return False

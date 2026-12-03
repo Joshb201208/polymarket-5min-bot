@@ -71,7 +71,9 @@ def test_settings_flags_default_off_and_parse():
                                "OPTIONS_FAMILIES": " Iron_Condor, long_call ,iron_condor"})
     assert (s.engine_v2, s.desk_enabled, s.families) == (True, True, ("iron_condor", "long_call"))
     assert load_options_settings({"OPTIONS_ENGINE_V2": "maybe"}).engine_v2 is False
-    assert OptionsSettings() == load_options_settings({})
+    assert OptionsSettings() == load_options_settings(None)
+    # A config without MODE=PAPER gets the LIVE spread floor (fail closed).
+    assert replace(OptionsSettings(), min_effective_conviction=8) == load_options_settings({})
 
 
 def test_quote_grade_weakest():

@@ -840,6 +840,174 @@ class Ledger:
         ids = json.loads(fill[0] or "[]")
         return self.get_thesis(ids[0]) if ids else None
 
+    def linked_entry_thesis(self, symbol: str, thesis_ids: Sequence[str]) -> ThesisRecord | None:
+        """The one ledger thesis an opening stock buy was made from, or None.
+
+        Shared by the final execution gate and the staged-starter reserve so both read the
+        same grades (never a staged meta copy).
+        """
+        if len(tuple(thesis_ids or ())) != 1:
+            return None
+        thesis = self.get_thesis(tuple(thesis_ids)[0])
+        return thesis if thesis is not None and thesis.symbol == symbol else None
+
+    _STARTER_IN_FLIGHT = ("submitting", "submitted", "ambiguous", "partially_filled")
+
+    def starter_commitments(self, *, now: datetime,
+                            exclude_intent_id: str | None = None) -> tuple[tuple[str, str, int | None], ...]:
+        """Active starter commitments as ``(symbol, state, grade)``.
+
+        A starter is flagged on its opening intent at claim time (``meta.starter``, grade in
+        ``meta.starter_grade``); positions opened before the flag existed were all full-size
+        grades and are not counted. States:
+
+        - ``open``: linked open position.
+        - ``in_flight``: a buy (linked or not) that is submitting/submitted/ambiguous/partially
+          filled; it reserves the full tier while any quantity may still be working.
+        - ``unlinked_fill``: an unlinked buy with fill evidence (filled, or a terminal status
+          with ``meta.filled_qty`` > 0); reconcile may import a holding without linking it.
+        - ``closed_unproven``: linked, its position marked closed, but without close proof
+          (reconcile writes closed_at on mere absence, or explains it with a buy fill).
+
+        A filled starter (linked or not) is released only by graduation (a top-up through
+        the add path that FILLED after it; a cancelled or unfilled top-up does not count) or
+        by the same positive close proof, ``_starter_close_proven`` (broker fill replay from
+        the entry's own buy fill onward nets to flat, nothing of the symbol open). Never by age, and never
+        by absence from a snapshot. Risk values ``open`` from the live book when visible and
+        every other state at no less than its tier size. ``exclude_intent_id`` drops only the
+        buy being evaluated; other commitments of the same symbol (e.g. an unresolved earlier
+        fill) still count.
+        """
+        del now  # resolution is by linkage/close proof, never by age
+        rows = self.store.query(
+            """SELECT i.intent_id, i.symbol, i.status, i.updated_at, i.meta_json, i.broker_order_id,
+                      p.position_id, p.closed_at
+               FROM order_intents i LEFT JOIN positions_meta p ON p.entry_intent_id=i.intent_id
+               WHERE i.kind='equity' AND i.side='buy' AND i.position_id IS NULL
+                 AND json_extract(i.meta_json,'$.starter')=1 AND i.intent_id IS NOT ?
+                 AND (i.status IN ('submitting','submitted','ambiguous','partially_filled','filled')
+                      OR CAST(json_extract(i.meta_json,'$.filled_qty') AS REAL)>0)""", (exclude_intent_id,))
+        out = []
+        for r in rows:
+            meta = json.loads(r["meta_json"] or "{}")
+            grade = meta.get("starter_grade", meta.get("effective_conviction"))
+            grade = grade if type(grade) is int else None
+            symbol = r["symbol"]
+            if r["status"] in self._STARTER_IN_FLIGHT:  # linked or not: the full tier is still working
+                out.append((symbol, "in_flight", grade))
+                continue
+            if self._starter_graduated(symbol, r["updated_at"], r["position_id"]):
+                continue
+            if r["position_id"] is not None and r["closed_at"] is None:
+                out.append((symbol, "open", grade))
+                continue
+            if self._starter_close_proven(symbol, r["broker_order_id"], _dec(meta.get("filled_qty"))):
+                continue
+            out.append((symbol, "unlinked_fill" if r["position_id"] is None else "closed_unproven", grade))
+        return tuple(out)
+
+    def _starter_graduated(self, symbol: str, filled_at: str, position_id: str | None) -> bool:
+        """A top-up buy FILLED on the starter's open position (or, unlinked, on an open
+        position of the symbol after the starter's fill)."""
+        if position_id is not None:
+            return bool(self.store.query(
+                """SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
+                   WHERE o.position_id=? AND o.closed_at IS NULL AND t.kind='equity' AND t.side='buy'
+                     AND t.status='filled' LIMIT 1""", (position_id,)))
+        return bool(self.store.query(
+            """SELECT 1 FROM positions_meta o JOIN order_intents t ON t.position_id=o.position_id
+               WHERE o.symbol=? AND o.closed_at IS NULL AND t.kind='equity' AND t.side='buy'
+                 AND t.status='filled' AND julianday(t.updated_at)>=julianday(?) LIMIT 1""",
+            (symbol, filled_at)))
+
+    def _starter_close_proven(self, symbol: str, broker_order_id: str | None,
+                              filled_qty: Decimal | None) -> bool:
+        """Positive close proof, identical for linked and unlinked starters.
+
+        The entry's own broker BUY fill (matched by its broker order id) anchors the replay at
+        the broker fill time, not the ledger's observation time. Released only when every
+        broker fill of the symbol from that first entry fill onward (the entry's own fills,
+        any intervening or later buys, and the sells), replayed in order, nets to zero or
+        below, and no position row of the symbol is open. The entry's own BUY fills must add up
+        to at least its confirmed ``meta.filled_qty`` (a known positive number), so a fill not
+        yet ingested cannot be replayed away. Unknown entry fill time or quantity, a close
+        written on absence, or a close explained by a buy fill never release it.
+        """
+        if not broker_order_id or filled_qty is None or filled_qty <= 0:
+            return False
+        if self.store.query("SELECT 1 FROM positions_meta WHERE symbol=? AND closed_at IS NULL LIMIT 1", (symbol,)):
+            return False
+        entry = self.store.query(
+            """SELECT MIN(julianday(ts)) AS t, SUM(qty) AS q FROM broker_activities
+               WHERE activity_type='FILL' AND order_id=? AND symbol=? AND side LIKE 'buy%' AND qty>0""",
+            (broker_order_id, symbol))
+        if not entry or entry[0]["t"] is None or Decimal(str(entry[0]["q"])) < filled_qty:
+            return False
+        fills = self.store.query(
+            """SELECT qty, side FROM broker_activities
+               WHERE symbol=? AND activity_type='FILL' AND qty>0 AND julianday(ts)>=?
+               ORDER BY julianday(ts), activity_id""", (symbol, entry[0]["t"]))
+        net = Decimal(0)
+        for f in fills:
+            side = str(f["side"] or "")
+            q = Decimal(str(f["qty"]))
+            if side.startswith("sell"):
+                net -= q
+            elif side.startswith("buy"):
+                net += q
+            else:
+                return False  # unknown side: cannot replay
+        return net <= 0
+
+    def staged_starters(self, low: int, full_min: int, *, now: datetime,
+                        exclude_intent_id: str | None = None) -> dict[str, int]:
+        """Staged opening stock buys sized as starters: symbol -> grade.
+
+        Counts queued (unclaimed) order intents and buys waiting in the research handoff
+        (``research_pending_buys``). The grade is the sizing grade: a raw grade below
+        ``full_min`` is capped at ``full_min - 1`` whatever the effective grade. Owner
+        entries are never starters.
+        """
+        rows = list(self.store.query(
+            """SELECT intent_id, symbol, expires_at, meta_json, thesis_ids_json FROM order_intents
+               WHERE kind='equity' AND side='buy' AND position_id IS NULL AND status='queued'"""))
+        out: dict[str, int] = {}
+
+        def add(symbol: str, meta: Mapping[str, Any], thesis_ids: Sequence[str]) -> None:
+            if meta.get("owner_directive_added") is not None:
+                return
+            # Grade from the linked ledger thesis (what the final gate uses), never the
+            # staged copy; a buy whose thesis cannot be read is reserved as a starter.
+            thesis = self.linked_entry_thesis(symbol, thesis_ids)
+            if thesis is None:  # the final gate refuses it; until then reserve it as a starter
+                out[symbol] = max(low, out.get(symbol, low))
+                return
+            raw, grade = thesis.payload.get("raw_conviction"), thesis.payload.get("effective_conviction")
+            if type(grade) is not int or type(raw) is not int:
+                out[symbol] = max(low, out.get(symbol, low))
+                return
+            if raw < full_min:
+                grade = min(grade, full_min - 1)
+            if low <= grade < full_min:
+                out[symbol] = max(grade, out.get(symbol, grade))
+
+        for r in rows:
+            if r["intent_id"] == exclude_intent_id:
+                continue
+            expires = _dt(r["expires_at"])
+            if expires is not None and expires <= now:
+                continue
+            add(r["symbol"], json.loads(r["meta_json"] or "{}"), json.loads(r["thesis_ids_json"] or "[]"))
+        if self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_pending_buys'"):
+            for r in self.store.query(
+                """SELECT symbol, thesis_id, details_json FROM research_pending_buys
+                   WHERE status='waiting' AND expires_at_s>?""", (int(now.timestamp()),)):
+                intent = (json.loads(r["details_json"] or "{}") or {}).get("intent") or {}
+                if intent.get("position_id") is None and intent.get("side", "buy") == "buy" \
+                        and intent.get("kind", "equity") == "equity":
+                    add(r["symbol"], intent.get("meta") or {}, (r["thesis_id"],))
+        return out
+
     def top_up_baseline(self, position_id: str) -> tuple[int | None, bool]:
         """Return the actual fill grade and whether an adopted holding may initialize one."""
         fill = self._last_filled_buy(position_id)
@@ -1155,7 +1323,8 @@ class Ledger:
     def claim_intent(self, intent_id: str, *, check_thesis: bool = True,
                      top_up_session: date | None = None, top_up_baseline_grade: int | None = None,
                      new_stock_session: date | None = None, new_stock_limit: int | None = None,
-                     owner_entry: OwnerEntryProof | None = None) -> OrderIntent:
+                     owner_entry: OwnerEntryProof | None = None,
+                     starter_limit: int | None = None, starter_grade: int | None = None) -> OrderIntent:
         """Mark SUBMITTING before the HTTP call. Raises ``LedgerError`` when the
         intent is not QUEUED, is expired, or (buys) its thesis was superseded."""
         it = self.get_intent(intent_id)
@@ -1190,11 +1359,18 @@ class Ledger:
         if new_stock_session is not None:
             if new_stock_limit is None or new_stock_limit < 1:
                 raise LedgerError("a new-stock reservation requires a positive session limit")
-            return self._claim_new_stock(it, new_stock_session, new_stock_limit, owner_entry=owner_entry)
+            return self._claim_new_stock(it, new_stock_session, new_stock_limit, owner_entry=owner_entry,
+                                         starter_limit=starter_limit, starter_grade=starter_grade)
+        if starter_limit is not None:
+            raise LedgerError("a starter reservation must be an opening new-stock buy")
         return self._transition(intent_id, IntentStatus.SUBMITTING, bump_attempts=True)
 
     def _claim_new_stock(self, it: OrderIntent, session: date, limit: int, *,
-                         owner_entry: OwnerEntryProof | None = None) -> OrderIntent:
+                         owner_entry: OwnerEntryProof | None = None,
+                         starter_limit: int | None = None,
+                         starter_grade: int | None = None) -> OrderIntent:
+        """`starter_limit` is set only for a starter (below full-size conviction) buy: it caps
+        how many starters may fill or be reserved this NY session and marks the intent."""
         from stock_agent.research_gate import OwnerEntryProof
         from stock_agent.risk_manager import classify_symbol
 
@@ -1236,6 +1412,7 @@ class Ledger:
                 (it.intent_id, day),
             )
             occupied = set()
+            starters = set()
             for row in rows:
                 meta = json.loads(row["meta_json"] or "{}")
                 if row["status"] == IntentStatus.QUEUED and meta.get("new_stock_session") != day:
@@ -1243,12 +1420,25 @@ class Ledger:
                     # today; if used again it goes through this claim again.
                     continue
                 occupied.add(meta.get("new_stock_issuer") or classify_symbol(row["symbol"]).issuer)
+                if meta.get("starter") is True:
+                    starters.add(meta.get("new_stock_issuer") or classify_symbol(row["symbol"]).issuer)
             if issuer in occupied:
                 raise NewStockEntryRefused("new_stock_issuer_already_admitted",
                                            "this issuer filled today or already has an active entry reservation")
             if len(occupied) >= limit:
                 raise NewStockEntryRefused("new_stock_session_cap",
                                            f"new-stock limit ({limit}) reached for this NY session (fills/reservations)")
+            if starter_limit is not None:
+                if owner_entry is not None:
+                    raise LedgerError("an owner entry is never a starter buy")
+                if len(starters) >= starter_limit:
+                    raise NewStockEntryRefused("starter_session_cap",
+                                               f"starter (conviction {starter_grade}) per-session limit "
+                                               f"({starter_limit}) reached for this NY session (fills/reservations)")
+                if type(starter_grade) is not int:
+                    raise LedgerError("a starter reservation requires its sizing grade")
+                owner_meta["starter"] = True
+                owner_meta["starter_grade"] = starter_grade
             return self._transition(it.intent_id, IntentStatus.SUBMITTING, bump_attempts=True,
                                     meta={"new_stock_session": day, "new_stock_issuer": issuer, **owner_meta})
 

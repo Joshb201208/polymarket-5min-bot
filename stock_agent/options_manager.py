@@ -1169,10 +1169,11 @@ class OptionsManager(DeskEngineMixin):
         # ordinary held-review thesis grade
         conv = proof.effective_conviction if proof is not None else el.effective_conviction
         raw_grade = proof.raw_conviction if proof is not None else el.raw_conviction
-        # the model's own raw grade may sit below 7 only under a current owner proof
-        raw_floor = 1 if proof is not None else 7
-        if conv is None or conv < s.min_effective_conviction or (raw_grade or 0) < raw_floor:
-            return ScanOutcome(sym, None, f"conviction {conv} below {s.min_effective_conviction}", stage="research")
+        # the model's own raw grade may sit below the raw floor only under a current owner proof
+        raw_floor = 1 if proof is not None else s.min_raw_conviction
+        conv_floor = max(s.min_effective_conviction, s.owner_min_effective_conviction if proof is not None else 0)
+        if conv is None or conv < conv_floor or (raw_grade or 0) < raw_floor:
+            return ScanOutcome(sym, None, f"conviction {conv} below {conv_floor}", stage="research")
         account = await self.broker.get_account()
         level = account.options_trading_level
         if level is not None and level < 2:
@@ -1255,7 +1256,7 @@ class OptionsManager(DeskEngineMixin):
         spot, quote_at = spot2, self._spot_at[sym.upper()]
         intent = TradeIntent(
             kind=TradeKind.OPTION_OPEN, symbol=sym, qty=Decimal(sizing.qty),
-            raw_conviction=raw_grade, effective_conviction=conv, minimum_conviction=s.min_effective_conviction,
+            raw_conviction=raw_grade, effective_conviction=conv, minimum_conviction=conv_floor,
             option_max_loss=Decimal(str(sizing.max_loss)), option_cash_debit=Decimal(str(sizing.debit_cash)),
             structure_id=sid, signal_at=proof.generated_at if proof is not None else el.generated_at, quote_at=quote_at, analysis_price=Decimal(str(spot)),
         )

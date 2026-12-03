@@ -79,7 +79,7 @@ def test_risk_intent_and_commitments(world, tmp_path):
     it = risk.intents[0]
     assert it.kind is TradeKind.OPTION_OPEN and it.symbol == "AAA"
     assert it.option_max_loss > 0 and it.option_cash_debit == it.option_max_loss
-    assert it.effective_conviction == 8 and it.minimum_conviction == 8 and it.structure_id
+    assert it.effective_conviction == 8 and it.minimum_conviction == 7 and it.structure_id
     assert risk.controls[0].option_commitments == ()
     c = m.commitments()
     assert len(c) == 1 and c[0].structure_id == out[0].opened
@@ -112,7 +112,7 @@ def test_high_conviction_long_call_is_simple_limit(world, tmp_path):
 
 
 @pytest.mark.parametrize("view", [
-    dict(direction=Direction.BUY, conviction=7),
+    dict(direction=Direction.BUY, conviction=6),
     dict(direction=Direction.HOLD, conviction=9),
     dict(direction=Direction.BUY, conviction=9, ok=False, reasons=("stale_or_invalid_thesis",)),
 ])
