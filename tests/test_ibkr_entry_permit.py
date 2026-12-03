@@ -270,11 +270,15 @@ def test_a_foreign_buy_and_a_foreign_fill_after_issue_void_the_permit():
         c._on_order(t)
         assert c.session.permit is None                # voided synchronously
         c.skip += 6
+        await c.get_account()                          # R3: foreign activity latches entries
+        assert c.session.permit is None and "foreign activity" in c.session.entry_blocks["account_proof"]
+        assert c.clear_foreign_activity(by="operator") == 1
         await c.get_account()                          # counted as a commitment now
         assert c.session.permit.funds == D(9800) - D(6000) - stock_fee_reserve(D(100), D(60), D(1))
         ib.fill(t, 100, 60.0, "0000f.01")
         c._journal(t.fills[-1])
         assert c.session.permit is None
+        c.clear_foreign_activity(by="operator")
         await c.get_account()                          # under 5 s since the execution
         assert "settling" in c.session.entry_blocks["account_proof"]
         c.skip += 6
@@ -290,6 +294,8 @@ def test_unchanged_order_re_reads_are_not_capital_events():
         t = _foreign_buy(ib)
         c._on_order(t)
         c.skip += 6
+        await c.get_account()                          # R3 latch, then the operator clears it
+        c.clear_foreign_activity(by="operator")
         await c.get_account()
         assert c.session.permit is not None
         c._on_order(t)                                 # the same state again
@@ -627,3 +633,82 @@ def test_r4_option_openings_are_refused_on_an_underlying_traded_today_or_when_un
             IbkrClient._option_entry_gate(c, "submit_raw_order", occ)
     c.session.permit = EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0, options_today=frozenset({"AAA"}))
     IbkrClient._option_entry_gate(c, "submit_raw_order", occ)        # another underlying: allowed
+
+
+# ------------------------------------------------------- R3: exclusive-mode ledger scope
+
+def test_r3_foreign_activity_latch_survives_a_restart_until_an_operator_clears_it(tmp_path):
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    async def up():
+        ib, c = make()
+        c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")     # the durable id map
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        ib.positions = [Position(LIVE, stock(), 2, 40.0)]
+        assert await c.connect()
+        return ib, c
+
+    async def go():
+        ib, c = await up()
+        await c.get_account()
+        assert c.session.permit is not None
+        c._on_order(_foreign_buy(ib))
+        c.skip += 6
+        await c.get_account()
+        assert c.session.permit is None and "foreign activity" in c.session.entry_blocks["account_proof"]
+        await c.aclose()
+        ib2, c2 = await up()                                     # new process, empty broker reads
+        await c2.get_account()                                   # a restart does not forget it
+        assert c2.session.permit is None and "foreign activity" in c2.session.entry_blocks["account_proof"]
+        with pytest.raises(ValueError):
+            c2.clear_foreign_activity(by=" ")
+        assert c2.clear_foreign_activity(by="operator") == 1
+        await c2.get_account()
+        assert c2.session.permit is not None
+        await c2.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("configured, live", [(18, 18), (17, 18)])
+def test_r3_a_client_id_other_than_the_pinned_17_leaves_the_scope_unknown(configured, live):
+    async def go():
+        ib, c = await _connected()
+        c.settings = c.session.settings = dataclasses.replace(c.settings, client_id=configured)
+        ib.client.clientId = live
+        await c.get_account()
+        assert c.session.permit is None
+        assert "ledger scope unknown" in c.session.entry_blocks["account_proof"]
+        await c.aclose()
+    run(go())
+
+
+def test_r3_settings_marker_not_verified_by_operator_leaves_the_scope_unknown():
+    from stock_agent.ibkr.gateway_marker import MarkerState
+
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        assert c.session.permit is not None
+        c.session._marker = lambda path: MarkerState("unverified", "gateway settings no longer verified")
+        await c.get_account()
+        assert c.session.permit is None
+        assert "ledger scope unknown: gateway settings not attested" in c.session.entry_blocks["account_proof"]
+        await c.aclose()
+    run(go())
+
+
+def test_r3_a_latch_write_failure_still_stops_entries_and_exits_still_go():
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+        c.orders.latch_foreign = broken
+        t = _foreign_buy(ib)
+        ib.fill(t, 1, 60.0, "0000g.01")
+        c._journal(t.fills[-1])
+        assert "foreign_activity" in c.session.entry_blocks and c.session.permit is None
+        await c.submit_order(_sell())                                   # exits still go
+        await c.aclose()
+    run(go())

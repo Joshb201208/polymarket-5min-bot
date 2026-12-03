@@ -29,6 +29,9 @@ from stock_agent.config import (
 
 LOCALHOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 HEALTH_CLIENT_ID = 90  # reserved for ibkr-gateway-health probe
+# Lead ruling R3 (owner-declared exclusive trading): the bot's ledger covers the account
+# only on this pinned API client id; any other configured or connected id = scope unknown.
+EXCLUSIVE_CLIENT_ID = 17
 DEFAULT_GATEWAY_MODE_FILE = "/run/ibkr-gateway-health/mode"
 IBKR_MARKET_DATA_TYPES: frozenset[str] = frozenset({"auto", "realtime"})
 _TRUE: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -198,6 +201,7 @@ class IbkrSettings:
 
 __all__ = [
     "DEFAULT_GATEWAY_MODE_FILE",
+    "EXCLUSIVE_CLIENT_ID",
     "HEALTH_CLIENT_ID",
     "IBKR_FAMILY_MIN_OPTIONS_LEVEL",
     "IBKR_MARKET_DATA_TYPES",

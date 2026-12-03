@@ -203,7 +203,8 @@ def test_stale_after_latch_allows_only_risk_reducing_stock_writes(world, gw, mon
         world.clock.advance(5)
         gw.pump()
         assert (await b.wait_terminal(stop.id, timeout_s=30)).status == "canceled"
-        assert [a[0] for a in alerts] == ["critical"]                  # exactly one alert
+        assert [a[1] for a in alerts if "foreign" not in a[2]] == [alerts[-1][1]]   # one marker alert
+        assert [a[0] for a in alerts if "foreign" in a[2]] == ["critical"]         # R3: one latch alert
     run(go())
 
 

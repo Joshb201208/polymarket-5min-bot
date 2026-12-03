@@ -1199,6 +1199,10 @@ class _FakeClient:
         self._next_req = 9000
         self.active_summaries: set[int] = set()
 
+    @property
+    def clientId(self) -> int:              # ib_async: Client.clientId of this socket
+        return self._ib.client_id
+
     def getReqId(self) -> int:
         self._next_req += 1
         return self._next_req

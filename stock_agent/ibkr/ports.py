@@ -61,6 +61,27 @@ class MemoryOrderStore:
     def lookup(self, client_order_id: str) -> OrderRecord | None:
         return self.rows.get(client_order_id)
 
+    # R3 foreign-activity latch (process memory only; SqliteOrderStore keeps it durable)
+    def latch_foreign(self, key: str, detail: str, *, at: datetime) -> bool:
+        latches = self.__dict__.setdefault("foreign", {})
+        if key in latches:
+            return False
+        latches[key] = [detail, at.isoformat(), None]
+        return True
+
+    def foreign_open(self) -> list[tuple[str, str, str]]:
+        return sorted(((k, v[0], v[1]) for k, v in self.__dict__.get("foreign", {}).items() if v[2] is None),
+                      key=lambda r: (r[2], r[0]))
+
+    def clear_foreign(self, *, by: str, at: datetime) -> int:
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear foreign activity")
+        n = 0
+        for v in self.__dict__.get("foreign", {}).values():
+            if v[2] is None:
+                v[2], n = by, n + 1
+        return n
+
 
 class MemoryFillJournal:
     """Keeps only the newest execId per correction key (corrections replace)."""

@@ -155,7 +155,8 @@ ACCOUNT_STREAM_LAG_S = 210.0
 # execution or commission callback (late corrections and reports land first).
 SETTLE_S = 5.0
 # Refusals that clear on their own at the next refresh (no operator alert).
-_TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh")
+_TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
+                   "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
 PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
 PERMIT_BUDGET_S = 20.0
 
@@ -341,6 +342,10 @@ class IbkrClient:
                 continue
             self._seen[order_id_of(t.order, t.orderStatus)] = gen
             self._learn_perm(t)
+            if not self._ours(getattr(t.order, "orderRef", ""), t.order.clientId,
+                              t.order.permId or t.orderStatus.permId):
+                self._foreign_seen(f"order:{t.order.permId or t.orderStatus.permId or t.order.orderId}",
+                                   f"open order {t.order.permId or t.order.orderId} not from this bot")
             out.append(t)
         return out
 
@@ -485,6 +490,8 @@ class IbkrClient:
             ex = fill.execution
             if ex.acctNumber and ex.acctNumber != self.account:
                 return
+            if not self._ours(getattr(ex, "orderRef", ""), ex.clientId, ex.permId):
+                self._foreign_seen(f"exec:{ex.execId}", f"execution {ex.execId} not from this bot")
             if getattr(fill.contract, "secType", "") == "BAG":
                 return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
             self.fills.record_execution(fill.contract, ex)
@@ -669,6 +676,7 @@ class IbkrClient:
             if self._last_capital_cb is not None and sent_mono - self._last_capital_cb < SETTLE_S:
                 gaps.append(f"settling: an execution or commission arrived under {SETTLE_S:.0f} s "
                             "before the summary was sent")
+            gaps += self._ledger_scope_gaps()
             budget = None if gaps else await self._permit_budget(at)
             if self.stream.incarnation != token:
                 gaps.append("account readiness changed during the refresh")
@@ -678,6 +686,8 @@ class IbkrClient:
                 gaps.append("a capital event arrived during the refresh")
             if not gaps and budget is None:
                 gaps.append("an open order has no executable bound")
+            if not gaps:                 # R3: this refresh's open-order read may have latched
+                gaps += [g for g in self._ledger_scope_gaps() if g.startswith("foreign activity")]
             if not gaps:
                 commit_cost, commit_margin, seen, positions = budget
                 self.holds.cover(cash=_usd(summary, "TotalCashValue"), positions=positions,
@@ -704,6 +714,75 @@ class IbkrClient:
                 capacity=cap, committed=commit_cost + self.holds.held(),
                 options_today=self._options_today(at)), seen)
         return account
+
+    def _ledger_scope_gaps(self) -> list[str]:
+        """Lead ruling R3: the ledger covers the whole account only in the owner-declared
+        exclusive mode: a fresh trusted health marker whose settings file says exactly
+        verified_by_operator (operator-attested, not a live read of the Gateway's master
+        client id), the configured IBKR_CLIENT_ID pinned at 17, this socket's client id 17,
+        and no unreviewed foreign activity. Otherwise the scope is unknown: no entries."""
+        from stock_agent.ibkr.settings import EXCLUSIVE_CLIENT_ID
+
+        gaps = []
+        try:
+            st = self.session._marker(self.settings.gateway_mode_file)
+        except Exception as e:  # noqa: BLE001 - fail closed
+            st = None
+            gaps.append(f"ledger scope unknown: health marker check failed ({type(e).__name__})")
+        if st is not None and not st.ok:
+            gaps.append(f"ledger scope unknown: gateway settings not attested ({st.reason or st.kind})")
+        if self.settings.client_id != EXCLUSIVE_CLIENT_ID:
+            gaps.append(f"ledger scope unknown: IBKR_CLIENT_ID is not the pinned {EXCLUSIVE_CLIENT_ID}")
+        live_id = getattr(getattr(self.ib, "client", None), "clientId", None)
+        if live_id != EXCLUSIVE_CLIENT_ID:
+            gaps.append(f"ledger scope unknown: this connection's client id is {live_id!r}, "
+                        f"not {EXCLUSIVE_CLIENT_ID}")
+        try:
+            latched = self.orders.foreign_open()
+        except Exception as e:  # noqa: BLE001 - unreadable latch = latched
+            latched = [("unreadable", type(e).__name__, "")]
+        if latched:
+            gaps.append(f"foreign activity latched ({len(latched)}: {latched[0][1]}); "
+                        "an operator must review and clear it")
+        return gaps
+
+    def _foreign_seen(self, key: str, detail: str) -> None:
+        """R3: an order or execution we did not originate. Durable latch first; the permit
+        is voided either way (a latch write failure still stops entries now)."""
+        try:
+            new = self.orders.latch_foreign(key, detail, at=datetime.now(timezone.utc))
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.exception("IBKR foreign-activity latch write failed: %s", e)
+            self.session.block_entries("foreign_activity", f"foreign activity ({detail}); latch not saved",
+                                       "IBKR foreign activity", f"{detail}. New trades paused; exits still attempted.")
+            self.session.account_unproven(f"foreign activity: {detail}", quiet=True)
+            return
+        if new:
+            self.session.account_unproven(f"foreign activity: {detail}")
+            logger.warning("IBKR foreign activity latched: %s", detail)
+
+    def _ours(self, ref: Any, client_id: Any, perm_id: Any) -> bool:
+        """Originated by this bot: the id map holds the ref, from our client id, and the
+        permId (when both known) matches. An orderRef alone proves nothing."""
+        ref = str(ref or "")
+        try:
+            rec = self.orders.lookup(ref) if ref else None
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            perm, cid = int(perm_id or 0), int(client_id)
+        except (TypeError, ValueError):
+            return False
+        return (rec is not None and cid == self.settings.client_id == rec.client_id
+                and (not rec.perm_id or not perm or rec.perm_id == perm))
+
+    def clear_foreign_activity(self, *, by: str) -> int:
+        """Operator clear of the R3 latch (after reviewing the account); entries resume
+        only after the next fully verified refresh."""
+        n = self.orders.clear_foreign(by=by, at=datetime.now(timezone.utc))
+        self.session.unblock_entries("foreign_activity")
+        logger.warning("IBKR foreign activity cleared by %s (%d entries)", by, n)
+        return n
 
     def _spend_limit(self, summary: Any, commits: Decimal, commit_margin: Decimal,
                      holds: Decimal) -> tuple[Decimal | None, Decimal]:

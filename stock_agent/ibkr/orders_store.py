@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS option_route_dark (
   alerted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_fp, route)
 );
+CREATE TABLE IF NOT EXISTS foreign_activity (
+  key TEXT PRIMARY KEY,
+  detail TEXT NOT NULL,
+  at TEXT NOT NULL,
+  cleared_by TEXT,
+  cleared_at TEXT
+);
 """
 
 
@@ -101,7 +108,36 @@ class _RouteLatch:
                              (account_fp, route))
 
 
-class SqliteOrderStore(_PermissionLatch, _RouteLatch):
+class _ForeignLatch:
+    """Lead ruling R3 (owner-declared exclusive trading): an order or execution in the
+    account that this id map did not originate latches "foreign activity". New entries stay
+    refused until an operator clears it (exits are never blocked). Durable: a restart keeps
+    it; a key cleared once stays cleared when the same day's history is re-served."""
+
+    def latch_foreign(self, key: str, detail: str, *, at: datetime) -> bool:
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "INSERT OR IGNORE INTO foreign_activity (key, detail, at) VALUES (?,?,?)",
+                (key, detail, at.isoformat()))
+            return cur.rowcount == 1
+
+    def foreign_open(self) -> list[tuple[str, str, str]]:
+        """Uncleared (key, detail, at), oldest first."""
+        return [tuple(r) for r in self._db.execute(  # type: ignore[attr-defined]
+            "SELECT key, detail, at FROM foreign_activity WHERE cleared_at IS NULL ORDER BY at, key")]
+
+    def clear_foreign(self, *, by: str, at: datetime) -> int:
+        """Operator clear (the operator has reviewed the account): every open latch."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear foreign activity")
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE foreign_activity SET cleared_by=?, cleared_at=? WHERE cleared_at IS NULL",
+                (str(by), at.isoformat()))
+            return cur.rowcount
+
+
+class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:

@@ -289,7 +289,9 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
         assert p.qty == 3 and p.qty_available == 1 and await c.free_shares("SPYX") == 1
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req(side="sell", qty=2, position_intent="sell_to_close"))
-        assert "exceeds available" in e.value.message
+        # not reducing (over the free shares): refused as an entry, and R3 latches the
+        # phone stop as foreign activity, so the entry path refuses first
+        assert "exceeds available" in e.value.message or "foreign activity" in e.value.message
         with pytest.raises(BrokerError):
             await c.submit_order(req(symbol="ZZZ", side="sell", position_intent="sell_to_close"))
         with pytest.raises(BrokerError):

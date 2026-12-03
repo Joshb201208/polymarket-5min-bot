@@ -228,6 +228,7 @@ class MiniIB:
             raise ConnectionRefusedError("502 synthetic")
         self.connected = True
         self.client_id = clientId
+        self.client.clientId = clientId          # ib_async: Client.clientId of this socket
         self.account_subscribed = bool(account) or len(self.accounts) == 1
         if self.account_subscribed:
             acct = account or self.accounts[0]
