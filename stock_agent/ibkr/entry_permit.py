@@ -141,8 +141,8 @@ class ExecBook:
             fee = abs(Decimal(str(amount)))
         except (ArithmeticError, ValueError):
             return
-        if not fee.is_finite():
-            return
+        if not fee.is_finite() or fee >= Decimal("1e300"):   # ib_async UNSET_DOUBLE: no fee yet;
+            return                                            # the order's fee reserve stays held
         e = self.execs.get(base)
         if e is not None and e.side != "FIX":
             if rev == e.rev:

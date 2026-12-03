@@ -39,6 +39,7 @@ from stock_agent.ibkr.ib_types import Contract, Order
 from stock_agent.ibkr.errors import error_kind
 from stock_agent.ibkr.mapping import (
     OWN,
+    UNSET_ABOVE,
     WORKING_AT_IBKR,
     StopExpectation,
     StopProof,
@@ -105,10 +106,6 @@ def probe_price(q: Any, now: datetime, ticket: dict[str, Any]) -> tuple[Decimal 
     return price, ""
 
 
-def _dec(x: float) -> Decimal:
-    return Decimal(str(x))
-
-
 def _usd(summary: Any, tag: str) -> Decimal | None:
     """A summary amount carried explicitly as USD (lead addendum 2); else None."""
     row = summary.rows.get((tag, "USD"))
@@ -138,11 +135,22 @@ def _norm_regime(raw: str) -> str | None:
 
 
 def _dec(v: Any) -> Decimal | None:
+    """A finite, set number; None for absent, non-finite or ib_async's UNSET_DOUBLE/UNSET_INTEGER."""
     try:
         d = Decimal(str(v))
     except (ArithmeticError, ValueError, TypeError):
         return None
-    return d if d.is_finite() else None
+    return d if d.is_finite() and abs(d) < Decimal(str(UNSET_ABOVE)) else None
+
+
+PRICE_BOUND = Decimal("1e9")
+
+
+def _price(v: Any) -> Decimal | None:
+    """The one bound every cost/fee/margin computation uses: a positive price below
+    PRICE_BOUND, else None (unbounded: the caller refuses or prices nothing)."""
+    p = _dec(v)
+    return p if p is not None and 0 < p < PRICE_BOUND else None
 
 
 def _data_path(config: Any, name: str) -> Path | None:
@@ -704,12 +712,8 @@ class IbkrClient:
         (Order.filledQuantity; ib_async's completed OrderStatus.filled is always 0)."""
         o = t.order
         perm = int(getattr(o, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
-        try:
-            fq = Decimal(str(getattr(o, "filledQuantity", None)))
-            total = Decimal(str(o.totalQuantity))
-        except (InvalidOperation, TypeError, ValueError):
-            return None
-        if not perm or not fq.is_finite() or fq < 0 or fq > total:
+        fq, total = _dec(getattr(o, "filledQuantity", None)), _dec(o.totalQuantity)
+        if not perm or fq is None or total is None or fq < 0 or fq > total:
             return None
         return {"perm": perm, "status": str(t.orderStatus.status or ""), "filled": fq,
                 "con": int(getattr(t.contract, "conId", 0) or 0), "account": getattr(o, "account", "") or "",
@@ -935,7 +939,7 @@ class IbkrClient:
             if debit and status in {"Cancelled", "ApiCancelled", "Inactive"} and bound is not None:
                 # remaining is no longer working, but a last fill can race the cancel
                 left = _dec(st.remaining) or Decimal(0)
-                lmt = abs(_dec(o.lmtPrice) or Decimal(0))
+                lmt = _price(abs(_dec(o.lmtPrice) or Decimal(0))) or Decimal(0)
                 if left > 0 and lmt > 0:
                     mult = (Decimal(100) if getattr(trade.contract, "secType", "") == "BAG"
                             else _dec(getattr(trade.contract, "multiplier", "") or 1) or Decimal(1))
@@ -1281,7 +1285,8 @@ class IbkrClient:
                 or int(f.execution.permId or 0) != perm or int(f.execution.orderId or 0) != oid
                 or (f.execution.orderRef or "") != ref or not float(f.execution.price or 0) > 0
                 or f.execution.time is None or f.execution.time < at for f in mine) \
-                or sum(Decimal(str(f.execution.shares)) for f in mine) != 1:
+                or any(_dec(f.execution.shares) is None for f in mine) \
+                or sum(_dec(f.execution.shares) for f in mine) != 1:
             raise no(f"no current one-share fill of the probe {ref} in this account and contract")
         held = [p for p in positions if p.account == self.account and float(p.position)]
         if len(held) != 1 or int(getattr(held[0].contract, "conId", 0) or 0) != con or float(held[0].position) != 1:
@@ -1441,13 +1446,15 @@ class IbkrClient:
             return Decimal(0), Decimal(0)
         lmt = _dec(t.order.lmtPrice)
         if getattr(t.contract, "secType", "") == "BAG":
-            if lmt is None or abs(lmt) > Decimal("1e9"):
+            lmt = Decimal(0) if lmt == 0 else _price(abs(lmt)) if lmt is not None else None
+            if lmt is None:
                 return None
-            debit = left * abs(lmt) * 100
-            return debit + stock_fee_reserve(left, abs(lmt) * 100, _fee_minimum()), debit
+            debit = left * lmt * 100
+            return debit + stock_fee_reserve(left, lmt * 100, _fee_minimum()), debit
         if t.order.action != "BUY":
             return Decimal(0), Decimal(0)
-        if lmt is None or lmt <= 0 or lmt > Decimal("1e9"):
+        lmt = _price(lmt)
+        if lmt is None:
             return None
         mult = _dec(getattr(t.contract, "multiplier", "") or 1) or Decimal(1)
         notional = left * lmt * mult
@@ -1900,8 +1907,8 @@ class IbkrClient:
         """Maintenance an opening stock order adds (risk_manager's rate table), plus its fee."""
         if order.action != "BUY":
             return Decimal(0)
-        q, lmt = _dec(order.totalQuantity), _dec(order.lmtPrice)
-        if q is None or lmt is None or q <= 0 or lmt <= 0:
+        q, lmt = _dec(order.totalQuantity), _price(order.lmtPrice)
+        if q is None or lmt is None or q <= 0:
             return None
         from stock_agent.risk_manager import _maintenance_rate
         return q * lmt * _maintenance_rate(symbol, lmt) + stock_fee_reserve(q, lmt, _fee_minimum())
@@ -1917,14 +1924,14 @@ class IbkrClient:
         q = _dec(qty)
         if q is None or q <= 0:
             return None
-        px = next((p for p in (_dec(limit), _dec(getattr(order, "lmtPrice", None)), _dec(getattr(order, "auxPrice", None)))
-                   if p is not None and 0 < p < Decimal("1e9")), Decimal(0))
+        px = next((p for p in (_price(limit), _price(getattr(order, "lmtPrice", None)),
+                               _price(getattr(order, "auxPrice", None))) if p is not None), Decimal(0))
         return stock_fee_reserve(q, px, _fee_minimum())
 
     @staticmethod
     def _buy_cost(qty: Any, limit: Any) -> Decimal | None:
-        q, lmt = _dec(qty), _dec(limit)
-        if q is None or lmt is None or q <= 0 or lmt <= 0:
+        q, lmt = _dec(qty), _price(limit)
+        if q is None or lmt is None or q <= 0:
             return None
         return q * lmt + stock_fee_reserve(q, lmt, _fee_minimum())
 
@@ -2228,8 +2235,8 @@ class IbkrClient:
         if (raw is None or raw["status"] not in WORKING_AT_IBKR or server_status(t) not in WORKING_AT_IBKR
                 or str(t.orderStatus.status or "") not in WORKING_AT_IBKR):
             return None
-        total, aux, filled = _dec(o.totalQuantity), _dec(o.auxPrice), _dec(raw["filled"] or 0)
-        if any(v is None or not v.is_finite() for v in (total, aux, filled)) or total <= 0 or aux <= 0 \
+        total, aux, filled = _dec(o.totalQuantity), _price(o.auxPrice), _dec(raw["filled"] or 0)
+        if any(v is None for v in (total, aux, filled)) or total <= 0 \
                 or not 0 <= filled < total:
             return None
         rem = total - filled
