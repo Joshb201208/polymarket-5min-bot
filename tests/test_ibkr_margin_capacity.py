@@ -55,10 +55,12 @@ def test_reg_t_reported_stock_power_is_not_options_money_or_liquidation_headroom
 
 
 def test_cash_and_portfolio_margin_do_not_inherit_stock_or_sma_leverage():
-    cash = map_account(rows(**{"TradingType-S": "Cash", "TotalCashValue": "6000", "SMA": None}), at=NOW)
+    cash = map_account(rows(**{"TradingType-S": "Cash", "TotalCashValue": "6000", "SMA": None,
+                               "GrossPositionValue": "0"}), at=NOW)
     assert not cash.margin_enabled_at_broker
     assert cash.margin_capacity.project(NOW, borrowing=True).option_funds == D(300)
-    pm = map_account(rows(**{"TradingType-S": "PortfolioMargin", "SMA": None}), at=NOW)
+    pm = map_account(rows(**{"TradingType-S": "PortfolioMargin", "SMA": None, "TotalCashValue": "6000",
+                             "GrossPositionValue": "0"}), at=NOW)
     assert pm.margin_capacity.regime is MarginRegime.PORTFOLIO
     cap = pm.margin_capacity.project(NOW, borrowing=True)
     assert cap.sma is None and not cap.deficiency(D(122000)) and cap.deficiency(D(99_999))
@@ -71,12 +73,20 @@ def test_cash_and_portfolio_margin_do_not_inherit_stock_or_sma_leverage():
     {"LookAheadExcessLiquidity": "1.7976931348623157E308"},
     {"Cushion": "39.1"},
     {"AccountReady": "false"},
-    {"SMA": None},
     {"LookAheadNextChange": "16:00"},
 ))
 def test_unverified_margin_is_not_a_fallback_cash_or_buying_power_balance(override):
     account = map_account(rows(**override), at=NOW)
     assert account.margin_capacity.project(NOW, borrowing=True) is None
+
+
+def test_reg_t_without_sma_projects_and_a_delivered_sma_still_limits():
+    """F5: SMA absent is not required (AvailableFunds governs); a delivered SMA <= 0 is a
+    deficiency."""
+    projected = map_account(rows(SMA=None), at=NOW).margin_capacity.project(NOW, borrowing=True)
+    assert projected is not None and projected.sma is None and not projected.deficiency(D(122000))
+    spent = map_account(rows(SMA="0"), at=NOW).margin_capacity.project(NOW, borrowing=True)
+    assert spent.deficiency(D(122000))
 
 
 def test_missing_lookahead_after_transition_and_stale_or_foreign_source_cannot_enable_trading():
@@ -98,14 +108,27 @@ def test_projected_deficit_never_gets_floored_to_zero():
 
 
 @pytest.mark.parametrize(("remaining", "paused"), (("3", False), ("2", False), ("1", True), ("0", True),
-                                                   ("-1", False), ("-2", True), (None, True)))
+                                                   ("-1", False), ("-2", True), (None, False)))
 def test_broker_day_trade_counter_keeps_the_last_slot_for_risk(remaining, paused):
     capacity = map_account(rows(DayTradesRemaining=remaining), at=NOW).margin_capacity
     assert capacity.project(NOW, borrowing=True).day_trade_brake() is paused
 
 
+@pytest.mark.parametrize(("equity", "broker", "own", "paused"), (
+    ("24000", None, 1, False), ("24000", None, 2, True), ("24000", "-1", 2, True),   # self-cap under 25k
+    ("24000", "-1", None, False),                         # unknown own count: re-entry check instead
+    ("25000", "-1", 2, False), ("25000", None, 5, False),  # at/above 25k no self-cap
+    ("24000", "3", 2, True), ("24000", "1", 0, True),      # either count limits
+))
+def test_own_day_trade_count_caps_below_25k_even_when_the_broker_says_unlimited(equity, broker, own, paused):
+    nlv = D(equity)
+    values = {"NetLiquidation": equity, "ExcessLiquidity": str(nlv * D(".391")), "DayTradesRemaining": broker}
+    cap = replace(map_account(rows(**values), at=NOW).margin_capacity, own_day_trades=own)
+    assert cap.project(NOW, borrowing=True).day_trade_brake() is paused
+
+
 def test_foreign_cash_allows_only_proved_settled_usd_even_with_positive_other_currency():
-    account = map_account([*rows(), Value("CashBalance", "250", "USD"), Value("CashBalance", "500", "SGD")],
+    account = map_account([*rows(TotalCashValue="1000", GrossPositionValue="0"), Value("CashBalance", "250", "USD"), Value("CashBalance", "500", "SGD")],
                           at=NOW)
     projected = account.margin_capacity.project(NOW, borrowing=True)
     assert projected.foreign_cash_present and projected.option_funds == D(250)
@@ -366,7 +389,7 @@ def test_uncertain_currency_or_capture_does_not_convert_fees(extra):
 
 
 def _regt(**overrides):
-    values = {"CashBalance": "10000", "TotalCashValue": "10000"} | overrides
+    values = {"CashBalance": "10000", "TotalCashValue": "10000", "GrossPositionValue": "0"} | overrides
     return map_account(rows(**values), at=NOW).margin_capacity
 
 
@@ -380,13 +403,23 @@ def test_no_borrow_margin_account_spends_only_broker_settled_cash():
     assert cap.project(NOW, borrowing=True).stock_funds > D(200)   # borrowing on: margin path
 
 
-def test_no_borrow_without_broker_settled_cash_has_no_stock_funds_in_any_regime():
+def test_no_borrow_without_broker_settled_cash_spends_total_cash_capped_by_gross():
+    """F1: with no SettledCash (IBSG) and borrowing off, TotalCashValue and 0.98 x NetLiq -
+    GrossPositionValue limit spending; a settlement schedule or a journal-derived figure is
+    never the limit; without GrossPositionValue there are no funds (unknown is not zero)."""
     for regime in ("REGT", "CASH"):
-        base = rows(SettledCash=None, CashBalance="10000", **{"TradingType-S": regime})
-        data = [*base, Value("SettledCashByDate", "20261215:10000")]
+        base = rows(SettledCash=None, CashBalance="10000", TotalCashValue="10000", GrossPositionValue="0",
+                    **{"TradingType-S": regime})
+        data = [*base, Value("SettledCashByDate", "20261215:500")]
         cap = map_account(data, at=NOW).margin_capacity
         assert cap.settled_cash_source is SettledCashSource.BROKER_SETTLEMENT_SCHEDULE
-        assert cap.project(NOW, borrowing=False) is None
-        derived = map_account(base, at=NOW, unsettled_usd_debits=D(0)).margin_capacity
+        assert cap.project(NOW, borrowing=False).stock_funds == D(10000)
+        derived = map_account(base, at=NOW, unsettled_usd_debits=D(9000)).margin_capacity
         assert derived.settled_cash_source is SettledCashSource.DERIVED_USD_LEDGER
-        assert derived.project(NOW, borrowing=False) is None
+        assert derived.project(NOW, borrowing=False).stock_funds == D(10000)
+        held = map_account(rows(SettledCash=None, TotalCashValue="10000", GrossPositionValue="117000",
+                                **{"TradingType-S": regime}), at=NOW).margin_capacity
+        assert held.project(NOW, borrowing=False).stock_funds == D("2560")   # .98 x 122000 - 117000
+        unknown = map_account(rows(SettledCash=None, TotalCashValue="10000", **{"TradingType-S": regime}),
+                              at=NOW).margin_capacity
+        assert unknown.project(NOW, borrowing=False) is None

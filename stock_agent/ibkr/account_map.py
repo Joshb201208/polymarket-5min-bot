@@ -201,6 +201,7 @@ def map_account(
         usd_ledger_cash=None if broker_settled_seen or (usd_schedule_present and settled is None) else usd_wallet,
         settled_cash_source=settled_source if settled is not None else None,
         no_pending_margin_change=no_pending_change,
+        total_cash=cash, gross_position_value=money("GrossPositionValue"),
     ).with_unsettled_usd_debits(unsettled_usd_debits)
     # Keep raw broker equity/cash even when the detailed capacity is incomplete.
     # No fake Alpaca multiplier, overnight BP, or options-specific buying power.

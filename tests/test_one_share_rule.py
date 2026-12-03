@@ -30,7 +30,7 @@ def _book():
         available=EQUITY, excess=EQUITY, full_initial_margin=D(0), full_maintenance_margin=D(0),
         full_available=EQUITY, full_excess=EQUITY, cushion=D(1), day_trades_remaining=3, ready=True,
         no_pending_margin_change=True, settled_cash_source=SettledCashSource.BROKER_SETTLED_CASH,
-        currency_state="none")
+        currency_state="none", total_cash=EQUITY, gross_position_value=D(0))
     return snapshot(cash="10000", equity="10000", margin_capacity=cap)
 
 

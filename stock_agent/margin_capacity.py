@@ -11,6 +11,10 @@ TRIM_BUFFER = Decimal(".15")
 PORTFOLIO_MARGIN_MIN = Decimal(100_000)
 BORROWING_MIN_EQUITY = Decimal(2_000)
 ACCOUNT_MAX_AGE = timedelta(seconds=210)
+# F1(a) with borrowing off: gross positions may not exceed this share of NetLiq.
+CASH_FUNDED_GROSS = Decimal(".98")
+PDT_EQUITY = Decimal(25_000)
+PDT_MAX_DAY_TRADES = 3
 
 
 class MarginRegime(StrEnum):
@@ -69,6 +73,15 @@ class MarginCapacity:
     usd_ledger_cash: Decimal | None = None
     settled_cash_source: SettledCashSource | None = None
     no_pending_margin_change: bool = False
+    # F1 inputs when the broker sends no SettledCash (IBSG): this read's USD TotalCashValue
+    # and GrossPositionValue. None is unknown, never zero.
+    total_cash: Decimal | None = None
+    gross_position_value: Decimal | None = None
+    # F5: our own day trades in the rolling window from the executions journal, and the
+    # symbols sold today. own_day_trades None: journal not durable; sold_today None: the
+    # journal is unreadable (every buy-back is then treated as a possible round trip).
+    own_day_trades: int | None = None
+    sold_today: frozenset[str] | None = frozenset()
 
     @property
     def fx_to_usd(self) -> dict[str, FxToUsd]:
@@ -121,15 +134,23 @@ class MarginCapacity:
                        or self.equity < BORROWING_MIN_EQUITY)
         initial = min(self.available, self.full_available, ahead_available)
         if cash_funded:
-            # Lead ruling (3 Dec 2026): with borrowing off, in CASH and MARGIN regimes alike,
-            # only the broker's own SettledCash from this read may limit spending. A schedule
-            # or a ledger-derived figure cannot see FX value dates (a T+2 conversion credits
-            # trade-date USD that a T+1 stock buy would overdraw while unsettled).
-            if (self.settled_cash_source is not SettledCashSource.BROKER_SETTLED_CASH
-                    or not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite()):
+            # Lead ruling F1 (3 Dec 2026): with borrowing off the limit is this read's USD
+            # TotalCashValue and 0.98 x NetLiq - GrossPositionValue (IBSG sends no SettledCash;
+            # the adapter's final-send permit applies the full F1 min with commitments, holds
+            # and the 2% NetLiq buffer). The broker's own SettledCash, when sent, is one more
+            # min. A schedule or ledger-derived figure is never a limit here. Residual
+            # (ASSUMPTIONS F1): a pending FX/other credit not yet value-dated can leave a
+            # temporary USD debit until it settles; the cost is interest.
+            values = (self.total_cash, self.gross_position_value)
+            if any(not isinstance(v, Decimal) or not v.is_finite() for v in values):
                 return None
-            initial = min(initial, self.settled_cash)
-        if self.regime == MarginRegime.REG_T and (not isinstance(self.sma, Decimal) or not self.sma.is_finite()):
+            initial = min(initial, self.total_cash, CASH_FUNDED_GROSS * self.equity - self.gross_position_value)
+            if self.settled_cash_source is SettledCashSource.BROKER_SETTLED_CASH:
+                if not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite():
+                    return None
+                initial = min(initial, self.settled_cash)
+        # F5: SMA absent is not required (AvailableFunds governs); a delivered SMA is a limit.
+        if self.sma is not None and (not isinstance(self.sma, Decimal) or not self.sma.is_finite()):
             return None
         excess = min(self.excess, self.full_excess, ahead_excess)
         if self.securities_excess is not None:
@@ -139,6 +160,7 @@ class MarginCapacity:
         return MarginProjection(
             self.regime, max(ZERO, initial), max(ZERO, min(initial, self.buying_power)),
             excess, self.sma, self.day_trades_remaining, self.foreign_cash_present,
+            self.equity, self.own_day_trades,
         )
 
 
@@ -151,6 +173,8 @@ class MarginProjection:
     sma: Decimal | None
     day_trades_remaining: int | None = None
     foreign_cash_present: bool = False
+    equity: Decimal | None = None
+    own_day_trades: int | None = None
 
     def reserve(self, *, funding: Decimal, maintenance: Decimal, equity_drag: Decimal = ZERO) -> "MarginProjection":
         if any(not value.is_finite() or value < ZERO for value in (funding, maintenance, equity_drag)):
@@ -164,13 +188,21 @@ class MarginProjection:
     def deficiency(self, equity: Decimal) -> bool:
         return (
             self.excess <= ZERO
-            or self.regime == MarginRegime.REG_T and (self.sma is None or self.sma <= ZERO)
+            or self.regime == MarginRegime.REG_T and self.sma is not None and self.sma <= ZERO
             or self.regime == MarginRegime.PORTFOLIO and equity < PORTFOLIO_MARGIN_MIN
         )
 
     def day_trade_brake(self) -> bool:
-        """Reserve the final known round trip for a protective exit; -1 is broker-unlimited."""
+        """Reserve the final round trip for a protective exit (F5). A broker count, when
+        sent, limits (-1 is broker-unlimited). Below 25,000 our own journal count also
+        limits to 3 per window, even when the broker says -1; an unknown own count does
+        not pause entries (the re-entry check refuses a new same-day round trip instead)."""
         if self.regime is MarginRegime.CASH:
             return False
         count = self.day_trades_remaining
-        return type(count) is not int or count < -1 or 0 <= count <= 1
+        if count is not None and (type(count) is not int or count < -1 or 0 <= count <= 1):
+            return True
+        if self.equity is None or self.equity >= PDT_EQUITY:
+            return False
+        own = self.own_day_trades
+        return own is not None and (type(own) is not int or own >= PDT_MAX_DAY_TRADES - 1)

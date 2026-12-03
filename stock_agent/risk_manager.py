@@ -11,7 +11,14 @@ from stock_agent.ibkr_options_risk import enabled as ibkr_tier_enabled
 from stock_agent.ibkr_options_risk import tier_policy
 from stock_agent.broker_factory import broker_name
 from stock_agent.ledger import BookSnapshot, OpenOrder
-from stock_agent.margin_capacity import ENTRY_BUFFER, TRIM_BUFFER, MarginCapacity, MarginProjection
+from stock_agent.margin_capacity import (
+    ENTRY_BUFFER,
+    PDT_EQUITY,
+    TRIM_BUFFER,
+    MarginCapacity,
+    MarginProjection,
+    MarginRegime,
+)
 from stock_agent.options_desk_risk import (
     STANDARD_PROFILE,
     DeskRiskContext,
@@ -908,6 +915,11 @@ class RiskManager:
                     return RiskVerdict(False, ("broker_margin_deficit",), projection.totals())
                 if projection.capital.day_trade_brake():
                     return RiskVerdict(False, ("day_trade_reserve",), projection.totals())
+                if (isinstance(cap, MarginCapacity) and cap.regime is not MarginRegime.CASH
+                        and cap.own_day_trades is None and cap.equity < PDT_EQUITY
+                        and (cap.sold_today is None or symbol in cap.sold_today)):
+                    # F5: own count unknown; buying back a symbol sold today is a new round trip
+                    return RiskVerdict(False, ("day_trade_unreconciled",), projection.totals())
             if any(stock.qty < 0 for stock in projection.stocks.values()):
                 return RiskVerdict(False, ("unexpected_short",), projection.totals())
             if projection.option_book_unmatched and kind in {TradeKind.OPTION_OPEN, TradeKind.CASH_SECURED_PUT}:

@@ -102,23 +102,18 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
     snap = _book(world, gw, monkeypatch, tmp_path, epoch_age_days=7 if evidence == "derived" else 0)
     cap = snap.margin_capacity
     assert cap is not None and cap.ready and cap.regime is not None         # rows are realistic
-    if evidence == "settled_by_date" or not margin_enabled:
+    if evidence == "settled_by_date":
         # The schedule exists only on the change-only stream, which no request-scoped read
-        # can vouch for (risk BLOCK on stream amounts): day one with no SettledCash in the
-        # summary and no proven journal has no settled-cash proof, so no cash-only stock BUY.
-        # Borrowing off never spends a journal-derived figure either (lead ruling 3 Dec 2026).
-        if evidence == "settled_by_date":
-            assert cap.settled_cash is None
+        # can vouch for (risk BLOCK on stream amounts): it is never a settled-cash figure.
+        assert cap.settled_cash is None
         if margin_enabled:
             return
-        from stock_agent.risk_manager import RiskManager
-        monkeypatch.setattr(Config, "MARGIN_ENABLED", margin_enabled, raising=False)
-        stock, _ = _intents(world.clock.now())
-        assert not RiskManager(Config).evaluate_trade(snap, stock, now=world.clock.now()).ok
-        return
-    assert cap.settled_cash == D(10_000)
-    if evidence == "derived":
+    else:
+        assert cap.settled_cash == D(10_000)
         assert cap.settled_cash_source == "derived_usd_ledger"             # labelled, never hard-coded
+    # Borrowing off (lead ruling F1): no SettledCash from IBSG, so this read's TotalCashValue
+    # and 0.98 x NetLiq - GrossPositionValue fund the small entries; neither the schedule
+    # nor the derived figure is the limit.
     now = world.clock.now()
     assert cap.project(now, borrowing=margin_enabled, flat=True) is not None   # usable, "0" is not 1970
     monkeypatch.setattr(Config, "MARGIN_ENABLED", margin_enabled, raising=False)

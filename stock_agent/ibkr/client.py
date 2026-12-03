@@ -650,7 +650,6 @@ class IbkrClient:
             at = min(await self._check_clock(), sent_at).astimezone(timezone.utc)
             account = self._map(rows, at)
             gaps = proof_gaps(summary)
-            self._check_settled_cash(summary)
             if (why := self.stream.reason()) is not None:
                 gaps.append(why)
             cap = getattr(account, "margin_capacity", None)
@@ -807,17 +806,6 @@ class IbkrClient:
         if self.session.permit is not None:
             self.session.account_unproven(f"capital event since the account refresh ({why})", quiet=True)
 
-    def _check_settled_cash(self, summary: Any) -> None:
-        """With borrowing off, only this summary's SettledCash USD can fund a buy (lead
-        ruling, 3 Dec 2026); without it those buys are unavailable: alert once."""
-        if ("SettledCash", "USD") in summary.rows:
-            self.session._marker_alerted.discard("settled_cash_unavailable")
-            return
-        self.session._say("critical", "IBKR settled cash not reported",
-                          "The account summary has no USD SettledCash, so buys without borrowing "
-                          "are unavailable (no other figure stands in for it). Exits are unaffected.",
-                          "settled_cash_unavailable")
-
     def _map(self, rows: list[Any], at: datetime):
         mapper = self._account_mapper
         if mapper is None:
@@ -836,7 +824,22 @@ class IbkrClient:
             # F2: the stream's initial $LEDGER- batch is the only "none" proof
             account = account.model_copy(update={"margin_capacity": dataclasses.replace(
                 cap, currency_state=self.stream.currency_state())})
+        if (cap := getattr(account, "margin_capacity", None)) is not None:
+            account = account.model_copy(update={"margin_capacity": self._with_day_trades(cap, at)})
         return account
+
+    def _with_day_trades(self, cap: Any, at: datetime) -> Any:
+        """F5: our own day-trade count (durable journal only; else unknown) and today's sold
+        symbols (today's executions are journalled from reqExecutions on every refresh)."""
+        from stock_agent.ibkr import day_trades
+
+        try:
+            trades, sold = day_trades.count(self.fills.activities(), at)
+        except Exception:  # noqa: BLE001 - an unreadable journal is unknown, never zero
+            logger.warning("IBKR day-trade count unavailable: fill journal unreadable")
+            return dataclasses.replace(cap, own_day_trades=None, sold_today=None)
+        durable = getattr(self.fills, "persistent", False) is True
+        return dataclasses.replace(cap, own_day_trades=trades if durable else None, sold_today=sold)
 
     def accrued_usd(self) -> dict[str, Decimal | None]:
         """AccruedCash (month-to-date interest) and AccruedDividend (declared, unpaid), USD

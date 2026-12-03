@@ -60,8 +60,9 @@ def _funds(account, now):
 
 
 def test_summary_without_settled_cash_never_borrows_a_stale_stream_value():
-    """Risk's case: the fresh summary omits SettledCash, the stream still holds 10000 from
-    connect, cash totals agree, and 360 s later the old code still granted 10000."""
+    """Risk's case: the fresh summary omits SettledCash while the stream still holds 10000
+    from connect. The funds come from this summary (F1: TotalCashValue and 0.98 x NetLiq -
+    GrossPositionValue), never from the stale stream SettledCash."""
     async def go():
         ib, c = await _connected()
         fresh = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
@@ -69,7 +70,8 @@ def test_summary_without_settled_cash_never_borrows_a_stale_stream_value():
         ib.now += timedelta(seconds=360)
         account = await c.get_account()
         assert ("SettledCash", "USD") not in {(r.tag, r.currency) for r in c._account_rows}
-        assert _funds(account, ib.now) is None          # no settled-cash proof: no stock funds
+        assert account.margin_capacity.settled_cash is None     # the stream value is not used
+        assert _funds(account, ib.now) == 9800                  # .98 x 10000 - 0 from the summary
         await c.aclose()
     run(go())
 
@@ -498,7 +500,9 @@ def test_timed_out_then_successful_refresh_uses_only_its_own_rows():
 # ------------------------------------------------------------------ settled cash (lead ruling)
 
 
-def test_missing_settled_cash_alerts_once_and_clears_when_reported():
+def test_missing_settled_cash_is_not_an_alert_and_still_proves_the_account():
+    """F1: IBSG never sends SettledCash; the permit comes from the summary's other
+    amounts, so its absence is the normal case, not a critical page on every refresh."""
     async def go():
         ib, c = await _connected()
         alerts = []
@@ -506,11 +510,7 @@ def test_missing_settled_cash_alerts_once_and_clears_when_reported():
         ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
         await c.get_account()
         await c.get_account()
-        assert [a[3] for a in alerts] == ["ibkr:settled_cash_unavailable"]
-        ib.summary_values = None
-        await c.get_account()
-        ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
-        await c.get_account()
-        assert [a[3] for a in alerts].count("ibkr:settled_cash_unavailable") == 2
+        assert alerts == []
+        assert c.session.account_proof_reason() is None
         await c.aclose()
     run(go())
