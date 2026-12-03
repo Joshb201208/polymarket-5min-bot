@@ -207,13 +207,32 @@ def _associated(o: Any, rec_ref: str, order_id: Any, perm_id: Any) -> str:
     return "yes" if id_hit and not id_clash else "conflict"
 
 
-def _semantic_ok(t: Any, legs: list[tuple[int, str, Decimal]], limit: Any) -> bool:
+def _non_guaranteed(o: Any) -> bool:
+    """True if smartComboRoutingParams asks for a non-guaranteed combo (or is unreadable)."""
+    params = getattr(o, "smartComboRoutingParams", None)
+    if params in (None, []):
+        return False
+    try:
+        return any(_str(getattr(p, "tag", "")).lower() == "nonguaranteed"
+                   and _str(getattr(p, "value", "")).strip().lower() not in ("0", "false", "") for p in params)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _semantic_ok(t: Any, legs: list[tuple[int, str, Decimal]], limits: Iterable[Any], symbol: str) -> bool:
+    """Semantic cross-check of an identity-matched readback. Broker-filled fields are
+    ignored; ``limits`` = the recorded limit and, during a reprice, the previous one
+    (harness L3: TWS may still report the old limit until the modify is acked)."""
     try:
         c, o = t.contract, t.order
-        lim, want = _num(getattr(o, "lmtPrice", None)), _num(limit)
+        lim = _num(getattr(o, "lmtPrice", None))
+        wants = {w for w in (_num(x) for x in limits) if w is not None}
         return (_str(getattr(c, "secType", "")) == "BAG" and _legs_semantic(c) == legs
+                and _str(getattr(c, "symbol", "")) == symbol and _str(getattr(c, "exchange", "")) == "SMART"
+                and all(_str(getattr(cl, "exchange", "")) == "SMART" for cl in c.comboLegs)
                 and _str(o.action) == "BUY" and _num(o.totalQuantity) == 1 and _str(o.orderType) == "LMT"
-                and lim is not None and want is not None and lim == want and _str(o.tif) == "DAY")
+                and lim is not None and lim in wants and _str(o.tif) == "DAY"
+                and getattr(o, "outsideRth", False) is not True and not _non_guaranteed(o))
     except Exception:  # noqa: BLE001
         return False
 
@@ -229,8 +248,8 @@ class OwnOrders:
 def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any], *,
                in_account: Callable[[Any], bool], terminal: Callable[[Any], bool]) -> OwnOrders:
     """Classify the working non-STK orders by durable identity (never by shape).
-    ``close`` is the durable close record: {ref, order_id, perm_id, limit} of the LAST
-    close sent (None if no close was ever sent)."""
+    ``close`` is the durable close record {ref, order_id, perm_id, limit, prev_limit,
+    status, tries, session} of the LAST close (None if no close was ever sent)."""
     rec = lane.get("record") or {}
     pins = op._pins(lane)  # noqa: SLF001 - same module family
     if pins is None:
@@ -249,11 +268,12 @@ def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades:
             if a_open == "conflict" or a_close == "conflict":
                 return OwnOrders(mismatch="a working order carries a probe ref or id without a clean match")
             if a_open == "yes":
-                if not _semantic_ok(t, open_legs, rec.get("limit")):
+                if not _semantic_ok(t, open_legs, [rec.get("limit")], _str(rec.get("underlying"))):
                     return OwnOrders(mismatch="the working probe open BAG differs from the record")
                 found_open.append(t)
             elif a_close == "yes":
-                if not _semantic_ok(t, close_legs, close.get("limit")):
+                if not _semantic_ok(t, close_legs, [close.get("limit"), close.get("prev_limit")],
+                                    _str(rec.get("underlying"))):
                     return OwnOrders(mismatch="the working probe close BAG differs from the close record")
                 found_close.append(t)
             else:
@@ -265,7 +285,8 @@ def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades:
     return OwnOrders(found_open[0] if found_open else None, found_close[0] if found_close else None, foreign)
 
 
-CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close sends (first + replacements) per session
+CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close RECORDS (first + replacements) per NY session
+CLOSE_RESEND_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Inactive"})
 
 
 @dataclass(frozen=True)
@@ -275,13 +296,59 @@ class LadderStep:
     order_id: int | None = None  # the working close to modify (replace)
 
 
-def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any], *,
+@dataclass(frozen=True)
+class CloseEvidence:
+    """Fresh broker evidence about the RECORDED close (lead ruling L1): from an open-orders
+    or completed-orders response read in this decision, never inferred from absence."""
+    order_id: Any
+    perm_id: Any
+    status: Any                  # orderStatus.status as reported
+    filled: Any                  # cumulative filled quantity as reported
+    fresh: Any                   # True only if read in this decision's fresh round
+    executions_since_record: Any  # executions for the close ids OR either leg conId since the record
+
+
+def _tries(close: Mapping[str, Any] | None, session: str) -> int | None:
+    if close is None or close.get("session") != session:
+        return 0
+    t = close.get("tries")
+    return t if type(t) is int and t >= 0 else None
+
+
+def _resend_proven(close: Mapping[str, Any], ev: CloseEvidence | None) -> str:
+    """'' if the recorded close is broker-confirmed terminal with a present zero fill and no
+    executions since the record; else why not."""
+    if not isinstance(ev, CloseEvidence) or ev.fresh is not True:
+        return "no fresh broker status for the recorded close"
+    oid, pid = _pos_int(close.get("order_id")), _pos_int(close.get("perm_id"))
+    if oid is None or pid is None or _pos_int(ev.order_id) != oid or _pos_int(ev.perm_id) != pid:
+        return "broker status is not for the recorded close's orderId + permId"
+    if not isinstance(ev.status, str) or ev.status not in CLOSE_RESEND_STATUSES:
+        return f"recorded close status {ev.status!r} is not Cancelled/ApiCancelled/Inactive"
+    f = ev.filled if isinstance(ev.filled, (int, float, Decimal)) else None
+    if f is None or _num(f) != 0:
+        return "recorded close fill is not a present zero"
+    if type(ev.executions_since_record) is not int or ev.executions_since_record != 0:
+        return "executions seen since the close record"
+    return ""
+
+
+def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any],
+                      positions: Iterable[Any], *, account: str, session: str,
                       in_account: Callable[[Any], bool], terminal: Callable[[Any], bool],
-                      tries_this_session: int, want_close: bool, want_reprice: bool) -> LadderStep:
-    """X1/B1 close ladder decision (RTH, lmt <= 0). Recognition is identity-based
-    (own_orders), so a working close read back after a restart with broker-filled fields
-    is OUR close: no second close is sent; a reprice modifies that orderId and counts as a
-    try. Any mismatch or a foreign working option order = no send (hold / alert)."""
+                      want_close: bool, want_reprice: bool, journal_holds_pair: bool,
+                      evidence: CloseEvidence | None = None) -> LadderStep:
+    """X1/B1 close ladder decision (RTH, lmt <= 0); lead rulings L1-L3 (3 Dec).
+    - Our working close is recognised by identity (own_orders), so a readback with
+      broker-filled fields is OURS: no second close; a reprice modifies that orderId and
+      the caller records it ({limit, prev_limit, tries+1}, fsynced) BEFORE the modify.
+    - Once a close record exists and it is not working, a new close is sent ONLY if fresh
+      broker evidence shows that exact orderId + permId Cancelled/ApiCancelled/Inactive
+      with a present zero fill and no executions since the record, the journal shows the
+      +1/-1 pair and fresh positions are exactly +1/-1. Anything else (not visible,
+      Filled while the lane is still open, unknown status, nonzero/missing fill,
+      positions or journal disagreeing) = HOLD + critical alert, zero orders.
+    - The six-try cap counts close RECORDS in this session (close["tries"])."""
     if lane.get("status") != "open":
         return LadderStep("wait", f"lane is {lane.get('status')}")
     own = own_orders(lane, close, trades, in_account=in_account, terminal=terminal)
@@ -289,21 +356,31 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
         return LadderStep("hold", own.mismatch)
     if own.foreign or own.open_trade is not None:
         return LadderStep("hold", "a non-probe or open option order is working while closing")
-    if type(tries_this_session) is not int or tries_this_session < 0:
-        return LadderStep("hold", "close try counter malformed")
+    tries = _tries(close, session)
+    if tries is None or not isinstance(session, str) or not session:
+        return LadderStep("hold", "close record try counter or session malformed")
     if own.close_trade is not None:
         if not want_reprice:
             return LadderStep("wait", "our close is working")
-        if tries_this_session >= CLOSE_TRIES_PER_SESSION:
-            return LadderStep("exhausted", "6 close tries used this session")
+        if tries >= CLOSE_TRIES_PER_SESSION:
+            return LadderStep("exhausted", "6 close tries recorded this session")
         oid = _pos_int(getattr(own.close_trade.order, "orderId", None))
         if oid is None:
             return LadderStep("hold", "our working close has no orderId to modify")
         return LadderStep("replace", order_id=oid)
+    if close is not None:
+        why = _resend_proven(close, evidence)
+        if why:
+            return LadderStep("hold", f"{why}; no second close")
     if not want_close:
         return LadderStep("wait")
-    if tries_this_session >= CLOSE_TRIES_PER_SESSION:
-        return LadderStep("exhausted", "6 close tries used this session")
+    if journal_holds_pair is not True:
+        return LadderStep("hold", "fill journal does not show the +1/-1 pair; no close sent")
+    held, pins = held_non_stk(positions, account), op._pins(lane)  # noqa: SLF001
+    if held is None or pins is None or held != {pins[0]: Decimal(1), pins[1]: Decimal(-1)}:
+        return LadderStep("hold", "fresh positions are not exactly the +1/-1 pair; no close sent")
+    if tries >= CLOSE_TRIES_PER_SESSION:
+        return LadderStep("exhausted", "6 close tries recorded this session")
     return LadderStep("send")
 
 
@@ -345,6 +422,6 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
     return op.working_match(as_sent, [w], {})
 
 
-__all__ = ["CLOSE_TRIES_PER_SESSION", "LadderStep", "OwnOrders", "close_ladder_step", "close_permitted",
-           "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
-           "working_from_trade"]
+__all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
+           "close_ladder_step", "close_permitted", "held_non_stk", "m9_probe_explains", "open_permitted",
+           "own_orders", "shape_violations", "working_from_trade"]

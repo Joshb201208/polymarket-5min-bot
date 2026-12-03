@@ -218,7 +218,8 @@ def test_open_permitted_is_the_m9_shape_at_send_time():
 
 # --- lifecycle identity and the close ladder (lead ruling 3 Dec 21:33 (3)) ----------------
 
-CLOSE_REC = {"ref": "sa-oprobe-close-1", "order_id": 31, "perm_id": 55, "limit": "-0.40"}
+CLOSE_REC = {"ref": "sa-oprobe-close-1", "order_id": 31, "perm_id": 55, "limit": "-0.40", "prev_limit": None,
+             "status": "working", "tries": 1, "session": "2026-12-08"}
 YES, NO = (lambda o: True), (lambda o: False)
 
 
@@ -243,9 +244,19 @@ def close_rb(**kw):
     return readback(CLOSE_LEGS, **args)
 
 
-def step(trades, *, tries=0, want_close=True, want_reprice=False, lane=None, close=CLOSE_REC, terminal=NO):
-    return h.close_ladder_step(lane or _lane("open"), close, trades, in_account=YES, terminal=terminal,
-                               tries_this_session=tries, want_close=want_close, want_reprice=want_reprice)
+SESSION = "2026-12-08"
+CANCELLED = h.CloseEvidence(order_id=31, perm_id=55, status="Cancelled", filled=0.0, fresh=True,
+                            executions_since_record=0)
+
+
+def step(trades, *, tries=None, want_close=True, want_reprice=False, lane=None, close=CLOSE_REC, terminal=NO,
+         journal=True, positions=None, evidence=None, session=SESSION):
+    if tries is not None and close is not None:
+        close = dict(close, tries=tries)
+    return h.close_ladder_step(lane or _lane("open"), close, trades, HELD if positions is None else positions,
+                               account=ACCT, session=session, in_account=YES, terminal=terminal,
+                               want_close=want_close, want_reprice=want_reprice, journal_holds_pair=journal,
+                               evidence=evidence)
 
 
 def test_restart_working_close_with_broker_fields_recognised_no_second_close():
@@ -255,15 +266,83 @@ def test_restart_working_close_with_broker_fields_recognised_no_second_close():
     assert step([rb]).action == "wait"                                   # never a second close
 
 
-def test_restart_close_reprice_within_six_try_cap():
+def test_restart_close_reprice_within_six_try_cap_counts_records():
     rb = close_rb()
     for tries in range(h.CLOSE_TRIES_PER_SESSION):
         s = step([rb], tries=tries, want_reprice=True)
         assert (s.action, s.order_id) == ("replace", 31)
     assert step([rb], tries=6, want_reprice=True).action == "exhausted"
-    assert step([], tries=6).action == "exhausted"
-    assert step([]).action == "send"
+    assert step([], tries=6, evidence=CANCELLED).action == "exhausted"
+    assert step([], tries=6, evidence=CANCELLED, session="2026-12-09").action == "send"   # new session
+    assert step([], evidence=CANCELLED).action == "send"
     assert step([], close=None).action == "send"
+    assert step([], tries=True).action == "hold"
+
+
+def test_sent_but_not_yet_visible_close_is_hold():
+    assert step([]).action == "hold"                                     # L1: absence proves nothing
+    assert step([], close=dict(CLOSE_REC, status="pending_send", perm_id=None)).action == "hold"
+
+
+@pytest.mark.parametrize("ev", [
+    None,
+    h.CloseEvidence(31, 55, "Filled", 1.0, True, 2),                     # Filled, lane not yet closed
+    h.CloseEvidence(31, 55, "Cancelled", 0.0, False, 0),                 # not fresh
+    h.CloseEvidence(31, 56, "Cancelled", 0.0, True, 0),                  # another permId
+    h.CloseEvidence(32, 55, "Cancelled", 0.0, True, 0),                  # another orderId
+    h.CloseEvidence(31, 55, "PendingCancel", 0.0, True, 0),
+    h.CloseEvidence(31, 55, "", 0.0, True, 0),
+    h.CloseEvidence(31, 55, "Cancelled", 1.0, True, 0),                  # partial fill then cancel
+    h.CloseEvidence(31, 55, "Cancelled", None, True, 0),                 # missing fill
+    h.CloseEvidence(31, 55, "Cancelled", float("nan"), True, 0),
+    h.CloseEvidence(31, 55, "Cancelled", 1.7976931348623157e308, True, 0),
+    h.CloseEvidence(31, 55, "Cancelled", "0", True, 0),
+    h.CloseEvidence(31, 55, "Cancelled", False, True, 0),
+    h.CloseEvidence(31, 55, "Cancelled", 0.0, True, 1),                  # a leg execution since the record
+    h.CloseEvidence(31, 55, "Cancelled", 0.0, True, None),
+    h.CloseEvidence(31, 55, "Cancelled", 0.0, 1, 0),
+])
+def test_recorded_close_not_proven_unfilled_is_hold(ev):
+    assert step([], evidence=ev).action == "hold"
+
+
+def test_filled_close_with_lagging_positions_never_sends_a_second_close():
+    filled = h.CloseEvidence(31, 55, "Filled", 1.0, True, 2)
+    assert step([], evidence=filled).action == "hold"                    # positions still show +1/-1
+    assert step([], evidence=filled, positions=[]).action == "hold"
+
+
+def test_resend_needs_journal_and_fresh_positions_pair():
+    for st in ("Cancelled", "ApiCancelled", "Inactive"):
+        ev = h.CloseEvidence(31, 55, st, 0, True, 0)
+        assert step([], evidence=ev).action == "send"
+        assert step([], evidence=ev, journal=False).action == "hold"
+        assert step([], evidence=ev, positions=[pos(LONG, 1.0)]).action == "hold"
+        assert step([], evidence=ev, positions=[]).action == "hold"
+    assert step([], close=None, journal=1).action == "hold"
+    assert step([], close=None, positions=[pos(LONG, 1.0), pos(SHORT, -1.0), pos(999, 1.0)]).action == "hold"
+
+
+def test_reprice_is_a_recorded_transition_old_or_new_limit_only():
+    repriced = dict(CLOSE_REC, limit="-0.30", prev_limit="-0.40", tries=2)
+    assert step([close_rb(lmt=-0.40)], close=repriced).action == "wait"   # modify not yet acked
+    assert step([close_rb(lmt=-0.30)], close=repriced).action == "wait"
+    assert step([close_rb(lmt=-0.20)], close=repriced).action == "hold"   # unrecorded limit
+    assert step([close_rb(lmt=-0.30)]).action == "hold"                   # no recorded reprice
+
+
+def test_readback_routing_and_session_semantics_checked():
+    for mutate in (lambda t: setattr(t.order, "outsideRth", True),
+                   lambda t: setattr(t.contract, "symbol", "NVDA"),
+                   lambda t: setattr(t.contract, "exchange", "CBOE"),
+                   lambda t: setattr(t.contract.comboLegs[0], "exchange", "CBOE"),
+                   lambda t: setattr(t.order, "smartComboRoutingParams", [TagValue("NonGuaranteed", "1")])):
+        rb = close_rb()
+        mutate(rb)
+        assert step([rb]).action == "hold"
+    rb = close_rb()
+    rb.order.smartComboRoutingParams = [TagValue("NonGuaranteed", "0")]
+    assert step([rb]).action == "wait"
 
 
 def test_stocks_stay_paused_until_the_close_is_terminal():
