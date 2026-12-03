@@ -73,6 +73,42 @@ class MemoryOrderStore:
         return sorted(((k, v[0], v[1]) for k, v in self.__dict__.get("foreign", {}).items() if v[2] is None),
                       key=lambda r: (r[2], r[0]))
 
+    # R2 write-ahead entry intents and adapter state (process memory only)
+    def reserve_intent(self, client_order_id: str, cost: Any, margin: Any, *, at: datetime) -> None:
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        self.__dict__.setdefault("intents", []).append([client_order_id, cost, margin, None])
+
+    def open_intents(self) -> dict[str, tuple[Any, Any]]:
+        out: dict[str, tuple[Any, Any]] = {}
+        for ref, cost, margin, done in self.__dict__.get("intents", []):
+            if done is None:
+                c0, m0 = out.get(ref, (0, 0))
+                out[ref] = (c0 + cost, m0 + margin)
+        return out
+
+    def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+        n = 0
+        for row in self.__dict__.get("intents", []):
+            if row[0] == client_order_id and row[3] is None:
+                row[3], n = why, n + 1
+        return n
+
+    def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear an intent")
+        n = 0
+        for row in self.__dict__.get("intents", []):
+            if row[3] is None and (client_order_id is None or row[0] == client_order_id):
+                row[3], n = f"operator {by}", n + 1
+        return n
+
+    def put_state(self, key: str, value: str, *, at: datetime) -> None:
+        self.__dict__.setdefault("state", {})[key] = value
+
+    def get_state(self, key: str) -> str | None:
+        return self.__dict__.get("state", {}).get(key)
+
     def clear_foreign(self, *, by: str, at: datetime) -> int:
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear foreign activity")

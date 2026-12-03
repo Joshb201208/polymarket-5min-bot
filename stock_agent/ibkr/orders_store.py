@@ -14,6 +14,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 _SCHEMA = """
@@ -42,6 +43,21 @@ CREATE TABLE IF NOT EXISTS option_route_dark (
   at TEXT NOT NULL,
   alerted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_fp, route)
+);
+CREATE TABLE IF NOT EXISTS entry_intents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_order_id TEXT NOT NULL,
+  cost TEXT NOT NULL,
+  margin TEXT NOT NULL,
+  at TEXT NOT NULL,
+  resolved_by TEXT,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS entry_intents_ref ON entry_intents(client_order_id);
+CREATE TABLE IF NOT EXISTS adapter_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS foreign_activity (
   key TEXT PRIMARY KEY,
@@ -137,7 +153,58 @@ class _ForeignLatch:
             return cur.rowcount
 
 
-class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch):
+class _EntryIntents:
+    """Lead ruling R2: the all-in reservation of every non-reducing order, committed
+    (synchronous=FULL) before the socket send. An intent stays a commitment across
+    restarts and days until IBKR positively shows the order (by our order id / permId:
+    open, executed or terminal) or an operator clears it. Also the adapter's small
+    durable state blobs (the execution hold book)."""
+
+    def reserve_intent(self, client_order_id: str, cost: Decimal, margin: Decimal, *, at: datetime) -> None:
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        with self._lock:  # type: ignore[attr-defined]
+            self._db.execute(  # type: ignore[attr-defined]
+                "INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
+                (client_order_id, str(cost), str(margin), at.isoformat()))
+
+    def open_intents(self) -> dict[str, tuple[Decimal, Decimal]]:
+        out: dict[str, tuple[Decimal, Decimal]] = {}
+        for ref, cost, margin in self._db.execute(  # type: ignore[attr-defined]
+                "SELECT client_order_id, cost, margin FROM entry_intents WHERE resolved_at IS NULL ORDER BY id"):
+            c0, m0 = out.get(ref, (Decimal(0), Decimal(0)))
+            out[ref] = (c0 + Decimal(cost), m0 + Decimal(margin))
+        return out
+
+    def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+        with self._lock:  # type: ignore[attr-defined]
+            return self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
+                (why, at.isoformat(), client_order_id)).rowcount
+
+    def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
+        """Operator clear (the operator has checked the orders at IBKR)."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear an intent")
+        if client_order_id:
+            return self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
+        with self._lock:  # type: ignore[attr-defined]
+            return self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
+                (f"operator {by}", at.isoformat())).rowcount
+
+    def put_state(self, key: str, value: str, *, at: datetime) -> None:
+        with self._lock:  # type: ignore[attr-defined]
+            self._db.execute(  # type: ignore[attr-defined]
+                "INSERT INTO adapter_state (key, value, at) VALUES (?,?,?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value, at=excluded.at", (key, value, at.isoformat()))
+
+    def get_state(self, key: str) -> str | None:
+        r = self._db.execute("SELECT value FROM adapter_state WHERE key=?", (key,)).fetchone()  # type: ignore[attr-defined]
+        return None if r is None else str(r[0])
+
+
+class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:

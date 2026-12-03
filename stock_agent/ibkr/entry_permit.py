@@ -24,6 +24,7 @@ kept, and nothing is released by a calendar date or a time:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
@@ -166,6 +167,38 @@ class ExecBook:
         for e in self.execs.values():
             total += self._debit(e) if e.side in ("BOT", "FIX") else self._debit(e) + e.shares * e.price
         return total + sum((a for a, _ in self.cancel_holds.values()), ZERO)
+
+    def dump(self, now: float) -> str:
+        """The whole book as JSON, times as offsets from ``now`` (monotonic clocks do not
+        survive a restart): R2 / the runtime review's restart finding. Baseline and covered
+        set are saved together, so a restart neither frees a fill nor holds it twice."""
+        def d(x: Decimal | None) -> str | None:
+            return None if x is None else str(x)
+        b = self.baseline
+        return json.dumps({
+            "execs": {k: [e.side, str(e.shares), str(e.price), e.received - now, e.order, e.rev,
+                          d(e.commission), e.con] for k, e in self.execs.items()},
+            "cancel_holds": {k: [str(a), str(f)] for k, (a, f) in self.cancel_holds.items()},
+            "baseline": None if b is None else [str(b[0]), {str(c): str(q) for c, q in b[1].items()},
+                                                 b[2] - now, str(b[3]), d(b[4])],
+            "covered": {k: [r, str(x), d(f)] for k, (r, x, f) in self.covered.items()},
+            "order_shares": {o: {k: str(v) for k, v in m.items()} for o, m in self.order_shares.items()},
+            "fixes": self._fixes}, sort_keys=True)
+
+    def load(self, text: str, now: float) -> None:
+        """Restore a dump (raises on anything malformed: the caller fails closed)."""
+        def d(x: Any) -> Decimal | None:
+            return None if x is None else Decimal(str(x))
+        j = json.loads(text)
+        self.execs = {k: _Exec(v[0], Decimal(v[1]), Decimal(v[2]), now + float(v[3]), v[4], int(v[5]),
+                               d(v[6]), int(v[7])) for k, v in j["execs"].items()}
+        self.cancel_holds = {k: (Decimal(a), Decimal(f)) for k, (a, f) in j["cancel_holds"].items()}
+        b = j["baseline"]
+        self.baseline = None if b is None else (Decimal(b[0]), {int(c): Decimal(q) for c, q in b[1].items()},
+                                                now + float(b[2]), Decimal(b[3]), d(b[4]))
+        self.covered = {k: (int(r), Decimal(x), d(f)) for k, (r, x, f) in j["covered"].items()}
+        self.order_shares = {o: {k: Decimal(v) for k, v in m.items()} for o, m in j["order_shares"].items()}
+        self._fixes = int(j["fixes"])
 
     def cover(self, *, cash: Decimal | None, positions: dict[int, Decimal], sent: float,
               settle: float = 0.0, gpv: Decimal | None = None, settled: Decimal | None = None) -> None:

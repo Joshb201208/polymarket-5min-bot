@@ -712,3 +712,149 @@ def test_r3_a_latch_write_failure_still_stops_entries_and_exits_still_go():
         await c.submit_order(_sell())                                   # exits still go
         await c.aclose()
     run(go())
+
+
+# -------------------------------------------------- R2: durable write-ahead entry intents
+
+def _durable(tmp_path, **kw):
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    async def up():
+        ib, c = make(**kw)
+        c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        assert await c.connect()
+        return ib, c
+    return up
+
+
+def test_r2_an_ack_lost_order_stays_reserved_across_a_restart_with_empty_reads(tmp_path):
+    """Risk's repro: 120 x 50 sent, the ack never comes, the process restarts and IBKR's
+    reads show nothing. Without the write-ahead intent the new permit was 9,800 and a second
+    100 x 50 buy went, 1,322 over the cap."""
+    async def go():
+        ib, c = await _durable(tmp_path, ack="")()
+        await c.get_account()
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(qty=120, limit_price=50.0, client_order_id="sa-lost-1"))
+        assert len(ib.placed) == 1
+        await c.aclose()
+        ib2, c2 = await _durable(tmp_path)()                       # empty reads
+        await c2.get_account()
+        first = D(6000) + stock_fee_reserve(D(120), D(50), D(1))
+        assert c2.session.permit.funds == D(9800) - first
+        with pytest.raises(BrokerError, match="permits"):
+            await c2.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-second-1"))
+        assert ib2.placed == []
+        assert c2.clear_intents(by="operator", client_order_id="sa-lost-1") == 1   # checked at IBKR
+        await c2.get_account()
+        assert c2.session.permit.funds == D(9800)
+        await c2.aclose()
+    run(go())
+
+
+def test_r2_an_intent_seen_open_at_ibkr_by_our_ids_is_resolved_and_counted_once(tmp_path):
+    async def go():
+        ib, c = await _durable(tmp_path)()
+        await c.get_account()
+        await c.submit_order(req(qty=20, limit_price=50.0, client_order_id="sa-open-r2"))
+        t = ib._trades[-1]
+        await c.aclose()
+        ib2, c2 = await _durable(tmp_path)()
+        ib2._trades.append(t)                                      # still working at IBKR
+        await c2.get_account()
+        assert c2.session.permit.funds == D(9800) - D(1000) - stock_fee_reserve(D(20), D(50), D(1))
+        assert c2.orders.open_intents() == {}
+        await c2.aclose()
+    run(go())
+
+
+def test_r2_a_foreign_order_with_our_ref_does_not_resolve_the_intent(tmp_path):
+    async def go():
+        ib, c = await _durable(tmp_path, ack="")()
+        await c.get_account()
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(qty=20, limit_price=50.0, client_order_id="sa-typed-1"))
+        await c.aclose()
+        ib2, c2 = await _durable(tmp_path)()
+        fake = _foreign_buy(ib2, qty=1, lmt=1.0)
+        fake.order.orderRef = "sa-typed-1"                         # typed in TWS, client 0
+        await c2.get_account()
+        assert "sa-typed-1" in c2.orders.open_intents()
+        await c2.aclose()
+    run(go())
+
+
+def test_r2_write_ahead_failure_means_no_send():
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+        c.orders.reserve_intent = broken
+        with pytest.raises(BrokerError, match="write-ahead reservation not saved"):
+            await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-wal-1"))
+        assert ib.placed == [] and c.session.permit_spent == 0 and "sa-wal-1" not in c.session.sent_unseen
+        await c.submit_order(_sell())                                # exits still go
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------- R2 / runtime review: the hold book survives restarts
+
+async def _restart_fill_scenario(tmp_path, *, restart: bool):
+    """Runtime reviewer's probe (test_harness, a6b9647): a fill, then a process restart
+    before and after the summary reflects it."""
+    from stock_agent.ibkr.client import IbkrClient
+    from tests.test_ibkr_equity import skip_clock
+
+    ib, c = make()
+    assert await c.connect()
+    for _ in range(1):
+        c.skip += 10
+        await c.get_account()
+    await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
+    t = ib._trades[-1]
+    f = ib.fill(t, 100, 50.0, "0000e.01")
+    f.commissionReport = CommissionReport("0000e.01", 1.0, "USD")
+    c._on_commission(None, f, f.commissionReport)
+    if restart:
+        await c.aclose()
+        ib.connected = False
+        c2 = IbkrClient(ib=ib, settings=c.settings, order_store=c.orders, poll_s=0.01, clock=lambda: ib.now)
+        skip_clock(c2)
+        assert await c2.connect()
+        c = c2
+
+    async def refresh():
+        for _ in range(3):
+            c.skip += 10
+            await c.get_account()
+        return None if c.session.permit is None else c.session.permit.funds
+    before = await refresh()
+    ib.values = [r for r in proven_rows(LIVE, nlv="10000", cash="4999") if r.tag != "GrossPositionValue"]
+    ib.values.append(AccountValue(LIVE, "GrossPositionValue", "5000", "USD"))
+    ib.positions = [Position(LIVE, t.contract, 100, 50.0)]
+    after = await refresh()
+    held = c.holds.held()
+    await c.aclose()
+    return before, after, held
+
+
+def test_r2_a_restart_neither_frees_an_unreflected_fill_nor_holds_a_reflected_one_twice(tmp_path):
+    ref = run(_restart_fill_scenario(tmp_path, restart=False))
+    got = run(_restart_fill_scenario(tmp_path, restart=True))
+    assert got[0] is not None and got[0] <= D(9800) - D(5001)          # not freed
+    assert got == ref and got[2] == 0                                  # released exactly once
+
+
+def test_r2_an_unreadable_hold_book_refuses_entries():
+    async def go():
+        ib, c = make()
+        c.orders.put_state("ibkr_hold_book", "{not json", at=__import__("datetime").datetime.now())
+        assert await c.connect()
+        await c.get_account()
+        assert c.session.permit is None and "hold book unreadable" in c.session.entry_blocks["account_proof"]
+        await c.aclose()
+    run(go())

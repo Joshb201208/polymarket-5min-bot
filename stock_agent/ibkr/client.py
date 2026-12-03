@@ -157,6 +157,8 @@ SETTLE_S = 5.0
 # Refusals that clear on their own at the next refresh (no operator alert).
 _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
+HOLD_BOOK_KEY = "ibkr_hold_book"
+_TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
 PERMIT_BUDGET_S = 20.0
 
@@ -217,6 +219,8 @@ class IbkrClient:
         self.session.entry_evidence.append(self.stream.reason)
         self.session.incarnation = lambda: self.stream.incarnation
         self.holds = ExecBook(fee_minimum=_fee_minimum())    # executed/cancelled holds (entry_permit)
+        self._holds_store: Any = None      # the order store the hold book was loaded from
+        self._holds_bad: str | None = None
         self._capital_epoch = 0
         self._last_capital_cb: float | None = None   # monotonic: last execution/commission callback
         self._fees_seen: set[tuple[str, str, str]] = set()
@@ -485,13 +489,53 @@ class IbkrClient:
             self._account_rows = list(merged.values())
             return self._account_rows, summary, sent_at
 
+    def _hold_book(self) -> ExecBook:
+        """The execution hold book, restored once from the durable order store before
+        anything is recorded (R2, runtime review): a restart neither frees a fill nor holds
+        a reflected one twice. Unreadable = entries refused (exits unaffected)."""
+        if self._holds_store is not self.orders:
+            self._holds_store = self.orders
+            try:
+                text = self.orders.get_state(HOLD_BOOK_KEY)
+                if text is not None:
+                    book = ExecBook(fee_minimum=_fee_minimum())
+                    book.load(text, self.session._mono())
+                    self.holds = book
+                self._holds_bad = None
+            except Exception as e:  # noqa: BLE001 - fail closed
+                logger.exception("IBKR hold book unreadable: %s", e)
+                self._holds_bad = f"hold book unreadable ({type(e).__name__})"
+        return self.holds
+
+    def _save_hold_book(self) -> str | None:
+        try:
+            self.orders.put_state(HOLD_BOOK_KEY, self.holds.dump(self.session._mono()),
+                                  at=datetime.now(timezone.utc))
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.exception("IBKR hold book not saved: %s", e)
+            return f"hold book not saved ({type(e).__name__})"
+        return None
+
+    def _resolve_intent(self, ref: str, why: str) -> None:
+        """R2: IBKR positively shows our order; its reservation now lives in the open-order
+        read or the execution/cancel holds."""
+        if not ref:
+            return
+        try:
+            self.orders.resolve_intent(ref, why=why, at=datetime.now(timezone.utc))
+        except Exception as e:  # noqa: BLE001 - unresolved stays reserved (fail closed)
+            logger.exception("IBKR intent resolve failed: %s", e)
+
     def _journal(self, fill: Any) -> None:
+        self._hold_book()
         try:
             ex = fill.execution
             if ex.acctNumber and ex.acctNumber != self.account:
                 return
             if not self._ours(getattr(ex, "orderRef", ""), ex.clientId, ex.permId):
                 self._foreign_seen(f"exec:{ex.execId}", f"execution {ex.execId} not from this bot")
+            else:
+                self._resolve_intent(getattr(ex, "orderRef", ""), f"execution perm {ex.permId}")
             if getattr(fill.contract, "secType", "") == "BAG":
                 return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
             self.fills.record_execution(fill.contract, ex)
@@ -541,6 +585,10 @@ class IbkrClient:
             if self._order_state.get(key) != state:   # re-reads of an unchanged order are no event
                 self._order_state[key] = state
                 self._capital_event(f"order {status or 'update'}")
+            if status in _TERMINAL_STATUSES and self._ours(ref, o.clientId, getattr(o, "permId", 0)
+                                                          or getattr(st, "permId", 0)):
+                self._resolve_intent(ref, f"order {status}")
+            self._hold_book()
             bound = self._open_debit(trade)
             debit = o.action == "BUY" or getattr(trade.contract, "secType", "") == "BAG"
             if debit and status in {"Cancelled", "ApiCancelled", "Inactive"} and bound is not None:
@@ -564,6 +612,7 @@ class IbkrClient:
         self._journal(fill)
 
     def _on_commission(self, trade: Any, fill: Any, report: Any) -> None:
+        self._hold_book()
         try:
             ident = (str(getattr(report, "execId", "")), str(getattr(report, "currency", "")),
                      str(getattr(report, "commission", "")))
@@ -652,6 +701,7 @@ class IbkrClient:
         quiet = False
         cap = None
         try:
+            self._hold_book()
             rows, summary, sent_at = await self._account_view()
             for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
                 self._journal(fill)              # request-scoped: foreign and missed fills too
@@ -693,6 +743,8 @@ class IbkrClient:
                 self.holds.cover(cash=_usd(summary, "TotalCashValue"), positions=positions,
                                  sent=sent_mono, settle=SETTLE_S, gpv=_usd(summary, "GrossPositionValue"),
                                  settled=_usd(summary, "SettledCash"))                # fully verified only
+                if (why := self._holds_bad or self._save_hold_book()) is not None:
+                    gaps.append(why)
                 funds, excess = self._spend_limit(summary, commit_cost, commit_margin, self.holds.held())
                 if funds is None:
                     gaps.append("a summary amount is not explicitly USD")
@@ -776,6 +828,12 @@ class IbkrClient:
         return (rec is not None and cid == self.settings.client_id == rec.client_id
                 and (not rec.perm_id or not perm or rec.perm_id == perm))
 
+    def clear_intents(self, *, by: str, client_order_id: str | None = None) -> int:
+        """Operator clear of unresolved write-ahead intents (R2), after checking IBKR."""
+        n = self.orders.clear_intents(by=by, at=datetime.now(timezone.utc), client_order_id=client_order_id)
+        logger.warning("IBKR write-ahead intents cleared by %s (%d)", by, n)
+        return n
+
     def clear_foreign_activity(self, *, by: str) -> int:
         """Operator clear of the R3 latch (after reviewing the account); entries resume
         only after the next fully verified refresh."""
@@ -835,7 +893,17 @@ class IbkrClient:
                 return None                       # unbounded hold: no permit
             cost += bound[0]
             margin += bound[1]
-        return cost, margin, [r for t in opens if (r := getattr(t.order, "orderRef", "") or "")], positions
+        seen = [r for t in opens if (r := getattr(t.order, "orderRef", "") or "")
+                and self._ours(r, t.order.clientId, t.order.permId or t.orderStatus.permId)]
+        for ref in seen:
+            self._resolve_intent(ref, "open at IBKR")
+        # R2: unresolved write-ahead intents (an earlier process, a lost ack) stay committed;
+        # this process's own unseen sends are already charged through the permit.
+        for ref, (c, m) in self.orders.open_intents().items():
+            if ref not in seen and ref not in self.session.sent_unseen:
+                cost += Decimal(str(c))
+                margin += Decimal(str(m))
+        return cost, margin, seen, positions
 
     def _open_debit(self, t: Any) -> tuple[Decimal, Decimal] | None:
         """(cash, margin use) a working order can still take. Combos (BAG) carry no
@@ -1145,8 +1213,16 @@ class IbkrClient:
         if not risk_reducing:
             self._day_trade_gate(op, buy=getattr(order, "action", "") == "BUY", symbol=symbol, cost=cost)
             ref = getattr(order, "orderRef", "") or "" if order is not None else ""
+            if not ref:
+                raise BrokerError("guard", f"IBKR opening {op} has no client order id; not sent", path=f"ibkr:{op}")
             margin = self._margin_use(order, symbol) if order is not None else None
             self.session.spend(op, cost, margin, key=ref)
+            try:      # R2: fsync'd (synchronous=FULL) write-ahead reservation, or no send
+                self.orders.reserve_intent(ref, cost, margin, at=datetime.now(timezone.utc))
+            except Exception as e:  # noqa: BLE001 - write failure = no send
+                self.session.unspend(ref, cost, margin)
+                raise BrokerError("guard", f"IBKR write-ahead reservation not saved ({type(e).__name__}); "
+                                  "not sent", path=f"ibkr:{op}") from e
             self._capital_event(f"own {op} sent")     # F3: one entry per permit; the order is
                                                       # charged until a refresh sees it
 

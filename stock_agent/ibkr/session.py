@@ -342,6 +342,18 @@ class IbkrSession:
             prior = self.sent_unseen.get(key, (Decimal(0), Decimal(0)))
             self.sent_unseen[key] = (prior[0] + cost, prior[1] + margin)
 
+    def unspend(self, key: str, cost: Decimal, margin: Decimal) -> None:
+        """Undo a spend whose order was not sent (its write-ahead record failed)."""
+        self.permit_spent -= cost
+        self.permit_excess_spent -= margin
+        prior = self.sent_unseen.get(key)
+        if prior is not None:
+            left = (prior[0] - cost, prior[1] - margin)
+            if left[0] <= 0 and left[1] <= 0:
+                self.sent_unseen.pop(key, None)
+            else:
+                self.sent_unseen[key] = left
+
     def seen_at_broker(self, key: str) -> None:
         """IBKR shows the order terminal with its exposure in the execution/cancel holds."""
         self.sent_unseen.pop(key, None)
