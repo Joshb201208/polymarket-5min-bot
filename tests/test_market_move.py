@@ -13,7 +13,9 @@ from stock_agent.market_calendar import ET
 from stock_agent.market_move import Reading, observe, valid_reading
 from stock_agent.research_pipeline import JobOutcome, ResearchPipeline, SecurityInputs
 from tests.test_review_research import openai_only
-from tests.test_scheduler_lifecycle import EngineStub, build
+# _offline_alpaca is autouse: importing it applies it here too, so the scheduler this file
+# builds via test_scheduler_lifecycle.build never reaches paper-api.alpaca.markets.
+from tests.test_scheduler_lifecycle import EngineStub, _offline_alpaca, build  # noqa: F401
 
 OPEN = datetime(2026, 11, 27, 14, 30, tzinfo=UTC)
 

@@ -168,3 +168,80 @@ def _ibkr_synthetic_admission(request, monkeypatch):
     from tests.ibkr_admission_shim import install
 
     install(monkeypatch.setattr)
+
+
+# ------------------------------------------------------- no external network
+# A test that reaches a real host is a bug: it depends on someone else's server, it can hang,
+# and on a production box it could act on a real account. Every test runs with outbound
+# connects and DNS lookups restricted to loopback / unix sockets; anything else raises
+# immediately and names the destination. Installed at import so session fixtures are covered.
+import ipaddress as _ipaddress  # noqa: E402
+import socket as _socket  # noqa: E402
+
+
+class ExternalNetworkBlocked(OSError):
+    """Raised when a test tries to reach a non-loopback address."""
+
+
+# Product code may catch the OSError (a failed broker call is handled like any outage), so
+# every attempt is also recorded and the test fails at teardown; see _no_external_network.
+_BLOCKED_ATTEMPTS: list[str] = []
+
+
+_LOCAL_NAMES = {None, "", "localhost", "localhost.localdomain"}
+_real_connect = _socket.socket.connect
+_real_connect_ex = _socket.socket.connect_ex
+_real_getaddrinfo = _socket.getaddrinfo
+
+
+def _is_loopback_host(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if host in _LOCAL_NAMES:
+        return True
+    try:
+        return _ipaddress.ip_address(str(host).split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_addr(sock, addr) -> None:
+    if sock.family not in (_socket.AF_INET, _socket.AF_INET6):
+        return  # AF_UNIX and friends are local by construction
+    host = addr[0] if isinstance(addr, tuple) and addr else addr
+    if not _is_loopback_host(host):
+        _BLOCKED_ATTEMPTS.append(f"connect {addr!r}")
+        raise ExternalNetworkBlocked(f"test tried to connect to {addr!r}; tests are offline")
+
+
+def _guarded_connect(self, addr):
+    _check_addr(self, addr)
+    return _real_connect(self, addr)
+
+
+def _guarded_connect_ex(self, addr):
+    _check_addr(self, addr)
+    return _real_connect_ex(self, addr)
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    if not _is_loopback_host(host):
+        _BLOCKED_ATTEMPTS.append(f"resolve {host!r}")
+        raise ExternalNetworkBlocked(f"test tried to resolve {host!r}; tests are offline")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+_socket.socket.connect = _guarded_connect  # type: ignore[method-assign]
+_socket.socket.connect_ex = _guarded_connect_ex  # type: ignore[method-assign]
+_socket.getaddrinfo = _guarded_getaddrinfo
+
+
+@pytest.fixture(autouse=True)
+def _no_external_network(request):
+    """Fail any test that tried to reach a real host, even if the code under test swallowed the
+    error. Tests of the guard itself opt out with @pytest.mark.allow_blocked_network."""
+    _BLOCKED_ATTEMPTS.clear()
+    yield
+    attempts, _BLOCKED_ATTEMPTS[:] = list(_BLOCKED_ATTEMPTS), []
+    if attempts and not request.node.get_closest_marker("allow_blocked_network"):
+        pytest.fail("test tried to reach the network (blocked): " + "; ".join(attempts[:5]), pytrace=False)
