@@ -8,7 +8,7 @@ from stock_agent.ibkr.orders_store import SendRefused, SqliteOrderStore
 from tests.test_ibkr_entry_fence import _exit
 from tests.test_ibkr_equity import _gateway_marker, make, req, run  # noqa: F401
 from tests.test_ibkr_n_rulings import (
-    AT, CLEAN, D, SPYX_CON, _backup, _client, _restart, _restore, _sell_29, _store, _trade,
+    AT, CLEAN, D, SPYX_CON, _backup, _client, _completed_shape, _restart, _restore, _sell_29, _store, _trade,
 )
 
 
@@ -235,4 +235,128 @@ def test_w5_a_journal_write_failure_refuses_the_rollback_reconcile(tmp_path):
         finally:
             await c.aclose()
             c.orders.close()
+    run(go())
+
+
+# ======================================================== W7: cumulative never downgraded; proof per connection
+
+def test_w7_later_raw_cumulative_must_not_override_contradictory_positive_completed():
+    """Risk's W7 scenario: raw Cancelled/29 and a positive completed row 29 are read, then
+    a later raw Cancelled/0 arrives while executions lag: no second SELL 29."""
+    async def go():
+        ib, c, t = await _sell_29()
+        ib.status(t, "Cancelled", filled=29)
+        done = _completed_shape(t, "Cancelled")
+
+        async def completed(api_only):
+            return [done]
+
+        ib.reqCompletedOrdersAsync = completed
+        assert await c._load_completed()
+        ib.status(t, "Cancelled", filled=0)
+        try:
+            with pytest.raises(BrokerError):
+                await c.submit_order(_exit(29, "sa-regressing-raw"))
+            assert len(ib.placed) == 1
+            assert "sa-exit-29" in c.orders.open_sell_intents()
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def _completed_only(c, ib, t, filled):
+    """A completed-orders row with cumulative ``filled`` and no raw callback in memory."""
+    t.orderStatus.filled = filled
+    done = _completed_shape(t, "Cancelled")
+
+    async def completed(api_only):
+        return [done]
+    ib.reqCompletedOrdersAsync = completed
+    c._raw.clear()
+
+
+def test_w7_a_positive_completed_row_outranks_a_newer_raw_zero_whatever_the_arrival_order():
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            _completed_only(c, ib, t, 29)
+            assert await c._load_completed()
+            ib.status(t, "Cancelled", filled=0)        # newer by arrival, never saw 29 itself
+            assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is None
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_w7_b_a_cached_completed_proof_is_not_trusted_after_a_reconnect():
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            _completed_only(c, ib, t, 0)
+            assert await c._load_completed()
+            assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is not None   # this connection
+            c.session.connection_generation += 1       # reconnected; the new query has no answer
+
+            async def unanswered(api_only):
+                return None
+            ib.reqCompletedOrdersAsync = unanswered
+            assert not await c._load_completed()
+            assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is None
+            assert not c._completed_terminal(t)
+        finally:
+            await c.aclose()
+    run(go())
+
+
+# risk W7 standalone cases
+
+def test_w7_stale_completed_cache_cannot_prove_terminal_after_reconnect_and_empty_read():
+    async def go():
+        ib, c, t = await _sell_29()
+        ib.status(t, "Cancelled")
+        assert await c._load_completed()
+        assert c._terminal_proof("sa-exit-29", t.contract.conId, set()) is not None
+        c.session._bump("synthetic Gateway restored")
+
+        async def no_row(api_only):
+            return []
+
+        ib.reqCompletedOrdersAsync = no_row
+        try:
+            assert await c._load_completed()
+            assert c._terminal_proof("sa-exit-29", t.contract.conId, set()) is None
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_w7_regressing_raw_cumulative_alone_is_not_proof():
+    async def go():
+        ib, c, t = await _sell_29()
+        ib.status(t, "Cancelled", filled=29)
+        ib.status(t, "Cancelled", filled=0)
+        try:
+            with pytest.raises(BrokerError):
+                await c.submit_order(_exit(29, "sa-regressing-raw"))
+            assert len(ib.placed) == 1
+            assert "sa-exit-29" in c.orders.open_sell_intents()
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_w7_regressing_completed_cumulative_alone_is_not_proof():
+    async def go():
+        ib, c, t = await _sell_29()
+        c.session._bump("synthetic Gateway restored")  # previous-session raw ACKs cannot prove this order
+        t.orderStatus.status = "Cancelled"  # only completed reads are the positive server evidence
+        t.orderStatus.filled = 29
+        assert await c._load_completed()
+        t.orderStatus.filled = 0
+        assert await c._load_completed()
+        try:
+            assert c._terminal_proof("sa-exit-29", t.contract.conId, set()) is None
+            assert "sa-exit-29" in c.orders.open_sell_intents()
+        finally:
+            await c.aclose()
     run(go())

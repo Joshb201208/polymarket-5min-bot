@@ -471,6 +471,13 @@ class IbkrClient:
                     self._raw_epoch += 1          # W6: before the SDK applies it
                     self._inv_epoch += 1
                 rec["seq"] = self._raw_epoch      # completed rows requested before this are older
+                peak = _dec(filled)                # W7: the highest cumulative this order reported
+                if prev is not None and prev.get("gen") == rec["gen"] and (prev["perm"], prev["client_id"],
+                                                                          prev["order_id"]) == (
+                        rec["perm"], rec["client_id"], rec["order_id"]):
+                    old = _dec(prev.get("peak"))
+                    peak = old if peak is None or (old is not None and old > peak) else peak
+                rec["peak"] = peak
                 if rec["perm"]:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
@@ -503,7 +510,8 @@ class IbkrClient:
         """A positive completed-orders row (with its cumulative) says this order is done."""
         perm = int(t.order.permId or t.orderStatus.permId or 0)
         row = self._completed_rows.get(perm) if perm else None
-        return (row is not None and row["status"] in _PROVEN_TERMINAL and row["account"] == self.account
+        return (row is not None and row.get("gen") == self.session.connection_generation   # W7b
+                and row["status"] in _PROVEN_TERMINAL and row["account"] == self.account
                 and row["con"] == int(getattr(t.contract, "conId", 0) or 0))
 
     def _bump_con(self, contract: Any) -> None:
@@ -583,6 +591,7 @@ class IbkrClient:
         error is not "no completed orders": it leaves ``_completed_known`` False, a resync
         still finishes, and every lookup that would read a miss as "gone" refuses instead."""
         seq = self._raw_epoch      # W6: raw callbacks after this are newer than these rows
+        gen = self.session.connection_generation   # W7b: proof rows of this connection only
         try:
             async with self._completed_lock:  # ib_async keys it "completedOrders": one at a time
                 got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders")
@@ -596,7 +605,9 @@ class IbkrClient:
         for t in self._completed:      # N1: snapshot proof rows as served (terminal is final)
             row = self._completed_row(t)
             if row is not None:
-                row["seq"] = seq
+                row["seq"], row["gen"] = seq, gen
+                prev = self._completed_rows.get(row["perm"])      # W7: highest cumulative ever served
+                row["peak"] = max(row["filled"], prev.get("peak", prev["filled"])) if prev else row["filled"]
                 self._completed_rows[row["perm"]] = row
         self._completed_known = True
         self._completed_at = self.session._mono()
@@ -1843,17 +1854,20 @@ class IbkrClient:
             cum, src = _dec(raw["filled"]), f"raw {raw['status']}"
             perm = perm or raw["perm"]
             row = self._completed_rows.get(perm) if perm else None
-            if row is not None and row.get("seq", 0) >= raw.get("seq", 0) \
-                    and (row["status"] not in _PROVEN_TERMINAL or row["filled"] != cum):
-                return None      # W6: completed-orders and raw evidence disagree: not proven
+            if cum is None or (raw.get("peak") is not None and cum != raw["peak"]):
+                return None      # W7: a cumulative once reported higher is never downgraded
+            if row is not None and ((row["status"] in _PROVEN_TERMINAL and row["filled"] != cum)
+                                    or row.get("peak", row["filled"]) > cum):
+                return None      # W7: a terminal completed row disagrees, whatever the arrival order
         elif raw is not None:
             return None          # W6: this connection's raw says still working: a completed row contradicts it
         else:
             row = self._completed_rows.get(perm) if perm else None
-            if (row is None or row["status"] not in _PROVEN_TERMINAL or row["con"] != con_id
+            if (row is None or row.get("gen") != self.session.connection_generation   # W7b
+                    or row["status"] not in _PROVEN_TERMINAL or row["con"] != con_id
                     or row["account"] != self.account or row["ref"] != ref or row["client_id"] != rec.client_id
-                    or row["action"] != "SELL"):
-                return None
+                    or row["action"] != "SELL" or row.get("peak", row["filled"]) != row["filled"]):
+                return None      # W7: nor a completed cumulative once served higher
             cum, src = row["filled"], f"completed {row['status']}"
         if cum is None or not cum.is_finite() or cum < 0:
             return None
