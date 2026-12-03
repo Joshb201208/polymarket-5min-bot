@@ -162,3 +162,22 @@ def test_attached_desk_uses_the_client_clock(tmp_path, world):
     fixed = datetime(2026, 11, 23, 15, tzinfo=UTC)
     b.now = lambda: fixed
     assert b.options.clock() == fixed
+
+
+def test_r4_the_client_option_entry_gate_runs_at_the_send_for_openings_only(world):
+    gw, ib, opts = world
+    seen = []
+
+    def gate(op, symbols):
+        seen.append(sorted(symbols))
+        raise BrokerError("guard", "option round trip refused", path="ibkr")
+    opts.entry_gate = gate
+    with pytest.raises(BrokerError, match="round trip"):
+        run(opts.submit_raw_order(body(OPEN_CREDIT, -1.05, "sa-gate-1")))
+    assert seen == [[P45, P50]] and opts.store.lookup("sa-gate-1") is None and not gw.orders
+    opts.entry_gate = None
+    run(opts.submit_raw_order(body(OPEN_CREDIT, -1.05, "sa-gate-2")))
+    gw.pump()
+    opts.entry_gate = gate                               # exits are never gated
+    run(opts.submit_raw_order(body(CLOSE_CREDIT, 5.00, "sa-gate-3"), risk_reducing=True))
+    assert len(seen) == 1

@@ -31,9 +31,9 @@ def test_two_round_trips_count_twice_and_partial_fills_of_one_order_once():
     assert day_trades.count(acts, NOW)[0] == 2
 
 
-def test_window_is_seven_weekdays_and_options_are_not_stock_day_trades():
-    old = [fill(24, "buy", order="1"), fill(24, "sell", order="2")]           # Tue 24 Nov: 8th weekday back
-    inside = [fill(25, "buy", "BBB", order="3"), fill(25, "sell", "BBB", order="4")]  # 7th
+def test_window_and_options_are_not_stock_day_trades():
+    old = [fill(24, "buy", order="1"), fill(24, "sell", order="2")]           # Tue 24 Nov: outside
+    inside = [fill(30, "buy", "BBB", order="3"), fill(30, "sell", "BBB", order="4")]  # Mon 30 Nov
     opt = [fill(3, "buy", "XSP", order="5", asset="us_option"), fill(3, "sell", "XSP", order="6", asset="us_option")]
     assert day_trades.count(old + inside + opt, NOW) == (1, frozenset())
 
@@ -89,3 +89,32 @@ def test_client_counts_only_from_a_durable_journal_and_always_lists_todays_sales
     c.fills.activities = broken
     got = IbkrClient._with_day_trades(c, cap, NOW)
     assert (got.own_day_trades, got.sold_today) == (None, None)
+
+
+def test_r4_window_is_exactly_five_nyse_business_days_over_thanksgiving():
+    """Thu 3 Dec 2026: 3, 2, 1 Dec, 30 Nov, Fri 27 Nov (Thu 26 Nov is a NYSE holiday). Wed 25
+    Nov is the 6th business day back: outside (a weekday window would have counted it)."""
+    inside = [fill(27, "buy", "BBB", order="3"), fill(27, "sell", "BBB", order="4")]
+    outside = [fill(25, "buy", order="1"), fill(25, "sell", order="2")]
+    assert day_trades.count(inside + outside, NOW) == (1, frozenset())
+    assert day_trades._window_start(NOW.date()) == datetime(2026, 11, 27).date()
+
+
+def test_r4_outside_the_reviewed_calendar_the_count_is_unknown():
+    from types import SimpleNamespace
+
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.margin_capacity import MarginCapacity
+
+    late = datetime(2029, 1, 3, 16, 0, tzinfo=timezone.utc)
+    cap = MarginCapacity(late, "USD", None, D(10000))
+    c = SimpleNamespace(fills=SimpleNamespace(activities=lambda: [], persistent=True))
+    got = IbkrClient._with_day_trades(c, cap, late)
+    assert (got.own_day_trades, got.sold_today) == (None, None)
+
+
+def test_r4_option_executions_today_by_underlying():
+    acts = [fill(3, "buy", "XSP261218P00500000", order="5", asset="us_option"),
+            fill(2, "sell", "AAA261218P00050000", order="6", asset="us_option"),
+            fill(3, "sell", "CCC", order="7")]
+    assert day_trades.option_underlyings_today(acts, NOW) == frozenset({"XSP"})

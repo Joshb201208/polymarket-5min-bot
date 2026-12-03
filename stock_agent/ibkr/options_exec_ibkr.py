@@ -144,6 +144,7 @@ class IbkrOptions:
         self._ambiguous: dict[tuple[str, str, str], date] = {}
         # the client's session gate, re-checked right at send (no await in between)
         self.require_write = require_write
+        self.entry_gate: Callable[..., None] | None = None   # the client's final option-entry gate
         # the client's ack wait: learns the permId into the shared id map (B4)
         self.await_ack = await_ack
 
@@ -481,6 +482,9 @@ class IbkrOptions:
         if self.require_write is not None:  # final gate: nothing awaited between here and the send
             self.require_write("submit_raw_order", risk_reducing=risk_reducing)
         if not risk_reducing:  # a late 201 may have landed during the awaits above
+            if self.entry_gate is not None:   # R4 option round trips / F6 stage, no await
+                legs = body.get("legs") or [body]
+                self.entry_gate("submit_raw_order", [str(lg.get("symbol") or "") for lg in legs])
             fp2, epoch2 = self.account_fp() or "", self.epoch_id() or ""
             if (fp2, epoch2) != (fp, epoch) or (fp2 and epoch2 and self._is_dark(family, fp2, epoch2)):
                 raise BrokerError("guard", f"IBKR options permission changed for {family}; open refused",
@@ -565,6 +569,7 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
                        store=client.orders, journal=client.fills, to_order=client._view,
                        require_write=getattr(getattr(client, "session", None), "require_write", None), await_ack=getattr(client, "_await_ack", None),
                        clock=(lambda: client.now()) if hasattr(client, "now") else None)
+    opts.entry_gate = getattr(client, "_option_entry_gate", None)
     try:  # news_data's neutral factory (notes/ibkr/options_data.md)
         from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]
     except ImportError:

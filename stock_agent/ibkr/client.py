@@ -14,7 +14,7 @@ import inspect
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
@@ -699,8 +699,10 @@ class IbkrClient:
             if cap is not None and cap.ready:   # reporting and exits only; never sizes an entry
                 account = account.model_copy(update={"margin_capacity": dataclasses.replace(cap, ready=False)})
         else:
-            self.session.account_proven(EntryPermit(gen, token, regime, funds, sent_mono,
-                                                    sent_mono + ACCOUNT_PROOF_TTL_S, excess), seen)
+            self.session.account_proven(EntryPermit(
+                gen, token, regime, funds, sent_mono, sent_mono + ACCOUNT_PROOF_TTL_S, excess,
+                capacity=cap, committed=commit_cost + self.holds.held(),
+                options_today=self._options_today(at)), seen)
         return account
 
     def _spend_limit(self, summary: Any, commits: Decimal, commit_margin: Decimal,
@@ -848,6 +850,57 @@ class IbkrClient:
             return dataclasses.replace(cap, own_day_trades=None, sold_today=None)
         durable = getattr(self.fills, "persistent", False) is True
         return dataclasses.replace(cap, own_day_trades=trades if durable else None, sold_today=sold)
+
+    def _options_today(self, at: datetime) -> frozenset[str] | None:
+        from stock_agent.ibkr import day_trades
+        try:
+            return day_trades.option_underlyings_today(self.fills.activities(), at)
+        except Exception:  # noqa: BLE001 - unreadable = unknown: option openings refused
+            return None
+
+    def _day_trade_gate(self, op: str, *, buy: bool, symbol: str, cost: Decimal | None) -> None:
+        """R4/F5 at the final send, from the permit's refresh (nothing awaited since): the
+        DayTradesRemaining / own-count brake, the re-entry check when our own count is
+        unknown, and a delivered SMA (Reg T) covering this order's all-in cost after the
+        refresh's commitments and what this permit already spent."""
+        from stock_agent.margin_capacity import PDT_EQUITY, MarginProjection, MarginRegime
+
+        p = self.session.permit
+        cap = getattr(p, "capacity", None)
+        if p is None or cap is None:
+            raise BrokerError("guard", f"IBKR new trades paused: no day-trade evidence for this {op}",
+                              path=f"ibkr:{op}")
+        brake = MarginProjection(cap.regime, Decimal(0), Decimal(0), Decimal(0), cap.sma,
+                                 cap.day_trades_remaining, False, cap.equity, cap.own_day_trades)
+        if cap.regime is None or brake.day_trade_brake():   # the risk manager's brake, re-checked
+            raise BrokerError("guard", "IBKR day-trade reserve: the last round trip is kept for an exit; "
+                              "not sent", path=f"ibkr:{op}")
+        sym = str(symbol or "").upper()
+        if (buy and cap.regime is not MarginRegime.CASH and cap.own_day_trades is None
+                and (cap.equity is None or cap.equity < PDT_EQUITY)
+                and (cap.sold_today is None or sym in cap.sold_today)):
+            raise BrokerError("guard", f"IBKR day-trade count unreconciled: buying back {sym} could be a "
+                              "new round trip; not sent", path=f"ibkr:{op}")
+        if cap.regime is MarginRegime.REG_T and cap.sma is not None:
+            room = cap.sma - p.committed - self.session.permit_spent
+            if cost is None or cost > room:
+                raise BrokerError("guard", f"IBKR SMA leaves {max(room, Decimal(0))} USD for this {op}; "
+                                  "not sent", path=f"ibkr:{op}")
+
+    def _option_entry_gate(self, op: str, symbols: Iterable[str]) -> None:
+        """R4: options are not in our day-trade count, so an option opening on an underlying
+        with an option execution today (or when today's are unreadable) is hard-refused."""
+        from stock_agent.ibkr import day_trades
+
+        p = self.session.permit
+        today = getattr(p, "options_today", None)
+        if today is None:
+            raise BrokerError("guard", f"IBKR option executions today unknown; option {op} refused",
+                              path=f"ibkr:{op}")
+        roots = {day_trades.option_underlying(s) or str(s).upper() for s in symbols}
+        if roots & today:
+            raise BrokerError("guard", f"IBKR option round trip refused (options are not day-trade counted): "
+                              f"{sorted(roots & today)} traded today", path=f"ibkr:{op}")
 
     def accrued_usd(self) -> dict[str, Decimal | None]:
         """AccruedCash (month-to-date interest) and AccruedDividend (declared, unpaid), USD
@@ -1011,6 +1064,7 @@ class IbkrClient:
             if reason:
                 raise BrokerError("guard", f"write admission refused: {reason}", path=f"ibkr:{op}")
         if not risk_reducing:
+            self._day_trade_gate(op, buy=getattr(order, "action", "") == "BUY", symbol=symbol, cost=cost)
             ref = getattr(order, "orderRef", "") or "" if order is not None else ""
             margin = self._margin_use(order, symbol) if order is not None else None
             self.session.spend(op, cost, margin, key=ref)

@@ -559,3 +559,71 @@ def test_r1_delivered_settled_cash_must_reflect_too():
     assert b.held() == D(1001)
     _covered(b, 8999, 10, sent=9.0, settled=8999)
     assert b.held() == 0
+
+
+# ------------------------------------------------------------- R4: final-send day-trade gates
+
+def _regt_rows(dtr="-1", **usd):
+    rows = [r for r in _rows(**usd) if r.tag not in ("TradingType-S", "DayTradesRemaining")]
+    return rows + [AccountValue(LIVE, "TradingType-S", "REGT", ""), AccountValue(LIVE, "DayTradesRemaining", dtr, "")]
+
+
+@pytest.mark.parametrize("dtr, sent", [("1", False), ("0", False), ("3", True)])
+def test_r4_delivered_day_trades_remaining_binds_at_the_final_send(dtr, sent):
+    """Under 25,000 on Reg T, DayTradesRemaining 0 or 1 keeps the last round trip for an
+    exit: the adapter refuses the opening buy itself (not only the risk manager)."""
+    async def go():
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(dtr)), regime="regt")
+        await c.get_account()
+        assert c.session.permit is not None
+        if sent:
+            await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-dtr-1"))
+        else:
+            with pytest.raises(BrokerError, match="day-trade reserve"):
+                await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-dtr-1"))
+        assert len(ib.placed) == (1 if sent else 0)
+        await c.aclose()
+    run(go())
+
+
+def test_r4_delivered_sma_binds_at_the_final_send():
+    async def go():
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt")
+        await c.get_account()
+        assert c.session.permit is not None and c.session.permit.funds > 1000
+        with pytest.raises(BrokerError, match="SMA leaves 300"):
+            await c.submit_order(req(qty=10, limit_price=50.0, client_order_id="sa-sma-1"))
+        await c.submit_order(req(qty=5, limit_price=50.0, client_order_id="sa-sma-2"))   # 250 + fee fits
+        assert len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+def test_r4_re_entry_of_a_symbol_sold_today_with_an_unknown_count_is_refused_at_send():
+    async def go():
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows()), regime="regt")
+        sold = [{"transaction_time": ib.now.isoformat(), "side": "sell", "symbol": "SPYX", "order_id": "9",
+                 "asset_class": "us_equity"}]
+        c.fills.activities = lambda *a, **k: sold
+        c.fills.persistent = False                                 # own count unknown
+        await c.get_account()
+        assert c.session.permit is not None
+        with pytest.raises(BrokerError, match="unreconciled"):
+            await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-re-1"))
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_r4_option_openings_are_refused_on_an_underlying_traded_today_or_when_unknown():
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.ibkr.entry_permit import EntryPermit
+
+    c = SimpleNamespace(session=SimpleNamespace(permit=None))
+    occ = ["XSP261218P00500000", "XSP261218P00490000"]
+    for today in (None, frozenset({"XSP"})):
+        c.session.permit = EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0, options_today=today)
+        with pytest.raises(BrokerError, match="option"):
+            IbkrClient._option_entry_gate(c, "submit_raw_order", occ)
+    c.session.permit = EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0, options_today=frozenset({"AAA"}))
+    IbkrClient._option_entry_gate(c, "submit_raw_order", occ)        # another underlying: allowed

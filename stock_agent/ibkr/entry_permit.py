@@ -59,6 +59,12 @@ class EntryPermit:
     issued: float      # session monotonic seconds (the summary send)
     expires: float
     excess: Decimal = ZERO   # margin-excess budget above the entry buffer
+    # R4 final-send inputs from the same refresh: the mapped MarginCapacity (DayTradesRemaining,
+    # SMA, own day-trade count, symbols sold today), the open-order commitments plus holds
+    # SMA must also cover, and the underlyings with an option execution today (None: unknown).
+    capacity: Any = None
+    committed: Decimal = ZERO
+    options_today: frozenset[str] | None = None
 
 
 @dataclass
