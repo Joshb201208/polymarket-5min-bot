@@ -15,8 +15,13 @@ from typing import Any
 from stock_agent.ibkr import option_probe as op
 
 
+_UNSET_DOUBLE = 1.7976931348623157e308   # ib_async UNSET_DOUBLE (real-SDK Order.lmtPrice default)
+_UNSET_INTEGER = 2 ** 31 - 1               # ib_async UNSET_INTEGER
+
+
 def _num(v: Any) -> Decimal | None:
-    if isinstance(v, bool) or v is None:
+    """A finite Decimal, or None for bool / None / NaN / inf / the ib_async UNSET sentinels."""
+    if isinstance(v, bool) or v is None or v in (_UNSET_DOUBLE, _UNSET_INTEGER):
         return None
     try:
         d = v if isinstance(v, Decimal) else Decimal(str(v))

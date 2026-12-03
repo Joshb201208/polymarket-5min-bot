@@ -157,3 +157,20 @@ def test_close_permitted_canonical_only():
     assert not h.close_permitted(lane, bag(CLOSE_LEGS), other_acct, HELD, account=ACCT)
     assert not h.close_permitted(lane, bag(CLOSE_LEGS), order(ref="c", lmt=0.0), [pos(LONG, 1.0)], account=ACCT)
     assert not h.close_permitted(_lane("hold"), bag(CLOSE_LEGS), order(ref="c", lmt=0.0), HELD, account=ACCT)
+
+
+def test_ib_async_unset_sentinels_are_not_numbers():
+    assert h._num(1.7976931348623157e308) is None
+    assert h._num(2 ** 31 - 1) is None
+    assert h._num(float("inf")) is None and h._num(None) is None
+    lane = _lane("sent")
+    unset = order(lmt=1.7976931348623157e308)
+    assert explain(lane, [], [trade(bag(OPEN_LEGS), unset)]) is not None
+    assert not h.close_permitted(_lane("open"), bag(CLOSE_LEGS), order(ref="c", lmt=1.7976931348623157e308), HELD,
+                                 account=ACCT)
+
+
+def test_default_constructed_sdk_objects_fail_closed():
+    lane = _lane("open")
+    assert explain(lane, HELD, [trade(Contract(secType="BAG"), Order())]) is not None
+    assert not h.close_permitted(lane, Contract(secType="BAG"), Order(), HELD, account=ACCT)
