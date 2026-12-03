@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import secrets
 import dataclasses
 import inspect
 import logging
@@ -64,6 +65,7 @@ from stock_agent.ibkr.mapping import (
     whole_shares,
 )
 from stock_agent.ibkr.ports import FillJournal, LatchDeferred, LatchWalFailed, MemoryOrderStore, OrderStore
+from stock_agent.probe_policy import PROBE_STAFFED_TEXT
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, exc_name, fingerprint
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
@@ -180,6 +182,7 @@ def _dec(v: Any) -> Decimal | None:
 
 
 PRICE_BOUND = Decimal("1e9")
+PROBE_SHARES = Decimal(1)       # the stage 1 probe is exactly one share
 
 
 def _price(v: Any) -> Decimal | None:
@@ -313,6 +316,39 @@ def _strict_list(got: Any, what: str) -> list[Any]:
 
 
 
+def _page_order(t: Any) -> str:
+    """Lead P4 on 3179d2b: how a page names an order: the order's ref if it has one, else its
+    symbol, side and kind; a broker permId / orderId stays in the server journal and log."""
+    ref = str(getattr(t.order, "orderRef", "") or "").strip()
+    if ref:
+        return ref
+    return (f"an unreferenced {bot_symbol(t.contract)} {getattr(t.order, 'action', '')} "
+            f"{getattr(t.order, 'orderType', '')} order (identity in the server journal)")
+
+
+def _positions_unsound(rows: list[Any]) -> str | None:
+    """Risk on 3179d2b (class sweep): a positions snapshot is evidence only when every row
+    has a readable conId > 0, an account, and a finite set quantity, and no (account, conId)
+    appears twice (contradictory rows are never netted). Else why not."""
+    seen: set[tuple[str, int]] = set()
+    for p in rows:
+        try:
+            con = int(getattr(getattr(p, "contract", None), "conId", 0) or 0)
+        except Exception:  # noqa: BLE001 - unreadable identity
+            con = 0
+        acct = str(getattr(p, "account", "") or "")
+        if con <= 0:
+            return "a position row has no contract identity (conId 0)"
+        if not acct:
+            return "a position row has no account"
+        if _dec(getattr(p, "position", None)) is None:
+            return "a position row is not a finite quantity"
+        if (acct, con) in seen:
+            return "a position row appears twice"
+        seen.add((acct, con))
+    return None
+
+
 # Every IB event the bootstrap / probe coherence window counts (risk (1), lead R4).
 INVENTORY_EVENTS = ("openOrderEvent", "orderStatusEvent", "execDetailsEvent", "commissionReportEvent",
                     "positionEvent", "updatePortfolioEvent")
@@ -420,6 +456,11 @@ class IbkrClient:
         self._proof_rec: dict[str, Any] | None = None   # risk da1 (1): the proof-in-progress record
         self._boundary_blocked = False                  # RULING B: the boundary write failed; no API bytes
         self._admission_handshakes = 0                  # security S1: API handshakes sent in this admission
+        self._epoch_nonce = secrets.token_hex(16)        # risk on 3179d2b (6): the proof epoch's process identity
+        self._pos_epoch: dict[int, int] = {}             # risk on 3179d2b (3): unsolicited position changes per conId
+        self._pos_unknown = 0                            # ... of an unknown / unparseable contract (voids every mark)
+        self._pos_captures: list[list[Any]] = []         # position events while a positions request is in flight
+        self._portfolio_last: dict[tuple[str, int], Any] = {}
         self._probe_sent = False
         self._probe_gen: int | None = None                  # risk R1: the probe went out; any later generation holds
         self._post_probe_hold: str | None = None
@@ -444,7 +485,8 @@ class IbkrClient:
         self._write_lock = asyncio.Lock()
         self.options: Any = None                  # attached by broker_execution (combos / options data)
         for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission),
-                              ("openOrderEvent", self._on_order), ("orderStatusEvent", self._on_order)):
+                              ("openOrderEvent", self._on_order), ("orderStatusEvent", self._on_order),
+                              ("positionEvent", self._on_position), ("updatePortfolioEvent", self._on_portfolio)):
             ev = getattr(ib, name, None)
             if ev is not None:
                 ev += handler
@@ -479,9 +521,11 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - unknown = rolled back
             rolled = f"high-water check failed ({type(e).__name__})"
         if rolled:   # T2(b): fence_state reads stage 1 / no ticket and debits refuse until cleared
+            # risk on 3179d2b (8): no DB amounts or counts in a page (the operator reads the files)
             self.session._say("critical", "IBKR orders DB rolled back: forced stage 1",
-                              f"{rolled}. New entries are at stage 1 with no ticket until an operator "
-                              "clear_rollback stage action; exits still go.", "orders-rollback")
+                              "The orders DB does not match its high-water (restored or rolled back, or the check "
+                              "failed). New entries are at stage 1 with no ticket; every write is held, own "
+                              "cancels too, for the staffed broker route.", "orders-rollback")
         self._arm_interlock()
         if self._bootstrap_pending is not None and not self._proof_marked and not self._boundary_hooked:
             self._proof_tripwire()             # no SDK boundary hook: conservatively before the connect
@@ -512,14 +556,25 @@ class IbkrClient:
         rec, why = wil.read_record(path)
         post_probe = self._durable_post_probe(rec)       # risk on 335cbf1 (1): survives a restart
         held_now = False
-        if post_probe is not None and rec is not None and rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING):
-            held_now = True                      # a stale RUNNING (a dead process) is held durably too
+        if post_probe is not None:
+            held_now = True
+            if rec is not None:                  # the original hold reason, kept in the page
+                why = None if rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING) else wil.read_state(path)[1]
             try:
-                wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=post_probe[:300],
-                        prior=rec["state"], post_probe=True)
+                if rec is None:                  # risk on 3179d2b (7): a provisioned record carries it too
+                    wil.provision_held(path, why=f"{why}; {post_probe}"[:300], post_probe=True)
+                elif rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING):
+                    # a stale RUNNING (a dead process) is held durably too
+                    wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=post_probe[:300],
+                            prior=rec["state"], post_probe=True)
+                elif not rec.get("post_probe"):  # (7): HELD / FAULT / BOOTSTRAP: same state, evidence kept
+                    keep = {k: v for k, v in rec.items() if k not in ("v", "state", "at", "nonce", "pid")}
+                    wil.cas(path, rec["nonce"], rec["state"], expect=rec["state"],
+                            **{**keep, "post_probe": True, "post_probe_why": wil.clean_text(post_probe),
+                               "prior_nonce": rec["nonce"]})
             except Exception as e:  # noqa: BLE001 - still held in-process
                 post_probe = f"{post_probe}; the HELD record could not be written ({type(e).__name__})"
-            rec, why = None, post_probe
+            rec = None                           # page below (why + the post-probe hold)
         if post_probe is not None:
             self._post_probe_hold = post_probe
         if held_now:
@@ -569,17 +624,17 @@ class IbkrClient:
         the orders DB shows the stage 1 probe consumed / used (an unreadable fence counts as
         consumed). None = no probe was ever sent on this DB."""
         if isinstance(rec, dict) and rec.get("post_probe"):
-            return (f"a durable all-writes hold ({str(rec.get('why') or 'post-probe')[:200]}): every write held, "
-                    "own cancels too, for the staffed broker route")
+            return (f"a durable all-writes hold ({_safe_reason(str(rec.get('why') or 'post-probe'))[:200]}): every "
+                    "write held, own cancels too, for the staffed broker route")
         try:
             rolled = self.orders.fence_rollback()     # risk addendum: a restored DB can read probe_used=False
-            if rolled:
-                return (f"the orders DB is ambiguous ({str(rolled)[:160]}): a probe may have been sent; every "
-                        "write held, own cancels too, for the staffed broker route")
+            if rolled:     # risk on 3179d2b (8): no DB amounts or counts in the record or the page
+                return ("the orders DB is ambiguous: it does not match its high-water (restored or rolled back); a probe may "
+                        "have been sent; every write held, own cancels too, for the staffed broker route")
             st = self.orders.fence_state()
             used = st.get("probe") is not None or bool(st.get("probe_used"))
         except Exception as e:  # noqa: BLE001 - unknown = a probe may have gone out
-            return (f"the probe state is unreadable ({type(e).__name__}): every write held, own cancels too, "
+            return (f"the probe state is unreadable ({exc_name(e)}): every write held, own cancels too, "
                     "for the staffed broker route")
         if not used:
             return None
@@ -655,6 +710,58 @@ class IbkrClient:
 
     def _on_signal(self, *_a: Any) -> None:
         self._sig += 1
+
+    # ---- risk on 3179d2b (3): coherent position-change tracking for the proofs' mark
+    @staticmethod
+    def _pos_con(item: Any) -> int:
+        try:
+            return int(getattr(getattr(item, "contract", None), "conId", 0) or 0)
+        except Exception:  # noqa: BLE001 - unparseable = unknown contract
+            return 0
+
+    def _pos_bump(self, item: Any) -> None:
+        con = self._pos_con(item)
+        if con:
+            self._pos_epoch[con] = self._pos_epoch.get(con, 0) + 1
+        else:
+            self._pos_unknown += 1               # unknown identity: every contract's mark moves
+
+    def _on_position(self, item: Any = None, *_a: Any) -> None:
+        """A positionEvent. While positions requests are in flight it is captured and, when
+        the request returns, kept only if the returned snapshot has exactly that row (the
+        SDK emits positionEvent for the request's own rows); anything else, and every event
+        outside a request, is an unsolicited change: the contract's mark moves."""
+        if self._pos_captures:
+            for cap in self._pos_captures:
+                cap.append(item)
+            return
+        self._pos_bump(item)
+
+    def _on_portfolio(self, item: Any = None, *_a: Any) -> None:
+        """An updatePortfolioEvent (periodic, value updates too): the mark moves when the
+        position of (account, conId) is new, changed, unreadable or of an unknown contract."""
+        con = self._pos_con(item)
+        q = _dec(getattr(item, "position", None))
+        key = (str(getattr(item, "account", "") or ""), con)
+        if not con or q is None or self._portfolio_last.get(key) != q:
+            self._pos_bump(item)
+        if con and q is not None:
+            self._portfolio_last[key] = q
+        else:
+            self._portfolio_last.pop(key, None)
+
+    @staticmethod
+    def _pos_key(item: Any) -> tuple[str, int, Decimal | None, str]:
+        c = getattr(item, "contract", None)
+        return (str(getattr(item, "account", "") or ""), IbkrClient._pos_con(item),
+                _dec(getattr(item, "position", None)), str(getattr(c, "symbol", "") or ""))
+
+    def _settle_capture(self, cap: list[Any], got: list[Any] | None) -> None:
+        rows = None if got is None else [self._pos_key(r) for r in got]
+        for ev in cap:
+            k = self._pos_key(ev)
+            if rows is None or k[2] is None or not k[1] or k not in rows:
+                self._pos_bump(ev)
 
     def coherence(self) -> tuple[int, int, int, int]:
         """Risk (1): what must not move between the first proof read and the durable write:
@@ -1170,14 +1277,22 @@ class IbkrClient:
         return self._post_probe_hold
 
     def probe_event_mark(self) -> int:
-        """Risk (c): moves on every order / fill / position / portfolio event; the monitor
-        re-verifies early when it moved."""
-        return int(self._sig)
+        """Risk (c) / tester q4 on 3179d2b: moves on every CHANGE the stop proof depends on: the
+        connection generation, an order whose state changed, a raw status change, an
+        execution, a contract's fill or correction, and an unsolicited or unexplained position
+        or portfolio change. A request's own echoes of unchanged rows do not move it (the real
+        SDK emits openOrder / position events for every row it returns), so the engine can
+        compare it across a proof. Every component only grows, so the sum moves whenever any
+        one does."""
+        return int(self.session.connection_generation + int(getattr(self, "_inv_epoch", 0))
+                   + int(getattr(self, "_raw_epoch", 0)) + sum(self._con_epoch.values())
+                   + sum(self._pos_epoch.values()) + self._pos_unknown)
 
     def coverage_epoch(self) -> str | None:
-        """Risk R1: the connection a strict stop proof is valid on (process + generation).
+        """Risk R1: the connection a strict stop proof is valid on (a random 128-bit nonce of
+        this client object, never reused across processes, + the generation).
         A proof stored on another epoch is no proof (a reconnect re-verifies, read-only)."""
-        return f"{id(self.session):x}:{self.session.connection_generation}"
+        return f"{self._epoch_nonce}:{self.session.connection_generation}"   # risk on 3179d2b (6)
 
     def _hook_gaps(self) -> str | None:
         """Lead R4: every IB event the proofs rely on, present on the CURRENT IB object with
@@ -1207,11 +1322,7 @@ class IbkrClient:
                     f"(generation {s.connection_generation})")
         return None
 
-    POST_PROBE_HANDOFF = (
-        "Staffed broker route now (no bot write will follow): at IBKR directly, read the probe "
-        "symbol's position, today's fills and ALL open orders; if the one probe share has no "
-        "working SELL STP GTC, place the privately pre-approved SELL STP GTC instruction ONCE; "
-        "never duplicate an existing stop.")
+    POST_PROBE_HANDOFF = PROBE_STAFFED_TEXT     # risk RULING on 3179d2b: the exact staffed text
 
     def _post_probe_lost(self, force: str | None = None) -> str | None:
         """Risk R1, synchronous: once the probe went out, ANY change of the connection
@@ -1297,12 +1408,27 @@ class IbkrClient:
         con = int(getattr(contract, "conId", 0) or 0)
         self._con_epoch[con] = self._con_epoch.get(con, 0) + 1
 
-    def _mark(self, con: int) -> tuple[int, int, int]:
-        return self.session.connection_generation, self._con_epoch.get(int(con), 0), self._raw_epoch
+    def _mark(self, con: int) -> tuple[int, int, int, int, int]:
+        """What a proof of ``con`` must not see move: the connection generation, the
+        contract's order/fill epoch, the raw-status epoch, and (risk on 3179d2b (3)) every
+        unsolicited position change of the contract or of an unknown contract."""
+        return (self.session.connection_generation, self._con_epoch.get(int(con), 0), self._raw_epoch,
+                self._pos_epoch.get(int(con), 0), self._pos_unknown)
 
     async def _positions(self, what: str = "reqPositions") -> list[Any]:
-        """N5: a newly requested positions snapshot; unknown raises."""
-        got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+        """N5: a newly requested positions snapshot; unknown raises. Position events during
+        the request that the returned snapshot does not contain exactly move the mark."""
+        cap: list[Any] = []
+        self._pos_captures.append(cap)
+        got: list[Any] | None = None
+        try:
+            got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+        finally:
+            self._pos_captures.remove(cap)
+            self._settle_capture(cap, got)
+        if why := _positions_unsound(got):       # risk on 3179d2b (class sweep): one strict intake
+            raise BrokerError("timeout", f"IBKR {what}: {why}: unknown, not evidence", uncertain=True,
+                              path=f"ibkr:{what}")
         self._last_positions = got
         return got
 
@@ -1321,7 +1447,7 @@ class IbkrClient:
             if not self._ours(getattr(t.order, "orderRef", ""), t.order.clientId,
                               t.order.permId or t.orderStatus.permId):
                 self._foreign_seen(f"order:{t.order.permId or t.orderStatus.permId or t.order.orderId}",
-                                   f"open order {t.order.permId or t.order.orderId} not from this bot")
+                                   f"open order not from this bot: {_page_order(t)}")
             out.append(t)
         return out
 
@@ -1580,7 +1706,8 @@ class IbkrClient:
             if ex.acctNumber and ex.acctNumber != self.account:
                 return
             if not self._ours(getattr(ex, "orderRef", ""), ex.clientId, ex.permId):
-                self._foreign_seen(f"exec:{ex.execId}", f"execution {ex.execId} not from this bot")
+                self._foreign_seen(f"exec:{ex.execId}", f"execution not from this bot: {bot_symbol(fill.contract)} "
+                                   f"{ex.side} {getattr(fill.contract, 'secType', '')} (identity in the server journal)")
             else:
                 self._resolve_intent(getattr(ex, "orderRef", ""), f"execution perm {ex.permId}")
             if getattr(fill.contract, "secType", "") == "BAG":
@@ -1589,7 +1716,14 @@ class IbkrClient:
             self._bump_con(fill.contract)    # N1a/N6: a fill or correction voids sell proofs in flight
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
             self._bump_con(fill.contract)
-            logger.exception("IBKR fill journal failed: %s", e)
+            logger.exception("IBKR fill journal failed: %s", exc_name(e))
+            # risk on 3179d2b (class sweep): an execution the journal does not hold (a non-finite /
+            # non-positive quantity or price, or a write failure) is missing evidence: writes held
+            why = f"an IBKR execution could not be journaled ({exc_name(e)})"
+            self._interlock_fault(why)
+            self.session._say("critical", "IBKR execution not journaled: writes held",
+                              f"{why}. New orders, stops and replaces are held; reconcile at IBKR directly.",
+                              "fill-journal")
             if strict:           # W5/N5: an operator reconcile needs every execution journaled
                 raise BrokerError("guard", f"IBKR fill journal write failed ({type(e).__name__}): reconcile "
                                   "refused", path="ibkr:reqExecutions") from e
@@ -1855,18 +1989,20 @@ class IbkrClient:
 
     def _foreign_seen(self, key: str, detail: str) -> None:
         """R3: an order or execution we did not originate. Durable latch first; the permit
-        is voided either way (a latch write failure still stops entries now)."""
+        is voided either way (a latch write failure still stops entries now). Lead P4 on
+        3179d2b: ``key`` (broker ids) goes only to the root-only latch and log; ``detail``
+        (the page text) names symbol, side and kind, never a broker id."""
         try:
             new = self.orders.latch_foreign(key, detail, at=datetime.now(timezone.utc))
         except Exception as e:  # noqa: BLE001 - fail closed
-            logger.exception("IBKR foreign-activity latch write failed: %s", e)
+            logger.exception("IBKR foreign-activity latch write failed (%s: %s): %s", key, detail, e)
             self.session.block_entries("foreign_activity", f"foreign activity ({detail}); latch not saved",
                                        "IBKR foreign activity", f"{detail}. New trades paused; exits still attempted.")
             self.session.account_unproven(f"foreign activity: {detail}", quiet=True)
             return
         if new:
             self.session.account_unproven(f"foreign activity: {detail}")
-            logger.warning("IBKR foreign activity latched: %s", detail)
+            logger.warning("IBKR foreign activity latched (%s): %s", key, detail)
 
     def _ours(self, ref: Any, client_id: Any, perm_id: Any) -> bool:
         """Originated by this bot: the id map holds the ref, from our client id, and the
@@ -2041,10 +2177,10 @@ class IbkrClient:
         executable bound."""
         opens = [t for t in await self._refresh_open() if self._in_account(t.order)]
         positions: dict[int, Decimal] = {}
-        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
-            if getattr(p, "account", self.account) in ("", self.account):
+        for p in await self._positions():          # class sweep: strict intake (finite, identified, no twins)
+            if p.account == self.account:
                 con = int(getattr(p.contract, "conId", 0) or 0)
-                positions[con] = positions.get(con, Decimal(0)) + (_dec(p.position) or Decimal(0))
+                positions[con] = positions.get(con, Decimal(0)) + _dec(p.position)
         cost = margin = Decimal(0)
         for t in opens:
             bound = self._open_debit(t)
@@ -2192,7 +2328,7 @@ class IbkrClient:
         if cap.regime is MarginRegime.REG_T and cap.sma is not None:
             room = cap.sma - p.committed - self.session.permit_spent
             if cost is None or cost > room:
-                raise BrokerError("guard", f"IBKR SMA leaves {max(room, Decimal(0))} USD for this {op}; "
+                raise BrokerError("guard", f"IBKR SMA is insufficient for this {op}; "
                                   "not sent", path=f"ibkr:{op}")
 
     def _option_entry_gate(self, op: str, symbols: Iterable[str]) -> None:
@@ -2250,11 +2386,11 @@ class IbkrClient:
     async def get_positions(self) -> list[BrokerPosition]:
         await self._started()
         self.session.require_read("positions")
-        positions = await self._req(self.ib.reqPositionsAsync, "reqPositions")
+        positions = await self._positions()      # N5 + class sweep: strict intake, unknown is never empty
         open_trades = await self._refresh_open()
         portfolio = {getattr(p.contract, "conId", 0): p for p in self.ib.portfolio(self.account)}
         out = []
-        for p in _strict_list(positions, "reqPositions"):      # N5: unknown is never empty
+        for p in positions:
             if p.account != self.account or not float(p.position):
                 continue
             sym = bot_symbol(p.contract)
@@ -2263,7 +2399,11 @@ class IbkrClient:
             for t in open_trades:
                 if t.contract.secType != "BAG" and bot_symbol(t.contract) == sym and t.order.action == closing \
                         and server_status(t) not in ("Cancelled", "ApiCancelled", "Inactive", "Filled"):
-                    reserved += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
+                    total, done = _dec(t.order.totalQuantity), _dec(t.orderStatus.filled or 0)
+                    if total is None or done is None:    # class sweep: unknown size reserves everything
+                        reserved = abs(float(p.position))
+                        break
+                    reserved += max(float(total - done), 0.0)
             out.append(to_position(p, portfolio_item=portfolio.get(getattr(p.contract, "conId", 0)),
                                    reserved=reserved))
         return out
@@ -2651,159 +2791,120 @@ class IbkrClient:
             own = dict(self.orders.open_sell_intents())
             mark = self._mark(con)
             snap = await self._refresh_open()       # fresh, every client of the account
-            sells = [t for t in snap if t.order.action == "SELL" and int(getattr(t.contract, "conId", 0) or 0) == con]
-            if len(sells) != 1:
-                return f"{len(sells)} working SELL order(s) of conId {con}, not exactly one own stop"
+            # risk on 3179d2b (class sweep): every listed order that is or may be the contract
+            # counts (a conId-0 / unknown-identity row is never filtered away), and exactly one
+            # own SELL stop may be listed: any other order, BUY or SELL, is unproven
+            sells = self._orders_of(snap, symbol, con)
+            n_sell = sum(1 for t in sells if str(getattr(t.order, "action", "")) == "SELL")
+            if len(sells) != 1 or n_sell != 1:
+                return (f"{n_sell} working SELL order(s) and {len(sells) - n_sell} other listed order(s) of "
+                        f"{symbol} (conId {con}), not exactly one own stop")
             rem = self._working_stop(sells[0], con, own)
             if rem is None:
                 raw = self._raw_of(int(sells[0].order.permId or sells[0].orderStatus.permId or 0),
                                    sells[0].order.clientId, sells[0].order.orderId)
-                return (f"the stop {sells[0].order.orderRef or sells[0].order.orderId} is not proven working "
+                return (f"the stop {_page_order(sells[0])} is not proven working "
                         f"(raw {raw['status'] if raw else 'none'}, listed {sells[0].orderStatus.status})")
             if _price(sells[0].order.auxPrice) != want:
                 return f"the stop price {sells[0].order.auxPrice!r} is not the recorded {want}"
             self._last_positions = None
             await self.own_held_qty(symbol, con)            # newly requested positions
-            if self._last_positions is None:
+            rows = self._last_positions
+            if rows is None:
                 return "no fresh positions read"
-            broker = sum(float(p.position) for p in self._last_positions
-                         if p.account == self.account and getattr(p.contract, "secType", "") == "STK"
-                         and int(getattr(p.contract, "conId", 0) or 0) == con)
-            mine, foreign = self._journal_net(symbol, foreign=False, con=con), self.foreign_net_qty(symbol, con)
+            broker, why = self._probe_position(symbol, con, list(rows))
+            if why:
+                return why
+            if broker is None:
+                return f"no position row of conId {con} (the probe share is not shown)"
+            mine = self._journal_net_dec(symbol, foreign=False, con=con)
+            foreign = self._journal_net_dec(symbol, foreign=True, con=con)
+            if mine is None or foreign is None:
+                return "an execution of the contract in the bot's journal has no finite, positive quantity"
             if self._mark(con) != mark:
-                return "the contract's orders or fills changed during the proof"
-            if mine < 1 or abs(mine - (broker - foreign)) > 1e-9:
-                return f"IBKR holds {broker:g} but the bot's journal explains {mine:g} own + {foreign:g} foreign"
-            if _dec(mine) != rem:
-                return f"the stop covers {rem:g} but the bot holds {mine:g}"
+                return "the contract's orders, fills or positions changed during the proof"
+            if mine != PROBE_SHARES:
+                return f"the bot's journal explains {mine} own shares, not exactly the one probe share"
+            if broker != mine + foreign:
+                return f"IBKR holds {broker} but the bot's journal explains {mine} own + {foreign} foreign"
+            if rem != mine:
+                return f"the stop covers {rem} but the bot holds {mine}"
+            if self._mark(con) != mark:      # pre-publication: no await since, re-checked anyway
+                return "the contract's orders, fills or positions changed during the proof"
         return None
 
-    async def verify_probe_flat(self, symbol: str, probe_ref: str | None = None) -> str | None:
-        """Risk (c) + 335cbf1 (2): None ONLY on an exact fresh proof that THIS probe's share is
-        gone, on one unchanged connection generation and contract mark:
+    @staticmethod
+    def _orders_of(snap: list[Any], symbol: str, con: int) -> list[Any]:
+        """Every listed trade that is, or may be, the exact contract: its conId, or no /
+        an unreadable conId with the symbol (or no symbol at all)."""
+        want, out = str(symbol).upper(), []
+        for t in snap:
+            c = getattr(t, "contract", None)
+            try:
+                tc = int(getattr(c, "conId", 0) or 0)
+            except Exception:  # noqa: BLE001 - unreadable = may be it
+                tc = 0
+            names = {str(getattr(c, a, "") or "").upper() for a in ("symbol", "localSymbol")} - {""}
+            if tc == int(con) or (tc == 0 and (not names or want in names)):
+                out.append(t)
+        return out
 
-        - attribution by durable exact identifiers: the probe ref's own BUY executions (id
-          map, this account, this conId) and the closing own SELL executions, each under a
-          positively identified own SELL order of this conId (``sell_refs``); finite, the
-          sells equal the probe's buys exactly, and no other own execution of the conId;
-        - every own SELL order of the conId has a raw terminal status of this connection whose
-          cumulative equals its executions (``Cancelled`` is a terminal ORDER disposition, never
-          execution evidence; a Cancelled/0 next to a full SELL is a conflict: paged, unproven);
-          no unreleased own sell reservation of the conId;
-        - a fresh all-client open-orders read lists no order of the conId (no stray SELL);
-        - a NEWLY requested positions read arrived: every row of the conId is this account,
-          finite and sums to the foreign remainder exactly; an absent row corroborates flat
-          only when that remainder is exactly 0. Never subtraction or absence alone."""
-        if why := self._coverage_lost():
-            return why
-        try:
-            pr = self.orders.probe_record()          # the consumed probe's durable audit record
-            durable_ref = None if pr is None else str(pr.get("ref") or "")
-        except Exception as e:  # noqa: BLE001 - unknown = not identified
-            return f"the probe record is unreadable ({exc_name(e)})"
-        if not probe_ref:
-            probe_ref = durable_ref
-        if not probe_ref or (durable_ref is not None and durable_ref != probe_ref):
-            return "the probe is not identified by its durable record"
-        try:
-            await self._started()
-            self.session.require_read("probe flat")
-            gen0 = self.session.connection_generation
-            contract = await self._stock_contract(symbol)
-            con = int(getattr(contract, "conId", 0) or 0)
-            if not con:
-                return "the contract is not qualified"
-            async with self._write_lock:
-                mark = self._mark(con)
-                snap = await self._refresh_open()
-                live = [t for t in snap if int(getattr(t.contract, "conId", 0) or 0) == con
-                        or (not int(getattr(t.contract, "conId", 0) or 0)       # no conId: matched by symbol
-                            and symbol in (getattr(t.contract, "symbol", None), getattr(t.contract, "localSymbol", None)))]
-                if live:
-                    return f"{len(live)} order(s) of {symbol} (conId {con}) still listed"
-                self._last_positions = None
-                await self.own_held_qty(symbol, con)
-                rows = self._last_positions
-                if rows is None:
-                    return "no fresh positions read"
-                if why := self._probe_flat_books(symbol, con, str(probe_ref), list(rows)):
-                    return why
-                if self._mark(con) != mark or self.session.connection_generation != gen0:
-                    return "the contract's orders, fills or connection changed during the proof"
-            if why := self._coverage_lost():
-                return why
-            return None
-        except Exception as e:  # noqa: BLE001 - unknown = not flat
-            return f"flat not verified ({exc_name(e)})"
-
-    def _probe_flat_books(self, symbol: str, con: int, ref: str, rows: list[Any]) -> str | None:
-        """The synchronous half of ``verify_probe_flat`` (no await): the reason it is NOT an
-        exact attributed flat, or None."""
-        rec = self.orders.lookup(ref)
-        if rec is None or not int(rec.perm_id or 0):
-            return "the probe has no durable id-map row with a permId"
-        sell_refs = set(self.orders.sell_refs(con))
-        # an unreleased reservation is fine only as one of sell_refs, each proven terminal below
-        if any(int(c or 0) == con and r not in sell_refs for r, (_s, _q, c) in self.orders.open_sell_intents().items()):
-            return "an own sell reservation of the contract is not identified"
-        buys, sells, per_sell = Decimal(0), Decimal(0), {}
+    def _journal_net_dec(self, symbol: str, *, foreign: bool, con: int) -> Decimal | None:
+        """The exact-contract journal net in Decimal (risk on 3179d2b (1)): None when any
+        execution of the contract has a non-finite, non-positive or unset quantity, or an
+        unknown side, own or foreign."""
+        net = Decimal(0)
         for a in self.fills.activities():
             a = self._classify(a)
-            if int(a.get("con_id") or 0) != con or a.get("foreign"):
+            if int(a.get("con_id") or 0) != int(con):
                 continue
             q = _dec(a.get("qty"))
-            if q is None or not q.is_finite() or q <= 0:
-                return "an own execution of the contract has no finite quantity"
-            if a.get("account") != self.account or a.get("symbol") != symbol:
-                return "an own execution of the contract is not of this account/symbol"
-            oref, side = str(a.get("client_order_id") or ""), a.get("side")
-            if side == "buy" and oref == ref and str(a.get("order_id")) == str(int(rec.perm_id)):
-                buys += q
-            elif side == "sell" and oref in sell_refs:
-                sells += q
-                per_sell[oref] = per_sell.get(oref, Decimal(0)) + q
-            else:
-                return f"an own {side} execution of the contract is not attributable to the probe ({oref or 'no ref'})"
-        if buys <= 0:
-            return "no own BUY execution of the probe"
-        if not per_sell:
-            return "no own closing SELL execution of the probe"
-        if sells != buys:
-            return f"the probe bought {buys} and the closing SELLs executed {sells}"
-        for sref in sorted(sell_refs):
-            srec = self.orders.lookup(sref)
-            raw = None if srec is None else self._raw_of(int(srec.perm_id or 0), srec.client_id,
-                                                          int(srec.order_id or 0))
-            done = per_sell.get(sref, Decimal(0))
-            if raw is None or raw["status"] not in _PROVEN_TERMINAL:
-                return f"own SELL {sref} has no terminal status on this connection"
-            cum = _dec(raw.get("filled"))
-            if cum is None or not cum.is_finite() or cum != done:
-                why = (f"own SELL {sref} is {raw['status']} with cumulative {raw.get('filled')} but "
-                       f"{done} executed under it: a conflict, not reconciled")
-                self.session._say("critical", "IBKR probe flat proof: conflicting SELL", why, "probe-flat-conflict")
-                return why
-            if raw["status"] == "Filled" and _dec(raw.get("remaining")) not in (Decimal(0),):
-                return f"own SELL {sref} is Filled with a remainder"
-        foreign = _dec(self.foreign_net_qty(symbol, con))
-        if foreign is None or not foreign.is_finite():
-            return "the foreign remainder is not finite"
-        mine = [p for p in rows if int(getattr(p.contract, "conId", 0) or 0) == con]
-        if len(mine) > 1:
-            return f"{len(mine)} position rows of the contract (one coherent row at most)"
-        broker = Decimal(0)
-        for p in mine:
-            v = _dec(getattr(p, "position", None))
-            if p.account != self.account or getattr(p.contract, "secType", "") != "STK":
-                return "a position row of the contract is another account or type"
-            if v is None or not v.is_finite() or v < 0:
-                return "a position row of the contract is not finite and long"
-            broker += v
-        if not mine and foreign != 0:
-            return f"no position row although {foreign} foreign shares are expected"
-        if broker != foreign:
-            return f"IBKR holds {broker}; the foreign remainder is {foreign} (own must be 0)"
-        return None
+            if q is None or q <= 0 or a.get("side") not in ("buy", "sell"):
+                return None
+            if not foreign and not a.get("foreign") and (not self.account or a.get("account") != self.account):
+                continue      # W4: own = this exact account only
+            if bool(a.get("foreign")) == foreign and a.get("symbol") == symbol:
+                net += q if a.get("side") == "buy" else -q
+        return net
+
+    def _probe_position(self, symbol: str, con: int, rows: list[Any]) -> tuple[Decimal | None, str | None]:
+        """Risk on 3179d2b (1)/(2): THE strict position parser of the probe proofs, tied to
+        the known exact stock contract and account. Returns (shares, None) for exactly one
+        exact row (this account, STK, finite, not negative), (None, None) when no row of the
+        contract exists and nothing ambiguous does, else (None, why). Ambiguous = unproven:
+        a row of the contract twice, a row of unknown identity (conId 0 / unreadable) that
+        is or may be the symbol, a stock row of the symbol under another conId, or the
+        contract's row with another / blank account, another type or a non-finite /
+        negative / unset quantity."""
+        want = str(symbol).upper()
+        hit: list[Any] = []
+        for p in rows:
+            c = getattr(p, "contract", None)
+            try:
+                pc = int(getattr(c, "conId", 0) or 0)
+            except Exception:  # noqa: BLE001 - unreadable identity = ambiguous
+                return None, "a position row has an unreadable contract identity"
+            names = {str(getattr(c, a, "") or "").upper() for a in ("symbol", "localSymbol")} - {""}
+            if pc == int(con):
+                hit.append(p)
+            elif pc == 0:
+                if not names or want in names:
+                    return None, f"a position row of unknown identity (conId 0) may be {want}"
+            elif want in names and str(getattr(c, "secType", "") or "STK") == "STK":
+                return None, f"a stock position row of {want} under another conId"
+        if len(hit) > 1:
+            return None, f"{len(hit)} position rows of conId {con} (exactly one coherent row at most)"
+        if not hit:
+            return None, None
+        p = hit[0]
+        if str(getattr(p, "account", "") or "") != str(self.account or "") or not self.account:
+            return None, "the position row of the contract is not this account"
+        if str(getattr(p.contract, "secType", "") or "") != "STK":
+            return None, "the position row of the contract is not a stock"
+        v = _dec(getattr(p, "position", None))
+        if v is None or v < 0:
+            return None, "the position row of the contract is not a finite, non-negative quantity"
+        return v, None
 
     def freeze_entries(self, key: str, reason: str) -> None:
         """The engine's freeze (e.g. a filled probe without a verified stop): new trades
@@ -3418,7 +3519,9 @@ class IbkrClient:
             else:
                 blocked = not self._broker_terminal(t)
             if blocked:
-                name = t.order.orderRef or f"order {t.order.permId or t.order.orderId}"
+                name = _page_order(t)             # lead P4: no broker ids in pages
+                logger.warning("IBKR %s: SELL %s live or unresolved (perm %s, order %s)", symbol, name,
+                               t.order.permId or t.orderStatus.permId, t.order.orderId)
                 live.append(name)
                 if not ours:
                     foreign.append(name)
@@ -3455,7 +3558,8 @@ class IbkrClient:
             for t in await self._refresh_open() + list(self.ib.trades()):
                 if (getattr(t.contract, "secType", "") != "STK" and self._in_account(t.order)
                         and not self._broker_terminal(t)):
-                    why.append(f"order {t.order.orderRef or t.order.permId or t.order.orderId}")
+                    why.append(f"order {_page_order(t)}")
+                    logger.warning("IBKR option inventory: order perm %s / %s", t.order.permId, t.order.orderId)
             for ref in self.orders.open_intents():
                 rec = self.orders.lookup(ref)
                 if rec is None:          # V4: a fence-only debit (e.g. a lost stock BUY after a restore)
@@ -3569,8 +3673,11 @@ class IbkrClient:
             if not foreign and not a.get("foreign") and (not self.account or a.get("account") != self.account):
                 continue      # W4: own = this exact account only (blank or another account is not own)
             if bool(a.get("foreign")) == foreign and a.get("symbol") == symbol:
-                q = float(a["qty"])
-                net += q if a.get("side") == "buy" else -q
+                q = _dec(a.get("qty"))
+                if q is None or q <= 0 or a.get("side") not in ("buy", "sell"):   # class sweep: never NaN
+                    raise BrokerError("guard", "an execution in the bot's journal has no finite, positive "
+                                      "quantity or side: unknown", uncertain=True, path="ibkr:journal")
+                net += float(q) if a.get("side") == "buy" else -float(q)
         return net
 
     def foreign_net_qty(self, symbol: str, con: int | None = None) -> float:

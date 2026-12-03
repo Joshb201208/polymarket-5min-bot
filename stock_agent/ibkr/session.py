@@ -372,8 +372,8 @@ class IbkrSession:
             raise BrokerError("guard", "IBKR opening order has no bounded all-in cost; not sent", path=f"ibkr:{op}")
         left = self.permit.funds - self.permit_spent
         if cost > left:
-            raise BrokerError("guard", f"IBKR opening order costs {cost} USD all-in; the account refresh "
-                              f"permits {max(left, Decimal(0))} USD; not sent", path=f"ibkr:{op}")
+            raise BrokerError("guard", "IBKR opening order: the account refresh permits less than its "
+                              "all-in cost; not sent", path=f"ibkr:{op}")
         if margin > self.permit.excess - self.permit_excess_spent:
             raise BrokerError("guard", "IBKR opening order would take margin excess below the entry buffer; "
                               "not sent", path=f"ibkr:{op}")

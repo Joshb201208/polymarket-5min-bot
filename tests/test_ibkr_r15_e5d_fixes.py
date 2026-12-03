@@ -7,7 +7,7 @@
 - (a) after the probe, the raw generation-loss handler itself makes the record durable
   HELD and pages critical with the staffed hand-off text (no reconnect, no property read).
 - (c) the monitor re-verifies proven probes (refresh), invalidates a proof that went bad,
-  pages while the broker is down, and goes quiet only on an exact fresh flat proof.
+  pages while the broker is down, and never goes quiet at Stage 1 (risk RULING on 3179d2b: no automatic settlement).
 - (d) the possibly-sent flag and the original generation are set before placeOrder; a
   raising send is durable HELD and pages.
 Synthetic data only (U0000001, round prices, 0000-padded ids).
@@ -189,7 +189,10 @@ def test_a_the_raw_loss_handler_itself_holds_durably_and_pages_with_the_handoff(
         assert wil.read_record(path)[0]["state"] == wil.HELD
         pages = [x for x in seen if x[0] == "critical" and "all writes held" in x[1]]
         assert pages and client_mod.IbkrClient.POST_PROBE_HANDOFF in pages[0][2]
-        assert "SELL STP GTC" in client_mod.IbkrClient.POST_PROBE_HANDOFF and "never" in client_mod.IbkrClient.POST_PROBE_HANDOFF.lower()
+        # superseded by the risk RULING on 3179d2b: the exact staffed text (no unconditional "place a stop")
+        from stock_agent.probe_policy import PROBE_STAFFED_TEXT
+        assert client_mod.IbkrClient.POST_PROBE_HANDOFF == PROBE_STAFFED_TEXT
+        assert "no working, pending, or unresolved SELL" in PROBE_STAFFED_TEXT
         assert connects == []
         monkeypatch.undo()
         await c.aclose()
@@ -260,7 +263,10 @@ def test_c_invalidate_on_loss_freezes_at_once(world, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flat", [None, "1 order(s) of conId 1 still listed", "no fresh positions read"])
-def test_c_closed_is_quiet_only_on_an_exact_flat_proof(world, tmp_path, monkeypatch, flat):
+def test_c_closed_is_never_quiet_at_stage_1(world, tmp_path, monkeypatch, flat):
+    """Superseded by the risk RULING on 3179d2b: at Stage 1 there is no automatic
+    settlement. A closed probe is never taken out of the monitor, even when a (legacy)
+    flat verifier would say flat: the stop re-check runs and pages."""
     eng, calls = _engine(world, tmp_path, monkeypatch)
     meta = eng.ledger.open_position_meta("SPYX")
     with eng.ledger.store.transaction() as conn:
@@ -275,11 +281,8 @@ def test_c_closed_is_quiet_only_on_an_exact_flat_proof(world, tmp_path, monkeypa
     calls["proof"] = "the bot has no recorded stop price for the probe position"
     crit0 = len(_crit(eng))
     run(eng.recheck_probe_stops(refresh=True))
-    assert asked == ["SPYX"]
-    if flat is None:
-        assert len(_crit(eng)) == crit0 and eng.filled_probes() == []
-    else:
-        assert len(_crit(eng)) > crit0 and eng.filled_probes() != []
+    assert asked == []                                    # the settle verifier is not in the path
+    assert len(_crit(eng)) > crit0 and eng.filled_probes() != []
 
 
 def test_c_scheduler_pages_every_tick_while_down_and_on_a_post_probe_hold(monkeypatch):

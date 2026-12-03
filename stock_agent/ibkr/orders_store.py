@@ -252,12 +252,6 @@ class _EntryIntents:
             out[ref] = (c0 + Decimal(cost), m0 + Decimal(margin))
         return out
 
-    def sell_refs(self, con_id: int) -> list[str]:
-        """Every own SELL reservation ref ever made for this conId (released or not)."""
-        return [r[0] for r in self._db.execute(  # type: ignore[attr-defined]
-            "SELECT DISTINCT client_order_id FROM sell_intents WHERE con_id=? ORDER BY client_order_id",
-            (int(con_id),))]
-
     def open_sell_intents(self) -> dict[str, tuple[str, Decimal, int]]:
         """M8: ref -> (symbol, full original quantity, conId) of every unreleased sell."""
         out: dict[str, tuple[str, Decimal, int]] = {}
@@ -600,10 +594,11 @@ class _EntryFence:
         mine = (seq, Decimal(st["cum_usd"]), st["day"], Decimal(st["day_usd"]), bool(st["probe_used"]))
         theirs = (int(hw["seq"]), Decimal(hw["cum_usd"]), hw.get("day"), Decimal(hw["day_usd"]),
                   bool(hw.get("probe_used")))
-        if mine != theirs:
-            return (f"the orders DB does not match its high-water (DB send {seq}, cum_usd {st['cum_usd']}, "
-                    f"probe_used {st['probe_used']}; high-water send {hw['seq']}, cum_usd {hw['cum_usd']}, "
-                    f"probe_used {hw.get('probe_used')}): restored or rolled back")
+        if mine != theirs:      # security on 3179d2b: field names only, never dollar values
+            names = [n for n, a, b in zip(("send count", "cum_usd", "day", "day_usd", "probe_used"), mine, theirs)
+                     if a != b]
+            return (f"the orders DB does not match its high-water (mismatched: {', '.join(names)}): "
+                    "restored or rolled back")
         return None
 
     def fence_rollback(self) -> str | None:

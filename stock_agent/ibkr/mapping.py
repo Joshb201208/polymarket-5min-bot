@@ -407,6 +407,8 @@ def stop_proof(trade: Any | None, exp: StopExpectation, *, account: str, origin:
     if bot_symbol(trade.contract) != exp.symbol:
         return no("symbol differs")
     remaining = float(getattr(st, "remaining", 0) or 0) or float(o.totalQuantity)
+    if not math.isfinite(remaining):     # class sweep on 3179d2b: NaN compared "not different"
+        return no("quantity is not a finite number")
     if abs(remaining - float(exp.qty)) > 1e-9:
         return no(f"quantity {remaining:g} differs from {exp.qty:g}")
     aux = num(o.auxPrice)

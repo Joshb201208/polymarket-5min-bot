@@ -38,6 +38,9 @@ def _lane(eng, world, *, req=True):
     eng.broker.prepare_probe = prepare_probe
     eng.broker.drop_probe_lane = calls["drop"].append
     eng.broker.freeze_entries = lambda key, why: calls["freeze"].append((key, why))
+    # risk on 3179d2b (6): no epoch = no proof; the stub's epoch follows its generation
+    eng.broker.coverage_epoch = lambda: f"e0:{getattr(eng.broker, 'connection_generation', 0)}"
+    eng.broker.probe_event_mark = lambda: 0         # tester q4 on 3179d2b: no mark = no proof
     calls["verify"], calls["proof"] = [], None      # proof: None = derive from the fake world
 
     async def verify_probe_stop(symbol, stop_price=None):

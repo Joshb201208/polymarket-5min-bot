@@ -171,14 +171,16 @@ def own_running(path: Path | None, nonce: str | None) -> bool:
     return rec is not None and rec["state"] == RUNNING and rec["nonce"] == nonce
 
 
-def provision_held(path: Path, *, why: str, by: str | None = None) -> dict[str, Any]:
+def provision_held(path: Path, *, why: str, by: str | None = None, post_probe: bool = False) -> dict[str, Any]:
     """Replace a missing, corrupt or non-clearable-but-safe record with an explicit HELD
-    record (fresh nonce). Existing bytes are kept beside it, never discarded."""
+    record (fresh nonce). Existing bytes are kept beside it, never discarded. ``post_probe``
+    (risk on 3179d2b (7)) marks the all-writes subtype, which ``cas`` never drops."""
     nonce_hint = secrets.token_hex(8)
     if path.exists():
         keep = path.with_name(f"{path.name}.prior-{nonce_hint}")
         _write_bytes(keep, path.read_bytes())
-    return write_state(path, HELD, why=why[:300], **({"by": by} if by else {}))
+    return write_state(path, HELD, why=why[:300], **({"by": by} if by else {}),
+                       **({"post_probe": True} if post_probe else {}))
 
 
 def _write_bytes(path: Path, data: bytes) -> None:

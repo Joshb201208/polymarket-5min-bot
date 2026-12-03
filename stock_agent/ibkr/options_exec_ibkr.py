@@ -554,11 +554,21 @@ class IbkrOptions:
             raise
 
     async def _long_qty(self, symbol: str) -> int:
+        """Class sweep on 3179d2b: exactly one finite row of this option, or no row; a
+        non-finite quantity or a duplicate row is unknown (raised), never the first row."""
+        found: list[float] = []
         for p in self.ib.positions(self.account) if callable(getattr(self.ib, "positions", None)) else []:
             c = getattr(p, "contract", None)
             if getattr(c, "secType", "") == "OPT" and occ_from_local_symbol(getattr(c, "localSymbol", "")) == symbol:
-                return max(int(float(p.position)), 0)
-        return 0
+                try:
+                    q = float(p.position)
+                except (TypeError, ValueError):
+                    q = math.nan
+                found.append(q)
+        if len(found) > 1 or (found and (not math.isfinite(found[0]) or abs(found[0]) >= UNSET_DOUBLE)):
+            raise BrokerError("uncertain", f"IBKR position of {symbol} is not one finite row; not sent",
+                              path="ibkr:positions")
+        return max(int(found[0]), 0) if found else 0
 
     async def _exercise(self, symbol: str, *, exercise: bool) -> None:
         async with self._lock():

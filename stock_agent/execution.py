@@ -39,6 +39,7 @@ from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPos
 from stock_agent.broker_protocol import ALPACA_CAPABILITIES
 from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
 from stock_agent.trial_metrics import primary_evidence_flags
+from stock_agent.probe_policy import PROBE_STAFFED_TEXT
 from stock_agent.ledger import (
     IntentStatus, LedgerError, NewIntent, NewStockEntryRefused, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday,
 )
@@ -856,10 +857,16 @@ class ExecutionEngine:
             return res
 
     PROBE_PROOF_KEY = "ibkr_probe_stop_proven:"
-    PROBE_PROOF_MAX_AGE_S = 60.0     # risk on 335cbf1 (4): an older strict stop proof is no proof
-    _PROBE_DONE_NO_FILL = frozenset({IntentStatus.REJECTED, IntentStatus.SKIPPED, IntentStatus.EXPIRED,
-                                     IntentStatus.CANCELLED})
+    PROBE_PROOF_MARK_TRIES = 3       # tester q4 on 3179d2b: a mark that moved during the proof re-proves
 
+    def _probe_mark(self) -> Any:
+        """The broker's change mark (``probe_event_mark``); None = unknown = no proof."""
+        fn = getattr(self.broker, "probe_event_mark", None)
+        try:
+            return fn() if callable(fn) else None
+        except Exception:  # noqa: BLE001 - unknown mark = no proof
+            return None
+    PROBE_PROOF_MAX_AGE_S = 60.0     # risk on 335cbf1 (4): an older strict stop proof is no proof
     def unproven_probes(self) -> list[OrderIntent]:
         """Risk (c), durable: every probe intent that may hold a share (in flight, unknown,
         or with any fill) and has no recorded strict stop proof. Derived from the ledger,
@@ -868,13 +875,11 @@ class ExecutionEngine:
         try:
             out = []
             for it in self.ledger.list_intents(origin=self.PROBE_ORIGIN):
-                if it.status in self._PROBE_DONE_NO_FILL and _f((it.meta or {}).get("filled_qty")) <= 0:
-                    continue
                 if it.status == IntentStatus.QUEUED:
-                    continue
+                    continue                    # never claimed = never sent
+                # risk RULING on 3179d2b: no local closed / terminal / no-fill metadata and no
+                # legacy ``settled`` record ever takes a sent probe out of the monitor (Stage 1)
                 proof = self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id))
-                if isinstance(proof, dict) and proof.get("settled"):
-                    continue                    # proven flat + terminal + no stray SELL: no share left
                 if not proof or not self._probe_proof_current(proof):
                     out.append(it)
             return out
@@ -882,18 +887,17 @@ class ExecutionEngine:
             return [None]  # type: ignore[list-item]
 
     def _coverage_epoch(self) -> str | None:
-        """Risk R1: the broker connection a strict stop proof is valid on. The IBKR client's
-        ``coverage_epoch()`` (process + generation), else its ``connection_generation``;
-        None for a broker with neither (its proofs never expire by connection)."""
+        """Risk R1 / 3179d2b (6): the broker connection a strict stop proof is valid on: the
+        IBKR client's ``coverage_epoch()`` (a random per-client nonce + the generation).
+        None (no such method, an error, an empty answer) = no proof can be current."""
         fn = getattr(self.broker, "coverage_epoch", None)
         try:
             if callable(fn):
                 v = fn()
-                return None if v is None else str(v)
-        except Exception:  # noqa: BLE001 - unknown = a new epoch (re-verify)
-            return "unknown"
-        gen = getattr(self.broker, "connection_generation", None)
-        return str(gen) if type(gen) is int else None
+                return v if isinstance(v, str) and v else None
+        except Exception:  # noqa: BLE001 - unknown = no epoch = no proof
+            return None
+        return None            # risk on 3179d2b (6): a generation alone is not a process identity
 
     def _probe_proof_current(self, proof: Any) -> bool:
         """Risk R1: the durable proof KV never short-circuits verification after the
@@ -903,7 +907,7 @@ class ExecutionEngine:
             return False                        # risk (c): invalidated by a loss / adverse re-check
         epoch = self._coverage_epoch()
         if epoch is None:
-            return True
+            return False                        # risk on 3179d2b (6): missing / unknown epoch = no proof
         if not (isinstance(proof, dict) and proof.get("epoch") == epoch):
             return False
         # risk on 335cbf1 (4): proof age is a hard validity limit, on this process's monotonic
@@ -921,13 +925,8 @@ class ExecutionEngine:
             out = []
             for it in self.ledger.list_intents(origin=self.PROBE_ORIGIN):
                 if it.status == IntentStatus.QUEUED:
-                    continue
-                if it.status in self._PROBE_DONE_NO_FILL and _f((it.meta or {}).get("filled_qty")) <= 0:
-                    continue
-                proof = self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id))
-                if isinstance(proof, dict) and proof.get("settled"):
-                    continue
-                out.append(it)
+                    continue                    # never claimed = never sent
+                out.append(it)                  # Stage 1: never settled, never quiet (risk RULING)
             return out
         except Exception:  # noqa: BLE001 - unknown = frozen
             return [None]  # type: ignore[list-item]
@@ -964,35 +963,13 @@ class ExecutionEngine:
                 await self.alert("critical", "IBKR probe state unreadable",
                                  "The ledger could not be read to prove the probe's stop. New entries are paused.",
                                  key="probe-stop:state")
-            elif _f((it.meta or {}).get("filled_qty")) > 0 or it.status in (IntentStatus.FILLED,
-                                                                             IntentStatus.PARTIALLY_FILLED):
-                if not await self._probe_settled(it):
-                    await self._verify_probe_stop(it.symbol, it.client_order_id)
-            else:
+            elif (_f((it.meta or {}).get("filled_qty")) <= 0
+                  and it.status in (IntentStatus.SUBMITTING, IntentStatus.SUBMITTED)):
                 self._freeze_probe(it.client_order_id, f"probe {it.client_order_id} outcome unresolved")
-
-    async def _probe_settled(self, it: OrderIntent) -> bool:
-        """Risk (c): a probe stops being monitored ONLY on an exact fresh attributable proof
-        that its share is gone: the intent is terminal, the bot's books show the position
-        closed, and the broker's ``verify_probe_flat`` (fresh all-client orders + fresh
-        positions: no working order of the conId, own long 0) passes. Empty or ambiguous
-        reads are not flat: the stop re-verify (and its page) runs instead."""
-        flat = getattr(self.broker, "verify_probe_flat", None)
-        if flat is None or it.status not in (IntentStatus.FILLED, IntentStatus.CANCELLED, IntentStatus.EXPIRED):
-            return False
-        try:
-            if self.ledger.open_position_meta(it.symbol) is not None:
-                return False
-            epoch = self._coverage_epoch()
-            if await flat(it.symbol, it.client_order_id) is not None:
-                return False
-            if self._coverage_epoch() != epoch or self.ledger.open_position_meta(it.symbol) is not None:
-                return False                    # risk on 335cbf1 (4): changed during the proof = discarded
-            self._kv_set(self.PROBE_PROOF_KEY + str(it.client_order_id),
-                         {"at": self.now().isoformat(), "symbol": it.symbol, "settled": True})
-            return True
-        except Exception:  # noqa: BLE001 - unknown = not settled
-            return False
+            else:      # risk RULING on 3179d2b: filled, terminal or unknown = the strict stop proof or a page
+                filled = _f((it.meta or {}).get("filled_qty")) > 0 or it.status in (
+                    IntentStatus.FILLED, IntentStatus.PARTIALLY_FILLED)
+                await self._verify_probe_stop(it.symbol, it.client_order_id, filled=filled)
 
     async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]
                           ) -> tuple[OrderIntent, BrokerOrder] | ExecResult | None:
@@ -1041,7 +1018,7 @@ class ExecutionEngine:
             except Exception as e:  # noqa: BLE001 - the durable ledger state still blocks entries
                 logger.warning("probe freeze failed: %s", e)
 
-    async def _verify_probe_stop(self, symbol: str, ref: str) -> bool:
+    async def _verify_probe_stop(self, symbol: str, ref: str, *, filled: bool = True) -> bool:
         """Risk (1)/(6)/(c): the filled probe is protected only on the broker's strict proof
         (``verify_probe_stop``: fresh all-client read, exact reserved identity, raw working
         GTC stop covering exactly the bot's own shares, agreeing fresh positions). Proof is
@@ -1049,12 +1026,25 @@ class ExecutionEngine:
         every boot until proven). A broker without the strict proof never proves it."""
         verify = getattr(self.broker, "verify_probe_stop", None)
         epoch = self._coverage_epoch()          # taken BEFORE the read: a change during it re-verifies
-        try:
-            meta = self.ledger.open_position_meta(symbol)
-            stop = None if meta is None else meta.stop_price
-            why = (await verify(symbol, stop) if verify is not None else "this broker cannot prove a probe stop")
-        except Exception as e:  # noqa: BLE001 - unknown coverage = not protected
-            why = f"the stop could not be verified ({type(e).__name__})"
+        why: str | None = "the stop proof did not run"
+        for _attempt in range(self.PROBE_PROOF_MARK_TRIES):
+            mark = self._probe_mark()           # tester q4 on 3179d2b: BEFORE each attempt
+            try:
+                meta = self.ledger.open_position_meta(symbol)
+                stop = None if meta is None else meta.stop_price
+                why = (await verify(symbol, stop) if verify is not None else "this broker cannot prove a probe stop")
+            except Exception as e:  # noqa: BLE001 - unknown coverage = not protected
+                why = f"the stop could not be verified ({type(e).__name__})"
+            if why is not None:
+                break
+            if mark is None:
+                why = "the broker event mark is unknown"
+                break
+            if self._probe_mark() == mark:      # nothing the proof depends on moved during it
+                break
+            why = "a broker order, fill or position event arrived during the stop proof"
+        if why is None and epoch is None:
+            why = "the broker connection epoch is unknown"
         if why is None and self._coverage_epoch() != epoch:   # risk on 335cbf1 (4): stale = discarded
             why = "the connection changed during the stop proof"
         if why is None:
@@ -1070,8 +1060,9 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - the freeze below holds entries
             logger.exception("probe proof invalidation not saved")
         self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
-        await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified",
-                         f"Probe {ref} filled but {why}. New entries are paused; check IBKR now.",
+        await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
+                         f"{symbol}: IBKR probe outcome not verified",
+                         f"Probe {ref}: {why}. New entries are paused. {PROBE_STAFFED_TEXT}",
                          key=f"probe-stop:{ref}")
         return False
 

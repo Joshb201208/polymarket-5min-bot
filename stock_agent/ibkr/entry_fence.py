@@ -221,11 +221,10 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
         new.update(ticket=None, probe_used=True)
     if stage in (1, 2):
         if day_usd + o.cost > state["day_cap"]:
-            raise FenceRefused(f"today's new-entry notional would be {day_usd + o.cost} USD; "
-                               f"the stage {stage} day cap is {state['day_cap']} USD")
+            raise FenceRefused(f"today's new-entry notional would exceed the stage {stage} day cap")
         if state["cum_usd"] + o.cost > state["cum_cap"]:
-            raise FenceRefused(f"cumulative entry notional would be {state['cum_usd'] + o.cost} USD; the "
-                               f"stage {stage} cap is {state['cum_cap']} USD (operator stage action to raise)")
+            raise FenceRefused(f"cumulative entry notional would exceed the stage {stage} "
+                               "cumulative cap (operator stage action to raise)")
     new.update(day=o.ny_day.isoformat(), day_usd=day_usd + o.cost, cum_usd=state["cum_usd"] + o.cost)
     return new
 

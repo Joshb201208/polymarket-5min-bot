@@ -334,7 +334,7 @@ def test_a_fill_stays_held_until_positions_and_cash_both_reflect_it():
         await c.get_account()                          # cash moved, positions did not
         assert c.holds.execs and c.session.permit is None      # counted twice until proven: no funds
         assert "no funds" in c.session.entry_blocks["account_proof"]
-        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        ib.positions = [Position(LIVE, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
         await c.get_account()                          # both reflect it
         assert not c.holds.execs
         assert c.session.permit.funds == D(4999) - D(200)
@@ -362,7 +362,7 @@ def test_r1_stale_gross_position_value_keeps_the_fill_held_and_refuses_the_secon
         c._journal(f)
         c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
         c.skip += 6
-        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        ib.positions = [Position(LIVE, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
         ib.summary_values = ibsg(TotalCashValue="4999", GrossPositionValue="0")
         await c.get_account()
         assert c.holds.held() == D(5001)                         # GPV did not move: not reflected
@@ -388,7 +388,7 @@ def test_an_unrelated_cash_drop_does_not_release_the_hold():
         c._journal(f)
         c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
         c.skip += 6
-        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        ib.positions = [Position(LIVE, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
         for cash in ("3999", "6999"):                  # an extra 1000 drop; a 2000 deposit
             ib.summary_values = _rows(TotalCashValue=cash)
             await c.get_account()
@@ -597,7 +597,7 @@ def test_r4_delivered_sma_binds_at_the_final_send():
         ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt")
         await c.get_account()
         assert c.session.permit is not None and c.session.permit.funds > 1000
-        with pytest.raises(BrokerError, match="SMA leaves 300"):
+        with pytest.raises(BrokerError, match="SMA is insufficient"):
             await c.submit_order(req(qty=10, limit_price=50.0, client_order_id="sa-sma-1"))
         await c.submit_order(req(qty=5, limit_price=50.0, client_order_id="sa-sma-2"))   # 250 + fee fits
         assert len(ib.placed) == 1

@@ -134,10 +134,15 @@ class FillJournal:
         side = {"BOT": "buy", "SLD": "sell"}.get(str(execution.side))
         if side is None:
             raise ValueError(f"unknown execution side {execution.side!r}")
+        shares, price = _num(getattr(execution, "shares", None)), _num(getattr(execution, "price", None))
+        if (shares is None or price is None      # _num: None for NaN, +-inf, unset, unparsable
+                or (price <= 0 and str(getattr(contract, "secType", "")) != "OPT")):
+            # lead on 3179d2b: a 0 price only for an option (expiry / assignment); a stock never
+            raise ValueError("execution without a finite quantity and price (a 0 price only for an option)")
         row = (eid, correction_key(eid), _rank(eid), int(execution.permId or 0), int(execution.orderId or 0),
                int(getattr(execution, "clientId", 0) or 0), str(getattr(execution, "orderRef", "") or ""),
-               int(getattr(contract, "conId", 0) or 0), str(contract.secType), sym, side, float(execution.shares),
-               float(execution.price), _num(getattr(execution, "cumQty", None)), _aware(execution.time).isoformat(),
+               int(getattr(contract, "conId", 0) or 0), str(contract.secType), sym, side, shares,
+               price, _num(getattr(execution, "cumQty", None)), _aware(execution.time).isoformat(),
                1 if int(getattr(execution, "liquidation", 0) or 0) else 0, self._clock().isoformat(),
                str(getattr(contract, "currency", "") or "").upper() or None,
                str(getattr(execution, "acctNumber", "") or "") or None)
