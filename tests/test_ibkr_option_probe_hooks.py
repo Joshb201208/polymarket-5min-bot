@@ -540,7 +540,7 @@ def test_x3a_crash_after_consume_before_place_order_clears_on_two_clean_reads():
     held = _lane("hold")                     # consume bound orderId 12 / client 7; crash before placeOrder
     assert held["order_id"] == 12 and held["perm_id"] is None and held["sent_ever"] is False
     noise = [unrelated_trade(), unrelated_trade(cid=9)]                # orderId 12 under OTHER clients
-    r = cread(held, T0, open_trades=noise, positions=[pos(LONG, 0.0), pos(999, 5.0, symbol="QQQ"), pos(SHORT, 1.0, account="U9")])
+    r = cread(held, T0, open_trades=noise, positions=[pos(LONG, 0.0), pos(999, 5.0, sec="STK", symbol="QQQ"), pos(SHORT, 1.0, account="U9")])
     assert r.problem == "", r.problem
     cleared = op.operator_action(held, clear_no_send=xproof(held, r))
     assert cleared["status"] == "cleared_no_send" and cleared["status"] not in op.LIVE     # M9a lifts
@@ -1002,7 +1002,8 @@ def test_x3a_amended_reads_after_record_same_session_and_positions_extras():
         assert cread(held, T0, und=und).problem
     assert cread(held, T0, positions=[pos(555, 1.0)]).problem               # another SMH option
     assert cread(held, T0, positions=[pos(555, 1.0, symbol=None)]).problem  # unreadable symbol
-    assert cread(held, T0, positions=[pos(555, 1.0, symbol="QQQ")]).problem == ""
+    assert cread(held, T0, positions=[pos(555, 1.0, symbol="QQQ")]).problem    # R4-3: any option, any symbol
+    assert cread(held, T0, positions=[pos(555, 1.0, sec="STK", symbol="QQQ")]).problem == ""
     with pytest.raises(ValueError, match="runner lock"):
         xproof(held, lock=False)
     with pytest.raises(ValueError, match="Way 2"):
@@ -1121,3 +1122,93 @@ def test_unfreeze_way_2():
                          runner_lock_free=True, evicted_client_id=None)
     assert h.unfreeze_proof(None, [uread(None, T0), uread(None, T1)], by="josh", at=T2, gateway="up",
                             runner_lock_free=True, evicted_client_id=None)
+
+
+# --- options risk round 4 (R4-1 .. R4-4 + tightenings) --------------------------------------
+
+def test_r4_1_attestation_is_immutable_and_content_bound():
+    held = _lane("hold")
+    src = dict(ATTEST, finding="trade")
+    p = mproof(held, attestation=src)
+    assert h.manual_clear_problem(held, p) == ""
+    src["finding"] = "no_trade"                                   # the caller's dict is not shared
+    assert p.finding == "trade" and h.manual_clear_problem(held, p) == ""
+    with pytest.raises(TypeError):
+        p.attestation["finding"] = "no_trade"                     # read-only mapping
+    object.__setattr__(p, "attestation", dict(ATTEST))            # swap in a no_trade dict
+    assert h.manual_clear_problem(held, p)
+    with pytest.raises(ValueError):
+        op.operator_action(held, clear_no_send=p)
+    q = mproof(held, attestation=dict(ATTEST, finding="trade"))
+    object.__setattr__(q, "attestation", {"x": 1})
+    object.__setattr__(q, "attestation", h.MappingProxyType(dict(ATTEST, finding="trade")))
+    assert h.manual_clear_problem(held, q) == ""                  # same content: still the minted value
+
+
+def test_r4_1_snapshot_is_by_content_for_every_container():
+    held = _lane("hold")
+    p = xproof(held)
+    reads = list(p.reads)
+    object.__setattr__(p, "reads", reads)                         # a mutable container in place
+    assert not h._minted(p)                                        # noqa: SLF001
+
+
+@pytest.mark.parametrize("status,perm", [("terminal_unfilled", None), ("working", None), ("terminal", None),
+                                         ("pending_send", 55), ("cleared", 55)])
+def test_r4_2_close_status_and_perm_id_agree(status, perm):
+    bad = dict(CLOSE_REC, status=status, perm_id=perm)
+    assert h.close_record_problem(bad)
+    for st, pm in (("terminal_unfilled", 55), ("working", 55), ("terminal", 55), ("pending_send", None),
+                   ("cleared", None)):
+        assert h.close_record_problem(dict(CLOSE_REC, status=st, perm_id=pm)) == ""
+
+
+@pytest.mark.parametrize("row", [pos(555, 1.0, symbol="SMH1"), pos(555, -2.0, symbol="NVDA"),
+                                 pos(555, 1.0, sec="FOP", symbol="ES"), pos(555, 1.0, sec="BAG", symbol="QQQ"),
+                                 pos(555, None, sec="STK", symbol="QQQ"), pos(555, float("nan"), sec="STK"),
+                                 pos(555, float("nan"), symbol="NVDA")])
+def test_r4_3_clear_reads_are_account_exact(row):
+    held, lane = _lane("hold"), _lane("open")
+    assert cread(held, T0, positions=[row]).problem
+    assert ccread(lane, T0, positions=list(HELD) + [row]).problem
+    assert mread(held, LA, positions=[row]).problem
+    assert uread(HWV, T0, positions=[row]).problem
+    other = pos(555, 1.0, account="U9", symbol="NVDA")              # another account: ignored
+    assert cread(held, T0, positions=[other]).problem == ""
+
+
+def test_r4_4_m9_freezes_on_manual_reconcile_and_frozen():
+    for st in ("pending_send", "hold", "manual_reconcile"):
+        assert op.m9_lane_freeze_reason({"status": st})
+    for fz in (1, True, "1", 2, "yes"):
+        assert op.m9_lane_freeze_reason({"status": "idle", "frozen": fz})
+    for st in ("idle", "closed", "cleared_no_send", "not_sent_recheck_failed", "sent", "open"):
+        assert op.m9_lane_freeze_reason({"status": st}) is None
+        assert op.m9_lane_freeze_reason({"status": st, "frozen": 0}) is None
+
+
+def test_r4_bag_level_open_execution_row_is_bounded():
+    lane = _lane("open")
+    c_rows, f_rows = filled_open_rows()
+    one = fill(Contract(secType="BAG", conId=0), ref=REF, perm=42, side="BOT", shares=1.0)
+    assert ccread(lane, T0, fills=f_rows + [one]).problem == ""
+    for bad in ([one, one], [fill(Contract(secType="BAG", conId=0), ref=REF, perm=42, side="SLD")],
+                [fill(Contract(secType="BAG", conId=0), ref=REF, perm=42, shares=2.0)]):
+        assert ccread(lane, T0, fills=f_rows + bad).problem
+
+
+def test_r4_earlier_close_shares_the_symmetric_fill_rule():
+    lane = _lane("open")
+    c_rows, _ = filled_open_rows()
+    t = earlier_cancelled_close()
+    t.orderStatus = NS(permId=0, status="Cancelled", filled=1.0)  # st.filled nonzero on a completed row
+    assert ccread(lane, T0, completed=c_rows + [t]).problem
+    t.orderStatus = NS(permId=0, status="Cancelled", filled=None)
+    assert ccread(lane, T0, completed=c_rows + [t]).problem
+
+
+def test_r4_all_exports_resolve():
+    for n in h.__all__:
+        assert hasattr(h, n), n
+    for n in ("ManualClearProof", "manual_clear_proof", "close_clear_proof", "unfreeze_proof", "clear_read"):
+        assert n in h.__all__

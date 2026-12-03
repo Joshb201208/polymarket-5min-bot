@@ -625,10 +625,15 @@ def _held(positions: Mapping[Any, Any]) -> dict[int, Decimal] | None:
 
 
 def m9_lane_freeze_reason(lane: Mapping[str, Any]) -> str | None:
-    """D1: pending_send and hold ALWAYS freeze M9 (send unproven / unresolved)."""
+    """D1: pending_send, hold and manual_reconcile ALWAYS freeze M9 (send unproven /
+    unresolved / owner-attested trade not reconciled); so does a frozen lane (R4-4: any
+    frozen value other than absent / 0 / False, malformed included)."""
     st = lane.get("status")
-    if st in ("pending_send", "hold"):
+    if st in ("pending_send", "hold", "manual_reconcile"):
         return f"option probe {st}: M9 frozen"
+    fz = lane.get("frozen")
+    if not (fz is None or (type(fz) in (int, bool) and fz in (0, False))):
+        return "option probe frozen: M9 frozen"
     return None
 
 

@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any
 
 from stock_agent.ibkr import option_probe as op
@@ -359,8 +360,21 @@ class LadderStep:
 _MINTED: dict[int, tuple[Any, tuple[Any, ...], Any]] = {}
 
 
+def _freeze(v: Any) -> Any:
+    """A by-value, hashable copy of a held container (R4-1): a Mapping / list / set held by
+    a minted object is snapshotted by CONTENT, never by reference, so an in-place change
+    after minting no longer matches."""
+    if isinstance(v, Mapping):
+        return ("<map>", tuple(sorted(((repr(k), _freeze(x)) for k, x in v.items()), key=lambda kv: kv[0])))
+    if isinstance(v, (list, tuple)):
+        return ("<seq>", type(v).__name__, tuple(_freeze(x) for x in v))
+    if isinstance(v, (set, frozenset)):
+        return ("<set>", tuple(sorted(repr(_freeze(x)) for x in v)))
+    return v
+
+
 def _snapshot(obj: Any) -> tuple[Any, ...]:
-    return tuple(id(v) if f.name == "trade" else v for f in fields(obj) for v in (getattr(obj, f.name),))
+    return tuple(id(v) if f.name == "trade" else _freeze(v) for f in fields(obj) for v in (getattr(obj, f.name),))
 
 
 def _mint(obj: Any, rebuild: Callable[[], Any] | None = None) -> Any:
@@ -489,8 +503,10 @@ def close_record_problem(close: Any) -> str:
         return "close record order_id / client_id malformed"
     if close["perm_id"] is not None and _pos_int(close["perm_id"]) is None:
         return "close record perm_id malformed"
-    if close["status"] == "cleared" and close["perm_id"] is not None:
-        return "a cleared close record must never have had a permId"
+    if (close["status"] in ("pending_send", "cleared")) != (close["perm_id"] is None):
+        # R4-2: pending_send / cleared never had a permId; working / terminal /
+        # terminal_unfilled only exist once the broker reported one (else = hold)
+        return "close record status and permId disagree (permId is None iff pending_send / cleared)"
     if not _penny_credit(close["limit"]):
         return "close record limit malformed"
     if type(close["status"]) is not str or close["status"] not in CLOSE_STATUSES:
@@ -681,6 +697,7 @@ __all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", 
            "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
            "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]
+__all__ += ['ATTESTATION_KEYS', 'ATTESTED_FINDINGS', 'CLEAR_MAX_AGE_S', 'CLEAR_MIN_GAP_S', 'CLEAR_READ_SOURCES', 'CLOSE_RECORD_KEYS', 'CLOSE_STATUSES', 'EVIDENCE_SOURCES', 'HW_VIEW_KEYS', 'ClearProof', 'ClearRead', 'CloseClearProof', 'ManualClearProof', 'UnfreezeProof', 'clear_no_send_proof', 'clear_proof_problem', 'clear_read', 'close_clear_proof', 'close_clear_proof_problem', 'close_clear_read', 'cleared_close_record', 'close_filled_problem', 'close_unfilled_problem', 'manual_clear_problem', 'manual_clear_proof', 'manual_clear_read', 'unfreeze_proof', 'unfreeze_proof_problem', 'unfreeze_read']  # noqa: PLE0605  (the X3a / close-clear / U1 / manual surface, defined below)
 
 
 # ------------------------------------------------------------------ X3a audited clear of an OPEN-lane hold
@@ -755,10 +772,9 @@ def close_clear_read(lane: Mapping[str, Any], close: Mapping[str, Any], *, at: s
 
 def _earlier_close_unfilled(t: Any) -> bool:
     """A completed row that is terminal-unfilled by the strict completed-row rule."""
-    o = t.order
-    q = getattr(o, "filledQuantity", None)
-    return _str(getattr(getattr(t, "orderStatus", None), "status", "")) in CLOSE_RESEND_STATUSES \
-        and isinstance(q, (int, float, Decimal)) and not isinstance(q, bool) and _num(q) == 0
+    ev = _evidence(t, 0)        # the same symmetric fill rule as the ladder (st.filled included)
+    return ev is not None and ev.status in CLOSE_RESEND_STATUSES \
+        and ev.filled is not None and ev.filled == 0
 
 
 def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
@@ -833,6 +849,7 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
     orders("completed_orders", completed_trades, by_order_id=False)   # ib_async: no orderId there
     n = 0
     open_fill = [Decimal(0), Decimal(0)]
+    open_bag = 0
     try:
         for f in fills:
             n += 1
@@ -845,6 +862,10 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
                 con = getattr(f.contract, "conId", None)
                 side, q = _str(getattr(e, "side", "")), _qty(getattr(e, "shares", None))
                 if _str(getattr(f.contract, "secType", "")) == "BAG" and con not in legs:
+                    # UNVERIFIED whether IBKR reports a combo-level row: at most ONE, BOT 1
+                    open_bag += 1
+                    if open_bag > 1 or side != "BOT" or q != 1:
+                        problems.append("executions: an open-BAG combo-level row that is not one BOT 1")
                     continue
                 if con == legs[0] and side == "BOT" and q is not None and q > 0:
                     open_fill[0] += q
@@ -878,16 +899,16 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
                 continue
             sec, sym = getattr(p.contract, "secType", None), getattr(p.contract, "symbol", None)
             q = _qty(getattr(p, "position", None))
-            if con in legs:
-                if q is None:
-                    problems.append("positions: a probe leg quantity is unreadable")
-                else:
-                    held[con] += q
-            elif sec in _OPTION_SEC and (kind == "manual" or type(sym) is not str or sym == und_sym) and q != 0:
-                problems.append("positions: another option is held" if kind == "manual"
-                                else "positions: another option on the underlying is held")
+            if q is None:
+                # R4-3: account-exact; an unreadable (None / NaN) quantity on ANY row refuses
+                problems.append("positions: a position quantity is unreadable")
+            elif con in legs:
+                held[con] += q
             elif type(sec) is not str:
                 problems.append("positions: a row has no secType")
+            elif sec in _OPTION_SEC and q != 0:
+                # R4-3: any other option-type position, any symbol (adjusted roots included)
+                problems.append("positions: another option position is held in the account")
     except Exception:  # noqa: BLE001
         problems.append("positions: unreadable")
     uu = underlying_unexplained
@@ -1153,7 +1174,9 @@ def _unfreeze_read(hw_view: Any, *, at: str, account: str, fresh_connection: boo
             if acct != account:
                 continue
             q = _qty(getattr(p, "position", None))
-            if (sec in _OPTION_SEC or con in legs) and q != 0:
+            if q is None:
+                problems.append("positions: a position quantity is unreadable")
+            elif (sec in _OPTION_SEC or con in legs) and q != 0:
                 problems.append("positions: an option (or .hw leg) position is not exactly zero")
     except Exception:  # noqa: BLE001
         problems.append("positions: unreadable")
@@ -1216,7 +1239,7 @@ def manual_clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_c
 class ManualClearProof(ClearProof):
     """The owner checked the broker activity statement / trade confirmations for the
     record's session himself; the tool records it and the two necessary reads."""
-    attestation: Mapping[str, str] = field(default_factory=dict)
+    attestation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def audit(self) -> dict[str, str]:
         out = super().audit()
@@ -1255,11 +1278,22 @@ def manual_clear_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, b
                        runner_lock_free: bool, evicted_client_id: int | None,
                        attestation: Mapping[str, str]) -> ManualClearProof:
     rs = tuple(reads)
+    # R4-1: an immutable private copy; the snapshot is by content and a rebuild from the
+    # attestation as given at mint time must match (an in-place flip refuses)
+    raw = dict(attestation) if isinstance(attestation, Mapping) else {}
+    att: Mapping[str, str] = MappingProxyType(dict(raw))
+    kw: dict[str, Any] = dict(by=by if type(by) is str else "", at=at if type(at) is str else "",
+                              gateway=gateway if type(gateway) is str else "",
+                              reads=rs if len(rs) == 2 else (),
+                              runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id)
+
+    def rebuild() -> ManualClearProof:
+        return ManualClearProof(**kw, attestation=MappingProxyType(dict(raw)))
     p = _mint(ManualClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
                                gateway=gateway if type(gateway) is str else "",
                                reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
                                runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id,
-                               attestation=dict(attestation) if isinstance(attestation, Mapping) else {}))
+                               attestation=att), rebuild)
     bad = manual_clear_problem(lane, p)
     if bad:
         raise ValueError(bad)
