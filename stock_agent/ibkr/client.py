@@ -1106,8 +1106,9 @@ class IbkrClient:
         await self._started()
         self.session.require_read("stage_action")
         async with self._write_lock:
+            # V3: Inactive can be reinstated by IBKR: it is working/unresolved here, not terminal
             working = [t for t in await self._refresh_open() if self._in_account(t.order)
-                       and server_status(t) not in _TERMINAL_STATUSES]
+                       and server_status(t) not in _PROVEN_TERMINAL]
             if working:
                 raise BrokerError("guard", f"IBKR {sorted(action)} refused: {len(working)} working order(s) on the "
                                   "account (all clients); cancel them at IBKR first", path="ibkr:stage_action")
@@ -1970,7 +1971,9 @@ class IbkrClient:
                     why.append(f"order {t.order.orderRef or t.order.permId or t.order.orderId}")
             for ref in self.orders.open_intents():
                 rec = self.orders.lookup(ref)
-                if rec is None or getattr(rec, "route", None):
+                if rec is None:          # V4: a fence-only debit (e.g. a lost stock BUY after a restore)
+                    why.append(f"unresolved stock BUY intent {ref}")
+                elif getattr(rec, "route", None):
                     why.append(f"unresolved option intent {ref}")
         except BrokerError:
             raise
@@ -1979,10 +1982,10 @@ class IbkrClient:
                               path=f"ibkr:{op}") from e
         if why:
             self.session._say("critical", "IBKR option position below stage 3",
-                              f"{len(why)} option position/order(s) on the account; new trades refused.",
+                              f"{len(why)} unresolved item(s): {', '.join(sorted(set(why)))}; new trades refused.",
                               "option_positions")
-            raise BrokerError("guard", f"IBKR stage {self._stage()}: the account holds an option position or order "
-                              f"({', '.join(sorted(set(why)))}); no entries; not sent", path=f"ibkr:{op}")
+            raise BrokerError("guard", f"IBKR stage {self._stage()}: the account holds an option position or order, "
+                              f"or an unresolved intent ({', '.join(sorted(set(why)))}); no entries; not sent", path=f"ibkr:{op}")
 
     async def _renew_permit(self) -> None:
         """Lead ruling (one entry per permit): an entry finding no valid permit asks for a

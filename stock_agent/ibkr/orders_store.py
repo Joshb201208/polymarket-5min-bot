@@ -533,8 +533,16 @@ class _EntryFence:
         whole = False
         if hw is None or hw.get("unknown"):
             whole = seq > 0 or hw is not None
-            if hw is not None:
-                new["cum_usd"] = max(Decimal(st["cum_usd"]), Decimal(st["cum_cap"]))   # unknown: exhausted
+            # V1: a missing or unreadable sidecar means the dollars after the backup are unknown,
+            # and unknown is exhausted: cumulative and today's day cap used, the probe spent.
+            from zoneinfo import ZoneInfo
+
+            today = at.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+            new["cum_usd"] = max(Decimal(st["cum_usd"]), Decimal(st["cum_cap"]))
+            new["day"] = max(st["day"] or today, today)
+            new["day_usd"] = max(Decimal(st["day_usd"]) if new["day"] == st["day"] else Decimal(0),
+                                 Decimal(st["day_cap"]))
+            new["probe_used"] = True
         else:
             new["cum_usd"] = max(Decimal(st["cum_usd"]), Decimal(hw["cum_usd"]))
             new["probe_used"] = bool(st["probe_used"]) or bool(hw.get("probe_used"))

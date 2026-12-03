@@ -331,7 +331,9 @@ class MiniIB:
         return list(self._trades)
 
     def openTrades(self):
-        return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit")]
+        # ib_async: open = not in OrderStatus.DoneStates, so an Inactive order is still listed
+        return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit",
+                                                                      "Inactive")]
 
     async def reqAllOpenOrdersAsync(self):
         return self.openTrades()

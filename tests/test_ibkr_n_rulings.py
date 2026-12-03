@@ -711,3 +711,58 @@ def test_f_a_lazy_start_goes_through_the_checked_connect():
         assert not ib.isConnected()
         assert any(a[0] == "critical" and "orders DB unavailable" in a[1] for a in alerts)
     run(go())
+
+
+# ======================================================== V1, V3, V4 (lead rulings on 112a996)
+
+@pytest.mark.parametrize("sidecar", ["missing", "corrupt"])
+def test_v1_clear_rollback_with_an_unknown_sidecar_counts_the_budget_as_exhausted(tmp_path, sidecar):
+    s = _store(tmp_path, stage=2, name="orders.sqlite3")
+    s.fence_debit(_fo("sa-a", cost=100), at=AT)                 # in the backup
+    _backup(tmp_path)
+    s.fence_debit(_fo("sa-b", cost=900), at=AT)                 # after it: lost from the DB
+    s.close()
+    for side in ("-wal", "-shm"):
+        (tmp_path / f"orders.sqlite3{side}").unlink(missing_ok=True)
+    shutil.copy(tmp_path / "backup", tmp_path / "orders.sqlite3")
+    hw = tmp_path / "orders.sqlite3.hw"
+    if sidecar == "missing":
+        hw.unlink()
+    else:
+        hw.write_text("{not json")
+    s2 = SqliteOrderStore(tmp_path / "orders.sqlite3")
+    assert s2.fence_rollback()
+    st = s2.fence_operator(by="operator", at=AT, clear_rollback=True)
+    assert D(st["cum_usd"]) == D(st["cum_cap"]) and D(st["day_usd"]) == D(st["day_cap"])
+    assert st["probe_used"] is True and st["ticket"] is None and st["stage"] == 1
+    assert st["day"] == AT.date().isoformat()
+
+
+def test_v3_an_inactive_order_is_working_for_clear_rollback(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=29)
+        _backup(tmp_path)
+        await c.submit_order(_exit(qty=29, cid="sa-lost"))
+        ib2, c2, _alerts2 = await _restore(tmp_path, c)
+        ib2._trades.append(_trade(c2, ref="sa-lost", qty=29, status="Inactive"))
+        ib2.cancelOrder = lambda order, manualCancelOrderTime="": None           # no answer
+        assert await c2.connect()
+        await c2.get_account()
+        with pytest.raises(BrokerError, match="working order"):
+            await c2.entry_stage_action(by="operator", clear_rollback=True)
+        assert c2.orders.fence_rollback()
+        await c2.aclose()
+    run(go())
+
+
+def test_v4_a_lost_fence_only_buy_is_named_a_stock_buy_intent(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=29)
+        with c.orders._db:          # what clear_rollback writes for a lost fence-only debit (no orders row)
+            c.orders._db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
+                                 ("sa-lost-buy", "50", "50", AT.isoformat()))
+        with pytest.raises(BrokerError, match="unresolved stock BUY intent sa-lost-buy") as e:
+            await c.submit_order(req(qty=1, client_order_id="sa-new-buy"))
+        assert "option intent" not in e.value.message and ib.placed == []
+        await c.aclose()
+    run(go())
