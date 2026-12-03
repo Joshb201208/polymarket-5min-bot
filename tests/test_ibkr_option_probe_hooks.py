@@ -53,8 +53,8 @@ def order(ref=REF, perm=42, lmt=1.80, **kw):
                  orderRef=ref, account=ACCT, permId=perm, **kw)
 
 
-def pos(con, q, sec="OPT", account=ACCT):
-    return NS(account=account, contract=NS(secType=sec, conId=con), position=q)
+def pos(con, q, sec="OPT", account=ACCT, symbol="SMH"):
+    return NS(account=account, contract=NS(secType=sec, conId=con, symbol=symbol), position=q)
 
 
 def trade(contract, o):
@@ -514,8 +514,9 @@ T2 = "2026-12-08T17:01:00+00:00"
 ALL_OK = dict.fromkeys(h.CLEAR_READ_SOURCES, True)
 
 
-def fill(contract, *, ref="", oid=0, cid=0, perm=0):
-    return NS(contract=contract, execution=NS(orderRef=ref, orderId=oid, clientId=cid, permId=perm))
+def fill(contract, *, ref="", oid=0, cid=0, perm=0, side="BOT", shares=1.0):
+    return NS(contract=contract, execution=NS(orderRef=ref, orderId=oid, clientId=cid, permId=perm, side=side,
+                                              shares=shares))
 
 
 def unrelated_trade(cid=3):
@@ -524,22 +525,22 @@ def unrelated_trade(cid=3):
     return trade(Contract(secType="STK", symbol="XYZ", conId=999), o)
 
 
-def cread(lane, at, *, open_trades=(), completed=(), fills=(), positions=(), complete=None, fresh=True):
+def cread(lane, at, *, open_trades=(), completed=(), fills=(), positions=(), complete=None, fresh=True, und=D(0)):
     return h.clear_read(lane, at=at, account=ACCT, fresh_connection=fresh, complete=ALL_OK if complete is None
                         else complete, open_trades=list(open_trades), completed_trades=list(completed),
-                        fills=list(fills), positions=list(positions))
+                        fills=list(fills), positions=list(positions), underlying_unexplained=und)
 
 
-def xproof(lane, r1=None, r2=None, *, at=T2, gateway="gateway up; marker run-1"):
+def xproof(lane, r1=None, r2=None, *, at=T2, gateway="gateway up; marker run-1", lock=True, evicted=CID):
     return h.clear_no_send_proof(lane, [r1 or cread(lane, T0), r2 or cread(lane, T1)], by="josh", at=at,
-                                 gateway=gateway)
+                                 gateway=gateway, runner_lock_free=lock, evicted_client_id=evicted)
 
 
 def test_x3a_crash_after_consume_before_place_order_clears_on_two_clean_reads():
     held = _lane("hold")                     # consume bound orderId 12 / client 7; crash before placeOrder
     assert held["order_id"] == 12 and held["perm_id"] is None and held["sent_ever"] is False
     noise = [unrelated_trade(), unrelated_trade(cid=9)]                # orderId 12 under OTHER clients
-    r = cread(held, T0, open_trades=noise, positions=[pos(LONG, 0.0), pos(999, 5.0), pos(SHORT, 1.0, account="U9")])
+    r = cread(held, T0, open_trades=noise, positions=[pos(LONG, 0.0), pos(999, 5.0, symbol="QQQ"), pos(SHORT, 1.0, account="U9")])
     assert r.problem == "", r.problem
     cleared = op.operator_action(held, clear_no_send=xproof(held, r))
     assert cleared["status"] == "cleared_no_send" and cleared["status"] not in op.LIVE     # M9a lifts
@@ -585,7 +586,8 @@ def test_x3a_needs_two_reads_30s_apart_fresh_and_an_audit_row():
     held = _lane("hold")
     r0 = cread(held, T0)
     with pytest.raises(ValueError, match="exactly two"):
-        h.clear_no_send_proof(held, [r0], by="josh", at=T2, gateway="up")
+        h.clear_no_send_proof(held, [r0], by="josh", at=T2, gateway="up", runner_lock_free=True,
+                              evicted_client_id=CID)
     with pytest.raises(ValueError, match="30 s"):
         xproof(held, r0, cread(held, "2026-12-08T17:00:29+00:00"))
     with pytest.raises(ValueError, match="30 s"):
@@ -751,23 +753,24 @@ def filled_open_rows():
     """What the all-client reads legitimately show for the FILLED open BAG (ref + permId 42)."""
     done = trade(bag(OPEN_LEGS), order(ref=REF, perm=42))
     done.orderStatus = NS(permId=0, status="Filled", filled=0.0)
-    return [done], [fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42),
-                    fill(Contract(secType="OPT", conId=SHORT), ref=REF, perm=42)]
+    return [done], [fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42, side="BOT"),
+                    fill(Contract(secType="OPT", conId=SHORT), ref=REF, perm=42, side="SLD")]
 
 
 def ccread(lane, at, *, close=PCLOSE, open_trades=(), completed=None, fills=None, positions=None, complete=None,
-           fresh=True):
+           fresh=True, und=D(0)):
     c_rows, f_rows = filled_open_rows()
     return h.close_clear_read(lane, close, at=at, account=ACCT, fresh_connection=fresh,
                               complete=ALL_OK if complete is None else complete, open_trades=list(open_trades),
                               completed_trades=c_rows if completed is None else completed,
                               fills=f_rows if fills is None else fills,
-                              positions=HELD if positions is None else positions)
+                              positions=HELD if positions is None else positions, underlying_unexplained=und)
 
 
 def ccproof(lane, r1=None, r2=None, *, close=PCLOSE, at=T2):
     return h.close_clear_proof(lane, close, [r1 or ccread(lane, T0, close=close), r2 or ccread(lane, T1, close=close)],
-                               by="josh", at=at, gateway="gateway up; marker run-1")
+                               by="josh", at=at, gateway="gateway up; marker run-1", runner_lock_free=True,
+                               evicted_client_id=CID)
 
 
 @pytest.mark.parametrize("status", ["open", "hold"])
@@ -872,7 +875,8 @@ def uread(hw, at, *, open_trades=(), completed=(), fills=(), positions=(), compl
 
 
 def uproof(hw, r1=None, r2=None, at=T2):
-    return h.unfreeze_proof(hw, [r1 or uread(hw, T0), r2 or uread(hw, T1)], by="josh", at=at, gateway="up; m1")
+    return h.unfreeze_proof(hw, [r1 or uread(hw, T0), r2 or uread(hw, T1)], by="josh", at=at, gateway="up; m1",
+                            runner_lock_free=True, evicted_client_id=CID)
 
 
 @pytest.mark.parametrize("hw", [HWV, None, dict(HWV, order_id=None, client_id=None)])
@@ -921,3 +925,199 @@ def test_unfreeze_proof_rules():
     assert "open (X3a) proof" in h.clear_proof_problem(_lane("hold"), p)
     lane = dict(op.fresh_state(), status="cleared_no_send", record=_lane("hold")["record"])
     assert op.load(op.dump(lane))["status"] == "cleared_no_send"          # restore without sent_ever / perm_id
+
+
+# --- options-risk round 3 (C3-1 .. C3-5, R-EX, X3a amended, Way 2), lead: binding ----------
+
+def test_c3_1_terminal_unfilled_survives_the_midnight_reset():
+    ev = completed_evidence()
+    worked = dict(CLOSE_REC)
+    assert h.close_unfilled_problem(_lane("open"), worked, ev) == ""
+    assert h.close_unfilled_problem(_lane("open"), worked, completed_evidence(status="Filled", filled=1.0))
+    assert h.close_unfilled_problem(_lane("open"), dict(worked, perm_id=None), ev)
+    persisted = dict(worked, status="terminal_unfilled")
+    assert h.close_record_problem(persisted) == ""
+    t1 = "2026-12-09"                                                     # next session, completed orders wiped
+    assert step([], close=persisted, session=t1).action == "send"
+    for st in ("working", "terminal", "pending_send"):
+        assert step([], close=dict(worked, status=st), session=t1).action == "hold"
+    assert step([close_rb()], close=persisted, session=t1).action == "hold"   # visible at the broker
+    assert step([], close=persisted, session=t1, positions=[]).action == "hold"
+    assert step([], close=persisted, session=t1, journal=False).action == "hold"
+    assert step([], close=dict(persisted, tries=6)).action == "exhausted"
+
+
+def test_c3_1_close_filled_problem():
+    lane = _lane("open")
+    assert h.close_filled_problem(lane, CLOSE_REC, completed_evidence(status="Filled", filled=1.0)) == ""
+    assert h.close_filled_problem(lane, CLOSE_REC, completed_evidence())
+    assert h.close_filled_problem(lane, CLOSE_REC, completed_evidence(status="Filled", filled=1.0, perm=56))
+    assert h.close_filled_problem(lane, CLOSE_REC, completed_evidence(status="Filled", filled=1.0, lmt=-0.35))
+
+
+def test_c3_4_dedup_is_pairwise_and_keeps_the_positive_perm():
+    t0, t1, t2 = close_rb(perm=0), close_rb(perm=55), close_rb(perm=66)
+    for t in (t0, t1, t2):
+        t.orderStatus = NS(permId=0, status="Submitted", filled=0.0)
+    rec = dict(CLOSE_REC, perm_id=None)
+    own = h.own_orders(_lane("open"), rec, [t0, t1, t2], in_account=YES, terminal=NO)
+    assert own.mismatch
+    own = h.own_orders(_lane("open"), rec, [t2, t1, t0], in_account=YES, terminal=NO)
+    assert own.mismatch
+    kept = h._dedup([t0, t1])
+    assert kept == [t1]
+    assert h._dedup([t1, t0]) == [t1]
+
+
+@pytest.mark.parametrize("sf", [1.0, float("nan"), "0", True])
+def test_c3_evidence_never_masks_orderstatus_filled_on_a_completed_row(sf):
+    t = completed_trade()
+    t.orderStatus.filled = sf
+    e = h.close_evidence_from_trade(t, fresh=True, executions_since_record=0)
+    assert step([], evidence=e).action == "hold"
+
+
+@pytest.mark.parametrize("fills", [
+    [fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42, side="BOT"),
+     fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42, side="BOT")],          # 2 BUY on the long
+    [fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42, side="SLD")],          # wrong side
+    [fill(Contract(secType="OPT", conId=SHORT), ref=REF, perm=42, side="SLD", shares=2.0)],
+    [fill(Contract(secType="OPT", conId=SHORT), ref=REF, perm=42, side="SLD", shares=float("nan"))],
+    [fill(Contract(secType="OPT", conId=999), ref=REF, perm=42, side="BOT")],           # open identity, other conId
+])
+def test_r_ex_only_the_open_bags_own_bounded_leg_fills_are_excluded(fills):
+    c_rows, f_rows = filled_open_rows()
+    assert ccread(_lane("open"), T0, fills=f_rows[:0] + fills).problem
+    assert ccread(_lane("open"), T0, fills=[]).problem == ""
+    assert ccread(_lane("open"), T0,
+                  fills=[fill(Contract(secType="BAG", conId=28812380), ref=REF, perm=42)] + f_rows).problem == ""
+
+
+def test_x3a_amended_reads_after_record_same_session_and_positions_extras():
+    held = _lane("hold")                                                  # record at 16:00Z, session 2026-12-08
+    with pytest.raises(ValueError, match="after the record"):
+        xproof(held, cread(held, "2026-12-08T15:50:00+00:00"), cread(held, "2026-12-08T15:51:00+00:00"),
+               at="2026-12-08T15:52:00+00:00")
+    for und in (D(-100), D(1), None, 0.0, True):
+        assert cread(held, T0, und=und).problem
+    assert cread(held, T0, positions=[pos(555, 1.0)]).problem               # another SMH option
+    assert cread(held, T0, positions=[pos(555, 1.0, symbol=None)]).problem  # unreadable symbol
+    assert cread(held, T0, positions=[pos(555, 1.0, symbol="QQQ")]).problem == ""
+    with pytest.raises(ValueError, match="runner lock"):
+        xproof(held, lock=False)
+    with pytest.raises(ValueError, match="Way 2"):
+        xproof(held, evicted=8)
+    with pytest.raises(ValueError, match="Way 2"):
+        xproof(held, evicted=None)
+
+
+LA, LB, LC = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"
+ATTEST = {"owner": "josh", "attested_at": "2026-12-09T14:50:00+00:00", "statement_date": "2026-12-08",
+          "finding": "no_trade"}
+
+
+def mread(lane, at, **kw):
+    kw.setdefault("und", D(0))
+    und = kw.pop("und")
+    args = dict(open_trades=(), completed=(), fills=(), positions=(), complete=None, fresh=True)
+    args.update(kw)
+    return h.manual_clear_read(lane, at=at, account=ACCT, fresh_connection=args["fresh"],
+                               complete=ALL_OK if args["complete"] is None else args["complete"],
+                               open_trades=list(args["open_trades"]), completed_trades=list(args["completed"]),
+                               fills=list(args["fills"]), positions=list(args["positions"]),
+                               underlying_unexplained=und)
+
+
+def mproof(lane, r1=None, r2=None, *, at=LC, attestation=ATTEST, evicted=CID):
+    return h.manual_clear_proof(lane, [r1 or mread(lane, LA), r2 or mread(lane, LB)], by="op", at=at,
+                                gateway="up; m1", runner_lock_free=True, evicted_client_id=evicted,
+                                attestation=attestation)
+
+
+def test_x3a_no_positions_only_clear_in_a_later_session():
+    held = _lane("hold")
+    with pytest.raises(ValueError, match="same-NY-session only"):
+        xproof(held, cread(held, LA), cread(held, LB), at=LC)
+    m1, m2, m3 = "2026-12-09T04:59:40+00:00", "2026-12-09T05:00:20+00:00", "2026-12-09T05:01:00+00:00"
+    with pytest.raises(ValueError, match="same-NY-session only"):         # straddles NY midnight
+        xproof(held, cread(held, m1), cread(held, m2), at=m3)
+    assert not hasattr(h.ClearProof, "later_session")
+
+
+def test_owner_attested_manual_clear_no_trade_and_trade():
+    held = _lane("hold")
+    p = mproof(held)
+    a = p.audit()
+    assert a["clear_kind"] == "manual_attested" and a["attest_statement_date"] == "2026-12-08"
+    done = op.operator_action(held, clear_no_send=p)
+    assert done["status"] == "cleared_no_send" and done["status"] not in op.LIVE
+    assert done["history"][-1]["attest_owner"] == "josh"
+    with pytest.raises(ValueError):
+        op.operator_action(done, approve=dict(done["history"][-1]))        # no replacement
+    rec = op.operator_action(held, clear_no_send=mproof(held, attestation=dict(ATTEST, finding="trade")))
+    assert rec["status"] == "manual_reconcile" and rec["status"] in op.LIVE   # stocks stay paused
+    assert not op.stage_change_allowed(rec)
+    assert op.load(op.dump(rec))["status"] == "manual_reconcile"
+    with pytest.raises(ValueError, match="only a held"):
+        op.operator_action(rec, clear_no_send=mproof(held))                # no tool exit
+
+
+@pytest.mark.parametrize("kw", [
+    dict(positions=[pos(555, 1.0, symbol="QQQ")]),                         # ANY option account-wide
+    dict(positions=[pos(LONG, 1.0)]),
+    dict(und=D(-100)),
+    dict(open_trades=[trade(bag([(901, "BUY", 1), (902, "SELL", 1)], symbol="QQQ"),
+                            Order(orderRef="manual", orderId=5, clientId=3, action="BUY", totalQuantity=1.0))]),
+    dict(complete=dict(ALL_OK, completed_orders=False)),                   # every read must succeed
+    dict(fresh=False),
+])
+def test_manual_clear_reads_are_necessary(kw):
+    held = _lane("hold")
+    with pytest.raises(ValueError, match="not clean"):
+        mproof(held, mread(held, LA, **kw))
+
+
+def test_manual_clear_attestation_and_session_rules():
+    import dataclasses
+    held = _lane("hold")
+    for att in ({}, dict(ATTEST, finding="maybe"), dict(ATTEST, owner=" "), dict(ATTEST, statement_date="2026-12-09"),
+                dict(ATTEST, attested_at="2026-12-09T16:00:00+00:00"), dict(ATTEST, extra="x"),
+                dict(ATTEST, attested_at="yesterday")):
+        with pytest.raises(ValueError):
+            mproof(held, attestation=att)
+    with pytest.raises(ValueError, match="after the record's session"):    # same session: use the API proof
+        mproof(held, mread(held, T0), mread(held, T1), at=T2, attestation=dict(ATTEST, attested_at=T0))
+    with pytest.raises(ValueError, match="Way 2"):
+        mproof(held, evicted=3)
+    p = mproof(held)
+    assert h.clear_proof_problem(held, dataclasses.replace(p, attestation=dict(ATTEST, finding="trade")))
+    assert h.clear_proof_problem(held, p) == ""
+    assert "manual clear is for the open lane" in h.clear_proof_problem(_lane("open"), p, PCLOSE)
+    with pytest.raises(ValueError, match="not a manual read"):             # API reads are not manual reads
+        mproof(held, cread(held, LA), cread(held, LB))
+
+
+def test_close_clear_only_in_the_close_session_and_way_2():
+    lane = _lane("open")
+    a, b, c = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"
+    with pytest.raises(ValueError, match="same-NY-session only"):
+        ccproof(lane, ccread(lane, a), ccread(lane, b), at=c)
+    with pytest.raises(ValueError, match="Way 2"):
+        h.close_clear_proof(lane, PCLOSE, [ccread(lane, T0), ccread(lane, T1)], by="josh", at=T2, gateway="up",
+                            runner_lock_free=True, evicted_client_id=3)
+    with pytest.raises(ValueError, match="runner lock"):
+        h.close_clear_proof(lane, PCLOSE, [ccread(lane, T0), ccread(lane, T1)], by="josh", at=T2, gateway="up",
+                            runner_lock_free=False, evicted_client_id=CID)
+    assert ccread(lane, T0, positions=HELD + [pos(555, 1.0)]).problem    # extra SMH option
+    assert ccread(lane, T0, und=D(-100)).problem
+
+
+def test_unfreeze_way_2():
+    with pytest.raises(ValueError, match="runner lock"):
+        h.unfreeze_proof(HWV, [uread(HWV, T0), uread(HWV, T1)], by="josh", at=T2, gateway="up",
+                         runner_lock_free=False, evicted_client_id=CID)
+    with pytest.raises(ValueError, match="Way 2"):
+        h.unfreeze_proof(HWV, [uread(HWV, T0), uread(HWV, T1)], by="josh", at=T2, gateway="up",
+                         runner_lock_free=True, evicted_client_id=None)
+    assert h.unfreeze_proof(None, [uread(None, T0), uread(None, T1)], by="josh", at=T2, gateway="up",
+                            runner_lock_free=True, evicted_client_id=None)

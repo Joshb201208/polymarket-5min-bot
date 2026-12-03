@@ -15,6 +15,7 @@ import re
 import weakref
 from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -23,7 +24,8 @@ from stock_agent.ibkr import option_probe as op
 
 
 _UNSET_DOUBLE = 1.7976931348623157e308   # ib_async UNSET_DOUBLE (real-SDK Order.lmtPrice default)
-_UNSET_INTEGER = 2 ** 31 - 1               # ib_async UNSET_INTEGER
+_UNSET_INTEGER = 2 ** 31 - 1
+_NY = ZoneInfo("America/New_York")               # ib_async UNSET_INTEGER
 
 
 def _num(v: Any) -> Decimal | None:
@@ -272,11 +274,21 @@ def _same_order(a: Any, b: Any) -> bool:
 
 
 def _dedup(rows: list[Any]) -> list[Any] | None:
+    """Merge rows of one order. A row with a positive permId REPLACES a merged row that had
+    none (so a later row with a different permId is compared against it, stays separate
+    and surfaces as a mismatch); merging is never transitive through a permId-less row."""
     out: list[Any] = []
     for t in rows:
-        if any(_same_order(t, u) for u in out):
+        hit = [i for i, u in enumerate(out) if _same_order(t, u)]
+        if not hit:
+            out.append(t)
             continue
-        out.append(t)
+        if len(hit) > 1:
+            out.append(t)               # matches two kept rows: keep it, it is a conflict
+            continue
+        i = hit[0]
+        if _ids(out[i])[0] is None and _ids(t)[0] is not None:
+            out[i] = t
     return out
 
 
@@ -403,6 +415,10 @@ def _evidence(trade: Any, executions_since_record: Any) -> CloseEvidence | None:
         # the reqCompletedOrders row signature (ib_async 2.1.0: no orderId on the wire,
         # synthetic orderStatus): fill = Order.filledQuantity only, no orderId / clientId
         source, perm, oid, cid, filled = "completed", _pos_int(getattr(o, "permId", None)), None, None, oq
+        sf = getattr(st, "filled", None)
+        sf_num = isinstance(sf, (int, float, Decimal)) and not isinstance(sf, bool)
+        if sf is not None and not (sf_num and _num(sf) == 0):
+            filled = _num(sf) if sf_num and _num(sf) is not None else None   # never mask it
     else:
         source = "live"
         perm, oid, cid = _ids(trade)
@@ -445,7 +461,7 @@ def _iso_day(v: Any) -> date | None:
 
 
 CLOSE_RECORD_KEYS = frozenset({"ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session"})
-CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal", "cleared"})
+CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal", "terminal_unfilled", "cleared"})
 _PENNY_STR = re.compile(r"-?[0-9]+\.[0-9]{2}")
 
 
@@ -530,6 +546,38 @@ def _resend_proven(lane: Mapping[str, Any], close: Mapping[str, Any], ev: Any) -
     return ""
 
 
+def close_unfilled_problem(lane: Mapping[str, Any], close: Mapping[str, Any], evidence: Any) -> str:
+    """'' if ``evidence`` (minted, re-verified) proves THIS recorded close terminal with a
+    present zero fill and no executions; the store persists close status
+    "terminal_unfilled" only then (C3-1)."""
+    if close_record_problem(close):
+        return close_record_problem(close)
+    if close.get("perm_id") is None:
+        return "the close has no broker permId"
+    return _resend_proven(lane, close, evidence)
+
+
+def close_filled_problem(lane: Mapping[str, Any], close: Mapping[str, Any], evidence: Any) -> str:
+    """'' if ``evidence`` proves THIS recorded close Filled for exactly 1 (lane -> closed)."""
+    if close_record_problem(close) or close.get("perm_id") is None:
+        return "close record malformed or without a permId"
+    if not isinstance(evidence, CloseEvidence) or not _minted(evidence):
+        return "no fresh adapter-built broker evidence for the recorded close"
+    if evidence.perm_id != close["perm_id"] or evidence.ref != close["ref"]:
+        return "broker evidence is not for the recorded close's permId + orderRef"
+    if evidence.source == "live" and evidence.client_id == close["client_id"] and evidence.order_id is not None \
+            and evidence.order_id != close["order_id"]:
+        return "broker evidence orderId differs from the recorded close"
+    pins = op._pins(lane)  # noqa: SLF001
+    if pins is None or not _semantic_ok(evidence.trade, sorted([(pins[0], "SELL", Decimal(1)),
+                                                                (pins[1], "BUY", Decimal(1))]),
+                                        close["limit"], _str((lane.get("record") or {}).get("underlying"))):
+        return "broker evidence differs from the recorded close"
+    if evidence.status != "Filled" or evidence.filled != 1:
+        return "the recorded close is not Filled for exactly 1"
+    return ""
+
+
 def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any],
                       positions: Iterable[Any], *, account: str, session: str,
                       in_account: Callable[[Any], bool], terminal: Callable[[Any], bool],
@@ -557,8 +605,8 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
     if tries is None:
         return LadderStep("hold", "close record try counter or session malformed")
     if own.close_trade is not None:
-        if close is not None and close.get("status") == "cleared":
-            return LadderStep("hold", "a close audited as never sent is visible at the broker")
+        if close is not None and close.get("status") in ("cleared", "terminal_unfilled"):
+            return LadderStep("hold", "a close recorded as never sent / terminal-unfilled is visible at the broker")
         if not want_reprice:
             return LadderStep("wait", "our close is working")
         if tries >= CLOSE_TRIES_PER_SESSION:
@@ -567,7 +615,11 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
         if oid is None or cid is None or cid != close.get("client_id") or oid != close.get("order_id"):
             return LadderStep("hold", "our working close cannot be cancelled by orderId from this client")
         return LadderStep("cancel", order_id=oid)
-    if close is not None and close.get("status") != "cleared":
+    if close is not None and close.get("status") not in ("cleared", "terminal_unfilled"):
+        # "terminal_unfilled" = the store persisted it ONLY after close_unfilled_problem(...)
+        # == '' on adapter-built evidence (C3-1: the proof survives the Gateway's midnight
+        # reset of reqCompletedOrders, so T-1 exits are not bricked). Any other prior
+        # record ("working", "terminal", "pending_send") needs fresh evidence = hold.
         # "cleared" = the audited operator route (store option_probe_close_clear) proved a
         # pending_send close never reached the broker (no permId; open/completed/executions
         # all 'none'). Every fresh check below (no own/foreign order, journal, exact +1/-1,
@@ -671,20 +723,21 @@ class ClearRead:
 
 def clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
                complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
-               fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
+               fills: Iterable[Any], positions: Iterable[Any], underlying_unexplained: Any) -> ClearRead:
     """See _clear_read. The verdict is minted against the raw rows and recomputed from
     them at the point of use (clear_proof_problem)."""
     lane_c = json.loads(json.dumps(lane, default=str))
     rows: dict[str, Any] = dict(at=at, account=account, fresh_connection=fresh_connection,
                 complete=dict(complete) if isinstance(complete, Mapping) else complete,
                 open_trades=tuple(open_trades), completed_trades=tuple(completed_trades), fills=tuple(fills),
-                positions=tuple(positions))
+                positions=tuple(positions), underlying_unexplained=underlying_unexplained)
     return _mint(_clear_read(lane_c, **rows), lambda: _clear_read(lane_c, **rows))
 
 
 def close_clear_read(lane: Mapping[str, Any], close: Mapping[str, Any], *, at: str, account: str,
                      fresh_connection: bool, complete: Mapping[str, bool], open_trades: Iterable[Any],
-                     completed_trades: Iterable[Any], fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
+                     completed_trades: Iterable[Any], fills: Iterable[Any], positions: Iterable[Any],
+                     underlying_unexplained: Any) -> ClearRead:
     """One read for the audited clear of a pending_send CLOSE record (lead ruling, 3 Dec):
     open / completed / executions show nothing for the close ref, the close's orderId under
     its clientId, or either leg conId (the filled open itself - lane ref + lane permId - is
@@ -695,7 +748,8 @@ def close_clear_read(lane: Mapping[str, Any], close: Mapping[str, Any], *, at: s
     rows: dict[str, Any] = dict(at=at, account=account, fresh_connection=fresh_connection,
                                 complete=dict(complete) if isinstance(complete, Mapping) else complete,
                                 open_trades=tuple(open_trades), completed_trades=tuple(completed_trades),
-                                fills=tuple(fills), positions=tuple(positions))
+                                fills=tuple(fills), positions=tuple(positions),
+                                underlying_unexplained=underlying_unexplained)
     return _mint(_clear_read(lane_c, close=close_c, **rows), lambda: _clear_read(lane_c, close=close_c, **rows))
 
 
@@ -709,17 +763,18 @@ def _earlier_close_unfilled(t: Any) -> bool:
 
 def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
                 complete: Any, open_trades: Iterable[Any], completed_trades: Iterable[Any],
-                fills: Iterable[Any], positions: Iterable[Any], close: Any = "open") -> ClearRead:
+                fills: Iterable[Any], positions: Iterable[Any], underlying_unexplained: Any = None,
+                close: Any = "open") -> ClearRead:
     """One X3a proof read (all-client: reqAllOpenOrders, reqCompletedOrders(apiOnly=False),
     reqExecutions with an empty filter, reqPositions) on a fresh connection. Clean only if
     every source completed and NOTHING carries our orderRef, our pre-allocated orderId under
     our clientId, or either leg conId, and both legs are exactly zero in ``account``."""
     r = lane.get("record") or {}
-    kind = "open" if close == "open" else "close"
+    kind = close if close in ("open", "manual") else "close"
     legs = op._pins(lane)  # noqa: SLF001
     problems: list[str] = []
     open_ref, open_perm = _str(r.get("ref")), _pos_int(lane.get("perm_id"))
-    if kind == "open":
+    if kind in ("open", "manual"):
         ref, oid, cid = open_ref, _pos_int(lane.get("order_id")), _client(lane.get("client_id"))
     else:
         if close_record_problem(close) or close.get("status") != "pending_send" or close.get("perm_id") is not None:
@@ -764,6 +819,9 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
                 if by_order_id and oid is not None and getattr(o, "orderId", None) == oid \
                         and getattr(o, "clientId", None) == cid:
                     problems.append(f"{name}: our pre-allocated orderId under our clientId")
+                if kind == "manual" and name == "open_orders" \
+                        and _str(getattr(t.contract, "secType", "")) not in ("STK", ""):
+                    problems.append("open_orders: an option order is working (all clients)")
                 hit = _touches(t.contract, legs)
                 if hit is not False:
                     problems.append(f"{name}: a row is on a probe leg conId (or unreadable)")
@@ -774,6 +832,7 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
     orders("open_orders", open_trades, by_order_id=True)
     orders("completed_orders", completed_trades, by_order_id=False)   # ib_async: no orderId there
     n = 0
+    open_fill = [Decimal(0), Decimal(0)]
     try:
         for f in fills:
             n += 1
@@ -781,7 +840,21 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
             if _str(getattr(e, "orderRef", "")) == ref:
                 problems.append("executions: a fill carries our orderRef")
             if the_open(_str(getattr(e, "orderRef", "")), getattr(e, "permId", None)):
-                continue                        # a fill of the open BAG itself
+                # R-EX: exactly the proven open BAG's own leg fills, at most 1 BUY long and
+                # 1 SELL short in total; a BAG-level report of it carries no leg quantity
+                con = getattr(f.contract, "conId", None)
+                side, q = _str(getattr(e, "side", "")), _qty(getattr(e, "shares", None))
+                if _str(getattr(f.contract, "secType", "")) == "BAG" and con not in legs:
+                    continue
+                if con == legs[0] and side == "BOT" and q is not None and q > 0:
+                    open_fill[0] += q
+                elif con == legs[1] and side == "SLD" and q is not None and q > 0:
+                    open_fill[1] += q
+                else:
+                    problems.append("executions: an open-BAG fill that is not a +1 long / -1 short leg fill")
+                if open_fill[0] > 1 or open_fill[1] > 1:
+                    problems.append("executions: open-BAG leg fills exceed 1 BUY long / 1 SELL short")
+                continue
             if kind == "close" and _str(getattr(e, "orderRef", "")) == open_ref:
                 problems.append("executions: a fill with the open's orderRef that is not the open")
             if oid is not None and getattr(e, "orderId", None) == oid and getattr(e, "clientId", None) == cid:
@@ -793,6 +866,7 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
     counts["executions"] = n
     n = 0
     held = {legs[0]: Decimal(0), legs[1]: Decimal(0)}
+    und_sym, und_con = _str(r.get("underlying")), r.get("underlying_con_id")
     try:
         for p in positions:
             n += 1
@@ -800,17 +874,29 @@ def _clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connect
             if type(acct) is not str or not acct or type(con) is not int:
                 problems.append("positions: a row is unreadable")
                 continue
-            if acct == account and con in legs:
-                q = _qty(getattr(p, "position", None))
+            if acct != account:
+                continue
+            sec, sym = getattr(p.contract, "secType", None), getattr(p.contract, "symbol", None)
+            q = _qty(getattr(p, "position", None))
+            if con in legs:
                 if q is None:
                     problems.append("positions: a probe leg quantity is unreadable")
                 else:
                     held[con] += q
+            elif sec in _OPTION_SEC and (kind == "manual" or type(sym) is not str or sym == und_sym) and q != 0:
+                problems.append("positions: another option is held" if kind == "manual"
+                                else "positions: another option on the underlying is held")
+            elif type(sec) is not str:
+                problems.append("positions: a row has no secType")
     except Exception:  # noqa: BLE001
         problems.append("positions: unreadable")
-    want = {legs[0]: Decimal(0), legs[1]: Decimal(0)} if kind == "open" else {legs[0]: Decimal(1), legs[1]: Decimal(-1)}
+    uu = underlying_unexplained
+    if not isinstance(uu, (int, Decimal)) or isinstance(uu, bool) or uu != 0:
+        problems.append("positions: the underlying STK position is not exactly the journal-explained quantity")
+    zero = kind in ("open", "manual")
+    want = {legs[0]: Decimal(0), legs[1]: Decimal(0)} if zero else {legs[0]: Decimal(1), legs[1]: Decimal(-1)}
     if held != want:
-        problems.append("positions: probe legs are not exactly zero" if kind == "open"
+        problems.append("positions: probe legs are not exactly zero" if zero
                         else "positions: probe legs are not exactly the +1/-1 pair")
     counts["positions"] = n
     digest = hashlib.sha256(json.dumps({"kind": kind, "at": at, "account": account, "ref": ref, "order_id": oid,
@@ -826,11 +912,15 @@ class ClearProof:
     at: str
     gateway: str
     reads: tuple[ClearRead, ClearRead]
+    runner_lock_free: bool = False          # Way 2: no live runner can still flush an order
+    evicted_client_id: int | None = None    # Way 2: brief connect on the lane's clientId before read 1
 
     def audit(self) -> dict[str, str]:
         return {"by": self.by, "at": self.at, "gateway": self.gateway,
                 "read1_at": self.reads[0].at, "read1_digest": self.reads[0].digest,
-                "read2_at": self.reads[1].at, "read2_digest": self.reads[1].digest}
+                "read2_at": self.reads[1].at, "read2_digest": self.reads[1].digest,
+                "runner_lock_free": str(self.runner_lock_free), "evicted_client_id": str(self.evicted_client_id),
+                "clear_kind": "same_session_api_proven"}
 
 
 def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str, Any] | None = None) -> str:
@@ -838,6 +928,8 @@ def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str,
     clear for ``close``; else why the clear is refused."""
     if not isinstance(proof, ClearProof) or not _minted(proof):
         return "the clear needs a ClearProof from clear_no_send_proof / close_clear_proof"
+    if type(proof) is ManualClearProof:
+        return manual_clear_problem(lane, proof) if close is None else "a manual clear is for the open lane only"
     if close is None:
         r = lane.get("record") or {}
         kind, want = "open", (_str(r.get("ref")), _pos_int(lane.get("order_id")), _client(lane.get("client_id")))
@@ -847,7 +939,36 @@ def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str,
         kind, want = "close", (close["ref"], close["order_id"], close["client_id"])
     if type(proof) is not (ClearProof if kind == "open" else CloseClearProof):
         return "the clear needs an open (X3a) proof" if kind == "open" else "the clear needs a close proof"
-    return _proof_common(proof, kind, want)
+    bad = _proof_common(proof, kind, want)
+    if bad:
+        return bad
+    if proof.evicted_client_id != want[2] or want[2] is None:
+        return "Way 2: the tool must first connect on the lane's clientId (evicting any lingering socket)"
+    rec = lane.get("record") or {}
+    return _session_problem(rec, proof, session=rec.get("session") if kind == "open"
+                            else close.get("session"), same=True)  # type: ignore[union-attr]
+
+
+def _session_problem(rec: Mapping[str, Any], proof: Any, *, session: Any, same: bool) -> str:
+    """Both reads after the record's 'at'; ``same``: both in the record's NY session (the
+    Gateway still holds that day's completed orders + executions); else both on one LATER
+    NY day (manual-attested path only)."""
+    rec_at = _utc(rec.get("at"))
+    t1, t2 = _utc(proof.reads[0].at), _utc(proof.reads[1].at)
+    if rec_at is None or t1 is None or t2 is None or t1 < rec_at:
+        return "both proof reads must be taken after the record's 'at'"
+    day = _iso_day(session)
+    if day is None:
+        return "record session unreadable"
+    d1, d2 = t1.astimezone(_NY).date(), t2.astimezone(_NY).date()
+    if same:
+        if d1 == d2 == day:
+            return ""
+        return ("the API-proven clear is same-NY-session only; a later session needs the owner-attested "
+                "manual clear")
+    if d1 == d2 and d1 > day:
+        return ""
+    return "the manual clear's reads must both be on one NY day after the record's session"
 
 
 def _proof_common(proof: Any, kind: str, want: tuple[Any, ...]) -> str:
@@ -869,15 +990,27 @@ def _proof_common(proof: Any, kind: str, want: tuple[Any, ...]) -> str:
         return "the clear must follow the reads within 10 minutes"
     if not proof.by.strip() or not proof.gateway.strip():
         return "the clear needs the operator and the Gateway / marker state"
+    if proof.runner_lock_free is not True:
+        return "Way 2: the runner lock must be free (no live runner can still flush an order)"
     return ""
 
 
+def _yyyymmdd(v: Any) -> date | None:
+    if type(v) is not str or len(v) != 8 or not v.isdigit():
+        return None
+    try:
+        return date(int(v[:4]), int(v[4:6]), int(v[6:]))
+    except ValueError:
+        return None
+
+
 def clear_no_send_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str, at: str,
-                        gateway: str) -> ClearProof:
+                        gateway: str, runner_lock_free: bool, evicted_client_id: int | None) -> ClearProof:
     rs = tuple(reads)
     p = _mint(ClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
-                   gateway=gateway if type(gateway) is str else "",
-                   reads=rs if len(rs) == 2 else ()))  # type: ignore[arg-type]
+                         gateway=gateway if type(gateway) is str else "",
+                         reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
+                         runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id))
     bad = clear_proof_problem(lane, p)
     if bad:
         raise ValueError(bad)
@@ -899,11 +1032,13 @@ def close_clear_proof_problem(lane: Mapping[str, Any], close: Mapping[str, Any],
 
 
 def close_clear_proof(lane: Mapping[str, Any], close: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str,
-                      at: str, gateway: str) -> CloseClearProof:
+                      at: str, gateway: str, runner_lock_free: bool,
+                      evicted_client_id: int | None) -> CloseClearProof:
     rs = tuple(reads)
     p = _mint(CloseClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
-                         gateway=gateway if type(gateway) is str else "",
-                         reads=rs if len(rs) == 2 else ()))  # type: ignore[arg-type]
+                              gateway=gateway if type(gateway) is str else "",
+                              reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
+                              runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id))
     bad = clear_proof_problem(lane, p, close)
     if bad:
         raise ValueError(bad)
@@ -1036,16 +1171,96 @@ def unfreeze_proof_problem(hw_view: Mapping[str, Any] | None, proof: Any) -> str
     v = _hw_view(hw_view)
     if v is None:
         return ".hw view malformed"
-    return _proof_common(proof, "unfreeze", v[:3])
+    bad = _proof_common(proof, "unfreeze", v[:3])
+    if bad:
+        return bad
+    if v[2] is not None and proof.evicted_client_id != v[2]:
+        return "Way 2: the tool must first connect on the .hw clientId (evicting any lingering socket)"
+    return ""
 
 
 def unfreeze_proof(hw_view: Mapping[str, Any] | None, reads: Iterable[ClearRead], *, by: str, at: str,
-                   gateway: str) -> UnfreezeProof:
+                   gateway: str, runner_lock_free: bool, evicted_client_id: int | None) -> UnfreezeProof:
     rs = tuple(reads)
     p = _mint(UnfreezeProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
                             gateway=gateway if type(gateway) is str else "",
-                            reads=rs if len(rs) == 2 else ()))  # type: ignore[arg-type]
+                            reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
+                            runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id))
     bad = unfreeze_proof_problem(hw_view, p)
+    if bad:
+        raise ValueError(bad)
+    return p
+
+
+# ------------------------------------------------------------------ X3a amended: owner-attested manual clear
+ATTESTATION_KEYS = frozenset({"owner", "attested_at", "statement_date", "finding"})
+ATTESTED_FINDINGS = frozenset({"no_trade", "trade"})
+
+
+def manual_clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
+                      complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
+                      fills: Iterable[Any], positions: Iterable[Any], underlying_unexplained: Any) -> ClearRead:
+    """A NECESSARY (never sufficient) read for the owner-attested later-session clear:
+    zero option positions account-wide, the underlying STK journal-explained, no option
+    order working all-client, and nothing for our ref / ids / leg conIds."""
+    lane_c = json.loads(json.dumps(lane, default=str))
+    rows: dict[str, Any] = dict(at=at, account=account, fresh_connection=fresh_connection,
+                                complete=dict(complete) if isinstance(complete, Mapping) else complete,
+                                open_trades=tuple(open_trades), completed_trades=tuple(completed_trades),
+                                fills=tuple(fills), positions=tuple(positions),
+                                underlying_unexplained=underlying_unexplained)
+    return _mint(_clear_read(lane_c, close="manual", **rows), lambda: _clear_read(lane_c, close="manual", **rows))
+
+
+@dataclass(frozen=True)
+class ManualClearProof(ClearProof):
+    """The owner checked the broker activity statement / trade confirmations for the
+    record's session himself; the tool records it and the two necessary reads."""
+    attestation: Mapping[str, str] = field(default_factory=dict)
+
+    def audit(self) -> dict[str, str]:
+        out = super().audit()
+        out.update(clear_kind="manual_attested", **{f"attest_{k}": str(v) for k, v in self.attestation.items()})
+        return out
+
+    @property
+    def finding(self) -> str:
+        return str(self.attestation.get("finding", ""))
+
+
+def manual_clear_problem(lane: Mapping[str, Any], proof: Any) -> str:
+    if type(proof) is not ManualClearProof or not _minted(proof):
+        return "the manual clear needs a ManualClearProof from manual_clear_proof"
+    r = lane.get("record") or {}
+    want = (_str(r.get("ref")), _pos_int(lane.get("order_id")), _client(lane.get("client_id")))
+    bad = _proof_common(proof, "manual", want)
+    if bad:
+        return bad
+    if want[2] is None or proof.evicted_client_id != want[2]:
+        return "Way 2: the tool must first connect on the lane's clientId (evicting any lingering socket)"
+    a = proof.attestation
+    if not isinstance(a, Mapping) or set(a) != ATTESTATION_KEYS or not all(type(v) is str for v in a.values()):
+        return f"the attestation needs exactly {sorted(ATTESTATION_KEYS)}"
+    if not a["owner"].strip() or a["finding"] not in ATTESTED_FINDINGS:
+        return "the attestation needs the owner and a finding of 'no_trade' or 'trade'"
+    if a["statement_date"] != r.get("session"):
+        return "the attested statement date must be the record's session"
+    att = _utc(a["attested_at"])
+    if att is None or att > (_utc(proof.at) or att):
+        return "the attestation time must be UTC ISO and not after the clear"
+    return _session_problem(r, proof, session=r.get("session"), same=False)
+
+
+def manual_clear_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str, at: str, gateway: str,
+                       runner_lock_free: bool, evicted_client_id: int | None,
+                       attestation: Mapping[str, str]) -> ManualClearProof:
+    rs = tuple(reads)
+    p = _mint(ManualClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
+                               gateway=gateway if type(gateway) is str else "",
+                               reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
+                               runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id,
+                               attestation=dict(attestation) if isinstance(attestation, Mapping) else {}))
+    bad = manual_clear_problem(lane, p)
     if bad:
         raise ValueError(bad)
     return p

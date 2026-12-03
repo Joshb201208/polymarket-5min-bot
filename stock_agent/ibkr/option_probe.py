@@ -359,11 +359,13 @@ def check_ticket(o: OptionProbeOrder, t: Mapping[str, str]) -> None:
 #   sent                     placeOrder returned; awaiting fills or a proven terminal
 #   open                     both legs proven held (+1 / -1)
 #   closed                   proven flat after a fill, or proven terminal unfilled
-#   cleared_no_send          X3 audited clear of hold/pending_send on fresh proof of no send
+#   cleared_no_send          X3a audited clear of a never-sent hold: API-proven same session, or
+#                            owner-attested (statement reviewed: no trade) in a later session
+#   manual_reconcile         owner attested a trade DID happen: stocks stay paused, no tool exit
 # The F6 debit is never refunded in any transition.
 STATUSES = ("idle", "pending_send", "not_sent_recheck_failed", "hold", "sent", "open", "closed",
-            "cleared_no_send")
-LIVE = frozenset({"pending_send", "hold", "sent", "open"})     # M9 / stage-change relevant
+            "cleared_no_send", "manual_reconcile")
+LIVE = frozenset({"pending_send", "hold", "sent", "open", "manual_reconcile"})     # M9 / stage-change relevant
 MAX_REPLACEMENTS = 1
 _TRANSITIONS = {
     "sent": {"pending_send"},
@@ -508,8 +510,10 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
         bad = hooks.clear_proof_problem(lane, clear_no_send)
         if bad:
             raise ValueError(bad)
-        new.update(status="cleared_no_send",
-                   history=[*lane["history"], dict(lane["record"], outcome="cleared_no_send",
+        trade = getattr(clear_no_send, "finding", "") == "trade"
+        outcome = "manual_reconcile" if trade else "cleared_no_send"
+        new.update(status=outcome,
+                   history=[*lane["history"], dict(lane["record"], outcome=outcome,
                                                    order_id=str(lane.get("order_id")),
                                                    client_id=str(lane.get("client_id")), **clear_no_send.audit())])
     return new
@@ -557,9 +561,9 @@ def load(text: str | None) -> dict[str, Any]:
     idle = st["status"] == "idle"
     if idle != (st["record"] is None) or (st["ticket"] is not None and not idle) \
             or (st["perm_id"] is not None and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
-                                                               "cleared_no_send")) \
+                                                               "cleared_no_send", "manual_reconcile")) \
             or (st["sent_ever"] and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
-                                                     "cleared_no_send")) \
+                                                     "cleared_no_send", "manual_reconcile")) \
             or (st["order_id"] is not None and st["status"] == "idle") \
             or (st["status"] in ("sent", "open") and not st["sent_ever"]) \
             or (st["sent_ever"] and st["order_id"] is None):
