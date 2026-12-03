@@ -109,6 +109,25 @@ class MemoryOrderStore:
     def get_state(self, key: str) -> str | None:
         return self.__dict__.get("state", {}).get(key)
 
+    # F6 entry fence (process memory only)
+    def fence_debit(self, order: Any, *, at: datetime) -> None:
+        from stock_agent.ibkr import entry_fence
+
+        self.__dict__["fence"] = entry_fence.apply(self.fence_state(), order)
+
+    def fence_state(self) -> dict[str, Any]:
+        from stock_agent.ibkr import entry_fence
+
+        return dict(self.__dict__.get("fence") or entry_fence.fresh_state())
+
+    def fence_operator(self, *, by: str, at: datetime, **action: Any) -> dict[str, Any]:
+        from stock_agent.ibkr import entry_fence
+
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required for a stage action")
+        self.__dict__["fence"] = entry_fence.operator_action(self.fence_state(), **action)
+        return self.fence_state()
+
     def clear_foreign(self, *, by: str, at: datetime) -> int:
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear foreign activity")

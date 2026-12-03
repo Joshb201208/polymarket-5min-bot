@@ -61,6 +61,8 @@ class IbkrSettings:
     # The account's expected securities regime (cash | regt | portfolio), pinned by the
     # operator: entries need the stream's TradingType-S to equal it. Unset: no entries.
     expected_regime: str = ""
+    # Lead ruling F6: IBKR_ENTRY_STAGE 1 | 2 | 3; missing or invalid = 1 (entry_fence).
+    entry_stage: int = 1
 
     @classmethod
     def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
@@ -85,6 +87,7 @@ class IbkrSettings:
             allow_live=allow if isinstance(allow, bool) else str(allow).strip().lower() in _TRUE,
             gateway_mode_file=str(pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)),
             expected_regime=str(pick("ibkr_expected_regime", "IBKR_EXPECTED_REGIME", "")).strip().lower(),
+            entry_stage=_entry_stage(pick("ibkr_entry_stage", "IBKR_ENTRY_STAGE", "1")),
         )
 
     def problem(self) -> str | None:
@@ -95,6 +98,11 @@ class IbkrSettings:
         if self.client_id == HEALTH_CLIENT_ID:
             return "IBKR_CLIENT_ID 90 is reserved for the gateway health probe"
         return None
+
+
+def _entry_stage(raw: Any) -> int:
+    from stock_agent.ibkr.entry_fence import entry_stage
+    return entry_stage(raw)
 
 
 def fingerprint(account: str) -> str:

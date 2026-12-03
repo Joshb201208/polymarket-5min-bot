@@ -1952,7 +1952,7 @@ def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None 
 
 _IBKR_KEYS = {"IBKR_HOST": str, "IBKR_PORT": int, "IBKR_CLIENT_ID": int, "IBKR_ACCOUNT": str,
               "IBKR_ALLOW_LIVE": bool, "IBKR_READ_ONLY": bool, "IBKR_MARKET_DATA_TYPE": str,
-              "IBKR_GATEWAY_MODE_FILE": str, "IBKR_OPTIONS_LEVEL": str, "IBKR_EXPECTED_REGIME": str,
+              "IBKR_GATEWAY_MODE_FILE": str, "IBKR_OPTIONS_LEVEL": str, "IBKR_EXPECTED_REGIME": str, "IBKR_ENTRY_STAGE": str,
               "IBKR_OPTIONS_LEVEL_ACCOUNT_FP": str, "IBKR_OPTIONS_LEVEL_EPOCH_ID": str}
 
 

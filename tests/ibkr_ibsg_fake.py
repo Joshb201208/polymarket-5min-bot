@@ -171,7 +171,7 @@ def make_ibsg(accounts=("U0000001",), *, pin="U0000001", marker: str, regime: st
 
     ib = IbsgIB(accounts, regime=regime, **ib_kw)
     s = IbkrSettings(account=pin, allow_live=True, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
-                     gateway_mode_file=marker, expected_regime=regime)
+                     gateway_mode_file=marker, expected_regime=regime, entry_stage=3)
     if settings:
         s = dataclasses.replace(s, **settings)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)

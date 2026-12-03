@@ -90,6 +90,15 @@ def _ibkr_expected_regime(monkeypatch):
         monkeypatch.setenv("IBKR_EXPECTED_REGIME", "regt")
 
 
+@pytest.fixture(autouse=True)
+def _ibkr_entry_stage(monkeypatch):
+    """Lead ruling F6: IBKR_ENTRY_STAGE defaults to 1 (one probe share). Tests written for
+    the policy caps run at stage 3 unless they set their own; the F6 tests set it."""
+    import os
+    if not os.environ.get("IBKR_ENTRY_STAGE"):
+        monkeypatch.setenv("IBKR_ENTRY_STAGE", "3")
+
+
 @pytest.fixture
 def world(request, monkeypatch, tmp_path):
     """The simulated outside world (clock, broker, providers), installed.

@@ -774,6 +774,9 @@ class Settings(BaseModel):
     # The account's securities regime as the operator expects it (cash | regt |
     # portfolio). Entries need TradingType-S to equal it; unset = no new trades.
     IBKR_EXPECTED_REGIME: Literal["", "cash", "regt", "portfolio"] = ""
+    # Lead ruling F6: the staged entry budget (1 = the one-share probe, 2 = small US stock
+    # longs, 3 = policy caps). Unset, or anything but 1/2/3, = stage 1 (entry_fence).
+    IBKR_ENTRY_STAGE: str = ""
     IBKR_OPTIONS_LEVEL: IbkrAttestedOptionsLevel = "unknown"
     IBKR_OPTIONS_LEVEL_ACCOUNT_FP: str = ""
     IBKR_OPTIONS_LEVEL_EPOCH_ID: str = ""

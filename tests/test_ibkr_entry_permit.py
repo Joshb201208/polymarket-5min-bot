@@ -625,7 +625,7 @@ def test_r4_option_openings_are_refused_on_an_underlying_traded_today_or_when_un
     from stock_agent.ibkr.client import IbkrClient
     from stock_agent.ibkr.entry_permit import EntryPermit
 
-    c = SimpleNamespace(session=SimpleNamespace(permit=None))
+    c = SimpleNamespace(session=SimpleNamespace(permit=None), _stage=lambda: 3)
     occ = ["XSP261218P00500000", "XSP261218P00490000"]
     for today in (None, frozenset({"XSP"})):
         c.session.permit = EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0, options_today=today)

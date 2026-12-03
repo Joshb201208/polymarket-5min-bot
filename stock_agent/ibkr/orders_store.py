@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -57,6 +58,19 @@ CREATE INDEX IF NOT EXISTS entry_intents_ref ON entry_intents(client_order_id);
 CREATE TABLE IF NOT EXISTS adapter_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entry_fence (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entry_fence_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_order_id TEXT NOT NULL,
+  stage INTEGER NOT NULL,
+  cost TEXT NOT NULL,
+  state TEXT NOT NULL,
   at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS foreign_activity (
@@ -204,7 +218,60 @@ class _EntryIntents:
         return None if r is None else str(r[0])
 
 
-class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents):
+class _EntryFence:
+    """Lead ruling F6: the staged entry budget, checked and debited in one IMMEDIATE
+    transaction (other processes on the same file wait), committed before the send."""
+
+    def fence_debit(self, order: Any, *, at: datetime) -> None:
+        from stock_agent.ibkr import entry_fence
+
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
+                new = entry_fence.apply(entry_fence.load(None if r is None else r[0]), order)
+                text = entry_fence.dump(new)
+                db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                           " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+                db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                           (order.ref, order.stage, str(order.cost), text, at.isoformat()))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def fence_state(self) -> dict[str, Any]:
+        from stock_agent.ibkr import entry_fence
+
+        r = self._db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()  # type: ignore[attr-defined]
+        return entry_fence.load(None if r is None else r[0])
+
+    def fence_operator(self, *, by: str, at: datetime, **action: Any) -> dict[str, Any]:
+        """Operator stage action (reset_cumulative / cumulative_cap / reset_probe), logged."""
+        from stock_agent.ibkr import entry_fence
+
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required for a stage action")
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
+                new = entry_fence.operator_action(entry_fence.load(None if r is None else r[0]), **action)
+                text = entry_fence.dump(new)
+                db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                           " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+                db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                           (f"operator {by}", 0, "0", text, at.isoformat()))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return new
+
+
+class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents, _EntryFence):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:

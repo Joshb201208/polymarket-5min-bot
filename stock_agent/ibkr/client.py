@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -60,12 +61,15 @@ from stock_agent.ibkr.ports import FillJournal, MemoryOrderStore, OrderStore
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
+from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, stock_fee_reserve
 
 logger = logging.getLogger(__name__)
 
 _ACK_STATES = frozenset({"PreSubmitted", "Submitted", "Filled", "Cancelled", "ApiCancelled", "Inactive",
                          "PendingCancel", "PreCancelled"})
+
+_NY = ZoneInfo("America/New_York")
 
 
 def _dec(x: float) -> Decimal:
@@ -834,6 +838,16 @@ class IbkrClient:
         logger.warning("IBKR write-ahead intents cleared by %s (%d)", by, n)
         return n
 
+    def entry_stage_action(self, *, by: str, reset_cumulative: bool = False,
+                           cumulative_cap: Decimal | None = None, reset_probe: bool = False) -> dict[str, Any]:
+        """F6 operator stage action: the only way the cumulative entry budget is reset or
+        raised (or the stage 1 probe re-armed). Logged in the store with who and when."""
+        st = self.orders.fence_operator(by=by, at=datetime.now(timezone.utc), reset_cumulative=reset_cumulative,
+                                        cumulative_cap=cumulative_cap, reset_probe=reset_probe)
+        logger.warning("IBKR entry fence operator action by %s: reset_cumulative=%s cap=%s reset_probe=%s",
+                       by, reset_cumulative, cumulative_cap, reset_probe)
+        return st
+
     def clear_foreign_activity(self, *, by: str) -> int:
         """Operator clear of the R3 latch (after reviewing the account); entries resume
         only after the next fully verified refresh."""
@@ -1039,6 +1053,9 @@ class IbkrClient:
         with an option execution today (or when today's are unreadable) is hard-refused."""
         from stock_agent.ibkr import day_trades
 
+        if (stage := self._stage()) != 3:
+            raise BrokerError("guard", f"IBKR entry stage {stage}: option openings need stage 3; not sent",
+                              path=f"ibkr:{op}")
         p = self.session.permit
         today = getattr(p, "options_today", None)
         if today is None:
@@ -1200,7 +1217,8 @@ class IbkrClient:
     # ------------------------------------------------------------ orders: write
 
     def _final_admission(self, gen: int, op: str, *, risk_reducing: bool = False,
-                         cost: Decimal | None = None, order: Any = None, symbol: str = "") -> None:
+                         cost: Decimal | None = None, order: Any = None, symbol: str = "",
+                         contract: Any = None) -> None:
         """No await between this check and the send. An opening write spends its all-in
         cost from the entry permit (refused when it does not fit)."""
         if self.session.connection_generation != gen:
@@ -1216,7 +1234,15 @@ class IbkrClient:
             if not ref:
                 raise BrokerError("guard", f"IBKR opening {op} has no client order id; not sent", path=f"ibkr:{op}")
             margin = self._margin_use(order, symbol) if order is not None else None
+            fence = self._fence_order(ref, order, contract, cost)
             self.session.spend(op, cost, margin, key=ref)
+            try:      # F6: the staged entry budget, debited atomically and never refunded
+                self.orders.fence_debit(fence, at=datetime.now(timezone.utc))
+            except Exception as e:  # noqa: BLE001 - refusal or write failure = no send
+                self.session.unspend(ref, cost, margin)
+                why = str(e) if isinstance(e, entry_fence.FenceRefused) else f"budget not saved ({type(e).__name__})"
+                raise BrokerError("guard", f"IBKR entry stage {fence.stage}: {why}; not sent",
+                                  path=f"ibkr:{op}") from e
             try:      # R2: fsync'd (synchronous=FULL) write-ahead reservation, or no send
                 self.orders.reserve_intent(ref, cost, margin, at=datetime.now(timezone.utc))
             except Exception as e:  # noqa: BLE001 - write failure = no send
@@ -1225,6 +1251,22 @@ class IbkrClient:
                                   "not sent", path=f"ibkr:{op}") from e
             self._capital_event(f"own {op} sent")     # F3: one entry per permit; the order is
                                                       # charged until a refresh sees it
+
+    def _stage(self) -> int:
+        return entry_fence.entry_stage(getattr(self.settings, "entry_stage", 1))
+
+    def _fence_order(self, ref: str, order: Any, contract: Any, cost: Decimal | None) -> Any:
+        """F6 inputs from the order as built for the socket (never the caller's intent)."""
+        day = None
+        if "clock_skew" not in self.session.entry_blocks:
+            try:
+                day = self.now().astimezone(_NY).date()
+            except Exception:  # noqa: BLE001 - unknown clock = no send
+                day = None
+        return entry_fence.FenceOrder(
+            ref=ref, stage=self._stage(), buy=getattr(order, "action", "") == "BUY",
+            sec_type=str(getattr(contract, "secType", "") or ""), currency=str(getattr(contract, "currency", "") or ""),
+            qty=_dec(getattr(order, "totalQuantity", None)), cost=cost, ny_day=day)
 
     @staticmethod
     def _margin_use(order: Any, symbol: str) -> Decimal | None:
@@ -1301,7 +1343,8 @@ class IbkrClient:
         cid = req.client_order_id
         self._record_intent(cid, float(order.totalQuantity))
         cost = self._order_cost(order)
-        self._final_admission(gen, "submit", risk_reducing=reducing, cost=cost, order=order, symbol=req.symbol)
+        self._final_admission(gen, "submit", risk_reducing=reducing, cost=cost, order=order, symbol=req.symbol,
+                              contract=contract)
         trade = self.ib.placeOrder(contract, order)
         self.orders.record_ids(cid, order_id=trade.order.orderId)
         return await self._await_ack(trade, cid)
@@ -1530,7 +1573,7 @@ class IbkrClient:
                                 lmtPrice=(round_price(float(fields["limit_price"])) if fields.get("limit_price")
                                           is not None else order.lmtPrice))
         self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
-                              symbol=bot_symbol(trade.contract))  # before mutating anything
+                              symbol=bot_symbol(trade.contract), contract=trade.contract)  # before mutating anything
         if new_qty is not None:
             order.totalQuantity = new_qty
         if fields.get("limit_price") is not None:
