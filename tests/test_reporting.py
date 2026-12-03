@@ -151,7 +151,10 @@ def test_benchmark_paired_stats_mature_after_20_sessions() -> None:
     asyncio.run(_run())
 
 
-def test_morning_brief_sector_concentration_uses_the_risk_classifier(world: FakeWorld, tmp_path: Path) -> None:
+@pytest.mark.parametrize("etf_sector", [None, "Financial Services"])
+def test_morning_brief_sector_concentration_uses_the_risk_classifier(
+    world: FakeWorld, tmp_path: Path, etf_sector: str | None,
+) -> None:
     async def _run() -> None:
         ledger = make_ledger(tmp_path, world)
         now = datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc)
@@ -160,7 +163,8 @@ def test_morning_brief_sector_concentration_uses_the_risk_classifier(world: Fake
                     Decimal(qty * 100), None, meta=PositionMeta("id-" + symbol, symbol, sector=sector))
             for symbol, qty, sector in (
                 ("NVDA", 130, "Technology"), ("AMD", 130, "Information Technology"), ("AVGO", 120, "Technology"),
-                ("SMH", 40, "Unknown"), ("SOXX", 10, None), ("TLT", 60, "Unknown"), ("SPY", 40, None),
+                ("SMH", 40, etf_sector), ("SOXX", 10, etf_sector),
+                ("TLT", 60, etf_sector), ("SPY", 40, etf_sector),
             )
         )
         snap = BookSnapshot(
