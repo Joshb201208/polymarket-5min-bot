@@ -767,18 +767,18 @@ def ccread(lane, at, *, close=PCLOSE, open_trades=(), completed=None, fills=None
                               positions=HELD if positions is None else positions, underlying_unexplained=und)
 
 
-def ccproof(lane, r1=None, r2=None, *, close=PCLOSE, at=T2):
+def ccproof(lane, r1=None, r2=None, *, close=PCLOSE, at=T2, placed_at=None, lock=True, evicted=CID):
     return h.close_clear_proof(lane, close, [r1 or ccread(lane, T0, close=close), r2 or ccread(lane, T1, close=close)],
-                               by="josh", at=at, gateway="gateway up; marker run-1", runner_lock_free=True,
-                               evicted_client_id=CID)
+                               by="josh", at=at, gateway="gateway up; marker run-1", runner_lock_free=lock,
+                               evicted_client_id=evicted, placed_at=placed_at)
 
 
 @pytest.mark.parametrize("status", ["open", "hold"])
 def test_close_clear_with_the_pair_held_and_nothing_for_the_close(status):
     lane = _lane("open") if status == "open" else op.transition(_lane("open"), "hold", ref=REF)
     p = ccproof(lane)
-    assert h.close_clear_proof_problem(lane, PCLOSE, p) == ""
-    rec = h.cleared_close_record(lane, PCLOSE, p)
+    assert h.close_clear_proof_problem(lane, PCLOSE, p, placed_at=None) == ""
+    rec = h.cleared_close_record(lane, PCLOSE, p, placed_at=None)
     assert rec["status"] == "cleared" and rec["order_id"] == 31 and rec["perm_id"] is None
     assert h.close_record_problem(rec) == ""
     a = p.audit()
@@ -846,10 +846,10 @@ def test_close_clear_proof_rules():
     with pytest.raises(ValueError, match="different"):
         ccproof(lane, close=dict(PCLOSE, order_id=32), r1=ccread(lane, T0), r2=ccread(lane, T1))
     open_p = xproof(_lane("hold"))                                        # an X3a proof is not a close proof
-    assert "close proof" in h.close_clear_proof_problem(lane, PCLOSE, open_p)
+    assert "close proof" in h.close_clear_proof_problem(lane, PCLOSE, open_p, placed_at=None)
     p = ccproof(lane)
     assert "open (X3a) proof" in h.clear_proof_problem(_lane("hold"), p)  # and vice versa
-    assert h.close_clear_proof_problem(lane, PCLOSE, dataclasses.replace(p, by="x"))
+    assert h.close_clear_proof_problem(lane, PCLOSE, dataclasses.replace(p, by="x"), placed_at=None)
     with pytest.raises(ValueError, match="open .X3a. proof"):
         op.operator_action(_lane("hold"), clear_no_send=p)
     rows = list(HELD)
@@ -1105,10 +1105,10 @@ def test_close_clear_only_in_the_close_session_and_way_2():
         ccproof(lane, ccread(lane, a), ccread(lane, b), at=c)
     with pytest.raises(ValueError, match="Way 2"):
         h.close_clear_proof(lane, PCLOSE, [ccread(lane, T0), ccread(lane, T1)], by="josh", at=T2, gateway="up",
-                            runner_lock_free=True, evicted_client_id=3)
+                            runner_lock_free=True, evicted_client_id=3, placed_at=None)
     with pytest.raises(ValueError, match="runner lock"):
         h.close_clear_proof(lane, PCLOSE, [ccread(lane, T0), ccread(lane, T1)], by="josh", at=T2, gateway="up",
-                            runner_lock_free=False, evicted_client_id=CID)
+                            runner_lock_free=False, evicted_client_id=CID, placed_at=None)
     assert ccread(lane, T0, positions=HELD + [pos(555, 1.0)]).problem    # extra SMH option
     assert ccread(lane, T0, und=D(-100)).problem
 
@@ -1255,3 +1255,41 @@ def test_unplaced_pending_send_close_holds_and_visible_is_critical():
 def test_close_clear_audit_kind():
     lane = _lane("open")
     assert ccproof(lane).audit()["clear_kind"] == "close_clear_api_proven"
+
+
+# --- lead Q1 (22:33): clearing a PLACED close (placeOrder returned, no permId) --------------
+
+def test_placed_close_clear_needs_120_s_way2_and_its_own_kind():
+    lane = _lane("open")
+    ok_at = "2026-12-08T16:58:00+00:00"                              # T0 (17:00Z) - 120 s: exactly the bound
+    p = ccproof(lane, placed_at=ok_at)
+    assert h.close_clear_proof_problem(lane, PCLOSE, p, placed_at=ok_at) == ""
+    a = p.audit()
+    assert a["clear_kind"] == "close_clear_placed_api_proven" and a["close_placed_at"] == ok_at
+    assert h.cleared_close_record(lane, PCLOSE, p, placed_at=ok_at)["status"] == "cleared"
+    with pytest.raises(ValueError, match="120 s"):
+        ccproof(lane, placed_at="2026-12-08T16:58:01+00:00")
+    for bad in ("x", "2026-12-08T16:58:00", 5):
+        with pytest.raises(ValueError):
+            ccproof(lane, placed_at=bad)
+    with pytest.raises(ValueError, match="runner lock"):
+        ccproof(lane, placed_at=ok_at, lock=False)
+    with pytest.raises(ValueError, match="Way 2"):
+        ccproof(lane, placed_at=ok_at, evicted=None)
+    # bound to the placement: the store must pass close_placed_at and it must match
+    assert "different close_placed_at" in h.close_clear_proof_problem(lane, PCLOSE, p, placed_at=None)
+    never = ccproof(lane)
+    assert never.audit()["clear_kind"] == "close_clear_api_proven"
+    assert "different close_placed_at" in h.close_clear_proof_problem(lane, PCLOSE, never, placed_at=ok_at)
+    assert "must be given close_placed_at" in h.clear_proof_problem(lane, never, PCLOSE)
+    with pytest.raises(ValueError):
+        h.cleared_close_record(lane, PCLOSE, never, placed_at=ok_at)
+    object.__setattr__(p, "placed_at", None)                        # in-place edit after minting
+    assert h.close_clear_proof_problem(lane, PCLOSE, p, placed_at=None)
+
+
+def test_placed_close_clear_is_same_session_only():
+    lane = _lane("open")
+    a, b, c = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"
+    with pytest.raises(ValueError, match="same-NY-session only"):
+        ccproof(lane, ccread(lane, a), ccread(lane, b), at=c, placed_at="2026-12-08T17:00:00+00:00")

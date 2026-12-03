@@ -718,7 +718,7 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
     return op.working_match(as_sent, [w], {})
 
 
-__all__ = ["CLOSE_BIND_WAIT_S", "CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
+__all__ = ["CLOSE_BIND_WAIT_S", "CLOSE_PLACED_MIN_WAIT_S", "CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
            "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
            "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]
@@ -969,9 +969,15 @@ class ClearProof:
                 "clear_kind": "same_session_api_proven"}
 
 
-def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str, Any] | None = None) -> str:
+_UNSAID: Any = object()      # placed_at not passed (a close clear must say it: None = never placed)
+CLOSE_PLACED_MIN_WAIT_S = 120   # lead Q1 (22:33): read 1 of a placed-close clear >= 120 s after placement
+
+
+def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str, Any] | None = None, *,
+                        placed_at: Any = _UNSAID) -> str:
     """'' if ``proof`` satisfies X3a for this lane (``close`` None) or the audited close
-    clear for ``close``; else why the clear is refused."""
+    clear for ``close``; else why the clear is refused. For a close, ``placed_at`` is the
+    store's durable close_placed_at (None = placeOrder never returned) and must be passed."""
     if not isinstance(proof, ClearProof) or not _minted(proof):
         return "the clear needs a ClearProof from clear_no_send_proof / close_clear_proof"
     if type(proof) is ManualClearProof:
@@ -990,6 +996,19 @@ def clear_proof_problem(lane: Mapping[str, Any], proof: Any, close: Mapping[str,
         return bad
     if proof.evicted_client_id != want[2] or want[2] is None:
         return "Way 2: the tool must first connect on the lane's clientId (evicting any lingering socket)"
+    if kind == "close":
+        # lead Q1 (22:33): a PLACED close (placeOrder returned, no permId) needs read 1 at
+        # least 120 s after close_placed_at, and is bound to that placement in the proof
+        if placed_at is _UNSAID:
+            return "a close clear must be given close_placed_at (None = never placed)"
+        if placed_at != proof.placed_at:
+            return "the close proof was built for a different close_placed_at"
+        if placed_at is not None:
+            t0, t1 = _utc(placed_at), _utc(proof.reads[0].at)
+            if t0 is None or t1 is None:
+                return "close_placed_at unreadable"
+            if (t1 - t0).total_seconds() < CLOSE_PLACED_MIN_WAIT_S:
+                return f"a placed close's first proof read must be >= {CLOSE_PLACED_MIN_WAIT_S} s after placement"
     rec = lane.get("record") or {}
     return _session_problem(rec, proof, session=rec.get("session") if kind == "open"
                             else close.get("session"), same=True)  # type: ignore[union-attr]
@@ -1063,11 +1082,16 @@ def clear_no_send_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, 
     return p
 
 
+@dataclass(frozen=True)
 class CloseClearProof(ClearProof):
-    """Minted proof for the audited clear of a pending_send close record."""
+    """Minted proof for the audited clear of a pending_send close record. ``placed_at`` is
+    the store's close_placed_at it was built for (None = never placed)."""
+    placed_at: str | None = None
 
     def audit(self) -> dict[str, str]:
-        return dict(super().audit(), clear_kind="close_clear_api_proven")
+        if self.placed_at is None:
+            return dict(super().audit(), clear_kind="close_clear_api_proven")
+        return dict(super().audit(), clear_kind="close_clear_placed_api_proven", close_placed_at=self.placed_at)
 
 
 class UnfreezeProof(ClearProof):
@@ -1077,30 +1101,33 @@ class UnfreezeProof(ClearProof):
         return dict(super().audit(), clear_kind="u1_unfreeze")
 
 
-def close_clear_proof_problem(lane: Mapping[str, Any], close: Mapping[str, Any], proof: Any) -> str:
+def close_clear_proof_problem(lane: Mapping[str, Any], close: Mapping[str, Any], proof: Any, *,
+                              placed_at: str | None) -> str:
     if not isinstance(close, Mapping):
         return "no close record"
-    return clear_proof_problem(lane, proof, close)
+    return clear_proof_problem(lane, proof, close, placed_at=placed_at)
 
 
 def close_clear_proof(lane: Mapping[str, Any], close: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str,
-                      at: str, gateway: str, runner_lock_free: bool,
-                      evicted_client_id: int | None) -> CloseClearProof:
+                      at: str, gateway: str, runner_lock_free: bool, evicted_client_id: int | None,
+                      placed_at: str | None) -> CloseClearProof:
     rs = tuple(reads)
     p = _mint(CloseClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
                               gateway=gateway if type(gateway) is str else "",
                               reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
-                              runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id))
-    bad = clear_proof_problem(lane, p, close)
+                              runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id,
+                              placed_at=placed_at))
+    bad = clear_proof_problem(lane, p, close, placed_at=placed_at)
     if bad:
         raise ValueError(bad)
     return p
 
 
-def cleared_close_record(lane: Mapping[str, Any], close: Mapping[str, Any], proof: Any) -> dict[str, Any]:
-    """The audited close clear: re-verifies the proof (mint + raw-row rebuild) and returns
-    the record as "cleared" (ids kept, perm_id None). Raises on anything else."""
-    bad = clear_proof_problem(lane, proof, close)
+def cleared_close_record(lane: Mapping[str, Any], close: Mapping[str, Any], proof: Any, *,
+                         placed_at: str | None) -> dict[str, Any]:
+    """The audited close clear: re-verifies the proof (mint + raw-row rebuild) against the
+    store's close_placed_at and returns the record as "cleared" (ids kept, perm_id None)."""
+    bad = clear_proof_problem(lane, proof, close, placed_at=placed_at)
     if bad:
         raise ValueError(bad)
     return dict(close, status="cleared")
