@@ -223,6 +223,8 @@ class Settings:
     deadline_s: float = 160.0        # whole run, under the runner's RuntimeMaxSec=180
     probe_resubscribe: bool = False  # opt-in S5R (lead ruling B); off = 9ad3b2b behaviour
     resubscribe_timeout: float = 10.0
+    clock_samples: int = 3           # S3 reqCurrentTime samples
+    clock_gap_s: float = 1.0         # pause between S3 samples
 
     @classmethod
     def from_env(cls, *, client_id: int, tick_wait: float, step_timeout: float = 15.0,
@@ -358,16 +360,19 @@ async def run_checks(ib_raw: Any, s: Settings, *, now: Callable[[], datetime] | 
     except StepTimeout as e:
         rep.add("S1", "GW-1", STOP, f"connect: {e}")
         _disconnect(ib)
+        _error_codes(rep)
         return rep
     except Exception as e:  # noqa: BLE001
         rep.add("S1", "GW-1", STOP, f"connect failed: {type(e).__name__}")
         _disconnect(ib)
+        _error_codes(rep)
         return rep
     rep.add("S1", "GW-1", PASS, f"connected read-only ({mono() - t1:.1f} s)")
     try:
         await _after_connect(run, Contract)
     finally:
         _disconnect(ib)
+        _error_codes(rep)   # also when a STOP or the deadline ended the run early
     return rep
 
 
@@ -395,17 +400,9 @@ async def _after_connect(run: _Runner, Contract: Any) -> None:
         return
     rep.add("S2", "E-1/Boot-1/S-1", PASS, "one live account, exact pin and fingerprint match")
 
-    # S3 clock ---------------------------------------------------------------------
-    try:
-        t = await run.call("reqCurrentTimeAsync", ib.reqCurrentTimeAsync)
-        t = t if t.tzinfo else t.replace(tzinfo=UTC)
-        skew = abs((clock() - t).total_seconds())
-        status = PASS if skew <= s.max_skew_s else STOP if skew > s.stop_skew_s else FAIL
-        rep.add("S3", "Boot-4", status, f"gateway clock skew {skew:.1f} s")
-        if status == STOP:
-            return
-    except Exception as e:  # noqa: BLE001
-        run.outcome("S3", "Boot-4", "reqCurrentTime", e)
+    # S3 clock: several bounded samples, signed, one verdict ------------------------
+    if not await _clock(run):
+        return
 
     # S4 account values (connect-time subscription; never a second reqAccountUpdates) --
     values = await _loaded_values(run, acct)
@@ -495,13 +492,70 @@ async def _after_connect(run: _Runner, Contract: Any) -> None:
     await _snapshots(run, opt_samples, spy)
 
     # S14 error codes --------------------------------------------------------------
-    codes = sorted({c for c, _ in rep.errors})
-    bad = sorted({c for c in codes if c in (100, 326, 1100)})
-    rep.add("S14", "FK-10", PASS if not bad else FAIL, f"error codes seen: {codes or 'none'}")
+    _error_codes(rep)
 
     # S15 manual rows --------------------------------------------------------------
     for refs, what in MANUAL_ROWS:
         rep.add("S15", refs, MANUAL, what)
+
+
+def _error_codes(rep: Report) -> None:
+    """S14, once per run: numeric codes only (message text can echo account data)."""
+    if any(r.step == "S14" for r in rep.rows):
+        return
+    codes = sorted({c for c, _ in rep.errors})
+    bad = sorted({c for c in codes if c in (100, 326, 1100)})
+    rep.add("S14", "FK-10", PASS if not bad else FAIL, f"error codes seen: {codes or 'none'}")
+
+
+async def _clock(run: _Runner) -> bool:
+    """S3. reqCurrentTime `clock_samples` times, about `clock_gap_s` apart, each bounded.
+    Per sample: monotonic round trip and the SIGNED delta (gateway minus host at the
+    midpoint of the round trip). The verdict uses the worst |delta| with the unchanged
+    thresholds. Returns False when the run must stop. currentTime is "TWS's current time.
+    TWS is synchronized with the server (not local computer) using NTP"
+    (https://interactivebrokers.github.io/tws-api/interfaceIBApi_1_1EWrapper.html); ib_async
+    builds it from whole epoch seconds (Wrapper.currentTime), hence 1 s resolution."""
+    ib, s, rep, clock, mono = run.ib, run.s, run.rep, run.clock, run.mono
+    deltas: list[float] = []
+    n = max(1, s.clock_samples)
+    for i in range(1, n + 1):
+        if i > 1 and s.clock_gap_s > 0:
+            await asyncio.sleep(max(0.0, min(s.clock_gap_s, run.left())))
+        try:
+            m0, h0 = mono(), clock()
+            t = await run.call("reqCurrentTimeAsync", ib.reqCurrentTimeAsync)
+            m1, h1 = mono(), clock()
+            t = t if t.tzinfo else t.replace(tzinfo=UTC)
+            d = (t - (h0 + (h1 - h0) / 2)).total_seconds()
+            deltas.append(d)
+            rep.add("S3", "Boot-4", NOTE, f"clock sample {i}/{n}: gateway minus host {d:+.1f} s, round trip "
+                                          f"{m1 - m0:.3f} s (currentTime has whole-second resolution)")
+        except WriteRefused:
+            raise
+        except StepTimeout as e:  # a missing sample is TIMEOUT/FAIL, never a PASS
+            rep.add("S3", "Boot-4", TIMEOUT, f"clock sample {i}/{n}: {e}")
+        except Exception as e:  # noqa: BLE001
+            rep.add("S3", "Boot-4", FAIL, f"clock sample {i}/{n}: reqCurrentTime failed: {type(e).__name__}")
+    _account_time_note(run)
+    if not deltas:
+        return True
+    worst = max(deltas, key=abs)
+    skew = abs(worst)
+    status = PASS if skew <= s.max_skew_s else STOP if skew > s.stop_skew_s else FAIL
+    rep.add("S3", "Boot-4", status, f"gateway clock skew {skew:.1f} s (worst of {len(deltas)}/{n} samples, "
+                                    f"gateway minus host {worst:+.1f} s, 1 s resolution)")
+    return status != STOP
+
+
+def _account_time_note(run: _Runner) -> None:
+    """Second, independent clock reading from the connect-time account subscription.
+    ib_async's Wrapper.updateAccountTime discards the AccountTime message (body is `pass`),
+    so no broker timestamp is kept without a new request; say so rather than send one. The
+    message is the account's "last update system time"
+    (https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates), not a clock."""
+    run.rep.add("S3", "Boot-4", NOTE, "second clock reading: not available (ib_async discards the account "
+                                      "update time; no new request sent)")
 
 
 async def _loaded_values(run: _Runner, acct: str) -> list[Any]:

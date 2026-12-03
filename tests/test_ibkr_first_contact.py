@@ -56,7 +56,7 @@ def _settings(**kw):
     import os
 
     base = dict(account=ACCT, client_id=17, mode_file=os.environ["IBKR_GATEWAY_MODE_FILE"], tick_wait=0,
-                step_timeout=0.3, completed_timeout=0.3, deadline_s=30)
+                step_timeout=0.3, completed_timeout=0.3, deadline_s=30, clock_gap_s=0)
     base.update(kw)
     return fc.Settings(**base)
 
@@ -153,7 +153,7 @@ def test_clock_skew_beyond_30_s_stops(world):
     rep, *_ = _run(world)
     ib = FakeIbkr(gw)
     rep = asyncio.run(fc.run_checks(ib, _settings(), now=lambda: clock.now() + timedelta(seconds=60)))
-    assert _status(rep, "S3") == ["STOP"] and rep.exit_code() == 2
+    assert [x for x in _status(rep, "S3") if x != "NOTE"] == ["STOP"] and rep.exit_code() == 2
 
 
 def test_missing_history_fails_without_stopping(world):
@@ -234,7 +234,9 @@ def test_a_request_that_never_answers_times_out_and_the_run_still_completes(worl
 
 def test_connect_that_never_answers_stops_without_hanging(world):
     rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"connectAsync"}))
-    assert _status(rep, "S1") == ["STOP"] and "unanswered" in rep.rows[-1].detail and rep.exit_code() == 2
+    s1 = [r for r in rep.rows if r.step == "S1"]
+    assert [r.status for r in s1] == ["STOP"] and "unanswered" in s1[0].detail and rep.exit_code() == 2
+    assert rep.rows[-1].step == "S14"                    # error codes still reported after an early end
 
 
 def test_spy_option_query_is_fully_specified_and_history_runs_before_it(world):
@@ -520,3 +522,94 @@ def test_main_passes_the_flag_only_when_given(world, monkeypatch):
     fc.main([], ib_factory=lambda: None)
     fc.main(["--probe-resubscribe"], ib_factory=lambda: None)
     assert seen == [False, True]
+
+
+# ------------------------------------------------------------------ S3 clock diagnostics
+
+
+class _Skew(_Wrap):
+    """reqCurrentTimeAsync returns the gateway time shifted by the next offset (s), or hangs on None."""
+
+    def __init__(self, ib, offsets, emit=None, **kw):
+        super().__init__(ib, **kw)
+        self.offsets, self.time_calls, self.emit = list(offsets), 0, emit
+
+    def __getattr__(self, name):
+        if name == "reqCurrentTimeAsync":
+            async def now():
+                off = self.offsets[min(self.time_calls, len(self.offsets) - 1)]
+                self.time_calls += 1
+                if self.emit:
+                    self._ib.errorEvent.emit(-1, *self.emit, None)
+                if off is None:
+                    await asyncio.Event().wait()
+                return self._ib.gateway.clock.now() + timedelta(seconds=off)
+            return now
+        return super().__getattr__(name)
+
+
+def _s3(rep):
+    return [r for r in rep.rows if r.step == "S3"]
+
+
+def test_clock_takes_three_signed_samples_and_a_verdict(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Skew(ib, [0, 0, 0]))
+    rows = _s3(rep)
+    samples = [r for r in rows if r.detail.startswith("clock sample")]
+    assert [r.status for r in samples] == ["NOTE"] * 3
+    assert all("gateway minus host +0.0 s" in r.detail and "round trip" in r.detail and
+               "whole-second resolution" in r.detail for r in samples)
+    assert any(r.status == "NOTE" and "second clock reading: not available" in r.detail for r in rows)
+    assert rows[-1].status == "PASS" and rows[-1].detail.startswith("gateway clock skew 0.0 s (worst of 3/3")
+    assert rep.exit_code() == 0
+
+
+def test_clock_positive_offset_is_signed_and_fails_between_thresholds(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Skew(ib, [10, 10, 10]))
+    v = _s3(rep)[-1]
+    assert v.status == "FAIL" and "gateway minus host +10.0 s" in v.detail and "skew 10.0 s" in v.detail
+    assert _status(rep, "S15") and rep.exit_code() == 1        # FAIL does not stop the run
+
+
+def test_clock_negative_offset_stops_and_still_reports_error_codes(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Skew(ib, [-1031, -1031, -1031]))
+    v = _s3(rep)[-1]
+    assert v.status == "STOP" and "gateway minus host -1031.0 s" in v.detail and "skew 1031.0 s" in v.detail
+    assert not _status(rep, "S4") and not _status(rep, "S15")    # STOP still stops
+    assert rep.rows[-1].step == "S14" and rep.exit_code() == 2
+
+
+def test_clock_verdict_uses_the_worst_sample(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Skew(ib, [0, 40, 1]))
+    v = _s3(rep)[-1]
+    assert v.status == "STOP" and "gateway minus host +40.0 s" in v.detail and rep.exit_code() == 2
+
+
+def test_a_missing_clock_sample_is_a_timeout_never_a_pass(world):
+    w = {}
+    rep, *_ = _run(world, wrap=lambda ib: w.setdefault("x", _Skew(ib, [0, None, 0])))
+    rows = _s3(rep)
+    assert w["x"].time_calls == 3
+    assert [r.status for r in rows if r.detail.startswith("clock sample")] == ["NOTE", "TIMEOUT", "NOTE"]
+    assert rows[-1].status == "PASS" and "2/3 samples" in rows[-1].detail and rep.exit_code() == 1
+
+
+def test_s14_is_emitted_on_stop_before_result_with_codes_only(world, monkeypatch, capsys):
+    clock, gw = world
+    monkeypatch.setenv("IBKR_ACCOUNT", ACCT)
+
+    def factory():
+        return _Skew(FakeIbkr(gw), [-1031], emit=(2105, f"HMDS farm broken for {ACCT}"))  # text must not print
+    code = fc.main(["--tick-wait", "0", "--step-timeout", "0.3", "--deadline", "30"], ib_factory=factory)
+    out = capsys.readouterr().out.splitlines()
+    assert code == 2 and out[-1] == "RESULT STOP (exit 2)"
+    assert out[-2].split()[:2] == ["PASS", "S14"] and "2105" in out[-2]
+    assert ACCT not in "\n".join(out) and "HMDS" not in "\n".join(out)
+    assert sum("clock sample" in line for line in out) == 3 and out[-3].startswith("STOP")
+
+
+def test_s14_is_emitted_when_the_deadline_ends_the_run(world):
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, hang={"accountSummaryAsync"}), deadline_s=0.6,
+                   step_timeout=5)
+    assert any(r.status == "TIMEOUT" and "deadline" in r.detail for r in rep.rows)
+    assert [r.step for r in rep.rows].count("S14") == 1 and rep.exit_code() == 1
