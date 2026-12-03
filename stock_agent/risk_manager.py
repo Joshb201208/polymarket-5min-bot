@@ -917,7 +917,10 @@ class RiskManager:
             if mark <= 0:
                 return RiskVerdict(False, ("invalid_mark",))
             entry_value = qty * (max(price, mark) if kind == TradeKind.ADD else price)
-            if entry_value > target - held:
+            if entry_value > target - held and not (
+                qty == 1 and entry_value <= (self._one_share_ceiling(projection, intent, kind, controls,
+                                                                     target, held) or Decimal(0))
+            ):
                 return RiskVerdict(False, ("sizing_limit",), projection.totals())
             if kind == TradeKind.BUY and is_starter(self._sizing_grade(intent, kind, controls), self.config):
                 over = self._starter_exposure_over(projection, symbol, entry_value, controls)
@@ -998,6 +1001,34 @@ class RiskManager:
             return "starter_exposure_cap"
         return None
 
+    def _one_share_ceiling(self, book: _Projection, intent: TradeIntent, kind: TradeKind,
+                           controls: RiskControls, target: Decimal, held: Decimal) -> Decimal | None:
+        """One-share rule (small accounts): when one share costs more than the tier target,
+        an ordinary opening buy may still take exactly one share if it costs no more than
+        the NEXT tier's target, computed like _stock_target (MAX_POSITION_PCT, stop-risk
+        cap, drawdown throttle). None (rule off): ADD, owner entries, starters, an existing
+        holding of the issuer, a non-zero floor size, or no higher tier. Every other cap
+        still runs on qty=1 in evaluate_trade."""
+        price = _decimal(intent.price)
+        if (kind != TradeKind.BUY or controls.owner_entry is not None or held != 0 or price <= 0
+                or price <= target):
+            return None
+        grade = self._sizing_grade(intent, kind, controls)
+        if is_starter(grade, self.config):
+            return None
+        tier = self.config.CONVICTION_SIZE_MAP.get(grade)
+        higher = [v for v in self.config.CONVICTION_SIZE_MAP.values() if tier is not None and v > tier]
+        if not higher:
+            return None
+        stop_distance = _decimal(self.config.STOP_LOSS_PCT if intent.stop_distance is None
+                                 else intent.stop_distance)
+        pct = min(self._ratio("MAX_POSITION_PCT"), _decimal(min(higher)),
+                  self._ratio("MAX_INITIAL_STOP_RISK_PCT") / stop_distance)
+        ceiling = pct * book.equity
+        if controls.drawdown.is_throttled(self.config):
+            ceiling *= self._ratio("DRAWDOWN_THROTTLE_SCALE")
+        return ceiling if price <= ceiling else None
+
     def _sizing_grade(self, intent: TradeIntent, kind: TradeKind, controls: RiskControls) -> Any:
         """Ordinary stock buys: a raw grade below full size is sized as a starter."""
         if kind == TradeKind.BUY and controls.owner_entry is None:
@@ -1024,6 +1055,12 @@ class RiskManager:
             if kind == TradeKind.ADD and intent.mark_price is not None:
                 price = max(price, _decimal(intent.mark_price))
             low, high = 0, int((target - held) / price)
+            if high == 0:
+                # one share rounds the tier target to zero: try exactly one share, decided by
+                # the final gate (_one_share_ceiling plus every other cap on qty=1)
+                one = replace(intent, qty=Decimal(1))
+                return int(self._one_share_ceiling(projection, intent, kind, controls, target, held) is not None
+                           and self.evaluate_trade(snapshot, one, now=now, controls=controls).ok)
             while low < high:
                 qty = (low + high + 1) // 2
                 if self.evaluate_trade(snapshot, replace(intent, qty=Decimal(qty)),
