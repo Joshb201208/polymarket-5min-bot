@@ -11,6 +11,31 @@ from pathlib import Path
 from tests.test_ibkr_equity import _gateway_marker  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    """main() installs process-wide redaction (root, handlers, lastResort, named loggers),
+    which is right for the one-shot script; undo it so other tests see logging unchanged."""
+    import logging
+
+    loggers = [logging.getLogger(), *[lg for lg in logging.Logger.manager.loggerDict.values()
+                                      if isinstance(lg, logging.Logger)]]
+    saved = {id(t): (t, list(t.filters)) for lg in loggers for t in (lg, *lg.handlers)}
+    last = logging.lastResort
+    fmt = last.formatter if last is not None else None
+    if last is not None:
+        saved[id(last)] = (last, list(last.filters))
+    yield
+    for t, filters in saved.values():
+        t.filters[:] = filters
+    for lg in [logging.getLogger(), *[x for x in logging.Logger.manager.loggerDict.values()
+                                      if isinstance(x, logging.Logger)]]:
+        for t in (lg, *lg.handlers):
+            if id(t) not in saved:
+                t.filters[:] = [f for f in t.filters if type(f).__name__ != "_Filter"]
+    if last is not None:
+        last.setFormatter(fmt)
+
+
 def _load(wt):
     spec = importlib.util.spec_from_file_location("dress", Path(wt) / "scripts/ibkr_dress_rehearsal.py")
     m = importlib.util.module_from_spec(spec)
