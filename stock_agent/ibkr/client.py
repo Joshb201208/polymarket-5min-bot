@@ -210,6 +210,7 @@ class IbkrClient:
             self.stream.install(ib.wrapper)
             self._rows.install(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
+        self.stream.on_recover = lambda: self._reconnect_for_proof("AccountReady true after a loss")
         if getattr(ib, "errorEvent", None) is not None:
             ib.errorEvent += self._on_upstream
         self.session.entry_evidence.append(self.stream.reason)
@@ -680,7 +681,8 @@ class IbkrClient:
             if not gaps:
                 commit_cost, commit_margin, seen, positions = budget
                 self.holds.cover(cash=_usd(summary, "TotalCashValue"), positions=positions,
-                                 sent=sent_mono, settle=SETTLE_S)                # fully verified only
+                                 sent=sent_mono, settle=SETTLE_S, gpv=_usd(summary, "GrossPositionValue"),
+                                 settled=_usd(summary, "SettledCash"))                # fully verified only
                 funds, excess = self._spend_limit(summary, commit_cost, commit_margin, self.holds.held())
                 if funds is None:
                     gaps.append("a summary amount is not explicitly USD")
@@ -779,8 +781,10 @@ class IbkrClient:
 
     def _on_upstream(self, req_id: Any, code: Any, *args: Any) -> None:
         """1100 lost / 1101, 1102 restored: nothing from the earlier stream counts (no
-        stale readiness, regime, ledger or heartbeat). On restore, resubscribe the pinned
-        stream so a fresh initial batch and accountDownloadEnd can prove it again."""
+        stale readiness, regime, ledger or heartbeat). On restore the socket is closed and
+        the supervisor reconnects (lead ruling R5): a same-socket resubscribe cannot tell
+        old in-flight rows from a new batch, so only a new connection's initial batch,
+        advancing heartbeat and a new summary can prove the account again."""
         try:
             code = int(code)
         except (TypeError, ValueError):
@@ -789,12 +793,16 @@ class IbkrClient:
             return
         self.stream.reset()
         self._capital_event(f"IBKR upstream {code}")
-        if code != 1100 and self.account:
-            try:
-                self.ib.client.reqAccountUpdates(False, self.account)
-                self.ib.client.reqAccountUpdates(True, self.account)
-            except Exception as e:  # noqa: BLE001 - stays unproven until a reconnect
-                logger.warning("IBKR account stream resubscribe failed: %s", e)
+        if code != 1100:
+            self._reconnect_for_proof(f"IBKR upstream restored ({code})")
+
+    def _reconnect_for_proof(self, why: str) -> None:
+        """Close the socket (soon, outside the callback); the supervisor reconnects."""
+        logger.warning("IBKR reconnecting for a fresh account proof: %s", why)
+        try:
+            asyncio.get_running_loop().call_soon(self.session._safe_disconnect)
+        except RuntimeError:
+            self.session._safe_disconnect()
 
     def _capital_event(self, why: str, *, callback: bool = False) -> None:
         """Lead ruling F3: any capital event voids the current permit and any refresh in

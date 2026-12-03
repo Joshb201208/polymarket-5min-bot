@@ -155,6 +155,7 @@ class _Acct:
         self.ready_lost = False           # any later non-true AccountReady
         self.ledger: dict[tuple[str, str], str] = {}   # initial batch $LEDGER- rows only
         self.foreign: set[str] = set()     # any currency outside {USD, BASE}, any time
+        self.schedule: set[str] = set()    # initial batch bare SettledCashByDate currencies
 
 
 def _minute(stamp: str) -> int | None:
@@ -188,6 +189,7 @@ class StreamProof:
 
     def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
         self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
+        self.on_recover: Any = None     # AccountReady true after a loss on this connection
         self._hooked: Any = None
         # Readiness incarnation: bumped on every reset and every change of readiness or
         # regime state. A permit carries the value captured before its summary was sent.
@@ -258,6 +260,8 @@ class StreamProof:
             a.foreign.add(cur)
         if tag.startswith(LEDGER_PREFIX) and not a.download_done:
             a.ledger[(tag, cur)] = str(val)
+        if tag == "SettledCashByDate" and not a.download_done:
+            a.schedule.add(cur)
         if tag == "AccountReady":
             ready = str(val).strip().casefold() == "true"
             if (pinned or not self._account()) and (
@@ -265,6 +269,8 @@ class StreamProof:
                 self.incarnation += 1                  # false->true needs a refresh sent after it
             if ready and not a.download_done:
                 a.ready_initial = True
+            elif ready and pinned and (a.ready_lost or not a.ready_initial) and self.on_recover is not None:
+                self.on_recover()                       # R5: only a new connection re-proves it
             elif not ready:
                 a.ready_lost = True
                 if pinned:
@@ -291,8 +297,8 @@ class StreamProof:
             return "some"
         if not a.download_done or not a.ledger:
             return "unknown"
-        if {c for _, c in a.ledger} != CURRENCY_OK:
-            return "unknown"
+        if {c for _, c in a.ledger} != CURRENCY_OK or a.schedule != CURRENCY_OK:
+            return "unknown"                   # R6: the bare schedule family must cover too
         for tag in ("CashBalance", "TotalCashBalance"):
             if _num(a.ledger.get((LEDGER_PREFIX + tag, "USD"))) is None:
                 return "unknown"

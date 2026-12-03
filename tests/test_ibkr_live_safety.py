@@ -391,6 +391,11 @@ def test_no_submit_while_upstream_is_lost_or_before_resync(world, gw, monkeypatc
         gw.restore_upstream(data_lost=True)
         world.clock.advance(30)
         await asyncio.sleep(0)
+        with pytest.raises(BrokerError):            # R5: restore closes the socket
+            await b.submit_order(buy("ls-lost-2"))
+        assert gw.orders == {}
+        assert await b.connect()                    # a new connection's batch proves it
+        await b.get_account()
         o = await b.submit_order(buy("ls-lost-2"))  # after a fresh sync it trades again
         assert o.client_order_id == "ls-lost-2"
     run(go())

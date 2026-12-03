@@ -31,6 +31,12 @@ from typing import Any
 ZERO = Decimal(0)
 GST = Decimal("1.09")                 # IBKR Singapore adds 9% GST to commissions
 COVER_TOLERANCE = Decimal("1.00")     # USD rounding between our notional and IBKR's figure
+# GrossPositionValue is marked to market, so its move also carries price drift: the batch's
+# signed notional must match the GPV move within $1 + 2% of the batch's gross notional +
+# 0.5% of the baseline GPV (lead ruling R1). A GPV that did not move at all never matches
+# a fill larger than that band; a larger price move only keeps the hold.
+GPV_FILL_TOLERANCE = Decimal(".02")
+GPV_DRIFT_TOLERANCE = Decimal(".005")
 
 
 def stock_fee_reserve(qty: Decimal, limit: Decimal, minimum: Decimal) -> Decimal:
@@ -77,7 +83,8 @@ class ExecBook:
     fee_minimum: Decimal
     execs: dict[str, _Exec] = field(default_factory=dict)
     cancel_holds: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # order -> (amount, filled)
-    baseline: tuple[Decimal, dict[int, Decimal], float] | None = None   # (cash, positions, sent), nothing held
+    # (cash, positions, sent, gpv, settled cash or None), taken when nothing is held
+    baseline: tuple[Decimal, dict[int, Decimal], float, Decimal, Decimal | None] | None = None
     covered: dict[str, tuple[int, Decimal, Decimal | None]] = field(default_factory=dict)  # base -> (rev, debit, fee)
     order_shares: dict[str, dict[str, Decimal]] = field(default_factory=dict)   # order -> base -> shares
     _fixes: int = 0
@@ -155,21 +162,23 @@ class ExecBook:
         return total + sum((a for a, _ in self.cancel_holds.values()), ZERO)
 
     def cover(self, *, cash: Decimal | None, positions: dict[int, Decimal], sent: float,
-              settle: float = 0.0) -> None:
+              settle: float = 0.0, gpv: Decimal | None = None, settled: Decimal | None = None) -> None:
         """Apply one fully verified refresh (lead ruling F3): ``cash`` is its summary's USD
         TotalCashValue, ``positions`` its fresh positions read (conId -> quantity), its
         summary sent at ``sent``. The held batch is covered only when every execution in it
         and its fee were received after the baseline refresh and at least ``settle`` before
         this one, every traded position moved by exactly the batch's shares, and cash moved
         by the batch's debits within COVER_TOLERANCE (either way: an unrelated deposit or
-        drop keeps the hold). Nothing else releases it."""
+        drop keeps the hold), the same summary's GrossPositionValue ``gpv`` moved by the
+        batch's signed notional within the GPV band, and, where SettledCash is delivered
+        (``settled``), it moved by the debits too (lead ruling R1). Nothing else releases it."""
         for order, (_, filled) in list(self.cancel_holds.items()):
             if self.order_filled(order) >= filled:
                 del self.cancel_holds[order]           # every reported fill is accounted for
-        if cash is None:
+        if cash is None or gpv is None:
             return
         if self.execs and self.baseline is not None:
-            cash0, pos0, sent0 = self.baseline
+            cash0, pos0, sent0, gpv0, settled0 = self.baseline
             batch = list(self.execs.values())
             moved: dict[int, Decimal] = {}
             for e in batch:
@@ -179,10 +188,19 @@ class ExecBook:
                          for e in batch)
             shares_ok = all(con and positions.get(con, ZERO) - pos0.get(con, ZERO) == d for con, d in moved.items())
             debit = sum((self._debit(e) for e in batch), ZERO)
-            if timely and shares_ok and abs((cash0 - cash) - debit) <= COVER_TOLERANCE:
+            trades = [e for e in batch if e.side in ("BOT", "SLD")]
+            signed = sum((e.shares * e.price * (1 if e.side == "BOT" else -1) for e in trades), ZERO)
+            band = (COVER_TOLERANCE + GPV_FILL_TOLERANCE * sum((e.shares * e.price for e in trades), ZERO)
+                    + GPV_DRIFT_TOLERANCE * abs(gpv0))
+            gpv_ok = abs((gpv - gpv0) - signed) <= band
+            settled_ok = (settled is None and settled0 is None) or (
+                settled is not None and settled0 is not None
+                and abs((settled0 - settled) - debit) <= COVER_TOLERANCE)
+            if (timely and shares_ok and gpv_ok and settled_ok
+                    and abs((cash0 - cash) - debit) <= COVER_TOLERANCE):
                 for key, e in self.execs.items():
                     if e.side != "FIX":
                         self.covered[key] = (e.rev, self._debit(e), e.commission)
                 self.execs.clear()
         if not self.execs:
-            self.baseline = (cash, dict(positions), sent)
+            self.baseline = (cash, dict(positions), sent, gpv, settled)

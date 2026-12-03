@@ -10,6 +10,7 @@ Synthetic ids, round numbers.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from types import SimpleNamespace
 from decimal import Decimal
@@ -78,12 +79,11 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
         ib.after_end = flap
         await c.get_account()
         assert c.session.permit is None
-        with pytest.raises(BrokerError, match="paused"):
+        with pytest.raises(BrokerError, match="paused|socket closed"):
             await c.submit_order(req())
         ib.after_end = None
-        await c.get_account()                          # F4: a later false latches until reconnect
-        assert c.session.permit is None
-        ib.disconnect()
+        await asyncio.sleep(0)                         # R5: the flap closes this socket
+        assert not ib.connected and c.session.permit is None
         assert await c.connect()
         await c.get_account()
         assert c.session.permit is not None
@@ -324,7 +324,7 @@ def test_a_fill_stays_held_until_positions_and_cash_both_reflect_it():
         c.skip += 6
         await c.get_account()                          # summary unchanged: not yet reflected
         assert c.session.permit.funds == D(9800) - D(5001)
-        ib.summary_values = _rows(TotalCashValue="4999", GrossPositionValue="5000")
+        ib.summary_values = _rows(TotalCashValue="4999", GrossPositionValue="5000", SettledCash="4999")
         await c.get_account()                          # cash moved, positions did not
         assert c.holds.execs and c.session.permit is None      # counted twice until proven: no funds
         assert "no funds" in c.session.entry_blocks["account_proof"]
@@ -332,6 +332,41 @@ def test_a_fill_stays_held_until_positions_and_cash_both_reflect_it():
         await c.get_account()                          # both reflect it
         assert not c.holds.execs
         assert c.session.permit.funds == D(4999) - D(200)
+        await c.aclose()
+    run(go())
+
+
+def test_r1_stale_gross_position_value_keeps_the_fill_held_and_refuses_the_second_buy():
+    """Risk BLOCK a6b9647: REG T, 1.10 x 10000, no SettledCash. A 5000 buy fills; positions
+    and TCV move but the same summary's GPV is still 0. The hold stays, so a 7000 buy is
+    refused (it would make >= 12000 gross against an 11000 cap)."""
+    async def go():
+        ib, c = await _connected()
+        c.config = SimpleNamespace(MARGIN_ENABLED=True, MAX_GROSS_EXPOSURE_PCT=1.10, MIN_FREE_CASH_PCT=0.02,
+                                   MARGIN_MIN_EXCESS_PCT=0.25)
+        big = {"AvailableFunds": "66000", "LookAheadAvailableFunds": "66000", "ExcessLiquidity": "66000",
+               "LookAheadExcessLiquidity": "66000"}
+
+        def ibsg(**usd):                                         # IBSG: no SettledCash at all
+            return [r for r in _rows(**(big | usd)) if r.tag != "SettledCash"]
+        ib.summary_values = ibsg()
+        await c.get_account()
+        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-r1-a"))
+        f = ib.fill(ib._trades[-1], 100, 50.0, "0000e.01")
+        c._journal(f)
+        c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
+        c.skip += 6
+        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        ib.summary_values = ibsg(TotalCashValue="4999", GrossPositionValue="0")
+        await c.get_account()
+        assert c.holds.held() == D(5001)                         # GPV did not move: not reflected
+        assert c.session.permit.funds == D(11000) - D(5001)
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(qty=140, limit_price=50.0, client_order_id="sa-r1-b"))
+        assert len(ib.placed) == 1
+        ib.summary_values = ibsg(TotalCashValue="4999", GrossPositionValue="5000")
+        await c.get_account()
+        assert c.holds.held() == 0 and c.session.permit.funds == D(11000) - D(5000)
         await c.aclose()
     run(go())
 
@@ -367,6 +402,10 @@ def test_an_unrelated_cash_drop_does_not_release_the_hold():
     (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.currency != "BASE"]), "unknown"),
     (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.tag != "$LEDGER-TotalCashBalance"
                                               or r.currency != "USD"]), "unknown"),
+    (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.tag != "SettledCashByDate"]),
+     "unknown"),                                                              # R6: no bare schedule
+    (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.tag != "SettledCashByDate"
+                                              or r.currency != "BASE"]), "unknown"),   # R6: USD only
 ])
 def test_foreign_currency_state_must_be_proven_none(prep, state):
     async def go():
@@ -399,8 +438,11 @@ def _book():
     return ExecBook(fee_minimum=D(1))
 
 
-def _covered(b, cash, shares=10, sent=4.0):
-    b.cover(cash=D(cash), positions={5: D(shares)}, sent=sent)
+def _covered(b, cash, shares=10, sent=4.0, gpv=None, settled=None):
+    """One verified refresh; GrossPositionValue defaults to the position at $100."""
+    gpv = D(shares) * 100 if gpv is None else D(gpv)
+    b.cover(cash=D(cash), positions={5: D(shares)}, sent=sent, gpv=gpv,
+            settled=None if settled is None else D(settled))
 
 
 def test_execution_hold_kept_until_cash_and_positions_reflect_it():
@@ -412,7 +454,7 @@ def test_execution_hold_kept_until_cash_and_positions_reflect_it():
     assert b.held() == D("1001.09")
     _covered(b, 10000, 10, sent=3.0)                                               # cash not reflected
     _covered(b, "8998.91", 0, sent=3.5)                                            # positions not reflected
-    b.cover(cash=D("8998.91"), positions={5: D(10)}, sent=2.2)                    # sent before the report
+    _covered(b, "8998.91", 10, sent=2.2)                                           # sent before the report
     assert b.held() == D("1001.09")
     _covered(b, "8998.91", 10, sent=4.0)
     assert b.held() == 0
@@ -479,3 +521,41 @@ def test_an_unknown_previous_baseline_never_covers():
     b.commission("0000a.01", "1", received=2.0)
     _covered(b, 0, sent=3.0)
     assert b.held() == D(1001)
+
+
+def test_r1_fill_needs_gross_position_value_to_rise_in_the_same_summary():
+    """Risk's counterexample: positions +100 and TCV down, but the summary's GPV is still 0
+    (stale): the hold stays, so a second buy cannot spend the same money."""
+    b = _book()
+    _covered(b, 10000, 0, sent=1.0, gpv=0)
+    b.record("0000a.01", "BOT", 100, 50, received=2.0, con=5)
+    b.commission("0000a.01", "1", received=2.0)
+    _covered(b, 4999, 100, sent=8.0, gpv=0)                                       # GPV not moved
+    assert b.held() == D(5001)
+    _covered(b, 4999, 100, sent=9.0, gpv=5000 - 102)                              # outside $1 + 2% x 5000
+    assert b.held() == D(5001)
+    _covered(b, 4999, 100, sent=10.0, gpv=5000 - 101)                             # the band edge
+    assert b.held() == 0
+
+
+def test_r1_gpv_band_allows_drift_on_the_baseline_book():
+    b = _book()
+    _covered(b, 10000, 0, sent=1.0, gpv=20000)                                    # band: 1 + 20 + 100
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
+    b.commission("0000a.01", "1", received=2.0)
+    _covered(b, 8999, 10, sent=8.0, gpv=21000 + 122)
+    assert b.held() == D(1001)
+    _covered(b, 8999, 10, sent=9.0, gpv=21000 - 121)
+    assert b.held() == 0
+
+
+def test_r1_delivered_settled_cash_must_reflect_too():
+    b = _book()
+    _covered(b, 10000, 0, sent=1.0, settled=10000)
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
+    b.commission("0000a.01", "1", received=2.0)
+    _covered(b, 8999, 10, sent=8.0, settled=10000)                               # settled not moved
+    _covered(b, 8999, 10, sent=8.5)                                              # settled no longer sent
+    assert b.held() == D(1001)
+    _covered(b, 8999, 10, sent=9.0, settled=8999)
+    assert b.held() == 0

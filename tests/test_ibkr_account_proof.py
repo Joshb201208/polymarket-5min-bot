@@ -65,7 +65,7 @@ def test_summary_without_settled_cash_never_borrows_a_stale_stream_value():
     GrossPositionValue), never from the stale stream SettledCash."""
     async def go():
         ib, c = await _connected()
-        fresh = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
+        fresh = [r for r in proven_rows(LIVE) if r.tag not in {"SettledCash", "SettledCashByDate"}]
         ib.summary_values = fresh                      # the stream (ib.values) keeps SettledCash 10000
         ib.now += timedelta(seconds=360)
         account = await c.get_account()
@@ -174,9 +174,8 @@ def test_account_ready_false_after_a_refresh_revokes_before_send():
         ib.push("AccountReady", "true")
         with pytest.raises(BrokerError, match="paused"):       # false -> true: no resurrection
             c.session.require_write("submit")
-        await c.get_account()                                  # F4: not on this connection
-        assert "AccountReady not true" in c.session.entry_blocks["account_proof"]
-        ib.disconnect()
+        await asyncio.sleep(0)                                 # R5: this socket is closed
+        assert not ib.connected
         await c.connect()                                      # a new initial batch proves it
         await c.get_account()
         await c.submit_order(req())
@@ -294,10 +293,10 @@ def test_heartbeat_boundary_and_duplicate_minutes():
 
 
 @pytest.mark.parametrize("code", [1100, 1101, 1102])
-def test_upstream_loss_or_restore_resets_the_stream_until_a_fresh_batch(code):
-    """F4: 1100/1101/1102 discard the earlier batch (readiness, regime, ledger, heartbeat);
-    nothing is reused. On restore the pinned stream is resubscribed; a fresh initial batch
-    and download end prove it again."""
+def test_upstream_loss_or_restore_resets_the_stream_and_restore_reconnects(code):
+    """F4/R5: 1100/1101/1102 discard the earlier batch (readiness, regime, ledger,
+    heartbeat). On restore there is no same-socket resubscribe: the socket is closed and
+    only a new connection's initial batch proves the account again."""
     async def go():
         ib, c = await _connected()
         await c.get_account()
@@ -305,15 +304,31 @@ def test_upstream_loss_or_restore_resets_the_stream_until_a_fresh_batch(code):
         resubscribed = []
         ib.client.reqAccountUpdates = lambda on, acct: resubscribed.append(on)
         ib.errorEvent.emit(-1, code, "connectivity", None)
-        assert c.session.permit is None
+        await asyncio.sleep(0)
+        assert c.session.permit is None and resubscribed == []
         assert c.stream.reason() is not None and c.stream.currency_state() == "unknown"
-        assert resubscribed == ([] if code == 1100 else [False, True])
+        assert ib.connected is (code == 1100)                  # restore: socket closed
         if code != 1100:
-            for v in ib.values:                                # the Gateway's fresh batch
-                ib.wrapper.updateAccountValue(v.tag, v.value, v.currency, v.account)
-            ib.wrapper.updateAccountTime("15:01")
-            ib.wrapper.accountDownloadEnd(LIVE)
-            assert c.stream.reason() is None and c.stream.currency_state() == "none"
+            assert await c.connect()                           # a new connection's batch
+            await c.get_account()
+            assert c.stream.reason() is None and c.session.permit is not None
+        await c.aclose()
+    run(go())
+
+
+def test_account_ready_back_to_true_on_the_same_connection_reconnects():
+    """R5: readiness loss is not cleared by a later "true" on the same socket."""
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        ib.wrapper.updateAccountValue("AccountReady", "false", "", LIVE)
+        assert c.session.permit is None
+        ib.wrapper.updateAccountValue("AccountReady", "true", "", LIVE)
+        await asyncio.sleep(0)
+        assert c.stream.reason() is not None and not ib.connected
+        assert await c.connect()
+        await c.get_account()
+        assert c.session.permit is not None
         await c.aclose()
     run(go())
 

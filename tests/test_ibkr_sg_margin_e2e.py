@@ -101,6 +101,9 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
     # the broker's USD settlement schedule instead.
     snap = _book(world, gw, monkeypatch, tmp_path, epoch_age_days=7 if evidence == "derived" else 0)
     cap = snap.margin_capacity
+    if evidence == "derived":   # R6: no bare SettledCashByDate {USD, BASE} = currency unknown
+        assert cap is None or not cap.ready
+        return
     assert cap is not None and cap.ready and cap.regime is not None         # rows are realistic
     if evidence == "settled_by_date":
         # The schedule exists only on the change-only stream, which no request-scoped read

@@ -1204,21 +1204,9 @@ class _FakeClient:
         return self._next_req
 
     def reqAccountUpdates(self, subscribe: bool, acctCode: str) -> None:
-        ib = self._ib
-        ib._require()
+        self._ib._require()
         if not subscribe:
-            ib.account_subscribed = False
-            return
-        if ib.account_subscribed and ib.gateway.behaviour.account_resubscribe_unanswered:
-            return  # already subscribed: no second download (Phase B)
-        # Fresh subscription after an unsubscribe: a full download then accountDownloadEnd.
-        # Whether the live Gateway answers this unsubscribe/resubscribe is unverified
-        # (ASSUMPTIONS F4); without it entries stay paused until a reconnect.
-        ib.account_subscribed = True
-        ib._streamed, ib._streamed_beat = {}, False
-        ib._stream()
-        ib._heartbeat()
-        ib.wrapper.accountDownloadEnd(acctCode or ib.gateway.managed[0])
+            self._ib.account_subscribed = False
 
     def reqAccountSummary(self, reqId: int, groupName: str, tags: str) -> None:
         """Rows arrive as the real decoder dispatches them: wrapper.accountSummary(reqId, ...)

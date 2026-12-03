@@ -130,6 +130,8 @@ def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) ->
     # the per-currency stream ledger (Gateway "$LEDGER-" prefix setting on): USD + BASE only
     rows += [AccountValue(account, f"$LEDGER-{t}", cash, cur)
              for t in ("CashBalance", "TotalCashBalance") for cur in ("USD", "BASE")]
+    # bare settlement schedule, USD + BASE (C4.2.1 key forms)
+    rows += [AccountValue(account, "SettledCashByDate", f"20261124:{cash}", cur) for cur in ("USD", "BASE")]
     rows += [AccountValue(account, t, v, "") for t, v in (
         ("Cushion", "1"), ("LookAheadNextChange", "1893456000"), ("AccountReady", "true"), ("TradingType-S", "cash"),
         ("DayTradesRemaining", "-1"))]
