@@ -514,8 +514,8 @@ T2 = "2026-12-08T17:01:00+00:00"
 ALL_OK = dict.fromkeys(h.CLEAR_READ_SOURCES, True)
 
 
-def fill(contract, *, ref="", oid=0, cid=0):
-    return NS(contract=contract, execution=NS(orderRef=ref, orderId=oid, clientId=cid, permId=0))
+def fill(contract, *, ref="", oid=0, cid=0, perm=0):
+    return NS(contract=contract, execution=NS(orderRef=ref, orderId=oid, clientId=cid, permId=perm))
 
 
 def unrelated_trade(cid=3):
@@ -740,3 +740,184 @@ def test_h1_live_row_present_but_invalid_filled_quantity_holds(junk):
     assert step([], evidence=h.close_evidence_from_trade(live, fresh=True, executions_since_record=0)).action == "hold"
     live.order.filledQuantity = 1.7976931348623157e308                   # UNSET on a live row: orderStatus decides
     assert step([], evidence=h.close_evidence_from_trade(live, fresh=True, executions_since_record=0)).action == "send"
+
+
+# --- audited close-record clear (lead ruling, 3 Dec) ---------------------------------------
+
+PCLOSE = dict(CLOSE_REC, status="pending_send", perm_id=None)
+
+
+def filled_open_rows():
+    """What the all-client reads legitimately show for the FILLED open BAG (ref + permId 42)."""
+    done = trade(bag(OPEN_LEGS), order(ref=REF, perm=42))
+    done.orderStatus = NS(permId=0, status="Filled", filled=0.0)
+    return [done], [fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=42),
+                    fill(Contract(secType="OPT", conId=SHORT), ref=REF, perm=42)]
+
+
+def ccread(lane, at, *, close=PCLOSE, open_trades=(), completed=None, fills=None, positions=None, complete=None,
+           fresh=True):
+    c_rows, f_rows = filled_open_rows()
+    return h.close_clear_read(lane, close, at=at, account=ACCT, fresh_connection=fresh,
+                              complete=ALL_OK if complete is None else complete, open_trades=list(open_trades),
+                              completed_trades=c_rows if completed is None else completed,
+                              fills=f_rows if fills is None else fills,
+                              positions=HELD if positions is None else positions)
+
+
+def ccproof(lane, r1=None, r2=None, *, close=PCLOSE, at=T2):
+    return h.close_clear_proof(lane, close, [r1 or ccread(lane, T0, close=close), r2 or ccread(lane, T1, close=close)],
+                               by="josh", at=at, gateway="gateway up; marker run-1")
+
+
+@pytest.mark.parametrize("status", ["open", "hold"])
+def test_close_clear_with_the_pair_held_and_nothing_for_the_close(status):
+    lane = _lane("open") if status == "open" else op.transition(_lane("open"), "hold", ref=REF)
+    p = ccproof(lane)
+    assert h.close_clear_proof_problem(lane, PCLOSE, p) == ""
+    rec = h.cleared_close_record(lane, PCLOSE, p)
+    assert rec["status"] == "cleared" and rec["order_id"] == 31 and rec["perm_id"] is None
+    assert h.close_record_problem(rec) == ""
+    a = p.audit()
+    assert a["read1_digest"] != a["read2_digest"] and a["gateway"] and a["by"] == "josh"
+
+
+def earlier_cancelled_close(filled=0.0, status="Cancelled", ref="sa-oprobe-close-0"):
+    t = trade(bag(CLOSE_LEGS), order(ref=ref, perm=54, lmt=-0.45))
+    t.order.filledQuantity = filled
+    t.orderStatus = NS(permId=0, status=status, filled=0.0)
+    return t
+
+
+def test_close_clear_allows_an_earlier_cancelled_zero_fill_close_only():
+    lane = _lane("open")
+    c_rows, _ = filled_open_rows()
+    ok = ccread(lane, T0, completed=c_rows + [earlier_cancelled_close()])
+    assert ok.problem == "", ok.problem
+    for bad in (earlier_cancelled_close(filled=1.0), earlier_cancelled_close(status="Filled"),
+                earlier_cancelled_close(filled=1.7976931348623157e308), earlier_cancelled_close(ref="manual")):
+        assert ccread(lane, T0, completed=c_rows + [bad]).problem
+
+
+@pytest.mark.parametrize("kw", [
+    dict(positions=[pos(LONG, 0.0), pos(SHORT, 0.0)]),                      # 0/0: go to fill proof
+    dict(positions=[]),
+    dict(positions=[pos(LONG, 1.0)]),                                       # a leg missing
+    dict(positions=[pos(LONG, 1.0), pos(SHORT, -1.0, account="U9")]),
+    dict(positions=[pos(LONG, 2.0), pos(SHORT, -1.0)]),
+    dict(positions=[pos(LONG, 1.0), pos(SHORT, -1.0), NS(account=ACCT, contract=NS(conId=LONG), position="1")]),
+    dict(open_trades=[close_rb()]),                                         # the close IS working
+    dict(open_trades=[trade(Contract(secType="STK", symbol="XYZ", conId=999),
+                            Order(orderRef="x", orderId=31, clientId=CID, action="BUY", totalQuantity=1.0))]),
+    dict(open_trades=[trade(bag(CLOSE_LEGS), Order(orderRef="manual", orderId=5, clientId=3, action="SELL",
+                                                   totalQuantity=1.0))]),     # another client on our legs
+    dict(completed=[trade(bag(CLOSE_LEGS), order(ref=CLOSE_REC["ref"], perm=0, lmt=-0.40))]),
+    dict(completed=[trade(bag(OPEN_LEGS), order(ref=REF, perm=43))]),       # open ref, other permId
+    dict(fills=[fill(Contract(secType="OPT", conId=SHORT), ref="", oid=77, cid=3)]),
+    dict(fills=[fill(Contract(secType="BAG", conId=0), ref=CLOSE_REC["ref"])]),
+    dict(fills=[fill(Contract(secType="STK", conId=999), oid=31, cid=CID)]),
+    dict(fills=[fill(Contract(secType="OPT", conId=LONG), ref=REF, perm=99)]),
+    dict(complete=dict(ALL_OK, positions=False)),
+    dict(fresh=False),
+])
+def test_close_clear_refuses_on_any_trace_or_wrong_positions(kw):
+    lane = _lane("open")
+    bad = ccread(lane, T0, **kw)
+    assert bad.problem
+    with pytest.raises(ValueError, match="not clean"):
+        ccproof(lane, bad)
+    with pytest.raises(ValueError, match="not clean"):
+        ccproof(lane, None, ccread(lane, T1, **kw))
+
+
+def test_close_clear_proof_rules():
+    import dataclasses
+    lane = _lane("open")
+    for close in (CLOSE_REC, dict(PCLOSE, perm_id=55), dict(PCLOSE, status="terminal"), dict(PCLOSE, tries=0)):
+        with pytest.raises(ValueError):
+            ccproof(lane, close=close)
+    with pytest.raises(ValueError, match="30 s"):
+        ccproof(lane, ccread(lane, T0), ccread(lane, "2026-12-08T17:00:10+00:00"))
+    with pytest.raises(ValueError, match="10 minutes"):
+        ccproof(lane, at="2026-12-08T17:11:00+00:00")
+    with pytest.raises(ValueError, match="different"):
+        ccproof(lane, close=dict(PCLOSE, order_id=32), r1=ccread(lane, T0), r2=ccread(lane, T1))
+    open_p = xproof(_lane("hold"))                                        # an X3a proof is not a close proof
+    assert "close proof" in h.close_clear_proof_problem(lane, PCLOSE, open_p)
+    p = ccproof(lane)
+    assert "open (X3a) proof" in h.clear_proof_problem(_lane("hold"), p)  # and vice versa
+    assert h.close_clear_proof_problem(lane, PCLOSE, dataclasses.replace(p, by="x"))
+    with pytest.raises(ValueError, match="open .X3a. proof"):
+        op.operator_action(_lane("hold"), clear_no_send=p)
+    rows = list(HELD)
+    r = ccread(lane, T0, positions=rows)
+    rows.append(pos(999, 1.0))                                            # list mutation does not reach the read
+    assert ccproof(lane, r)
+    held = [pos(LONG, 1.0), pos(SHORT, -1.0)]
+    r2 = ccread(lane, T0, positions=held)
+    held[0].position = 0.0                                                # row mutation does
+    with pytest.raises(ValueError, match="two adapter-built"):
+        ccproof(lane, r2)
+
+
+# --- U1 unfreeze of a frozen lane -----------------------------------------------------------
+
+HWV = {"ref": REF, "order_id": 12, "client_id": CID, "long_con_id": LONG, "short_con_id": SHORT}
+
+
+def uread(hw, at, *, open_trades=(), completed=(), fills=(), positions=(), complete=None, fresh=True):
+    return h.unfreeze_read(hw, at=at, account=ACCT, fresh_connection=fresh,
+                           complete=ALL_OK if complete is None else complete, open_trades=list(open_trades),
+                           completed_trades=list(completed), fills=list(fills), positions=list(positions))
+
+
+def uproof(hw, r1=None, r2=None, at=T2):
+    return h.unfreeze_proof(hw, [r1 or uread(hw, T0), r2 or uread(hw, T1)], by="josh", at=at, gateway="up; m1")
+
+
+@pytest.mark.parametrize("hw", [HWV, None, dict(HWV, order_id=None, client_id=None)])
+def test_unfreeze_clean(hw):
+    noise = [unrelated_trade()]
+    r = uread(hw, T0, open_trades=noise, positions=[pos(999, 100.0, sec="STK"), pos(LONG, 0.0),
+                                                     pos(888, 1.0, account="U9")])
+    assert r.problem == "", r.problem
+    p = uproof(hw, r)
+    assert h.unfreeze_proof_problem(hw, p) == "" and p.audit()["read2_digest"]
+
+
+@pytest.mark.parametrize("kw", [
+    dict(open_trades=[trade(Contract(secType="STK", conId=999), Order(orderRef="sa-oprobe-ffffffffffff"))]),
+    dict(completed=[trade(Contract(secType="STK", conId=999), Order(orderRef="sa-oprobe-close-1"))]),
+    dict(fills=[fill(Contract(secType="STK", conId=999), ref="sa-oprobe-zzz")]),
+    dict(open_trades=[trade(Contract(secType="STK", conId=999), Order(orderRef="x", orderId=12, clientId=CID))]),
+    dict(fills=[fill(Contract(secType="OPT", conId=SHORT), ref="manual", oid=5, cid=3)]),
+    dict(completed=[trade(bag(OPEN_LEGS), Order(orderRef="manual"))]),
+    dict(positions=[pos(555, 1.0)]),                                        # any option position
+    dict(positions=[pos(555, -2.0, sec="FOP")]),
+    dict(positions=[pos(LONG, 1.0, sec="STK")]),                            # a .hw leg, whatever the label
+    dict(positions=[NS(account=ACCT, contract=NS(conId=5), position=0.0)]),  # unreadable secType
+    dict(complete=dict(ALL_OK, completed_orders=False)),
+    dict(fresh=False),
+])
+def test_unfreeze_refuses(kw):
+    bad = uread(HWV, T0, **kw)
+    assert bad.problem
+    with pytest.raises(ValueError, match="not clean"):
+        uproof(HWV, bad)
+
+
+def test_unfreeze_proof_rules():
+    import dataclasses
+    for hw in ({"ref": REF}, dict(HWV, ref="manual"), dict(HWV, order_id=12, client_id=None), dict(HWV, long_con_id=0)):
+        with pytest.raises(ValueError, match="malformed"):
+            uproof(hw)
+    with pytest.raises(ValueError, match="different"):
+        uproof(HWV, uread(None, T0), uread(None, T1))
+    with pytest.raises(ValueError, match="30 s"):
+        uproof(HWV, uread(HWV, T1), uread(HWV, T0))
+    p = uproof(HWV)
+    assert h.unfreeze_proof_problem(HWV, dataclasses.replace(p, gateway="x"))
+    assert h.unfreeze_proof_problem(HWV, xproof(_lane("hold")))
+    assert "open (X3a) proof" in h.clear_proof_problem(_lane("hold"), p)
+    lane = dict(op.fresh_state(), status="cleared_no_send", record=_lane("hold")["record"])
+    assert op.load(op.dump(lane))["status"] == "cleared_no_send"          # restore without sent_ever / perm_id
