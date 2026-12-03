@@ -2386,8 +2386,15 @@ def _raw_conviction_setting(config: Any, name: str) -> int:
 
 
 def is_paper(config: Any) -> bool:
-    """Only an explicit PAPER mode counts as paper; anything else gets the LIVE guards."""
-    return str(getattr(config, "MODE", "") or "").strip().upper() == "PAPER"
+    """Only an explicit PAPER mode counts as paper; anything else gets the LIVE guards.
+
+    On IBKR the account decides paper versus live, and IBKR_ALLOW_LIVE is what permits a
+    real-money account, so anything but an explicit False there also counts as live.
+    """
+    if str(getattr(config, "MODE", "") or "").strip().upper() != "PAPER":
+        return False
+    broker = str(getattr(config, "BROKER", "") or "").strip().lower()
+    return not (broker == "ibkr" and getattr(config, "IBKR_ALLOW_LIVE", False) is not False)
 
 
 def conviction_setting(config: Any, name: str) -> int:

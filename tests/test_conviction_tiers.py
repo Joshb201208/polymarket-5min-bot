@@ -500,6 +500,28 @@ def test_live_mode_keeps_the_pre_release_floors(monkeypatch, risk):
     assert conviction_setting(Config, "MIN_CONVICTION") == 6  # PAPER is unaffected by the flags
 
 
+def test_ibkr_live_trading_counts_as_live_for_the_floors(monkeypatch):
+    from stock_agent.config import conviction_setting
+
+    monkeypatch.setattr(Config, "BROKER", "ibkr")
+    monkeypatch.setattr(Config, "MODE", "PAPER")
+    monkeypatch.setattr(Config, "IBKR_ALLOW_LIVE", False)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 6  # IBKR paper keeps starters
+    # IBKR_ALLOW_LIVE permits a real-money account even if MODE was left at PAPER.
+    monkeypatch.setattr(Config, "IBKR_ALLOW_LIVE", True)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 7 and not is_starter(6, Config)
+    assert load_options_settings(Config, {}).min_effective_conviction == 8
+    monkeypatch.setattr(Config, "MODE", "LIVE")
+    monkeypatch.setattr(Config, "IBKR_ALLOW_LIVE", False)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 7
+    assert load_options_settings(Config, {}).min_effective_conviction == 8
+    monkeypatch.setattr(Config, "STARTER_ALLOW_LIVE", True)
+    monkeypatch.setattr(Config, "IBKR_ALLOW_LIVE", True)
+    assert conviction_setting(Config, "MIN_CONVICTION") == 6  # explicit opt-in still works
+    s = load_settings({"BROKER": "ibkr", "STOCK_AGENT_MODE": "LIVE"})
+    assert s.STARTER_ALLOW_LIVE is False and s.OPTIONS_SPREAD_7_ALLOW_LIVE is False
+
+
 def test_live_isolation_settings_never_fail_startup():
     s = load_settings({})
     assert s.STARTER_ALLOW_LIVE is False and s.OPTIONS_SPREAD_7_ALLOW_LIVE is False
