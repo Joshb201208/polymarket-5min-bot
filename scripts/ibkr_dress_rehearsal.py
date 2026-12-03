@@ -15,7 +15,8 @@ The checks, in order:
 3. ``connect``: the checked ``connect()``, with the storage probe, rollback check and
    resync.
 4. ``account``: the gateway account matches the pin, it is a live (non-DU) account and
-   the account download is proven. The account id is never printed.
+   the account download is proven: a valid same-generation entry permit
+   (``account_proof_reason() is None``). The account id and amounts are never printed.
 5. Inventories: ``positions``, ``open_orders`` (all clients) and ``executions``, each a
    positive answer. Counts are printed; symbols only with ``--detail``.
 6. ``reconcile``: the reconciled generation equals the connection generation.
@@ -244,7 +245,13 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
                  live_account=s.is_paper_account is False)
         try:
             acct = await asyncio.wait_for(c.get_account(), timeout=args.timeout)
-            rep.line("account.download", True, has_equity=getattr(acct, "equity", None) is not None)
+            # PASS means entry readiness: a valid same-generation account permit (cash,
+            # ledger and stream proof), not merely that get_account returned (it also
+            # returns a reporting-only account). No amounts are printed.
+            why = s.account_proof_reason()
+            rep.line("account.download", why is None and s.permit is not None,
+                     has_equity=getattr(acct, "equity", None) is not None, permit=s.permit is not None,
+                     account_proof_reason=why)
         except Exception as e:  # noqa: BLE001
             rep.line("account.download", False, error=f"{type(e).__name__}: {e}"[:300])
         await inventories(rep, args, c, ib, settings.account)
@@ -270,7 +277,8 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
             except Exception as e:  # noqa: BLE001 - a programming fault is not a refusal
                 rep.line(f"refusal.{side}", False, why=f"not a guard refusal: {type(e).__name__}: {e}"[:200],
                          socket_calls=calls[n:])
-        rep.line("socket_order_calls", not calls, calls=calls)
+        rep.line("socket_order_calls", not calls, calls=calls,
+                 write_capability="deliberately untested: no order or preview is ever sent")
     finally:
         rep.line("alerts", True, alerts=alerts)
         await c.aclose()

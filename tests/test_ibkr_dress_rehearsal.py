@@ -3,6 +3,7 @@ it passes on a refusing adapter, writes nothing into the real data dir, never pr
 account id, and its tripwire fails the run if an order call reaches the socket layer."""
 
 import importlib.util
+from datetime import datetime, timezone
 import os
 
 import pytest
@@ -18,7 +19,8 @@ def _load(wt):
 
 
 @pytest.mark.parametrize("mode", ["fresh", "existing", "allow_live_env", "gate_bypassed", "lock_held",
-                                  "timeout_refusal", "fault_refusal", "holding", "executions_none"])
+                                  "timeout_refusal", "fault_refusal", "holding", "executions_none",
+                                  "unproven_account"])
 def test_dress(tmp_path, monkeypatch, capsys, mode):
     import stock_agent.ibkr.ib_api as ib_api
 
@@ -32,11 +34,14 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
 
     def mk2():
         ib = mk()
+        ib.now = datetime.now(timezone.utc)  # the checker's client runs on the wall clock
         if mode == "holding":
             from tests.ibkr_mini_fake import Position
             from tests.test_ibkr_equity import stock
 
             ib.positions.append(Position("U0000001", stock("SPYX"), 10, 40.0))
+        if mode == "unproven_account":  # gateway clock far off: a reporting-only account
+            ib.now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
         if mode == "executions_none":
             async def none(*_a, **_k):
                 return None
@@ -56,6 +61,10 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
     for k in list(os.environ):
         if k.startswith("IBKR_"):
             monkeypatch.delenv(k)
+    from tests.test_ibkr_equity import _MARKER
+
+    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", _MARKER["path"])   # the synthetic attested marker
+    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
     if mode == "allow_live_env":
         monkeypatch.setenv("IBKR_ALLOW_LIVE", "true")
     m = _load(Path.cwd())
@@ -98,7 +107,8 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
         assert "holder" not in dir() or "ib" not in holder  # never built an IB, never connected
     elif mode != "fresh" and mode != "existing" and mode != "allow_live_env":
         bad = {"timeout_refusal": '"check": "refusal.buy"', "fault_refusal": "not a guard refusal",
-               "holding": '"check": "positions"', "executions_none": "reqExecutions gave no list answer"}[mode]
+               "holding": '"check": "positions"', "executions_none": "reqExecutions gave no list answer",
+               "unproven_account": '"check": "account.download"'}[mode]
         fails = [ln for ln in out.splitlines() if '"ok": false' in ln]
         assert "RESULT FAIL" in out and rc == 1 and any(bad in ln for ln in fails), fails
     else:
