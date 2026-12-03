@@ -494,7 +494,8 @@ def test_n4a_a_clean_boundary_needs_the_full_audited_declaration(tmp_path):
     for partial in ({"resubmit_off": True}, dict(CLEAN, no_queued_orders=False)):
         with pytest.raises(ValueError):
             s2.fence_operator(by="operator", at=AT, clean_boundary=partial)
-    s2.clear_intents(by="operator", at=AT, client_order_id="sa-x")       # say-so alone: still quarantined
+    with pytest.raises(ValueError, match="resolve_sell"):                 # W2: never a SELL on say-so
+        s2.clear_intents(by="operator", at=AT, client_order_id="sa-x")
     assert [q["client_order_id"] for q in s2.quarantined()] == ["sa-x"]
     s2.fence_operator(by="operator", at=AT, clean_boundary=CLEAN)
     assert s2.quarantined() == [] and "sa-x" not in s2.open_sell_intents()
@@ -541,7 +542,8 @@ def test_n6_two_handles_and_duplicate_refs_keep_the_sidecar_monotonic(tmp_path):
     s2 = SqliteOrderStore(tmp_path / "orders.sqlite3")
     s1.record_send("sa-1", client_id=1, submitted_at=AT, qty=1)
     s2.record_send("sa-2", client_id=1, submitted_at=AT, qty=1)
-    s1.record_send("sa-1", client_id=1, submitted_at=AT, qty=1)          # a duplicate ref
+    with pytest.raises(SendRefused, match="never sent twice"):            # W3: a duplicate ref
+        s1.record_send("sa-1", client_id=1, submitted_at=AT, qty=1)
     assert s1.fence_rollback() is None and s2.fence_rollback() is None
     hw = json.loads((tmp_path / "orders.sqlite3.hw").read_text())
     seqs = [x["seq"] for x in hw["sends"]]
@@ -619,7 +621,8 @@ def test_u3_an_inactive_sell_gets_a_cancel_and_releases_only_on_broker_proof():
         assert ib.cancelled == [t.order.orderId] and len(ib.placed) == 1
         assert any(a[0] == "critical" and "Inactive" in a[1] for a in alerts)
         assert await c.resolve_sell("sa-in-1", by="operator") is False      # no proof yet
-        assert c.clear_intents(by="operator", client_order_id="sa-in-1") == 1
+        with pytest.raises(ValueError, match="resolve_sell"):                # W2: no say-so path
+            c.clear_intents(by="operator", client_order_id="sa-in-1")
         with pytest.raises(BrokerError, match="one live SELL per contract"):  # say-so never releases
             await c.submit_order(_exit(qty=2, cid="sa-in-3"))
         ib.status(t, "Cancelled")                     # the operator cancels it at IBKR

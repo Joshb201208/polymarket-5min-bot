@@ -12,7 +12,7 @@ Every action takes an operator name (`by=`) and is written to the audit log (`en
 | `approve_probe={...}` / `revoke_probe=True` | Arms or revokes the stage 1 probe ticket. | The ticket is valid only from 5 minutes after the open to 5 minutes before the close. A stage change revokes an unused ticket. |
 | `reset_cumulative=True` | Resets the cumulative dollar budget. Today's dollars are kept. | It is a separate step after `clear_rollback`. |
 | `clear_rollback=True` | Clears the rollback lock set when the orders DB no longer matches its `.hw` sidecar sequence marker. While that lock is set, no orders are sent, exits included. | Under the write lock: zero working orders on the account from all clients (an Inactive order counts as working), and successful reads of completed orders, today's executions and positions. If the sidecar was readable, the higher dollars and the probe-used flag are kept. If the sidecar is missing or unreadable, the budget counts as exhausted: cumulative and today's day cap are used, the probe is spent and the ticket is revoked. Lost sends are quarantined. The stage drops to 1. |
-| `clean_boundary={"resubmit_off": true, "no_queued_orders": true, "session_reconciled": true}` | An audited declaration that releases quarantined lost sends. | Exactly those three keys, all true, and no other action in the same call. |
+| `clean_boundary={"resubmit_off": true, "no_queued_orders": true, "session_reconciled": true}` | An audited declaration that releases quarantined lost sends. | Exactly those three keys, all true, and no other action in the same call (combining it with `clear_rollback` is refused before anything changes). Under the write lock the same account scan as `clear_rollback` runs; a scan torn by a broker event in the middle is refused. |
 
 ## Sell resolution: `resolve_sell(client_order_id, by=...)`
 
@@ -20,7 +20,9 @@ This action releases an own SELL that is blocked (for example an Inactive one). 
 
 ## Intent clear: `clear_intents(by=..., client_order_id=...)`
 
-This action clears an unresolved write-ahead intent after checking at the broker. It does not release a quarantined sell; that needs proof or a clean boundary.
+This action clears an unresolved write-ahead entry (BUY) intent after checking at the broker. It never clears a SELL reservation: naming a SELL ref is refused, and a bulk clear leaves SELL reservations in place. A SELL is released only by `resolve_sell` with broker proof (or, for a quarantined lost send, a clean boundary).
+
+The orders store also refuses, atomically, a second send of an already recorded ref and a second unresolved SELL of the same contract.
 
 ## Restore rules (summary)
 

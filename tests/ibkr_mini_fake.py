@@ -331,15 +331,21 @@ class MiniIB:
         return list(self._trades)
 
     def openTrades(self):
-        # ib_async: open = not in OrderStatus.DoneStates, so an Inactive order is still listed
+        # ib_async v2.1.0: open = not in OrderStatus.DoneStates, which includes Inactive
+        return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit")]
+
+    def _listed(self):
+        # the openOrder reply is collected unfiltered by ib_async; whether IBKR sends an
+        # Inactive order in it is UNVERIFIED on a real Gateway (the fake lists it; the W5
+        # tests also cover its omission)
         return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit",
                                                                       "Inactive")]
 
     async def reqAllOpenOrdersAsync(self):
-        return self.openTrades()
+        return self._listed()
 
     async def reqOpenOrdersAsync(self):
-        return [t for t in self.openTrades() if t.order.clientId == self.client_id]
+        return [t for t in self._listed() if t.order.clientId == self.client_id]
 
     async def reqCompletedOrdersAsync(self, apiOnly):
         """ib_async's completed-orders shape: fresh objects, the cumulative only in

@@ -294,6 +294,10 @@ class IbkrClient:
         self._holds_bad: str | None = None
         self._capital_epoch = 0
         self._con_epoch: dict[int, int] = {}   # N1a: per-conId fills / order changes / corrections
+        # W6: any changed raw orderStatus (even of an unseen trade) voids every sell proof in
+        # flight; W5: any unsolicited status/fill callback voids a rollback read in flight
+        self._raw_epoch = 0
+        self._inv_epoch = 0
         self._inactive_cancelled: dict[str, int] = {}   # U3: ref -> generation of its cancel
         # N1: raw server orderStatus callbacks (never the mutable SDK status), kept across
         # reconnects: ("p", permId) / ("o", clientId, orderId) -> latest raw status
@@ -461,6 +465,12 @@ class IbkrClient:
                 rec = {"status": str(status), "filled": filled, "perm": int(permId or 0),
                        "client_id": int(cid or 0), "order_id": int(orderId or 0),
                        "gen": self.session.connection_generation}
+                prev = (self._raw.get(("p", rec["perm"])) if rec["perm"] else None) \
+                    or self._raw.get(("o", rec["client_id"], rec["order_id"]))
+                if prev is None or {k: prev.get(k) for k in rec} != rec:   # identity/gen/status/cum
+                    self._raw_epoch += 1          # W6: before the SDK applies it
+                    self._inv_epoch += 1
+                rec["seq"] = self._raw_epoch      # completed rows requested before this are older
                 if rec["perm"]:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
@@ -474,10 +484,14 @@ class IbkrClient:
 
     def _raw_of(self, perm: int, client_id: int, order_id: int) -> dict[str, Any] | None:
         r = self._raw.get(("p", int(perm))) if perm else None
+        if r is not None and order_id and (r["order_id"], r["client_id"]) != (int(order_id), int(client_id)):
+            return None        # W6: the same permId under another (or no) client/order: no proof
         if r is None and order_id:
             r = self._raw.get(("o", int(client_id), int(order_id)))
             if r is not None and perm and r["perm"] and r["perm"] != int(perm):
                 return None
+        if r is not None and r["gen"] != self.session.connection_generation:
+            return None        # W6: this connection's callbacks only (else the completed-orders row)
         return r
 
     def _raw_terminal(self, t: Any) -> bool:
@@ -496,8 +510,8 @@ class IbkrClient:
         con = int(getattr(contract, "conId", 0) or 0)
         self._con_epoch[con] = self._con_epoch.get(con, 0) + 1
 
-    def _mark(self, con: int) -> tuple[int, int]:
-        return self.session.connection_generation, self._con_epoch.get(int(con), 0)
+    def _mark(self, con: int) -> tuple[int, int, int]:
+        return self.session.connection_generation, self._con_epoch.get(int(con), 0), self._raw_epoch
 
     async def _positions(self, what: str = "reqPositions") -> list[Any]:
         """N5: a newly requested positions snapshot; unknown raises."""
@@ -568,6 +582,7 @@ class IbkrClient:
         answers in read-only API mode (error 321) and write mode is unproven, so a timeout or
         error is not "no completed orders": it leaves ``_completed_known`` False, a resync
         still finishes, and every lookup that would read a miss as "gone" refuses instead."""
+        seq = self._raw_epoch      # W6: raw callbacks after this are newer than these rows
         try:
             async with self._completed_lock:  # ib_async keys it "completedOrders": one at a time
                 got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders")
@@ -581,6 +596,7 @@ class IbkrClient:
         for t in self._completed:      # N1: snapshot proof rows as served (terminal is final)
             row = self._completed_row(t)
             if row is not None:
+                row["seq"] = seq
                 self._completed_rows[row["perm"]] = row
         self._completed_known = True
         self._completed_at = self.session._mono()
@@ -604,10 +620,11 @@ class IbkrClient:
                 "ref": getattr(o, "orderRef", "") or "", "client_id": int(o.clientId or 0),
                 "action": str(o.action or "")}
 
-    async def _journal_executions(self) -> None:
-        """N5: today's executions into the journal; no list answer raises."""
+    async def _journal_executions(self, *, strict: bool = False) -> None:
+        """N5: today's executions into the journal; no list answer raises (strict: so does
+        a journal write failure)."""
         for fill in _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions"):
-            self._journal(fill)
+            self._journal(fill, strict=strict)
 
     async def _require_completed(self, what: str) -> None:
         """A lookup miss only means "not today" once completed orders are known. An
@@ -746,7 +763,7 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - unresolved stays reserved (fail closed)
             logger.exception("IBKR intent resolve failed: %s", e)
 
-    def _journal(self, fill: Any) -> None:
+    def _journal(self, fill: Any, *, strict: bool = False) -> None:
         self._hold_book()
         try:
             ex = fill.execution
@@ -763,6 +780,9 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
             self._bump_con(fill.contract)
             logger.exception("IBKR fill journal failed: %s", e)
+            if strict:           # W5/N5: an operator reconcile needs every execution journaled
+                raise BrokerError("guard", f"IBKR fill journal write failed ({type(e).__name__}): reconcile "
+                                  "refused", path="ibkr:reqExecutions") from e
         try:
             mult = _dec(getattr(fill.contract, "multiplier", "") or 1) or Decimal(1)
             price = _dec(ex.price)
@@ -807,6 +827,7 @@ class IbkrClient:
             if self._order_state.get(key) != state:   # re-reads of an unchanged order are no event
                 self._order_state[key] = state
                 self._bump_con(trade.contract)
+                self._inv_epoch += 1
                 self._capital_event(f"order {status or 'update'}")
             if status in _TERMINAL_STATUSES and self._ours(ref, o.clientId, getattr(o, "permId", 0)
                                                           or getattr(st, "permId", 0)):
@@ -832,6 +853,7 @@ class IbkrClient:
             self._capital_event("order not recorded")
 
     def _on_exec(self, trade: Any, fill: Any) -> None:
+        self._inv_epoch += 1                     # W5: an unsolicited fill (not request replay)
         self._journal(fill)
 
     def _on_commission(self, trade: Any, fill: Any, report: Any) -> None:
@@ -1106,17 +1128,28 @@ class IbkrClient:
         await self._started()
         self.session.require_read("stage_action")
         async with self._write_lock:
+            start = (self.session.connection_generation, self._inv_epoch)
             # V3: Inactive can be reinstated by IBKR: it is working/unresolved here, not terminal
-            working = [t for t in await self._refresh_open() if self._in_account(t.order)
-                       and server_status(t) not in _PROVEN_TERMINAL]
-            if working:
-                raise BrokerError("guard", f"IBKR {sorted(action)} refused: {len(working)} working order(s) on the "
-                                  "account (all clients); cancel them at IBKR first", path="ibkr:stage_action")
+            listed = await self._refresh_open()
+            working = [t for t in listed if self._in_account(t.order) and server_status(t) not in _PROVEN_TERMINAL]
             if not await self._load_completed():
                 raise BrokerError("guard", "IBKR completed orders unavailable: rollback action refused",
                                   path="ibkr:stage_action")
-            await self._journal_executions()
+            await self._journal_executions(strict=True)
             await self._positions()
+            # W5: own orders this process knows that the broker list may omit (e.g. Inactive)
+            # count as working unless raw-terminal or a positive completed-orders row
+            seen = {id(t) for t in working}
+            working += [t for t in list(self.ib.trades()) if id(t) not in seen and self._in_account(t.order)
+                        and self._origin(t.order) == OWN
+                        and not (self._raw_terminal(t) or self._completed_terminal(t))]
+            if working:
+                raise BrokerError("guard", f"IBKR {sorted(action)} refused: {len(working)} working order(s) (or unresolved own "
+                                  "orders) on the account (all clients); cancel them at IBKR first",
+                                  path="ibkr:stage_action")
+            if (self.session.connection_generation, self._inv_epoch) != start:
+                raise BrokerError("guard", f"IBKR {sorted(action)} refused: orders or fills changed during the "
+                                  "reconcile reads (torn); run it again", path="ibkr:stage_action")
             return self._fence_action(by, action)
 
     async def resolve_sell(self, client_order_id: str, *, by: str) -> bool:
@@ -1790,6 +1823,11 @@ class IbkrClient:
             p = int(t.order.permId or t.orderStatus.permId or 0)
             return p == perm if perm and p else (bool(oid) and int(t.order.orderId or 0) == oid)
         hits = [t for t in cands if same(t)]
+        if not oid:           # W6: no durable orderId: the candidates' one orderId, if unique
+            oids = {int(t.order.orderId or 0) for t in hits} - {0}
+            if len(oids) > 1:
+                return None
+            oid = oids.pop() if oids else 0
         if not perm:          # the id map has the orderId only: the broker's permId of that order
             perms = {int(t.order.permId or t.orderStatus.permId or 0) for t in hits} - {0}
             if len(perms) > 1:
@@ -1804,6 +1842,12 @@ class IbkrClient:
         if raw is not None and raw["status"] in _PROVEN_TERMINAL:
             cum, src = _dec(raw["filled"]), f"raw {raw['status']}"
             perm = perm or raw["perm"]
+            row = self._completed_rows.get(perm) if perm else None
+            if row is not None and row.get("seq", 0) >= raw.get("seq", 0) \
+                    and (row["status"] not in _PROVEN_TERMINAL or row["filled"] != cum):
+                return None      # W6: completed-orders and raw evidence disagree: not proven
+        elif raw is not None:
+            return None          # W6: this connection's raw says still working: a completed row contradicts it
         else:
             row = self._completed_rows.get(perm) if perm else None
             if (row is None or row["status"] not in _PROVEN_TERMINAL or row["con"] != con_id
@@ -2079,6 +2123,8 @@ class IbkrClient:
             a = self._classify(a)
             if con is not None and int(a.get("con_id") or 0) != int(con):
                 continue
+            if not foreign and not a.get("foreign") and (not self.account or a.get("account") != self.account):
+                continue      # W4: own = this exact account only (blank or another account is not own)
             if bool(a.get("foreign")) == foreign and a.get("symbol") == symbol:
                 q = float(a["qty"])
                 net += q if a.get("side") == "buy" else -q

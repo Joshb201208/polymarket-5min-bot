@@ -362,9 +362,11 @@ def test_m8_an_ack_lost_sell_is_not_sent_again_after_a_restart(tmp_path):
         with pytest.raises(BrokerError, match="one live SELL per contract"):   # absence is no proof
             await c2.submit_order(_exit(qty=2, cid="sa-exit-again"))
         assert ib2.placed == []
-        assert c2.clear_intents(by="operator", client_order_id="sa-exit-lost") == 1   # checked at IBKR
-        await c2.submit_order(_exit(qty=2, cid="sa-exit-again"))
-        assert len(ib2.placed) == 1
+        with pytest.raises(ValueError, match="resolve_sell"):          # W2: no say-so release of a SELL
+            c2.clear_intents(by="operator", client_order_id="sa-exit-lost")
+        with pytest.raises(BrokerError, match="one live SELL per contract"):
+            await c2.submit_order(_exit(qty=2, cid="sa-exit-again"))
+        assert ib2.placed == []
         await c2.aclose()
     run(go())
 

@@ -115,8 +115,11 @@ class MemoryOrderStore:
     def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear an intent")
+        if client_order_id and any(r[0] == client_order_id and r[3] is None
+                                   for r in self.__dict__.get("sell_intents", [])):
+            raise ValueError(f"{client_order_id} is a SELL reservation: it clears only through resolve_sell")
         n = 0
-        for row in self.__dict__.get("intents", []) + self.__dict__.get("sell_intents", []):
+        for row in self.__dict__.get("intents", []):     # W2: entry intents only
             if row[3] is None and (client_order_id is None or row[0] == client_order_id):
                 row[3], n = f"operator {by}", n + 1
         return n

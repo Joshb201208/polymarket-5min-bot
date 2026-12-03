@@ -260,16 +260,19 @@ class _EntryIntents:
             " AND resolved_at IS NULL", (why, at.isoformat(), ref, side))
 
     def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
-        """Operator clear (the operator has checked the orders at IBKR)."""
+        """Operator clear of ENTRY (buy) intents only, after checking IBKR (W2). A SELL
+        reservation is never cleared on say-so: only resolve_sell with broker proof."""
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear an intent")
         if client_order_id:
-            return (self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
-                    + self.resolve_sell_intent(client_order_id, why=f"operator {by}", at=at, proven=False))
+            if client_order_id in self.open_sell_intents():
+                raise ValueError(f"{client_order_id} is a SELL reservation: it clears only through resolve_sell "
+                                 "with broker proof, never by an operator clear")
+            return self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
         with self._lock:  # type: ignore[attr-defined]
-            return sum(self._db.execute(  # type: ignore[attr-defined]
-                f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
-                (f"operator {by}", at.isoformat())).rowcount for t in ("entry_intents", "sell_intents"))
+            return self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
+                (f"operator {by}", at.isoformat())).rowcount
 
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
         with self._lock:  # type: ignore[attr-defined]
@@ -474,6 +477,9 @@ class _EntryFence:
 
         if not str(by or "").strip():
             raise ValueError("an operator name is required for a stage action")
+        if clear_rollback and clean_boundary is not None:   # W1: never mixed, refused before any effect
+            raise ValueError("clear_rollback and clean_boundary are separate operator actions: run clear_rollback "
+                             "first, then the clean-boundary declaration on its own")
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
@@ -697,7 +703,17 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 self._send_gate(self._db, sell_con=int(sell[2]) if sell is not None else None)
-                self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty)"
+                # W3: atomic in this BEGIN IMMEDIATE (every handle/process sharing the DB): a ref is
+                # sent at most once, and at most one unresolved SELL reservation per conId
+                if self._db.execute("SELECT 1 FROM orders WHERE client_order_id=?", (client_order_id,)).fetchone():
+                    raise SendRefused(f"{client_order_id} is already recorded as sent: never sent twice")
+                if sell is not None:
+                    other = self._db.execute("SELECT client_order_id FROM sell_intents WHERE resolved_at IS NULL"
+                                             " AND con_id=?", (int(sell[2]),)).fetchone()
+                    if other:
+                        raise SendRefused(f"another SELL of this contract ({other[0]}) is unresolved: one live "
+                                          "SELL per contract")
+                self._db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty)"
                                  " VALUES (?,?,?,?)", (client_order_id, int(client_id), at.isoformat(),
                                                        None if qty is None else float(qty)))
                 if sell is not None:
