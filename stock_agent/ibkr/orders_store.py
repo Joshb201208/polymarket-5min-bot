@@ -627,6 +627,8 @@ class _EntryFence:
                     self._send_gate(db)
                 except SendRefused as e:
                     raise entry_fence.FenceRefused(f"{e}; forced stage 1, ticket revoked") from e
+                if getattr(order, "probe", False):
+                    raise entry_fence.FenceRefused("the stage 1 probe is sent only through consume_probe")
                 new = entry_fence.apply(self._fence_row(db), order)
                 text = entry_fence.dump(new)
                 db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
@@ -645,6 +647,13 @@ class _EntryFence:
         if self.fence_rollback():
             st.update(stage=1, ticket=None)      # T2(b): a rolled-back DB is stage 1, no ticket
         return st
+
+    def probe_record(self) -> dict[str, str] | None:
+        """The consumed probe's audit record (entry_fence.PROBE_RECORD_KEYS) or None."""
+        if self.fence_rollback():
+            return None      # a restored / rolled-back DB proves no probe (never inferred from probe_used)
+        rec = self.fence_state()["probe"]
+        return None if rec is None else dict(rec)
 
     def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False,
                        clean_boundary: dict[str, Any] | None = None, **action: Any) -> dict[str, Any]:
@@ -915,6 +924,63 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
+
+    def consume_probe(self, order: Any, *, lane: str, client_id: int, submitted_at: datetime, qty: float,
+                      at: datetime, ticket_rev: int) -> dict[str, Any]:
+        """P1-P3: the stage 1 probe, in ONE BEGIN IMMEDIATE (every handle and process on this
+        DB waits): the send gate (N4), the W3 never-twice check of the ref, the ticket
+        compare and consume (entry_fence.apply with probe=True), its binding to this one
+        actual send ref (consumed_ref / consumed_at), the F6 debit and its log row, the
+        orders id-map row and the R2 entry intent; the sidecar sequence of the fence debit
+        and of the send is fsynced before COMMIT (N6), so sidecar -> DB -> socket.
+        Any refusal (FenceRefused / SendRefused / ValueError) rolls back everything: the
+        ticket stays unconsumed (an expired or past-not_after ticket included)."""
+        from stock_agent.ibkr import entry_fence
+
+        if lane != entry_fence.PROBE_LANE:
+            raise entry_fence.FenceRefused(f"the probe is consumed only on the {entry_fence.PROBE_LANE} lane")
+        if getattr(order, "probe", False) is not True:
+            raise entry_fence.FenceRefused("consume_probe takes only a probe-path order (probe=True)")
+        ref = getattr(order, "ref", "")
+        if not entry_fence.is_probe_ref(ref):
+            raise entry_fence.FenceRefused(f"the probe ref must be {entry_fence.PROBE_REF_PREFIX}<12 hex>")
+        if float(qty) != 1.0:
+            raise entry_fence.FenceRefused("the probe is one share")
+        entry_fence.check_probe_clock(order, at=at, submitted_at=submitted_at)
+        when = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
+        with self._lock:
+            db = self._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._send_gate(db)
+                if db.execute("SELECT 1 FROM orders WHERE client_order_id=?", (ref,)).fetchone() or \
+                        db.execute("SELECT 1 FROM entry_intents WHERE client_order_id=?", (ref,)).fetchone():
+                    raise SendRefused(f"{ref} is already recorded as sent: never sent twice")
+                st = self._fence_row(db)
+                entry_fence.check_ticket_rev(st, ticket_rev)
+                ticket = st["ticket"]
+                new = entry_fence.apply(st, order)           # compares; refuses a used / absent ticket
+                assert ticket is not None
+                consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat(), ticket_rev=str(ticket_rev))
+                new["probe"] = record = entry_fence.probe_record(ticket, ref, at)
+                text = entry_fence.dump(new)
+                db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                           " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+                db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                           (ref, order.stage, str(order.cost), text, at.isoformat()))
+                self._log_send(db, "fence", ref, at=at, side="buy", symbol=order.symbol, con_id=order.con_id or 0,
+                               qty=qty, cost=order.cost)
+                db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty) VALUES (?,?,?,?)",
+                           (ref, int(client_id), when.isoformat(), float(qty)))
+                db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
+                           (ref, str(order.cost), str(order.cost), at.isoformat()))
+                seq = self._log_send(db, "send", ref, at=when, client_id=int(client_id), side="buy",
+                                     symbol=order.symbol, con_id=order.con_id or 0, qty=qty)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return {"ref": ref, "ticket": consumed, "probe": record, "seq": seq}
 
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
         with self._lock:
