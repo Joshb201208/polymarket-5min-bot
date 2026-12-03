@@ -163,3 +163,60 @@ def test_log_redaction_covers_last_resort_tracebacks_in_a_fresh_process(tmp_path
     assert r.returncode == 0, r.stderr
     assert "U0000001" not in r.stderr + r.stdout
     assert "msg [REDACTED]" in r.stderr and "ValueError" in r.stderr and "late [REDACTED]" in r.stderr
+
+
+@pytest.mark.parametrize("interlock", ["missing_with_history", "clean", "fault", "bootstrap"])
+def test_dress_reports_the_real_write_interlock_and_copies_it_to_scratch(tmp_path, monkeypatch, capsys, interlock):
+    """Risk (b): the rehearsal reads the real interlock (informational line) and runs on a
+    scratch copy that includes it; a held interlock refuses locally, still RESULT PASS, and
+    the real dir is unchanged."""
+    import json as _json
+
+    import stock_agent.ibkr.ib_api as ib_api
+    from stock_agent.ibkr import write_interlock as wil
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    from tests.test_ibkr_equity import _MARKER, make
+
+    holder = {}
+
+    def mk():
+        ib, _c = make()
+        ib.now = datetime.now(timezone.utc)
+        holder["ib"] = ib
+        return ib
+
+    monkeypatch.setattr(ib_api, "make_ib", mk)
+    data = tmp_path / "data"
+    data.mkdir()
+    s = SqliteOrderStore(data / "ibkr_orders.sqlite3")
+    s.fence_operator(by="operator", at=datetime.now(timezone.utc), set_stage=1)       # history: a sidecar
+    s.close()
+    lock = data / "ibkr_orders.sqlite3.write-interlock"
+    if interlock != "missing_with_history":
+        wil.write_state(lock, {"clean": wil.CLEAN, "fault": wil.FAULT, "bootstrap": wil.BOOTSTRAP}[interlock], why="test")
+    pin = tmp_path / "account"
+    pin.write_text("IBKR_ACCOUNT=U0000001\n")
+    for k in list(os.environ):
+        if k.startswith("IBKR_"):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", _MARKER["path"])
+    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+    before = {p.name: p.read_bytes() for p in data.iterdir() if p.is_file() and not p.name.endswith(("-wal", "-shm"))}
+    rc = _load(Path.cwd()).main(["--data-dir", str(data), "--account-file", str(pin), "--timeout", "20"])
+    out = capsys.readouterr().out
+    print(out)
+    after = {p.name: p.read_bytes() for p in data.iterdir() if p.is_file() and not p.name.endswith(("-wal", "-shm"))
+             and p.name != "agent.lock"}
+    before.pop("agent.lock", None)
+    assert after.keys() == before.keys() and after["ibkr_orders.sqlite3.hw"] == before["ibkr_orders.sqlite3.hw"]
+    if lock.name in before:
+        assert after[lock.name] == before[lock.name]                     # the real interlock is untouched
+    line = next(_json.loads(ln) for ln in out.splitlines() if '"check": "write_interlock"' in ln)
+    assert line["ok"] is True and line["clean"] is (interlock == "clean")
+    scratch = next(_json.loads(ln) for ln in out.splitlines() if '"check": "scratch"' in ln)
+    assert (lock.name in scratch["copied"]) is (interlock != "missing_with_history")
+    assert "RESULT PASS" in out and rc == 0 and holder["ib"].placed == []
+    if interlock != "clean":
+        assert "write interlock held" in out                            # the local guard refused
+    bound = wil.check_dress(out, datetime.now(timezone.utc), bootstrap=True)   # the clear accepts this output
+    assert bound["open_orders"] == bound["positions"] == bound["executions_today"] == 0

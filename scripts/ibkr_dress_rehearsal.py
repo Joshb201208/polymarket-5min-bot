@@ -17,6 +17,8 @@ The checks, in order:
 4. ``account``: the gateway account matches the pin, it is a live (non-DU) account and
    the account download is proven: a valid same-generation entry permit
    (``account_proof_reason() is None``). The account id and amounts are never printed.
+4a. ``write_interlock`` (informational): the real write interlock state and durable entry
+   freezes, read only; ``clean`` false names the clear verb the operator runs next.
 5. Inventories: ``positions``, ``open_orders`` (all clients) and ``executions``, each a
    positive answer. Counts are printed; symbols only with ``--detail``.
 6. ``reconcile``: the reconciled generation equals the connection generation.
@@ -65,8 +67,9 @@ CLIENT_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions
 # The adapter's own guard refusals that prove the local gate (BrokerError kind "guard"):
 # the write gate (session.require_write), or for a SELL the owned-shares guard that
 # runs before it.
-REFUSALS = {"buy": ("IBKR read-only: ",),
-            "sell": ("IBKR read-only: ", "is beyond the shares the bot owns")}
+# a held write interlock (risk (b)) is also the adapter's own local guard: nothing is sent
+REFUSALS = {"buy": ("IBKR read-only: ", "write interlock held"),
+            "sell": ("IBKR read-only: ", "is beyond the shares the bot owns", "write interlock held")}
 FILES = ("ibkr_orders.sqlite3", "ibkr_fills.sqlite3")
 
 
@@ -212,9 +215,28 @@ def scratch_copy(data_dir: Path, scratch: Path) -> None:
         a.backup(b)
         a.close()
         b.close()
-    hw = data_dir / "ibkr_orders.sqlite3.hw"
-    if hw.exists():
-        shutil.copy(hw, scratch / hw.name)
+    for side in ("ibkr_orders.sqlite3.hw", "ibkr_orders.sqlite3.write-interlock", "ibkr_orders.sqlite3.entry-freeze"):
+        if (data_dir / side).exists():          # the sidecar, the write interlock and the entry freezes
+            shutil.copy(data_dir / side, scratch / side)
+
+
+def interlock_line(rep: Report, data_dir: Path) -> None:
+    """Risk (b)/(c): report the real write interlock and durable entry freezes (read only).
+    ``clean`` false means the bot's next start holds every new order and stop until the
+    operator runs the clear verb."""
+    from stock_agent.ibkr import write_interlock as wil
+
+    p = data_dir / "ibkr_orders.sqlite3.write-interlock"
+    state, held = wil.read_state(p)
+    try:
+        frozen = sorted(wil.read_freezes(data_dir / "ibkr_orders.sqlite3.entry-freeze"))
+    except Exception as e:  # noqa: BLE001
+        frozen = [f"unreadable ({type(e).__name__})"]
+    # informational (always PASS): on the first start after the R15 deploy the interlock is
+    # missing and held by design; this read-only run is the broker evidence for the clear
+    rep.line("write_interlock", True, clean=held is None and not frozen, state=state, held=held, entry_freezes=frozen,
+             fix=None if held is None and not frozen else "bot stopped: status, then clear-write-interlock / "
+             "clear-entry-freeze --proof after reconciling at IBKR")
 
 
 async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None:
@@ -366,6 +388,9 @@ def main(argv: list[str] | None = None) -> int:
     pin = read_pin(args.account_file) if args.account_file else None
     rep.secrets = [pin] if pin else []
     install_log_redaction(rep.secrets)
+    from datetime import datetime, timezone
+
+    rep.line("started", True, at=datetime.now(timezone.utc).isoformat())   # bound by clear-write-interlock
     lock = take_agent_lock(rep, data_dir)
     if lock is None:
         print("RESULT FAIL", flush=True)
@@ -382,6 +407,7 @@ def _run_locked(rep: Report, args: argparse.Namespace, data_dir: Path) -> int:
         scratch = Path(tmp)
         try:
             if data_dir.is_dir():
+                interlock_line(rep, data_dir)
                 scratch_copy(data_dir, scratch)
             os.environ["STOCK_DATA_DIR"] = str(scratch)       # anything else the config opens: scratch
             rep.line("scratch", True, copied=sorted(p.name for p in scratch.iterdir()))
