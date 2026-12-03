@@ -969,7 +969,7 @@ def test_c3_4_dedup_is_pairwise_and_keeps_the_positive_perm():
     assert h._dedup([t1, t0]) == [t1]
 
 
-@pytest.mark.parametrize("sf", [1.0, float("nan"), "0", True])
+@pytest.mark.parametrize("sf", [1.0, float("nan"), "0", True, None])
 def test_c3_evidence_never_masks_orderstatus_filled_on_a_completed_row(sf):
     t = completed_trade()
     t.orderStatus.filled = sf

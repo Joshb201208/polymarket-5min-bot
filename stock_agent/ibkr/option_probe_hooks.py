@@ -417,7 +417,7 @@ def _evidence(trade: Any, executions_since_record: Any) -> CloseEvidence | None:
         source, perm, oid, cid, filled = "completed", _pos_int(getattr(o, "permId", None)), None, None, oq
         sf = getattr(st, "filled", None)
         sf_num = isinstance(sf, (int, float, Decimal)) and not isinstance(sf, bool)
-        if sf is not None and not (sf_num and _num(sf) == 0):
+        if not (sf_num and _num(sf) == 0):           # None / missing included: never proves zero
             filled = _num(sf) if sf_num and _num(sf) is not None else None   # never mask it
     else:
         source = "live"
