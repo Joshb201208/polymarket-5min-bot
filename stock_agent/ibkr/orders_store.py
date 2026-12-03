@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -130,7 +130,10 @@ CREATE TABLE IF NOT EXISTS option_probe (
   state TEXT NOT NULL,
   used INTEGER NOT NULL DEFAULT 0,
   locked INTEGER NOT NULL DEFAULT 0,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  order_id INTEGER NOT NULL DEFAULT 0,
+  close TEXT,
+  frozen INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS option_probe_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,7 +271,13 @@ class _EntryIntents:
         return out
 
     def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
-        """R2 entry intents only; a sell reservation is released by resolve_sell_intent."""
+        """R2 entry intents only; a sell reservation is released by resolve_sell_intent.
+        S3: an option probe ref is never resolved here (its M9a marker resolves only inside
+        the option probe's own transitions: open, closed, not_sent_recheck_failed, clear)."""
+        from stock_agent.ibkr.option_probe import is_probe_ref
+
+        if is_probe_ref(client_order_id):
+            return 0
         with self._lock:  # type: ignore[attr-defined]
             return self._db.execute(  # type: ignore[attr-defined]
                 "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
@@ -299,11 +308,19 @@ class _EntryIntents:
             if client_order_id in self.open_sell_intents():
                 raise ValueError(f"{client_order_id} is a SELL reservation: it clears only through resolve_sell "
                                  "with broker proof, never by an operator clear")
+            from stock_agent.ibkr.option_probe import is_probe_ref
+
+            if is_probe_ref(client_order_id):
+                raise ValueError(f"{client_order_id} is the option probe: it clears only through the option probe's "
+                                 "audited clear or its proven transitions")
             return self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
+        from stock_agent.ibkr.option_probe import PROBE_REF_PREFIX
+
         with self._lock:  # type: ignore[attr-defined]
             return self._db.execute(  # type: ignore[attr-defined]
-                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
-                (f"operator {by}", at.isoformat())).rowcount
+                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL"
+                " AND substr(client_order_id, 1, ?) != ?",
+                (f"operator {by}", at.isoformat(), len(PROBE_REF_PREFIX), PROBE_REF_PREFIX)).rowcount
 
     def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Decimal, terminal: bool,
                        at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
@@ -486,7 +503,62 @@ HW_VERSION = 2
 # B6: option probe fields in the sidecar; a sidecar written before they existed reads as
 # the fresh lane (so an existing deployment does not read as rolled back)
 _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state": "idle", "option_replaces_used": 0,
-                                     "option_ticket_rev": 0, "option_perm_id": 0, "option_locked": 0}
+                                     "option_ticket_rev": 0, "option_perm_id": 0, "option_locked": 0,
+                                     "option_order_id": 0, "option_close": None, "option_record": None,
+                                     "option_frozen": 0}
+CLOSE_KEYS = ("ref", "order_id", "perm_id", "limit", "prev_limit", "status", "tries", "session")
+CLOSE_STATUSES = ("pending_send", "working", "terminal")
+_TICK = Decimal("0.01")
+
+
+def _pos_id(v: Any) -> bool:
+    return type(v) is int and v > 0
+
+
+def _close_limit(v: Any) -> str:
+    """A close limit: a penny Decimal (or its str) at or below zero (credit or zero)."""
+    if type(v) is not Decimal and type(v) is not str:
+        raise ValueError("the close limit is a Decimal or a decimal string")
+    try:
+        d = Decimal(v)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("the close limit is not a decimal") from e
+    if not d.is_finite() or d != d.quantize(_TICK) or d > 0:
+        raise ValueError("the close limit is whole cents at or below zero")
+    return format(d.quantize(_TICK) + 0, "f")
+
+
+def _ny_session(at: datetime) -> str:
+    from stock_agent.ibkr.calendar import ET
+
+    if at.tzinfo is None:
+        raise ValueError("the close clock must be timezone-aware")
+    return at.astimezone(ET).date().isoformat()
+
+
+def load_close(text: Any) -> dict[str, Any] | None:
+    """The durable close record (None = never); raises when malformed (fail closed)."""
+    if text is None:
+        return None
+    c = json.loads(text) if isinstance(text, str) else text
+    if not isinstance(c, dict) or set(c) != set(CLOSE_KEYS):
+        raise ValueError("the close record has unexpected keys")
+    from stock_agent.ibkr.option_probe_hooks import CLOSE_TRIES_PER_SESSION, close_record_problem
+
+    if why := close_record_problem(c):             # L4: the hooks' read contract, exactly
+        raise ValueError(f"the close record is malformed ({why})")
+    if type(c["ref"]) is not str or not c["ref"].strip() or c["ref"] != c["ref"].strip() \
+            or not all(v is None or _pos_id(v) for v in (c["order_id"], c["perm_id"])) \
+            or type(c["tries"]) is not int or not 0 <= c["tries"] <= CLOSE_TRIES_PER_SESSION \
+            or c["status"] not in CLOSE_STATUSES or type(c["session"]) is not str \
+            or date.fromisoformat(c["session"]).isoformat() != c["session"] \
+            or type(c["limit"]) is not str or _close_limit(c["limit"]) != c["limit"] \
+            or not (c["prev_limit"] is None or (type(c["prev_limit"]) is str
+                                                and _close_limit(c["prev_limit"]) == c["prev_limit"])):
+        raise ValueError("the close record is malformed")
+    return dict(c)
+
+
 HW_KEEP = 2000              # identities kept in the sidecar (older gaps: account-wide quarantine)
 BUDGET_RESET_KEY = "budget_reset_required"
 WHOLE_ACCOUNT = "*"         # quarantine row: identities unknown (no order of any kind)
@@ -537,14 +609,46 @@ class _EntryFence:
             raise ValueError("option probe flags are malformed")
         return option_probe.load(r[0]), used, locked
 
+    @staticmethod
+    def _lane_extras(db: Any) -> tuple[int, dict[str, Any] | None]:
+        """(open orderId or 0, the durable close record or None); raises when malformed."""
+        r = db.execute("SELECT order_id, close FROM option_probe WHERE id=1").fetchone()
+        if r is None:
+            return 0, None
+        if type(r[0]) is not int or r[0] < 0:
+            raise ValueError("the option probe orderId is malformed")
+        return r[0], load_close(r[1])
+
+    @staticmethod
+    def _lane_frozen(db: Any) -> int:
+        """S2: 1 = a rollback clear could not prove the lane (no record survived while the
+        sidecar showed a live probe, or the sidecar / lane was unknown): stock entries and
+        stage changes stay frozen until the audited account-wide operator clear."""
+        r = db.execute("SELECT frozen FROM option_probe WHERE id=1").fetchone()
+        if r is None:
+            return 0
+        if r[0] not in (0, 1) or type(r[0]) is not int:
+            raise ValueError("the option probe frozen flag is malformed")
+        return r[0]
+
+    @classmethod
+    def _lane_view(cls, db: Any) -> dict[str, Any]:
+        """The lane as the hooks read it: lane["order_id"] (None until bound) and "close"."""
+        lane, used, locked = cls._lane_row(db)
+        oid, close = cls._lane_extras(db)
+        return dict(lane, order_id=oid or None, close=close, used=used, locked=locked, frozen=cls._lane_frozen(db))
+
     @classmethod
     def _lane_hw(cls, db: Any) -> dict[str, Any]:
         """B6: the option probe fields mirrored into the sidecar (compared for equality, like
         the fence dollars: any restore of an older DB or sidecar reads as rolled back)."""
         lane, used, locked = cls._lane_row(db)
+        oid, close = cls._lane_extras(db)
         return {"option_probe_used": used, "option_probe_state": lane["status"],
                 "option_replaces_used": int(lane["replaces_used"]), "option_ticket_rev": int(lane["ticket_rev"]),
-                "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked}
+                "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked,
+                "option_order_id": oid, "option_close": close, "option_record": lane["record"],
+                "option_frozen": cls._lane_frozen(db)}
 
     def _read_hw(self) -> dict[str, Any] | None:
         """None = no sidecar file; raises when unreadable or of another version."""
@@ -764,6 +868,9 @@ class _EntryFence:
             from stock_agent.ibkr import option_probe
 
             lane, used, locked = self._lane_row(db)
+            if self._lane_frozen(db):
+                raise ValueError("the option probe lane is frozen after a rollback clear: no stage change until "
+                                 "the audited account-wide option clear")
             if not option_probe.stage_change_allowed(lane):
                 raise ValueError(f"the option probe is {lane['status']}: no stage change while it is live "
                                  "or unresolved")
@@ -857,6 +964,14 @@ class _EntryFence:
         return new
 
     # ------------------------------------------------------------------ option probe lane (B6/O2/X3)
+    @staticmethod
+    def _resolve_probe_intent(db: Any, ref: str, why: str, at: datetime) -> None:
+        """S3: the probe's M9a marker (entry intent) and its quarantine, inside the caller's
+        IMMEDIATE transaction (the same one as the lane transition)."""
+        for table in ("entry_intents", "quarantine"):
+            db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
+                       (why, at.isoformat(), ref))
+
     def _write_lane(self, db: Any, lane: dict[str, Any], used: int, locked: int, label: str, at: datetime, *,
                     log: bool = True) -> None:
         """The lane row, its audit row and (log=True) one send_log sequence with the sidecar
@@ -885,31 +1000,103 @@ class _EntryFence:
         """B6 at clear_rollback: the option probe is exhausted (used, one replacement spent,
         locked against any re-arm); a pending send becomes hold; the ticket revision moves
         past both DB and sidecar. An unreadable lane is replaced by a locked fresh one (its
-        text kept in the audit log)."""
+        text kept in the audit log). S2: a DB lane with no record while the sidecar showed a
+        live or finished probe gets the sidecar's record back, in hold; when no record can be
+        proven (unknown sidecar, unreadable lane, or no mirrored record) the lane is FROZEN
+        (reads as hold: stock entries and stage changes stay frozen) until the audited
+        account-wide operator clear."""
         from stock_agent.ibkr import option_probe
 
+        unreadable = False
         try:
             lane, _, _ = self._lane_row(db)
         except Exception:  # noqa: BLE001 - unknown lane = exhausted
+            unreadable = True
             r = db.execute("SELECT state FROM option_probe WHERE id=1").fetchone()
             db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)",
                        (f"operator {by} clear_rollback: unreadable lane replaced", str(r[0] if r else ""),
                         at.isoformat()))
             lane = option_probe.fresh_state()
+        try:
+            was_frozen = self._lane_frozen(db)
+        except Exception:  # noqa: BLE001
+            was_frozen = 1
         side = hw if hw and not hw.get("unknown") else {}
         lane = option_probe.on_load(lane)
         rev = max(int(lane["ticket_rev"]), int(side.get("option_ticket_rev") or 0)) + 1
         lane = dict(lane, ticket=None, ticket_rev=rev, replaces_used=option_probe.MAX_REPLACEMENTS)
-        self._write_lane(db, lane, 1, 1, f"operator {by} clear_rollback exhausts the option probe", at, log=False)
+        frozen, note = was_frozen, ""
+        if lane["record"] is None:
+            hw_state = side.get("option_probe_state", "idle")
+            if side and hw_state != "idle":
+                try:
+                    pid = side.get("option_perm_id")
+                    lane = option_probe.load(option_probe.dump(dict(
+                        lane, record=side.get("option_record"), status="hold", perm_id=pid if _pos_id(pid) else None)))
+                    note = f" (record restored from the high-water, {hw_state} -> hold)"
+                except Exception:  # noqa: BLE001 - no provable record = frozen
+                    frozen = 1
+            elif not side or unreadable or side.get("option_frozen"):
+                frozen = 1
+        if frozen:
+            note += " (no provable option record: FROZEN until the audited account-wide clear)"
+        oid, close, conflict = self._merge_extras(db, side, by, at)
+        if conflict and lane["status"] in ("sent", "open"):
+            lane = option_probe.transition(lane, "hold", ref=lane["record"]["ref"])
+            note += " (orderId / close identity conflict -> hold)"
+        self._write_lane(db, lane, 1, 1, f"operator {by} clear_rollback exhausts the option probe{note}", at,
+                         log=False)
+        db.execute("UPDATE option_probe SET order_id=?, close=?, frozen=? WHERE id=1",
+                   (oid, None if close is None else json.dumps(close, sort_keys=True), frozen))
+
+    def _merge_extras(self, db: Any, side: dict[str, Any], by: str,
+                      at: datetime) -> tuple[int, dict[str, Any] | None, bool]:
+        """B6 at clear_rollback: the open orderId and the close record never go backwards.
+        The sidecar is never behind the DB, so its close record wins; for the same ref an
+        unfinished status on either side wins over terminal (the lock stays), tries keep the
+        higher count of the same session and an id bound on either side is kept. Two
+        different ids for one order, or an unfinished close, = conflict (lane hold)."""
+        try:
+            db_oid, db_close = self._lane_extras(db)
+        except Exception:  # noqa: BLE001 - unreadable = only the sidecar's copy counts
+            r = db.execute("SELECT order_id, close FROM option_probe WHERE id=1").fetchone()
+            db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)",
+                       (f"operator {by} clear_rollback: unreadable orderId / close replaced", repr(r), at.isoformat()))
+            db_oid, db_close = 0, None
+        hw_oid = side.get("option_order_id")
+        hw_oid = hw_oid if _pos_id(hw_oid) else 0
+        try:
+            hw_close = load_close(side.get("option_close"))
+        except Exception:  # noqa: BLE001
+            hw_close = None
+        conflict = bool(db_oid and hw_oid and db_oid != hw_oid)
+        oid = hw_oid or db_oid
+        close = hw_close or db_close
+        if hw_close and db_close and hw_close["ref"] == db_close["ref"]:
+            close = dict(hw_close)
+            if hw_close["status"] == "terminal" and db_close["status"] != "terminal":
+                close["status"] = db_close["status"]
+            if hw_close["session"] == db_close["session"]:
+                close["tries"] = max(hw_close["tries"], db_close["tries"])
+            for k in ("order_id", "perm_id"):
+                a, b = hw_close[k], db_close[k]
+                conflict |= bool(a and b and a != b)
+                close[k] = a or b
+            if close["status"] == "pending_send" and (close["order_id"] or close["perm_id"]):
+                close["status"] = "working"
+        conflict |= close is not None and close["status"] == "pending_send"
+        return oid, close, conflict
 
     def option_probe_state(self) -> dict[str, Any]:
         """Read-only: the lane plus used / locked, the bound permId and the rollback reason."""
-        lane, used, locked = self._lane_row(self._db)  # type: ignore[attr-defined]
-        return dict(lane, used=used, locked=locked, rolled_back=self.fence_rollback())
+        return _clamped(self._db, self.fence_rollback())  # type: ignore[attr-defined]
 
     def option_probe_boot(self, *, at: datetime) -> dict[str, Any]:
-        """Call once at process start, before any option send: a pending_send left by a
-        previous process is ambiguous (W9/O2b) and becomes hold, durably (DB + sidecar)."""
+        """Call once at process start, before any option order is considered: the orderId
+        and the close record are read back (raises if malformed); a pending_send open left
+        by a previous process is ambiguous (W9/O2b) and becomes hold, and so does an open
+        lane whose close is pending_send (L2: placeOrder may have run); durably (DB +
+        sidecar). Returns the lane view."""
         from stock_agent.ibkr import option_probe
 
         with self._lock:  # type: ignore[attr-defined]
@@ -917,19 +1104,24 @@ class _EntryFence:
             db.execute("BEGIN IMMEDIATE")
             try:
                 lane, used, locked = self._lane_row(db)
+                _, close = self._lane_extras(db)
                 held = option_probe.on_load(lane)
+                why = "pending_send -> hold (ambiguous)"
+                if held["status"] == "open" and close is not None and close["status"] == "pending_send":
+                    held = option_probe.transition(held, "hold", ref=held["record"]["ref"])
+                    why = f"open -> hold: close {close['ref']} is pending_send (ambiguous)"
                 if held != lane:
                     self._lane_gate(db)
-                    self._write_lane(db, held, used, locked, f"boot: {lane['record']['ref']} pending_send -> hold "
-                                     "(ambiguous)", at)
+                    self._write_lane(db, held, used, locked, f"boot: {lane['record']['ref']} {why}", at)
+                view = self._lane_view(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-        return held
+        return view
 
     def consume_option_probe(self, o: Any, *, client_id: int, submitted_at: datetime, at: datetime,
-                             ticket_rev: int) -> dict[str, Any]:
+                             ticket_rev: int, order_id: int | None = None) -> dict[str, Any]:
         """O2/X3 + B6: the option probe in ONE BEGIN IMMEDIATE (every handle and process
         waits, so a racing stock fence debit can never lose an update of the shared fence
         row): send gate (N4), lock check, W3 never-twice, option_probe.apply (ticket_rev, all
@@ -944,6 +1136,8 @@ class _EntryFence:
         if not option_probe.is_probe_ref(ref):
             raise entry_fence.FenceRefused(f"the option probe ref must be {option_probe.PROBE_REF_PREFIX}<12 hex>")
         entry_fence.check_probe_clock(o, at=at, submitted_at=submitted_at)
+        if order_id is not None and not _pos_id(order_id):
+            raise ValueError("a pre-allocated orderId is a positive int")
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
@@ -962,12 +1156,15 @@ class _EntryFence:
                 db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
                            (ref, o.stage, str(o.cost), text, at.isoformat()))
                 self._write_lane(db, new_lane, 1, locked, f"consume {ref}", at, log=False)
+                # P1: a pre-allocated orderId is durable before placeOrder (a crash inside it
+                # still knows the id)
+                db.execute("UPDATE option_probe SET order_id=? WHERE id=1", (order_id or 0,))
                 self._log_send(db, "fence", ref, at=at, side="buy", symbol=o.underlying,
                                con_id=int(o.long_con_id or 0), qty=1, cost=o.cost)
                 fee = o.cost - o.limit * option_probe.MULTIPLIER
-                db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty, fee_cap, route)"
-                           " VALUES (?,?,?,?,?,?)", (ref, int(client_id), submitted_at.isoformat(), 1.0, float(fee),
-                                                     o.exchange))
+                db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty, fee_cap, route, order_id)"
+                           " VALUES (?,?,?,?,?,?,?)", (ref, int(client_id), submitted_at.isoformat(), 1.0, float(fee),
+                                                       o.exchange, order_id or 0))
                 db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
                            (ref, str(o.cost), str(o.cost), at.isoformat()))
                 seq = self._log_send(db, "send", ref, at=submitted_at, client_id=int(client_id), side="buy",
@@ -1004,10 +1201,13 @@ class _EntryFence:
                 raise
         return new
 
-    def option_probe_transition(self, ref: str, to: str, *, at: datetime, perm_id: int | None = None) -> dict[str, Any]:
+    def option_probe_transition(self, ref: str, to: str, *, at: datetime, perm_id: int | None = None,
+                                order_id: int | None = None) -> dict[str, Any]:
         """A proven lane transition (sent / open / closed / hold) for the recorded ref, DB +
-        sidecar in one transaction; a permId is bound once (also on the orders row). Hold
-        keeps the entry intent unresolved (M9a) until broker proof or the audited clear."""
+        sidecar in one transaction; a permId and an orderId are each bound once (also on the
+        orders row); an orderId alone is storable (a raise after placeOrder may know only it).
+        Hold keeps the entry intent unresolved (M9a) until broker proof or the audited clear.
+        Returns the lane view (order_id, close)."""
         from stock_agent.ibkr import option_probe
 
         if to not in ("sent", "open", "closed", "hold"):
@@ -1022,12 +1222,176 @@ class _EntryFence:
                 new = option_probe.transition(lane, to, ref=ref, perm_id=perm_id)
                 if perm_id is not None:
                     db.execute("UPDATE orders SET perm_id=? WHERE client_order_id=?", (int(perm_id), ref))
-                self._write_lane(db, new, used, locked, f"{ref} {lane['status']} -> {to}", at)
+                if order_id is not None:
+                    if not _pos_id(order_id):
+                        raise ValueError("an orderId is a positive int")
+                    bound, _ = self._lane_extras(db)
+                    if bound not in (0, order_id):
+                        raise ValueError("the option probe orderId is already bound to a different value")
+                    db.execute("UPDATE option_probe SET order_id=? WHERE id=1", (order_id,))
+                    db.execute("UPDATE orders SET order_id=? WHERE client_order_id=?", (order_id, ref))
+                if to in ("open", "closed"):
+                    self._resolve_probe_intent(db, ref, f"option probe {to}", at)
+                self._write_lane(db, new, used, locked, f"{ref} {lane['status']} -> {to}"
+                                 + (f" orderId {order_id}" if order_id is not None else ""), at)
+                view = self._lane_view(db)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-        return new
+        return view
+
+    # ------------------------------------------------------------------ durable close record (X1/B1, L1/L2)
+    # One record at a time: {ref, order_id, perm_id, limit, prev_limit, status, tries, session}
+    # with status pending_send -> working -> terminal. ``tries`` counts close RECORDS (the
+    # first send and every reprice, each a new record) in the NY session, at most
+    # CLOSE_TRIES_PER_SESSION; a new session starts again at 0 before the count.
+    def _write_close(self, db: Any, close: dict[str, Any], label: str, at: datetime, *, log: bool = True) -> None:
+        text = json.dumps(load_close(dict(close)), sort_keys=True)          # validated
+        if db.execute("UPDATE option_probe SET close=? WHERE id=1", (text,)).rowcount != 1:
+            raise ValueError("no option probe lane to close")
+        db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)", (label, text, at.isoformat()))
+        if log:
+            self._log_send(db, "option", label, at=at)
+
+    def _close_tx(self, fn: Any) -> dict[str, Any]:
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lane_gate(db)
+                fn(db)
+                view = self._lane_view(db)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return view
+
+    @staticmethod
+    def _next_try(c: dict[str, Any] | None, session: str) -> int:
+        from stock_agent.ibkr.option_probe_hooks import CLOSE_TRIES_PER_SESSION
+
+        if c is not None and c["session"] > session:
+            raise ValueError("the close session moved backwards")
+        n = (c["tries"] if c is not None and c["session"] == session else 0) + 1
+        if n > CLOSE_TRIES_PER_SESSION:
+            raise ValueError(f"{CLOSE_TRIES_PER_SESSION} close tries recorded this session")
+        return n
+
+    @staticmethod
+    def _close_args(ref: Any, limit: Any, session: Any, at: datetime) -> str:
+        if type(ref) is not str or not ref.strip() or ref != ref.strip():
+            raise ValueError("a close ref is a non-empty string")
+        lim = _close_limit(limit)
+        if type(session) is not str or session != _ny_session(at):
+            raise ValueError("the close session is the NY date (YYYY-MM-DD) of the gateway clock")
+        return lim
+
+    def option_probe_close_intent(self, ref: str, *, limit: Any, session: str, at: datetime) -> dict[str, Any]:
+        """A NEW close record, status pending_send, fsynced (sidecar) and COMMITted BEFORE
+        placeOrder (the open consume's pattern): only while the lane is open, only when no
+        close record exists or the current one is terminal (the caller proved it
+        terminal-unfilled first: close_ladder_step), a ref never used before, and within
+        the session's six records. No order modify in this release: a reprice IS a new
+        record (prev_limit = the previous record's limit). ``session`` is the NY date of the
+        gateway clock ``at``."""
+        lim = self._close_args(ref, limit, session, at)
+
+        def fn(db: Any) -> None:
+            lane, _, _ = self._lane_row(db)
+            if lane["status"] != "open":
+                raise ValueError(f"a close needs the option probe open (it is {lane['status']})")
+            if ref == lane["record"]["ref"]:
+                raise ValueError("a close ref is never the open ref")
+            _, c = self._lane_extras(db)
+            if c is not None and c["status"] != "terminal":
+                raise ValueError(f"close {c['ref']} is {c['status']}: a new close only after it is terminal")
+            if c is not None and c["ref"] == ref or db.execute(
+                    "SELECT 1 FROM option_probe_log WHERE substr(label, 1, ?) = ?",
+                    (len(f"close intent {ref} "), f"close intent {ref} ")).fetchone():
+                raise ValueError(f"close {ref} was already used: never sent twice")
+            n = self._next_try(c, session)
+            new = {"ref": ref, "order_id": None, "perm_id": None, "limit": lim,
+                   "prev_limit": None if c is None else c["limit"],
+                   "status": "pending_send", "tries": n, "session": session}
+            self._write_close(db, new, f"close intent {ref} limit {lim} try {n} session {session}", at)
+        return self._close_tx(fn)
+
+    def option_probe_close_bind(self, ref: str, *, order_id: int | None = None, perm_id: int | None = None,
+                                at: datetime) -> dict[str, Any]:
+        """placeOrder returned for the recorded close: its orderId / permId, each bound once
+        (a different value is refused); a pending_send close becomes working."""
+        if order_id is None and perm_id is None:
+            raise ValueError("bind an orderId, a permId or both")
+        if not all(v is None or _pos_id(v) for v in (order_id, perm_id)):
+            raise ValueError("an orderId / permId is a positive int")
+
+        def fn(db: Any) -> None:
+            _, c = self._lane_extras(db)
+            if c is None or c["status"] == "terminal" or c["ref"] != ref:
+                raise ValueError(f"no close in flight for {ref}")
+            new = dict(c, status="working")
+            for k, v in (("order_id", order_id), ("perm_id", perm_id)):
+                if v is not None:
+                    if c[k] not in (None, v):
+                        raise ValueError(f"the close {k} is already bound to a different value")
+                    new[k] = v
+            self._write_close(db, new, f"close bind {ref} orderId {new['order_id']} permId {new['perm_id']}", at)
+        return self._close_tx(fn)
+
+    def option_probe_close_terminal(self, ref: str, *, at: datetime, filled: bool) -> dict[str, Any]:
+        """The recorded close is broker-terminal (caller-proven): status terminal (the
+        record stays, so its identity is still recognised); filled=True also moves the lane
+        to closed in the same transaction."""
+        from stock_agent.ibkr import option_probe
+
+        if type(filled) is not bool:
+            raise ValueError("filled is a bool")
+
+        def fn(db: Any) -> None:
+            lane, used, locked = self._lane_row(db)
+            _, c = self._lane_extras(db)
+            if c is None or c["status"] == "terminal" or c["ref"] != ref:
+                raise ValueError(f"no close in flight for {ref}")
+            label = f"close terminal {ref} " + ("filled" if filled else "unfilled")
+            if filled:
+                new_lane = option_probe.transition(lane, "closed", ref=lane["record"]["ref"])
+                self._resolve_probe_intent(db, lane["record"]["ref"], f"option probe closed by {ref}", at)
+                self._write_close(db, dict(c, status="terminal"), label, at, log=False)
+                self._write_lane(db, new_lane, used, locked, f"{label}: {lane['status']} -> closed", at)
+            else:
+                self._write_close(db, dict(c, status="terminal"), label, at)
+        return self._close_tx(fn)
+
+    def option_probe_close_clear(self, ref: str, *, by: str, at: datetime, proof: dict[str, Any]) -> dict[str, Any]:
+        """The audited operator route for an ambiguous close (pending_send at boot, lane in
+        hold): recorded fresh broker reads show no open order, completed order or execution
+        for the close ref (it was never sent). The record goes terminal (its try stays
+        counted); the lane stays hold until its own proven transition."""
+        need = ("by", "at", "open_orders", "completed_orders", "executions")
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required")
+        if not isinstance(proof, dict) or set(proof) != set(need) or proof["by"] != by \
+                or any(proof[k] != "none" for k in need[2:]) or type(proof["at"]) is not str:
+            raise ValueError(f"a close clear proof is exactly {list(need)} (reads = 'none', by = the operator)")
+        try:
+            seen = datetime.fromisoformat(proof["at"])
+        except ValueError as e:
+            raise ValueError("the proof time is a UTC ISO timestamp") from e
+        if seen.utcoffset() != timedelta(0) or seen > at:
+            raise ValueError("the proof time is a UTC ISO timestamp at or before the clear")
+
+        def fn(db: Any) -> None:
+            lane, _, _ = self._lane_row(db)
+            _, c = self._lane_extras(db)
+            if c is None or c["ref"] != ref or c["status"] != "pending_send" or lane["status"] != "hold":
+                raise ValueError("only a pending_send close with the lane on hold is cleared this way")
+            if c["order_id"] is not None or c["perm_id"] is not None:
+                raise ValueError("the close has a broker id: it was sent (use its broker status)")
+            self._write_close(db, dict(c, status="terminal"), f"operator {by} close clear {ref}: no open order, "
+                              f"completed order or execution at {proof['at']}", at)
+        return self._close_tx(fn)
 
     def option_probe_operator(self, *, by: str, at: datetime, approve: dict[str, Any] | None = None,
                               revoke: bool = False, clear_no_send: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1048,7 +1412,22 @@ class _EntryFence:
                 lane, used, locked = self._lane_row(db)
                 if approve is not None and locked:
                     raise ValueError("the option probe is exhausted (locked after a rollback clear): no new ticket")
+                if self._lane_frozen(db):
+                    if clear_no_send is None or revoke:
+                        raise ValueError("the option probe lane is frozen after a rollback clear: only the audited "
+                                         "account-wide clear (clear_no_send) is accepted")
+                    seen = self._unfreeze_proof(by, clear_no_send)
+                    db.execute("UPDATE option_probe SET frozen=0 WHERE id=1")
+                    self._write_lane(db, lane, used, locked, f"operator {by} option probe unfreeze: account-wide no "
+                                     f"option open order, completed order, execution or position at {seen}", at)
+                    view = self._lane_view(db)
+                    db.execute("COMMIT")
+                    return view
+                if clear_no_send is not None and lane["record"] is not None:
+                    self._never_sent(db, lane)
                 new = option_probe.operator_action(lane, approve=approve, revoke=revoke, clear_no_send=clear_no_send)
+                if approve is not None and lane["status"] == "not_sent_recheck_failed":
+                    db.execute("UPDATE option_probe SET order_id=0 WHERE id=1")     # the replacement's own id
                 label = f"operator {by} option probe " + ("approve" if approve is not None else
                                                           "revoke" if revoke else "clear_no_send")
                 if clear_no_send is not None:
@@ -1065,14 +1444,50 @@ class _EntryFence:
                 raise
         return new
 
+    @staticmethod
+    def _unfreeze_proof(by: str, proof: Any) -> str:
+        from stock_agent.ibkr.option_probe import CLEAR_PROOF_KEYS
+
+        if not isinstance(proof, dict) or set(proof) != set(CLEAR_PROOF_KEYS) or proof.get("by") != by \
+                or any(proof[k] != "none" for k in CLEAR_PROOF_KEYS[2:]) or type(proof.get("at")) is not str:
+            raise ValueError(f"the unfreeze proof is exactly {list(CLEAR_PROOF_KEYS)} (every broker read = 'none' "
+                             "account-wide for options, by = the operator)")
+        try:
+            seen = datetime.fromisoformat(proof["at"])
+        except ValueError as e:
+            raise ValueError("the proof time is a UTC ISO timestamp") from e
+        if seen.utcoffset() != timedelta(0):
+            raise ValueError("the proof time is a UTC ISO timestamp")
+        return proof["at"]
+
+    def _never_sent(self, db: Any, lane: dict[str, Any]) -> None:
+        """P1: clear_no_send is for a probe that was never sent: refused once any broker id
+        was bound or the lane was ever recorded sent / open."""
+        ref = lane["record"]["ref"]
+        oid, _ = self._lane_extras(db)
+        if oid or lane["perm_id"] is not None:
+            raise ValueError(f"{ref} has a broker id (orderId {oid or 'none'}, permId {lane['perm_id'] or 'none'}): "
+                             "it was sent; it resolves through its broker status, not clear_no_send")
+        if db.execute("SELECT 1 FROM option_probe_log WHERE substr(label, 1, ?) = ? AND (label LIKE '% -> sent%'"
+                      " OR label LIKE '% -> open%')", (len(ref) + 1, f"{ref} ")).fetchone():
+            raise ValueError(f"{ref} was recorded sent / open: it resolves through its broker status, "
+                             "not clear_no_send")
+
     def _clean_boundary(self, db: Any, by: str, decl: dict[str, Any], action: dict[str, Any],
                         at: datetime) -> dict[str, Any]:
         need = ("resubmit_off", "no_queued_orders", "session_reconciled")
         if action or any(decl.get(k) is not True for k in need) or set(decl) - set(need):
             raise ValueError(f"a clean-boundary declaration is exactly {list(need)} all true, on its own")
-        refs = [r[0] for r in db.execute("SELECT client_order_id FROM quarantine WHERE resolved_at IS NULL")]
+        from stock_agent.ibkr.option_probe import is_probe_ref
+
+        # S3: the option probe's identity is not released by a clean boundary (only by its
+        # own proven transitions or its audited clear)
+        refs = [r[0] for r in db.execute("SELECT client_order_id FROM quarantine WHERE resolved_at IS NULL")
+                if not is_probe_ref(r[0])]
         why = f"operator {by} clean boundary ({', '.join(need)})"
-        db.execute("UPDATE quarantine SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL", (why, at.isoformat()))
+        for ref in refs:
+            db.execute("UPDATE quarantine SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS"
+                       " NULL", (why, at.isoformat(), ref))
         for ref in refs:
             for table in ("sell_intents", "entry_intents"):
                 db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
@@ -1102,6 +1517,11 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         for col, typ in (("qty", "REAL"), ("fee_cap", "REAL"), ("route", "TEXT")):
             if col not in cols:  # forward migration of an existing id map
                 self._db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(option_probe)")}
+        for col, typ in (("order_id", "INTEGER NOT NULL DEFAULT 0"), ("close", "TEXT"),
+                         ("frozen", "INTEGER NOT NULL DEFAULT 0")):
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE option_probe ADD COLUMN {col} {typ}")
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -1285,18 +1705,58 @@ def make_order_store(config: object) -> SqliteOrderStore:
 __all__ = ["OrderRecord", "SendRefused", "SqliteOrderStore", "make_order_store"]
 
 
-def read_option_probe(path: str | Path) -> dict[str, Any]:
-    """Operator status read: the option lane with used / locked, opened read-only
-    (sqlite mode=ro, never creates or writes the file)."""
+def _clamped(db: Any, rolled_back: str | None) -> dict[str, Any]:
+    """S1: the lane view for callers (M9, close permission, operator status). Rolled back,
+    unreadable or frozen = status hold with no ticket (fail closed, like fence_state's stage
+    1 clamp); the stored values are never exposed as a clean idle / open."""
     from stock_agent.ibkr import option_probe
 
+    try:
+        view = _EntryFence._lane_view(db)
+    except Exception as e:  # noqa: BLE001 - unreadable = hold
+        view = dict(option_probe.fresh_state(), order_id=None, close=None, used=1, locked=1, frozen=1)
+        rolled_back = rolled_back or f"the option probe state is unreadable ({type(e).__name__})"
+    if rolled_back or view["frozen"]:
+        view = dict(view, status="hold", ticket=None)
+    return dict(view, rolled_back=rolled_back)
+
+
+class _ReadOnlyFence(_EntryFence):
+    def __init__(self, hw: Path) -> None:
+        self._hw = hw
+
+
+def read_option_probe(path: str | Path) -> dict[str, Any]:
+    """Operator status read, opened read-only (sqlite mode=ro; the sidecar only read, never
+    created or written): the lane view (order_id, close, used, locked, frozen) and
+    ``rolled_back`` from the <path>.hw comparison (S4); clamped to hold with no ticket
+    when rolled back, unreadable or frozen (S1)."""
+    from stock_agent.ibkr import option_probe
+
+    hw = Path(str(path) + ".hw")
     db = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
     try:
-        r = db.execute("SELECT state, used, locked FROM option_probe WHERE id=1").fetchone()
-    except sqlite3.OperationalError:      # a DB from before the option lane existed
-        r = None
+        cols = {r[1] for r in db.execute("PRAGMA table_info(option_probe)")}
+        if not cols:                     # no table = a DB from before the option lane
+            if not hw.exists():
+                return dict(option_probe.fresh_state(), order_id=None, close=None, used=0, locked=0, frozen=0,
+                            rolled_back=None)
+            return _clamped(_NoLaneDb(), "the orders DB has no option probe lane but has a high-water file")
+        if not {"order_id", "close", "frozen"} <= cols:
+            return _clamped(_NoLaneDb(), "the orders DB option probe lane predates its close columns "
+                            "(open it once read-write to migrate)") if hw.exists() else \
+                dict(option_probe.load((db.execute("SELECT state FROM option_probe WHERE id=1").fetchone()
+                                        or (None,))[0]),
+                     order_id=None, close=None, used=0, locked=0, frozen=0, rolled_back=None)
+        try:
+            why = _ReadOnlyFence(hw)._rollback_reason(db)
+        except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
+            why = f"the orders DB cannot be compared with its high-water ({type(e).__name__})"
+        return _clamped(db, why)
     finally:
         db.close()
-    if r is None:
-        return dict(option_probe.fresh_state(), used=0, locked=0)
-    return dict(option_probe.load(r[0]), used=int(r[1]), locked=int(r[2]))
+
+
+class _NoLaneDb:
+    def execute(self, *_a: Any) -> Any:
+        raise sqlite3.OperationalError("no option probe lane")
