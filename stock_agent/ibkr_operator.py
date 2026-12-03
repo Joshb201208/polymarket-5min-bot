@@ -5,10 +5,13 @@
 Every action calls an existing IbkrClient method or a read of its order store. The
 runner adds no SQL, no new behaviour and no bypass:
 
-- status, approve-probe, revoke-probe, reset-cumulative: offline. They never connect, so
-  no reconnect resync runs. The status read never writes.
-- set-stage, resolve-sell, clear-rollback: these connect, because the client method needs
-  a fresh reconciled read. The runner refuses every order write on that connection
+- status: a read-only open (sqlite mode=ro) of the orders DB and its high-water sidecar.
+  No client, no fill journal, no Gateway connection and no alert service, so nothing
+  queued by the bot is flushed and nothing is written.
+- approve-probe, revoke-probe, reset-cumulative: offline. They never connect, so no
+  reconnect resync runs.
+- set-stage, resolve-sell, clear-rollback: these connect, because the client method
+  needs a fresh reconciled read. The runner refuses every order write on that connection
   (placeOrder, cancelOrder, global cancel, exercise, what-if, at both the IB and the
   socket-client level). If the resync wants to cancel an Inactive own SELL, the cancel is
   refused and logged, and the sell stays blocked (fail closed). Cancel it at IBKR first,
@@ -21,7 +24,10 @@ handles. It refuses if the orders DB does not exist yet, because an empty data d
 looks like a fresh install.
 
 The account id is never printed: ticket and output fields carry its fingerprint
-instead, and log records are scrubbed the same way. The probe ticket's account comes from
+instead. Every output string, alert and log record during the run (root handlers and
+logging.lastResort, including exception text) also passes through
+logging_setup.redact_text, which removes any IBKR account id pattern and configured
+secret. The probe ticket's account comes from
 the pinned IBKR_ACCOUNT setting and is never typed on the command line.
 
 Alerts: every state-changing action that succeeds queues one audited alert through the
@@ -31,6 +37,12 @@ before it exits. An alert the runner could not deliver stays in the outbox, and 
 sends it on its next start. The adapter's own session alerts (for example a refused
 resolve_sell) are wired to the same service. The probe order itself is never sent from
 here: the running bot sends it, with its normal fill alert and stop placement.
+
+Stage 2 (risk R1, 3 Dec 2026): the runner does not raise the stage to 2. Its proof must be
+one atomic adapter stage action: every broker check under the write lock, with the proof
+epoch validated just before a synchronous commit, and never a write-then-revert. That
+action does not exist yet (adapter owner: broker execution), so `set-stage 2` is refused
+here (exit 1) and changes nothing. `set-stage 1` (lowering) is the audited adapter action.
 
 Exit codes: 0 done, 1 refused by the adapter (nothing changed), 2 usage,
 3 precondition (lock held, wrong broker, no orders DB, no pinned account).
@@ -55,7 +67,7 @@ LOCK_FILE = "agent.lock"
 # Every order write on ib_async.IB, and the socket-client calls below them.
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
-OFFLINE = ("status", "approve-probe", "revoke-probe", "reset-cumulative")
+OFFLINE = ("approve-probe", "revoke-probe", "reset-cumulative")
 
 
 class WriteRefused(RuntimeError):
@@ -64,6 +76,10 @@ class WriteRefused(RuntimeError):
 
 class Precondition(Exception):
     pass
+
+
+class Stage2Refused(RuntimeError):
+    """Risk's stage 2 evidence is missing or could not be checked."""
 
 
 def _refuse(name: str) -> Callable[..., Any]:
@@ -86,17 +102,63 @@ def guard(ib: Any) -> Any:
     return ib
 
 
-class _Scrub(logging.Filter):
-    def __init__(self, account: str, fp: str) -> None:
+class Redactor(logging.Filter):
+    """The pinned account becomes its fingerprint; then logging_setup.redact_text drops any
+    other IBKR account id pattern and every configured secret. Also a logging filter."""
+
+    def __init__(self, account: str = "", fp: str = "fp:none", config: Any = None) -> None:
         super().__init__()
-        self.account, self.fp = account, fp
+        self.account, self.fp, self.config = account, fp, config
+
+    def text(self, v: str) -> str:
+        from stock_agent.logging_setup import redact_text
+
+        if self.account:
+            v = v.replace(self.account, self.fp)
+        try:
+            return redact_text(v, (self.account,) if self.account else (), include_config_secrets=True,
+                               config=self.config)
+        except Exception:  # noqa: BLE001 - never leak on a scrubber failure
+            return "[redaction failed]"
+
+    def value(self, v: Any) -> Any:
+        if isinstance(v, dict):
+            return {k: (self.fp if k == "account" else self.value(x)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self.value(x) for x in v]
+        return self.text(v) if isinstance(v, str) else v
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if self.account:
-            msg = record.getMessage()
-            if self.account in msg:
-                record.msg, record.args = msg.replace(self.account, self.fp), None
+        try:
+            record.msg, record.args = self.text(record.getMessage()), None
+        except Exception:  # noqa: BLE001
+            record.msg, record.args = "[unformattable log record]", None
+        if record.exc_info:
+            record.exc_text = self.text(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = self.text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self.text(record.stack_info)
         return True
+
+
+class _Scrubbing:
+    """Install a Redactor on every root handler and on logging.lastResort for the run."""
+
+    def __init__(self, red: Redactor) -> None:
+        self.red = red
+        self.handlers: list[logging.Handler] = []
+
+    def __enter__(self) -> Redactor:
+        self.handlers = [*logging.getLogger().handlers, *([logging.lastResort] if logging.lastResort else [])]
+        for h in self.handlers:
+            h.addFilter(self.red)
+        return self.red
+
+    def __exit__(self, *_exc: Any) -> None:
+        for h in self.handlers:
+            h.removeFilter(self.red)
 
 
 def _jsonable(v: Any) -> Any:
@@ -107,16 +169,6 @@ def _jsonable(v: Any) -> Any:
     if isinstance(v, (list, tuple, set, frozenset)):
         return [_jsonable(x) for x in (sorted(v) if isinstance(v, (set, frozenset)) else v)]
     return v if v is None or isinstance(v, (str, int, float, bool)) else str(v)
-
-
-def _redact(v: Any, account: str, fp: str) -> Any:
-    if isinstance(v, dict):
-        return {k: (fp if k == "account" else _redact(x, account, fp)) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_redact(x, account, fp) for x in v]
-    if isinstance(v, str) and account and account in v:
-        return v.replace(account, fp)
-    return v
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -135,9 +187,8 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--expires", help="ISO time with zone (default: that session's close)")
     sub.add_parser("revoke-probe", help="revoke an unused probe ticket (offline)")
     sub.add_parser("reset-cumulative", help="reset the cumulative budget, after clear-rollback (offline)")
-    s = sub.add_parser("set-stage", help="change the durable entry stage (connects; reads only)")
+    s = sub.add_parser("set-stage", help="lower the durable entry stage to 1 (connects; reads only); 2 is refused")
     s.add_argument("stage", type=int, choices=(1, 2))
-    s.add_argument("--risk-gate", help="required for stage 2: risk's approval reference, logged with --by")
     r = sub.add_parser("resolve-sell", help="release a blocked own SELL on broker proof (connects; reads only)")
     r.add_argument("client_order_id")
     sub.add_parser("clear-rollback", help="clear the orders DB rollback lock (connects; reads only)")
@@ -159,25 +210,47 @@ def _ticket(args: argparse.Namespace, account: str) -> dict[str, Any]:
                 outside_rth="false", session=args.session, expires=expires)
 
 
-def _status(client: Any) -> dict[str, Any]:
+def _read_only_store(path: Path) -> Any:
+    """The bot's SqliteOrderStore class over a read-only connection: its read methods
+    only (fence row, high-water check, intents); any write raises at sqlite."""
+    import sqlite3
+    import threading
+
+    from stock_agent.ibkr.orders_store import BUSY_TIMEOUT_S, SqliteOrderStore
+
+    store = SqliteOrderStore.__new__(SqliteOrderStore)
+    store.persistent = True
+    store._hw = Path(str(path) + ".hw")
+    store._db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False,
+                                isolation_level=None, timeout=BUSY_TIMEOUT_S)
+    store._lock = threading.Lock()
+    return store
+
+
+def _status(path: Path, settings: Any) -> dict[str, Any]:
     from stock_agent.ibkr import entry_fence
 
-    orders = client.orders
+    orders = _read_only_store(path)
     try:
-        rolled = orders.fence_rollback()
-    except Exception as e:  # noqa: BLE001 - reported, not raised
-        rolled = f"high-water check failed ({type(e).__name__})"
-    st = orders.fence_state()
-    return {"durable": st, "config_stage": client.settings.entry_stage, "stage_cap": entry_fence.STAGE_CAP,
-            "effective_stage": entry_fence.effective_stage(st, client.settings.entry_stage),
-            "rollback": rolled, "open_entry_intents": sorted(orders.open_intents()),
-            "open_sell_intents": {ref: {"symbol": sym, "qty": q, "con_id": con}
-                                  for ref, (sym, q, con) in orders.open_sell_intents().items()}}
+        try:
+            # the first (unlocked) check of fence_rollback; its locked re-check needs a write
+            rolled = orders._rollback_reason(orders._db)
+        except Exception as e:  # noqa: BLE001 - reported, not raised
+            rolled = f"high-water check failed ({type(e).__name__})"
+        st = orders._fence_row(orders._db)
+        if rolled:
+            st.update(stage=1, ticket=None)      # as fence_state: a rolled-back DB is stage 1, no ticket
+        return {"durable": st, "config_stage": settings.entry_stage, "stage_cap": entry_fence.STAGE_CAP,
+                "effective_stage": entry_fence.effective_stage(st, settings.entry_stage),
+                "rollback": rolled, "open_entry_intents": sorted(orders.open_intents()),
+                "open_sell_intents": {ref: {"symbol": sym, "qty": q, "con_id": con}
+                                      for ref, (sym, q, con) in orders.open_sell_intents().items()}}
+    finally:
+        orders.close()
 
 
-async def _act(client: Any, args: argparse.Namespace, by: str, account: str) -> tuple[int, Any]:
-    if args.action == "status":
-        return 0, _status(client)
+async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
+               say: Callable[..., None] = lambda *a, **k: None) -> tuple[int, Any]:
     if args.action == "approve-probe":
         return 0, await client.entry_stage_action(by=by, approve_probe=_ticket(args, account))
     if args.action == "revoke-probe":
@@ -185,14 +258,9 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str) -> 
     if args.action == "reset-cumulative":
         return 0, await client.entry_stage_action(by=by, reset_cumulative=True)
     if args.action == "set-stage":
-        who = by
         if args.stage == 2:
-            gate = str(args.risk_gate or "").strip()
-            if not gate:
-                raise ValueError("stage 2 needs --risk-gate (risk's approval reference); this runner "
-                                 "does not replace the stop and fresh reconciliation risk's gate requires")
-            who = f"{by} (risk gate {gate})"
-        return 0, await client.entry_stage_action(by=who, set_stage=args.stage)
+            raise Stage2Refused(STAGE_2_REFUSAL)
+        return 0, await client.entry_stage_action(by=by, set_stage=1)
     if args.action == "resolve-sell":
         ok = await client.resolve_sell(args.client_order_id, by=by)
         return (0 if ok else 1), {"client_order_id": args.client_order_id, "proven": ok}
@@ -201,10 +269,12 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str) -> 
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
 
 
+STAGE_2_REFUSAL = ("stage 2 is not set by this runner: risk R1 needs one atomic adapter stage-2 proof "
+                   "action (not yet available); nothing changed")
+
+
 def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
     """The one alert/print line of a successful state-changing action (None: read only)."""
-    if action == "status":
-        return None
     st = result if isinstance(result, dict) else {}
     if action == "approve-probe":
         t = st.get("ticket") or {}
@@ -216,8 +286,7 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
     if action == "reset-cumulative":
         return f"cumulative entry budget reset (cumulative now {st.get('cum_usd')} USD)"
     if action == "set-stage":
-        gate = f" under risk gate {args.risk_gate.strip()}" if args.stage == 2 else ""
-        return f"durable entry stage set to {st.get('stage')}{gate} (an unused probe ticket is revoked)"
+        return f"durable entry stage set to {st.get('stage')} (an unused probe ticket is revoked)"
     if action == "resolve-sell":
         return f"own SELL {args.client_order_id} released on broker proof"
     if action == "clear-rollback":
@@ -238,6 +307,12 @@ def _build_client(config: Any) -> Any:  # pragma: no cover - production wiring (
     return make_broker(config, ib=guard(make_ib()))
 
 
+def _build_settings(config: Any) -> Any:  # pragma: no cover - production wiring
+    from stock_agent.ibkr.settings import IbkrSettings
+
+    return IbkrSettings.from_config(config)
+
+
 def _build_alerts(config: Any) -> Any:  # pragma: no cover - production wiring
     from stock_agent.alerts import AlertService
 
@@ -246,7 +321,8 @@ def _build_alerts(config: Any) -> Any:  # pragma: no cover - production wiring
 
 def main(argv: list[str] | None = None, *, config: Any = None,
          client_factory: Callable[[Any], Any] | None = None,
-         alert_factory: Callable[[Any], Any] | None = None, out: Any = None) -> int:
+         alert_factory: Callable[[Any], Any] | None = None,
+         settings_factory: Callable[[Any], Any] | None = None, out: Any = None) -> int:
     out = out or sys.stdout
     try:
         args = _parser().parse_args(argv)
@@ -267,8 +343,9 @@ def main(argv: list[str] | None = None, *, config: Any = None,
             raise Precondition(f"no {ORDER_DB} in DATA_DIR: refusing (an empty data directory looks like a "
                                "fresh install; see the restore rules)")
         lock = (data / LOCK_FILE).open("a")
-    except Precondition as e:
-        print(json.dumps({"ok": False, "error": str(e)}), file=out)
+    except (Precondition, ValueError) as e:      # SettingsError is a ValueError
+        red = Redactor(config=config)
+        print(json.dumps({"ok": False, "error": red.text(f"{type(e).__name__}: {e}")}), file=out)
         return 3
     with lock:
         try:
@@ -276,47 +353,56 @@ def main(argv: list[str] | None = None, *, config: Any = None,
         except BlockingIOError:
             print(json.dumps({"ok": False, "error": "the stock-agent lock is held: stop the bot first"}), file=out)
             return 3
+        if args.action == "status":
+            return _status_locked(data / ORDER_DB, (settings_factory or _build_settings)(config), config, out)
         return _locked(args, by, config, client_factory or _build_client, alert_factory or _build_alerts, out)
+
+
+def _status_locked(path: Path, settings: Any, config: Any, out: Any) -> int:
+    from stock_agent.ibkr.settings import fingerprint
+
+    account = str(settings.account or "").strip()
+    if not account:
+        print(json.dumps({"ok": False, "error": "no pinned IBKR account (IBKR_ACCOUNT)"}), file=out)
+        return 3
+    fp = f"fp:{fingerprint(account)}"
+    with _Scrubbing(Redactor(account, fp, config)) as red:
+        try:
+            code, body = 0, {"ok": True, "action": "status", "account": fp,
+                             "result": _jsonable(_status(path, settings))}
+        except Exception as e:  # noqa: BLE001 - reported, exit 1
+            code, body = 1, {"ok": False, "action": "status", "account": fp, "error": f"{type(e).__name__}: {e}"}
+        print(json.dumps(red.value(body), sort_keys=True), file=out)
+    return code
 
 
 def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[Any], Any],
             alert_factory: Callable[[Any], Any], out: Any) -> int:
     from stock_agent.ibkr.settings import fingerprint
 
-    client = factory(config)
-    guard(client.ib)
-    account = str(client.settings.account or "").strip()
-    fp = f"fp:{fingerprint(account)}" if account else "fp:none"
-    scrub = _Scrub(account, fp)
-    root = logging.getLogger()
-    root.addFilter(scrub)
-    handlers = list(root.handlers)
-    for h in handlers:
-        h.addFilter(scrub)
-    try:
+    with _Scrubbing(Redactor(config=config)) as red:
+        client = factory(config)
+        guard(client.ib)
+        account = str(client.settings.account or "").strip()
         if not account:
             print(json.dumps({"ok": False, "error": "no pinned IBKR account (IBKR_ACCOUNT)"}), file=out)
             return 3
+        red.account, red.fp = account, f"fp:{fingerprint(account)}"
         alerts = alert_factory(config)
 
-        def say(level: str, title: str, text: str, key: str | None = None) -> None:
-            alerts.alert(level, _redact(title, account, fp), _redact(text, account, fp), key=key)
+        def say(level: str, title: str, text: str, key: str | None = None, **kw: Any) -> None:
+            alerts.alert(level, red.text(title), red.text(text), key=key, **kw)
         client.session.alert = say
         box: dict[str, Any] = {}
         try:
             code, result = asyncio.run(_run(client, args, by, account, say, alerts, box))
-            body = {"ok": code == 0, "action": args.action, "account": fp, "result": _jsonable(result)}
+            body = {"ok": code == 0, "action": args.action, "account": red.fp, "result": _jsonable(result)}
         except Exception as e:  # noqa: BLE001 - refusal: reported, exit 1
             code = 1
-            body = {"ok": False, "action": args.action, "account": fp,
-                    "error": f"{type(e).__name__}: {e}"}
+            body = {"ok": False, "action": args.action, "account": red.fp, "error": f"{type(e).__name__}: {e}"}
         body.update(box)
-        print(json.dumps(_redact(body, account, fp), sort_keys=True), file=out)
+        print(json.dumps(red.value(body), sort_keys=True), file=out)
         return code
-    finally:
-        root.removeFilter(scrub)
-        for h in handlers:
-            h.removeFilter(scrub)
 
 
 async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say: Callable[..., None],
@@ -324,12 +410,12 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
     from datetime import datetime, timezone
 
     try:
-        code, result = await _act(client, args, by, account)
+        code, result = await _act(client, args, by, account, say)
         line = _summary(args.action, args, result) if code == 0 else None
         if line is not None:
             box["alert"] = f"IBKR operator ({by}): {line}"
             say("warning", "IBKR operator action", box["alert"],
-                f"ibkr-operator:{args.action}:{datetime.now(timezone.utc).isoformat()}")
+                f"ibkr-operator:{args.action}:{datetime.now(timezone.utc).isoformat()}", mirror_telegram=True)
         return code, result
     finally:
         if args.action not in OFFLINE:
@@ -339,6 +425,13 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
         except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
             logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
         box["alerts_pending"] = len(getattr(alerts, "outbox", []) or [])
+        for name in ("discord", "telegram"):         # flush opened their HTTP clients
+            closer = getattr(getattr(alerts, name, None), "close", None)
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001 - shutdown only
+                    pass
 
 
 if __name__ == "__main__":  # pragma: no cover

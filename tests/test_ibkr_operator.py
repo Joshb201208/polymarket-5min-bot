@@ -1,8 +1,8 @@
 """The IBKR operator runner (stock_agent.ibkr_operator): exclusive use with the bot
 stopped, the existing audited actions only, the durable store, no account id printed,
-and no order write on its connection.
+no order write on its connection, a read-only status, and risk's stage 2 evidence.
 
-Synthetic data only: account U0000001, round prices, 0000-padded ids.
+Synthetic data only: accounts U0000001 / U0000002, round prices, 0000-padded ids.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import fcntl
 import io
 import json
 import logging
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -20,10 +22,12 @@ from stock_agent import ibkr_operator as op
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from stock_agent.ibkr.settings import fingerprint
+from tests.ibkr_mini_fake import NOW
 from tests.test_ibkr_entry_fence import DAY3, SPYX_CON, _exit, _production_defaults
 from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, own_lot, run  # noqa: F401
 
 FP = f"fp:{fingerprint(LIVE)}"
+OTHER = "U0000002"
 
 
 @pytest.fixture(autouse=True)
@@ -34,11 +38,12 @@ def _production(monkeypatch):
 class Alerts:
     """The AlertService surface the runner uses: alert() queues, flush() delivers."""
 
-    def __init__(self, deliver=True):
-        self.outbox, self.sent, self.deliver = [], [], deliver
+    def __init__(self, deliver=True, queued=()):
+        self.outbox, self.sent, self.deliver, self.kw = list(queued), [], deliver, []
 
-    def alert(self, severity, title, body, key=None, **_kw):
+    def alert(self, severity, title, body, key=None, **kw):
         self.outbox.append((severity, title, body, key))
+        self.kw.append(kw)
         return True
 
     async def flush(self, **_kw):
@@ -55,17 +60,21 @@ class Env:
     def __init__(self, tmp_path, *, stage=1, lot=0):
         self.dir = tmp_path
         self.config = SimpleNamespace(DATA_DIR=tmp_path, BROKER="ibkr")
-        SqliteOrderStore(tmp_path / op.ORDER_DB)       # the bot's durable store exists
+        SqliteOrderStore(tmp_path / op.ORDER_DB).close()       # the bot's durable store exists
         self.stage, self.lot = stage, lot
         self.clients: list = []
         self.alerts = Alerts()
+        self.alert_factories = 0
+
+    def settings(self, config):
+        assert config is self.config
+        return dataclasses.replace(make()[1].settings, expected_regime="cash", entry_stage=self.stage)
 
     def factory(self, config):
         assert config is self.config
         ib, c = make()
         c.orders = SqliteOrderStore(self.dir / op.ORDER_DB)
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash",
-                                                              entry_stage=self.stage)
+        c.settings = c.session.settings = self.settings(config)
         if self.lot:
             own_lot(c, ib, self.lot)
         else:
@@ -73,25 +82,29 @@ class Env:
         self.clients.append((ib, c))
         return c
 
+    def _alerts(self, _cfg):
+        self.alert_factories += 1
+        return self.alerts
+
     def main(self, argv, factory=None, out=None):
         return op.main(list(argv), config=self.config, client_factory=factory or self.factory,
-                       alert_factory=lambda cfg: self.alerts, out=out if out is not None else io.StringIO())
+                       alert_factory=self._alerts, settings_factory=self.settings,
+                       out=out if out is not None else io.StringIO())
 
-    def __call__(self, *argv):
+    def __call__(self, *argv, factory=None):
         out = io.StringIO()
-        code = op.main(list(argv), config=self.config, client_factory=self.factory,
-                       alert_factory=lambda cfg: self.alerts, out=out)
+        code = self.main(argv, factory, out)
         text = out.getvalue()
-        assert LIVE not in text                       # the account id is never printed
+        assert LIVE not in text and OTHER not in text            # no account id is ever printed
         return code, json.loads(text) if text.strip() else None
 
     def store(self):
         return SqliteOrderStore(self.dir / op.ORDER_DB)
 
 
-def _probe(*extra):
+def _probe(*extra, session=DAY3):
     return ("approve-probe", "--symbol", "SPYX", "--con-id", str(SPYX_CON), "--limit", "30",
-            "--ref", "sa-probe-1", "--session", DAY3.isoformat(), *extra)
+            "--ref", "sa-probe-1", "--session", session.isoformat(), *extra)
 
 
 # ================================================================ exclusivity / preconditions
@@ -100,8 +113,10 @@ def test_refuses_while_the_bot_holds_the_state_directory_lock(tmp_path):
     env = Env(tmp_path)
     with (tmp_path / op.LOCK_FILE).open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        code, body = env("--by", "operator", "status")
-    assert code == 3 and "stop the bot first" in body["error"] and env.clients == []
+        for argv in (("status",), ("revoke-probe",)):
+            code, body = env("--by", "operator", *argv)
+            assert code == 3 and "stop the bot first" in body["error"]
+    assert env.clients == [] and env.alert_factories == 0
 
 
 def test_holds_the_lock_for_the_whole_action(tmp_path):
@@ -114,7 +129,7 @@ def test_holds_the_lock_for_the_whole_action(tmp_path):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         seen.append(1)
         return env.factory(config)
-    assert env.main(["--by", "operator", "status"], factory, io.StringIO()) == 0 and seen == [1]
+    assert env("--by", "operator", "revoke-probe", factory=factory)[0] == 0 and seen == [1]
     with (tmp_path / op.LOCK_FILE).open("a") as after:          # released afterwards
         fcntl.flock(after, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -131,12 +146,24 @@ def test_refuses_an_empty_data_directory_and_another_broker(tmp_path):
     assert code == 3 and "not ibkr" in body["error"] and env2.clients == []
 
 
+def test_a_settings_error_is_a_redacted_json_precondition(tmp_path, monkeypatch):
+    """Security 3: a malformed .env (SettingsError is a ValueError) is exit 3 JSON, scrubbed."""
+    from stock_agent.config import SettingsError
+
+    def bad():
+        raise SettingsError(f"IBKR_ACCOUNT={OTHER} is not valid; token=abc123secret")
+    monkeypatch.setattr(op, "_load_config", bad)
+    out = io.StringIO()
+    assert op.main(["--by", "operator", "status"], out=out) == 3
+    body = json.loads(out.getvalue())
+    assert "SettingsError" in body["error"] and OTHER not in out.getvalue() and "abc123secret" not in out.getvalue()
+
+
 @pytest.mark.parametrize("argv", [["status"], ["--by", "  ", "status"], ["--by", "op"], ["--by", "op", "nope"],
                                   ["--by", "op", "set-stage", "3"]])
-def test_usage_errors_need_an_operator_name_and_a_known_action(tmp_path, argv, capsys):
+def test_usage_errors_need_an_operator_name_and_a_known_action(tmp_path, argv):
     env = Env(tmp_path)
-    assert env.main(argv, env.factory, io.StringIO()) == 2
-    assert env.clients == []
+    assert env.main(argv) == 2 and env.clients == []
 
 
 def test_refuses_without_a_pinned_account(tmp_path):
@@ -146,25 +173,56 @@ def test_refuses_without_a_pinned_account(tmp_path):
         c = env.factory(config)
         c.settings = dataclasses.replace(c.settings, account="")
         return c
-    out = io.StringIO()
-    assert env.main(["--by", "operator", "status"], factory, out) == 3
-    assert "no pinned IBKR account" in out.getvalue()
+    code, body = env("--by", "operator", "revoke-probe", factory=factory)
+    assert code == 3 and "no pinned IBKR account" in body["error"] and env.alert_factories == 0
 
 
-# ================================================================ offline actions
+# ================================================================ status: read only (risk R2)
 
-def test_status_is_offline_and_shows_stage_ticket_and_blockers_by_fingerprint(tmp_path):
+def test_status_is_read_only_and_shows_stage_ticket_and_blockers_by_fingerprint(tmp_path):
     env = Env(tmp_path)
     assert env(*_probe(), "--by", "operator")[0] == 2           # --by goes before the action
     assert env("--by", "operator", *_probe())[0] == 0
+    before = env.alert_factories, len(env.clients)
+    files = sorted(p.name for p in tmp_path.iterdir())
     code, body = env("--by", "operator", "status")
-    ib, c = env.clients[-1]
-    assert code == 0 and body["account"] == FP and not ib.isConnected() and not c.session.started
+    assert code == 0 and body["account"] == FP
+    assert (env.alert_factories, len(env.clients)) == before    # no client, no alert service
+    assert sorted(p.name for p in tmp_path.iterdir()) == files  # no fill journal or other file created
     r = body["result"]
     assert r["effective_stage"] == 1 and r["stage_cap"] == 2 and r["rollback"] is None
     assert r["durable"]["ticket"]["account"] == FP and r["durable"]["ticket"]["con_id"] == str(SPYX_CON)
     assert r["open_entry_intents"] == [] and r["open_sell_intents"] == {}
 
+
+def test_status_leaves_a_queued_alert_queued(tmp_path):
+    """Risk R2: an alert the bot queued before it stopped stays queued after status."""
+    env = Env(tmp_path)
+    env.alerts = Alerts(queued=[("critical", "bot alert", "queued by the bot", "k")])
+    assert env("--by", "operator", "status")[0] == 0
+    assert env.alerts.outbox == [("critical", "bot alert", "queued by the bot", "k")] and env.alerts.sent == []
+    assert env.alert_factories == 0
+
+
+def test_status_never_writes_the_orders_db(tmp_path):
+    env = Env(tmp_path)
+    ro = op._read_only_store(tmp_path / op.ORDER_DB)
+    with pytest.raises(Exception, match="readonly"):
+        ro._db.execute("INSERT INTO adapter_state (key, value, at) VALUES ('x', '1', 'now')")
+    ro.close()
+    assert env("--by", "operator", "status")[0] == 0
+
+
+def test_status_reports_a_rolled_back_db_as_stage_1_without_a_ticket(tmp_path):
+    env = Env(tmp_path)
+    env("--by", "operator", *_probe())
+    (tmp_path / (op.ORDER_DB + ".hw")).write_text("{bad")
+    code, body = env("--by", "operator", "status")
+    assert code == 0 and "unreadable" in body["result"]["rollback"]
+    assert body["result"]["durable"]["ticket"] is None and body["result"]["effective_stage"] == 1
+
+
+# ================================================================ offline actions
 
 def test_approve_probe_stores_the_pinned_ticket_through_the_audited_action(tmp_path):
     env = Env(tmp_path)
@@ -205,44 +263,32 @@ def test_revoke_probe_and_reset_cumulative(tmp_path):
     assert code == 0 and body["result"]["cum_usd"] == "0"
 
 
-# ================================================================ connecting actions
+# ================================================================ stage 2 (risk R1)
 
-def test_set_stage_2_needs_a_risk_gate_reference_and_logs_it(tmp_path):
+@pytest.mark.parametrize("extra", [(), ("--risk-gate", "arbitrary-text")])
+def test_stage_2_is_never_set_by_the_runner(tmp_path, extra):
+    """Risk R1: the stage 2 proof belongs in one atomic adapter action; until then the
+    runner refuses (fresh DB, any gate text), changes nothing and sends no action alert."""
     env = Env(tmp_path, stage=2)
-    code, body = env("--by", "operator", "set-stage", "2")
-    assert code == 1 and "--risk-gate" in body["error"] and env.store().fence_state()["stage"] == 1
-    code, body = env("--by", "operator", "set-stage", "2", "--risk-gate", "RISK-0001")
-    ib, c = env.clients[-1]
-    assert code == 0 and body["result"]["stage"] == 2 and env.store().fence_state()["stage"] == 2
-    assert not ib.isConnected() and ib.placed == [] and ib.cancelled == []
-    log = env.store()._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
-    assert ("operator operator (risk gate RISK-0001)",) in log
-    assert body["alert"] == ("IBKR operator (operator): durable entry stage set to 2 under "
-                             "risk gate RISK-0001 (an unused probe ticket is revoked)")
-    assert env("--by", "operator", "set-stage", "1")[0] == 0 and env.store().fence_state()["stage"] == 1
+    code, body = env("--by", "operator", "set-stage", "2", *extra)
+    if extra:
+        assert code == 2                                          # --risk-gate is no longer an option
+        return
+    ib, _c = env.clients[-1]
+    assert code == 1 and "risk R1" in body["error"] and "alert" not in body
+    assert env.store().fence_state()["stage"] == 1 and ib.placed == [] and ib.cancelled == []
+    assert [a for a in env.alerts.sent if a[1] == "IBKR operator action"] == []
 
 
-def test_set_stage_is_refused_by_the_adapter_with_a_working_stock_buy(tmp_path):
+def test_set_stage_1_is_an_audited_action(tmp_path):
     env = Env(tmp_path, stage=2)
+    env.store().fence_operator(by="operator", at=NOW, set_stage=2)
+    code, body = env("--by", "operator", "set-stage", "1")
+    assert code == 0 and env.store().fence_state()["stage"] == 1
+    assert body["alert"] == "IBKR operator (operator): durable entry stage set to 1 (an unused probe ticket is revoked)"
 
-    def factory(config):
-        c = env.factory(config)
-        ib = env.clients[-1][0]
-        real = ib.trades
 
-        def trades():
-            t = SimpleNamespace(contract=SimpleNamespace(secType="STK", conId=SPYX_CON),
-                                order=SimpleNamespace(action="BUY", orderRef="sa-0000001", orderId=1, clientId=0,
-                                                      permId=0, account=LIVE),
-                                orderStatus=SimpleNamespace(status="Submitted", permId=0))
-            return list(real()) + [t]
-        ib.trades = trades
-        return c
-    out = io.StringIO()
-    code = env.main(["--by", "operator", "set-stage", "2", "--risk-gate", "RISK-0001"], factory, out)
-    assert code == 1 and "working stock BUY" in out.getvalue() and env.store().fence_state()["stage"] == 1
-    assert LIVE not in out.getvalue()
-
+# ================================================================ other connecting actions
 
 def test_resolve_sell_without_a_reservation_is_refused(tmp_path):
     env = Env(tmp_path)
@@ -299,12 +345,10 @@ def test_a_cancel_of_an_inactive_own_sell_is_refused_and_the_sell_stays_blocked(
     Through the runner that cancel is refused and logged, nothing reaches the broker, and
     the reservation stays until IBKR proves the order terminal."""
     env = Env(tmp_path, stage=2, lot=2)
-    out = io.StringIO()
-    code = env.main(["--by", "operator", "resolve-sell", "sa-0000005"], _inactive_sell(env), out)
+    code, body = env("--by", "operator", "resolve-sell", "sa-0000005", factory=_inactive_sell(env))
     ib, _c = env.clients[-1]
-    body = json.loads(out.getvalue())
     assert code == 1 and body["result"] == {"client_order_id": "sa-0000005", "proven": False}
-    assert ib.cancelled == [] and len(ib.placed) == 1 and LIVE not in out.getvalue()
+    assert ib.cancelled == [] and len(ib.placed) == 1
     assert "sa-0000005" in env.store().open_sell_intents()
     assert "alert" not in body                                   # nothing changed: no operator alert
     assert any("resolve_sell refused" in a[1] for a in env.alerts.sent)   # the adapter's own alert, flushed
@@ -312,11 +356,8 @@ def test_a_cancel_of_an_inactive_own_sell_is_refused_and_the_sell_stays_blocked(
 
 def test_resolve_sell_releases_on_broker_proof_with_one_alert(tmp_path):
     env = Env(tmp_path, stage=2, lot=2)
-    out = io.StringIO()
-    code = env.main(["--by", "operator", "resolve-sell", "sa-0000005"], _inactive_sell(env, cancelled_at_ibkr=True),
-                    out)
+    code, body = env("--by", "operator", "resolve-sell", "sa-0000005", factory=_inactive_sell(env, cancelled_at_ibkr=True))
     ib, _c = env.clients[-1]
-    body = json.loads(out.getvalue())
     assert code == 0 and body["result"]["proven"] is True and ib.cancelled == []
     assert "sa-0000005" not in env.store().open_sell_intents()
     assert body["alert"] == "IBKR operator (operator): own SELL sa-0000005 released on broker proof"
@@ -330,6 +371,7 @@ def test_each_state_change_sends_one_scrubbed_alert_and_prints_the_same_line(tmp
     code, body = env("--by", "operator", *_probe())
     assert code == 0 and body["alerts_pending"] == 0
     assert env.alerts.sent == [("warning", "IBKR operator action", body["alert"], env.alerts.sent[0][3])]
+    assert env.alerts.kw[-1] == {"mirror_telegram": True}         # alerts: a Telegram audit copy
     assert body["alert"].startswith("IBKR operator (operator): stage 1 probe ticket stored: BUY 1 SPYX (conId 1340) "
                                     "LMT 30, all-in <= 37.50 USD, DAY, RTH only")
     assert LIVE not in repr(env.alerts.sent)
@@ -340,9 +382,8 @@ def test_each_state_change_sends_one_scrubbed_alert_and_prints_the_same_line(tmp
     assert len({a[3] for a in env.alerts.sent}) == 3             # distinct keys: never deduplicated
 
 
-def test_status_and_refusals_send_no_operator_alert(tmp_path):
+def test_refusals_send_no_operator_action_alert(tmp_path):
     env = Env(tmp_path)
-    env("--by", "operator", "status")
     env("--by", "operator", *_probe("--max-cost", "40"))
     assert env.alerts.sent == []
 
@@ -354,24 +395,63 @@ def test_an_undelivered_alert_stays_queued_and_is_reported(tmp_path):
     assert code == 0 and body["alerts_pending"] == 1 and env.alerts.outbox[0][2] == body["alert"]
 
 
-def test_log_records_during_the_action_are_scrubbed_of_the_account_id(tmp_path, caplog):
+def test_any_ibkr_account_id_in_an_error_or_alert_is_scrubbed(tmp_path):
+    """Security 2: a mismatched or linked account (not the pinned one) is redacted too."""
+    env = Env(tmp_path)
+
+    def factory(config):
+        c = env.factory(config)
+
+        async def boom(**_k):
+            c.session.alert("critical", f"linked {OTHER}", f"gateway reported DU0000001 and {LIVE}", "k")
+            raise ValueError(f"account {OTHER} / FA0000001 does not match {LIVE}")
+        c.entry_stage_action = boom
+        return c
+    code, body = env("--by", "operator", "revoke-probe", factory=factory)
+    assert code == 1 and FP in body["error"] and "FA0000001" not in body["error"]
+    sent = repr(env.alerts.sent)
+    assert OTHER not in sent and "DU0000001" not in sent and LIVE not in sent and FP in sent
+
+
+# ================================================================ logging (security 1)
+
+def test_log_records_during_the_action_are_scrubbed(tmp_path, caplog):
     env = Env(tmp_path)
     real = op._act
 
-    async def act(client, args, by, account):
-        logging.getLogger("stock_agent.ibkr.client").warning("pinned %s", account)
-        return await real(client, args, by, account)
+    async def act(client, args, by, account, say):
+        logging.getLogger("stock_agent.ibkr.client").warning("pinned %s other %s", account, OTHER)
+        return await real(client, args, by, account, say)
     with caplog.at_level(logging.WARNING):
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(op, "_act", act)
-            assert env("--by", "operator", "status")[0] == 0
-    assert LIVE not in caplog.text and f"pinned {FP}" in caplog.text
+            assert env("--by", "operator", "revoke-probe")[0] == 0
+    assert LIVE not in caplog.text and OTHER not in caplog.text and f"pinned {FP}" in caplog.text
+
+
+_LAST_RESORT = r"""
+import io, json, logging, sys
+from types import SimpleNamespace
+from stock_agent import ibkr_operator as op
+assert logging.getLogger().handlers == []
+red = op.Redactor("U0000001", "fp:x", None)
+with op._Scrubbing(red):
+    logging.getLogger("ib_async.wrapper").warning("account U0000001 linked U0000002")
+    try:
+        raise ValueError("boom U0000001")
+    except ValueError:
+        logging.getLogger("stock_agent.ibkr.client").exception("failed for U0000001")
+"""
+
+
+def test_the_last_resort_handler_is_scrubbed_with_no_root_handlers():
+    got = subprocess.run([sys.executable, "-B", "-c", _LAST_RESORT], capture_output=True, text=True, timeout=60)
+    assert got.returncode == 0, got.stderr
+    assert "U0000001" not in got.stderr and "U0000002" not in got.stderr
+    assert "account fp:x linked" in got.stderr and "ValueError: boom fp:x" in got.stderr
 
 
 def test_the_module_runs_and_shows_its_usage():
-    import subprocess
-    import sys
-
     got = subprocess.run([sys.executable, "-B", "-m", "stock_agent.ibkr_operator", "--help"],
                          capture_output=True, text=True, timeout=60)
     assert got.returncode == 0 and "--by" in got.stdout and "approve-probe" in got.stdout
