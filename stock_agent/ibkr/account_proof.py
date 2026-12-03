@@ -8,13 +8,18 @@ adapter therefore hooks the two wrapper callbacks the decoder dispatches by name
 a refresh accepts only rows for its own reqId that arrive before its own end marker;
 everything else is discarded.
 
-Every input that can permit an entry comes from the two requests of THIS refresh:
-- reqAccountSummary (summary tags + $LEDGER:ALL), and
-- reqAccountUpdatesMulti(account, modelCode="") - the account-updates values
-  (AccountReady, TradingType-S, -S segments, SettledCashByDate) under their own reqId,
-  ended by accountUpdateMultiEnd. The connect-time stream is never used for entries.
-https://www.interactivebrokers.com/docs/tws-api/doc/accounts/summary
-https://interactivebrokers.github.io/tws-api/interfaceIBApi_1_1EClient.html (reqAccountUpdatesMulti)
+Every amount that can permit an entry comes from THIS refresh's reqAccountSummary
+(summary tags + $LEDGER:ALL). Two inputs have no summary tag: AccountReady and
+TradingType-S. They come from the legacy reqAccountUpdates stream that ib_async opens
+inside connectAsync, captured at the raw wrapper.updateAccountValue callback for the
+pinned account (never ib.accountValues, which ib_async's connect-time
+reqAccountUpdatesMulti also writes: ib.py:2069-2074, wrapper.py:537-549), with:
+- this connection's accountDownloadEnd for the pinned account after its initial rows,
+- one recognised TradingType-S, locked until reconnect (a change revokes the proof),
+- AccountReady explicitly "true" (anything else revokes the proof at once),
+- a raw pinned updateAccountValue within ACCOUNT_PROOF_TTL_S. updateAccountTime is
+  recorded but never renews liveness (it carries no account). Silence fails closed.
+https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates
 """
 
 from __future__ import annotations
@@ -82,8 +87,7 @@ class RequestRows:
         if self._hooked is wrapper:
             return
         self._hooked = wrapper
-        for row_name, end_name, multi in (("accountSummary", "accountSummaryEnd", False),
-                                          ("accountUpdateMulti", "accountUpdateMultiEnd", True)):
+        for row_name, end_name, multi in (("accountSummary", "accountSummaryEnd", False),):
             orig_row, orig_end = getattr(wrapper, row_name, None), getattr(wrapper, end_name, None)
             setattr(wrapper, row_name, self._row_hook(orig_row, multi))
             setattr(wrapper, end_name, self._end_hook(orig_end))
@@ -132,12 +136,112 @@ def _num(raw: str | None) -> Decimal | None:
     return v if v is not None and v.is_finite() else None
 
 
-def proof_gaps(summary: Capture, snapshot: Capture, *, config_regime: str | None) -> list[str]:
-    """Why this refresh does not prove the account for entries ([] = proven)."""
+SCHEDULE_TAGS = frozenset({"SettledCashByDate", "SettledCashByDate-S"})
+STREAM_ONLY = frozenset({"AccountReady", "TradingType-S"})   # no summary tag carries these
+
+
+class _Acct:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], Row] = {}
+        self.download_done = False
+        self.regime: str | None = None
+        self.regime_conflict = False
+        self.last_row: float | None = None
+
+
+class StreamProof:
+    """The legacy account stream of one socket connection, from raw wrapper callbacks.
+    Rows are kept per account (the pin is learned after connectAsync's download) and
+    judged for the pinned account only."""
+
+    def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
+        self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
+        self._hooked: Any = None
+        self.reset()
+
+    def reset(self) -> None:
+        """A new socket connection: nothing from the previous one counts."""
+        self._accts: dict[str, _Acct] = {}
+        self.account_times: list[str] = []   # updateAccountTime payloads (instrumented only)
+
+    def _pinned(self) -> _Acct:
+        return self._accts.get(self._account() or "") or _Acct()
+
+    def install(self, wrapper: Any) -> None:
+        if self._hooked is wrapper:
+            return
+        self._hooked = wrapper
+        orig_value = getattr(wrapper, "updateAccountValue", None)
+        orig_end = getattr(wrapper, "accountDownloadEnd", None)
+        orig_time = getattr(wrapper, "updateAccountTime", None)
+
+        def value(tag: str, val: str, currency: str, account: str) -> None:
+            try:
+                self.on_value(tag, val, currency, account)
+            finally:
+                if orig_value is not None:
+                    orig_value(tag, val, currency, account)
+
+        def end(account: str) -> None:
+            self._accts.setdefault(account, _Acct()).download_done = True
+            if orig_end is not None:
+                orig_end(account)
+
+        def stamp(timestamp: str) -> None:
+            self.account_times = (self.account_times + [str(timestamp)])[-10:]
+            if orig_time is not None:
+                orig_time(timestamp)
+
+        wrapper.updateAccountValue, wrapper.accountDownloadEnd, wrapper.updateAccountTime = value, end, stamp
+
+    def on_value(self, tag: str, val: str, currency: str, account: str) -> None:
+        if not account:
+            return
+        a = self._accts.setdefault(account, _Acct())
+        a.last_row = self._mono()
+        a.rows[(tag, currency)] = Row(account, tag, val, currency)
+        pinned = account == self._account()
+        if tag == "AccountReady" and str(val).strip().casefold() != "true":
+            if pinned:
+                self._revoke(f"AccountReady {str(val).strip() or 'empty'}")
+        elif tag == "TradingType-S":
+            regime = TRADING_TYPES.get("".join(ch for ch in str(val).lower() if ch.isalnum()))
+            if regime is None or (a.regime is not None and regime != a.regime):
+                a.regime_conflict = True
+                if pinned:
+                    self._revoke(f"TradingType-S {val!r} on this connection")
+            else:
+                a.regime = regime
+
+    def reason(self) -> str | None:
+        """Why the stream does not (or no longer) prove readiness and regime (None: it does)."""
+        a = self._pinned()
+        if not a.download_done:
+            return "account download not complete on this connection"
+        if a.regime is None or a.regime_conflict:
+            return "TradingType-S not proven on this connection"
+        ready = a.rows.get(("AccountReady", ""))
+        if ready is None or ready.value.strip().casefold() != "true":
+            return "AccountReady not true"
+        if a.last_row is None or not 0 <= self._mono() - a.last_row <= self.ttl_s:
+            return f"no account-stream update for the pinned account in {self.ttl_s:.0f} s"
+        return None
+
+    def mapper_rows(self) -> list[Row]:
+        """Stream rows the mapper may see: readiness, regime, base currency, and the -S
+        segment rows (which only ever tighten funds/margins). Never stream amounts: not
+        even the settlement schedule, which a live but unrelated update cannot vouch for."""
+        return [r for (t, _), r in self._pinned().rows.items()
+                if t in STREAM_ONLY or t == "BaseCurrency"
+                or (t.endswith("-S") and t not in SCHEDULE_TAGS)]
+
+
+def proof_gaps(summary: Capture) -> list[str]:
+    """Why this refresh's summary does not prove the amounts for entries ([] = proven)."""
     gaps: list[str] = []
-    if summary.conflict or snapshot.conflict:
+    if summary.conflict:
         gaps.append("contradictory duplicate rows")
-    s, m = summary.rows, snapshot.rows
+    s = summary.rows
     for tag in REQUIRED_USD:
         if _num(getattr(s.get((tag, "USD")), "value", None)) is None:
             gaps.append(f"{tag} USD")
@@ -148,22 +252,4 @@ def proof_gaps(summary: Capture, snapshot: Capture, *, config_regime: str | None
     # Actual USD funding: the ledger's USD wallet from this summary ($LEDGER:ALL).
     if _num(getattr(s.get(("CashBalance", "USD")), "value", None)) is None:
         gaps.append("CashBalance USD (ledger)")
-    ready = {r.value.strip().casefold() for (t, _), r in m.items() if t == "AccountReady"}
-    if ready != {"true"}:
-        gaps.append(f"AccountReady {sorted(ready) or 'absent'}")
-    trading = {"".join(ch for ch in r.value.lower() if ch.isalnum())
-               for (t, _), r in m.items() if t == "TradingType-S"}
-    regime = TRADING_TYPES.get(next(iter(trading))) if len(trading) == 1 else None
-    if regime is None:
-        gaps.append(f"TradingType-S {sorted(trading) or 'absent'}")
-    elif config_regime is not None and regime != config_regime:
-        gaps.append(f"TradingType-S changed {config_regime}->{regime} on this connection")
-    if regime == "regt" and _num(getattr(s.get(("SMA", "USD")), "value", None)) is None:
-        gaps.append("SMA USD (Reg T)")
     return gaps
-
-
-def regime_of(snapshot: Capture) -> str | None:
-    trading = {"".join(ch for ch in r.value.lower() if ch.isalnum())
-               for (t, _), r in snapshot.rows.items() if t == "TradingType-S"}
-    return TRADING_TYPES.get(next(iter(trading))) if len(trading) == 1 else None

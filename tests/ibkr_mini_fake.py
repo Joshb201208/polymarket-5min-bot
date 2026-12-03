@@ -132,8 +132,9 @@ def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) ->
 
 
 class _MiniWrapper:
-    """ib_async 2.1.0 Wrapper subset: startReq/_endReq, and account callbacks that drop the
-    reqId before emitting the event (wrapper.accountSummary / accountUpdateMulti)."""
+    """ib_async 2.1.0 Wrapper subset: startReq/_endReq, the summary callbacks that drop the
+    reqId before emitting the event (wrapper.accountSummary), and the legacy stream
+    callbacks (wrapper.updateAccountValue / accountDownloadEnd / updateAccountTime)."""
 
     def __init__(self, ib):
         self._ib = ib
@@ -152,11 +153,14 @@ class _MiniWrapper:
     def accountSummaryEnd(self, reqId):
         self._endReq(reqId)
 
-    def accountUpdateMulti(self, reqId, account, modelCode, tag, val, currency):
-        self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency, modelCode))
+    def updateAccountValue(self, tag, val, currency, account):
+        self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency))
 
-    def accountUpdateMultiEnd(self, reqId):
-        self._endReq(reqId)
+    def accountDownloadEnd(self, _account):
+        pass
+
+    def updateAccountTime(self, _timestamp):
+        pass
 
 
 NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
@@ -173,8 +177,10 @@ class MiniIB:
         self._req_id = 9000
         self._futures: dict[int, Any] = {}
         self.active_summaries: set[int] = set()
-        self.multi_answers = True        # False: accountUpdateMultiEnd never arrives
-        self.multi_values: list[AccountValue] | None = None    # None: same as values
+        # The legacy stream ib_async opens inside connectAsync: initial rows (None: values)
+        # for the subscribed account, then accountDownloadEnd unless download_ends is False.
+        self.stream_values: list[AccountValue] | None = None
+        self.download_ends = True
         # before/after/after_end(kind, req_id): run inside a request before its rows, after
         # its rows (before the end marker), and after its end marker (interleaving tests)
         self.before: Any = None
@@ -182,8 +188,7 @@ class MiniIB:
         self.after_end: Any = None
         self.summary_ids: list[int] = []
         self.client = SimpleNamespace(reqAccountUpdates=self._sub, getReqId=self._get_req_id,
-                                      reqAccountSummary=self._summary, cancelAccountSummary=self._cancel,
-                                      reqAccountUpdatesMulti=self._multi, cancelAccountUpdatesMulti=lambda r: None)
+                                      reqAccountSummary=self._summary, cancelAccountSummary=self._cancel)
         self.wrapper = _MiniWrapper(self)
         self.accounts = list(accounts)
         self.fail_connect = fail_connect
@@ -216,6 +221,17 @@ class MiniIB:
         self.connected = True
         self.client_id = clientId
         self.account_subscribed = bool(account) or len(self.accounts) == 1
+        if self.account_subscribed:
+            acct = account or self.accounts[0]
+            for v in (self.values if self.stream_values is None else self.stream_values):
+                if v.account == acct:
+                    self.wrapper.updateAccountValue(v.tag, v.value, v.currency, v.account)
+            if self.download_ends:
+                self.wrapper.accountDownloadEnd(acct)
+
+    def push(self, tag, value, currency="", account=None):
+        """One streamed account update (IBKR resends changed values, at most every 3 min)."""
+        self.wrapper.updateAccountValue(tag, value, currency, account or self.accounts[0])
 
     def disconnect(self):
         was = self.connected
@@ -257,20 +273,6 @@ class MiniIB:
         self.wrapper.accountSummaryEnd(req_id)
         if self.after_end is not None:
             self.after_end("summary", req_id)
-
-    def _multi(self, req_id, account, model, ledger_and_nlv):
-        if self.before is not None:
-            self.before("multi", req_id)
-        if not self.multi_answers:
-            return
-        for v in (self.values if self.multi_values is None else self.multi_values):
-            if v.account == account:
-                self.wrapper.accountUpdateMulti(req_id, v.account, model, v.tag, v.value, v.currency)
-        if self.after is not None:
-            self.after("multi", req_id)
-        self.wrapper.accountUpdateMultiEnd(req_id)
-        if self.after_end is not None:
-            self.after_end("multi", req_id)
 
     def _cancel(self, req_id):
         self.active_summaries.discard(req_id)

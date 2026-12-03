@@ -131,15 +131,14 @@ class IbkrBehaviour:
     # Real Gateway 10.50 (Phase B, 3 Dec 2026): read-only API mode never answers
     # reqCompletedOrders (error 321). True reproduces that no-answer.
     completed_orders_unanswered: bool = False
-    # The connect-time account subscription stops updating (values stay as at connect).
+    # The connect-time account subscription stops updating after its initial download
+    # (no further updateAccountValue; ib.accountValues stays as at connect).
     account_stream_frozen: bool = False
     # Real Gateway (Phase B): a second reqAccountUpdates for the account ib_async already
     # subscribed at connect never sends accountDownloadEnd.
     account_resubscribe_unanswered: bool = True
     # The account summary request never ends (no accountSummaryEnd).
     account_summary_unanswered: bool = False
-    # reqAccountUpdatesMulti never ends (no accountUpdateMultiEnd).
-    account_updates_multi_unanswered: bool = False
     # Contract-details requests for these symbols never answer (a too-broad query).
     contract_details_unanswered: frozenset = frozenset()
     disconnect_on_rate_violation: bool = True
@@ -1214,26 +1213,11 @@ class _FakeClient:
     def cancelAccountSummary(self, reqId: int) -> None:
         self.active_summaries.discard(reqId)
 
-    def reqAccountUpdatesMulti(self, reqId: int, account: str, modelCode: str, ledgerAndNLV: bool) -> None:
-        """All account-updates values for one account under their own reqId, then
-        accountUpdateMultiEnd(reqId)."""
-        ib = self._ib
-        ib._require()
-        ib.multi_requests += 1
-        if ib.gateway.behaviour.account_updates_multi_unanswered:
-            return
-        for row in ib.gateway.account_rows():
-            if row.account == account:
-                ib.wrapper.accountUpdateMulti(reqId, row.account, modelCode, row.tag, row.value, row.currency)
-        ib.wrapper.accountUpdateMultiEnd(reqId)
-
-    def cancelAccountUpdatesMulti(self, reqId: int) -> None:
-        pass
-
 
 class _FakeWrapper:
-    """ib_async.Wrapper subset: startReq/_endReq futures per reqId, and the account
-    callbacks as in ib_async 2.1.0 (which drop the reqId before emitting the event)."""
+    """ib_async.Wrapper subset: startReq/_endReq futures per reqId, the summary callbacks
+    as in ib_async 2.1.0 (which drop the reqId before emitting the event), and the legacy
+    stream callbacks updateAccountValue / accountDownloadEnd / updateAccountTime."""
 
     def __init__(self, ib: "FakeIbkr | None" = None) -> None:
         self.futures: dict[object, asyncio.Future] = {}
@@ -1261,13 +1245,15 @@ class _FakeWrapper:
     def accountSummaryEnd(self, reqId: int) -> None:
         self._endReq(reqId)
 
-    def accountUpdateMulti(self, reqId: int, account: str, modelCode: str, tag: str, val: str,
-                           currency: str) -> None:
+    def updateAccountValue(self, tag: str, val: str, currency: str, account: str) -> None:
         if self.ib is not None:
-            self.ib.accountValueEvent.emit(AccountValue(account, tag, val, currency, modelCode))
+            self.ib.accountValueEvent.emit(AccountValue(account, tag, val, currency, ""))
 
-    def accountUpdateMultiEnd(self, reqId: int) -> None:
-        self._endReq(reqId)
+    def accountDownloadEnd(self, _account: str) -> None:
+        pass
+
+    def updateAccountTime(self, _timestamp: str) -> None:
+        pass
 
 
 async def _never() -> None:
@@ -1300,7 +1286,6 @@ class FakeIbkr:
         self.accountValueEvent = Event("accountValueEvent")
         self.accountSummaryEvent = Event("accountSummaryEvent")
         self.summary_requests = 0
-        self.multi_requests = 0
         self.wrapper = _FakeWrapper(self)
         self.errors: list[tuple[int, int, str]] = []  # every error delivered, for assertions
         # Account-updates subscription, as on the real Gateway: ib_async subscribes inside
@@ -1308,6 +1293,7 @@ class FakeIbkr:
         self.account_subscribed = False
         self.account_requests = 0
         self._frozen_rows: list[AccountValue] = []
+        self._streamed: dict[tuple[str, str, str], str] = {}   # last value sent per row
         self.client = _FakeClient(self)
 
     # ---------------------------------------------------------- plumbing
@@ -1328,6 +1314,16 @@ class FakeIbkr:
         self._require()
         await asyncio.sleep(0)
         self.gateway.pump()
+        if self.account_subscribed and not self.gateway.behaviour.account_stream_frozen:
+            self._stream()
+
+    def _stream(self) -> None:
+        """The legacy account stream: changed values only, through the raw wrapper callback."""
+        for row in self.gateway.account_rows():
+            key = (row.account, row.tag, row.currency)
+            if self._streamed.get(key) != row.value:
+                self._streamed[key] = row.value
+                self.wrapper.updateAccountValue(row.tag, row.value, row.currency, row.account)
 
     def _trade_for(self, rec: _OrderRec) -> Trade:
         key = (rec.client_id, rec.order.orderId) if rec.client_id else (0, id(rec))
@@ -1409,6 +1405,10 @@ class FakeIbkr:
         if account or len(gw.managed) == 1:
             self.account_subscribed = True
         self._frozen_rows = list(gw.account_rows()) if self.account_subscribed else []
+        self._streamed = {}
+        if self.account_subscribed:
+            self._stream()
+            self.wrapper.accountDownloadEnd(account or gw.managed[0])
         self.connectedEvent.emit()
         await asyncio.sleep(0)
         gw.pump()

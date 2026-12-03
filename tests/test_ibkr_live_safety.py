@@ -526,18 +526,6 @@ def test_knob_account_summary_unanswered_latches_entries_but_exits_pass(world, g
     run(go())
 
 
-def test_knob_account_updates_multi_unanswered_latches_entries(world, gw, monkeypatch):
-    async def go():
-        b = _quick(make(world, gw, monkeypatch))
-        await b.connect()
-        gw.behaviour.account_updates_multi_unanswered = True
-        with pytest.raises(BrokerError, match="timed out"):
-            await b.get_account()
-        with pytest.raises(BrokerError, match="paused"):
-            b.session.require_write("submit")
-    run(go())
-
-
 def test_knob_completed_orders_unanswered_keeps_a_miss_uncertain(world, gw, monkeypatch):
     async def go():
         gw.behaviour.completed_orders_unanswered = True
@@ -549,7 +537,7 @@ def test_knob_completed_orders_unanswered_keeps_a_miss_uncertain(world, gw, monk
     run(go())
 
 
-def test_knob_account_stream_frozen_does_not_feed_entries(world, gw, monkeypatch):
+def test_knob_account_stream_frozen_does_not_feed_entries_and_silence_fails_closed(world, gw, monkeypatch):
     async def go():
         gw.behaviour.account_stream_frozen = True
         b = make(world, gw, monkeypatch)
@@ -558,10 +546,12 @@ def test_knob_account_stream_frozen_does_not_feed_entries(world, gw, monkeypatch
         acct = await b.get_account()
         assert acct.cash < 10_000                                    # from this refresh, not the stream
         assert b.session.account_proof_reason() is None
-        world.clock.advance(211)
-        await b.get_account()
-        assert any("account updates have stopped" in a[1] for a in alerts)
-        assert b.session.account_proof_reason() is None
+        real = b.session._mono
+        b.session._mono = lambda: real() + 211
+        await b.get_account()                                        # silent stream: no entry proof
+        assert "no account-stream update" in b.session.entry_blocks["account_proof"]
+        assert any("no account-stream update" in str(a) for a in alerts)
+        b.session.require_write("submit", risk_reducing=True)
     run(go())
 
 

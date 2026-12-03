@@ -112,6 +112,10 @@ class IbkrSession:
         # (generation, monotonic time) of the last fully verified account refresh; entries
         # need one on this generation within ACCOUNT_PROOF_TTL_S (None: never / latched off).
         self.account_proof: tuple[int, float] | None = None
+        # Extra entry evidence checked at every non-reducing write (the client's account
+        # stream proof): each returns why entries are not proven, or None.
+        self.entry_evidence: list[Callable[[], str | None]] = []
+        self.on_connecting: list[Callable[[], None]] = []   # before each connectAsync
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         self.settings = settings
         self._sleep = sleep
@@ -255,6 +259,7 @@ class IbkrSession:
             return
         self.account_proof = (generation, self._mono())
         self.unblock_entries("account_proof")
+        self._marker_alerted.discard("account_evidence")
 
     def account_unproven(self, reason: str, *, quiet: bool = False) -> None:
         """Latch the entry-only block until a fully verified refresh (account_proven).
@@ -274,6 +279,16 @@ class IbkrSession:
         gen, t = p
         if gen != self.connection_generation:
             return "account not proven on this connection"
+        for check in self.entry_evidence:
+            try:
+                why = check()
+            except Exception as e:  # noqa: BLE001 - fail closed
+                why = f"account evidence check failed ({type(e).__name__})"
+            if why:
+                self._say("critical", "IBKR account updates not proven",
+                          f"{why}. New trades paused until the account stream proves the account "
+                          "again; exits and stops still attempted.", "account_evidence")
+                return why
         if not 0 <= self._mono() - t <= ACCOUNT_PROOF_TTL_S:
             return f"account proof older than {ACCOUNT_PROOF_TTL_S:.0f} s"
         return None
@@ -427,6 +442,8 @@ class IbkrSession:
                 self._gate_reason = problem
                 return
             s = self.settings
+            for cb in self.on_connecting:
+                cb()
             try:
                 await asyncio.wait_for(
                     self.ib.connectAsync(s.host, s.port, clientId=s.client_id, timeout=s.connect_timeout,

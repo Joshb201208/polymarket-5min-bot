@@ -88,21 +88,15 @@ def test_every_summary_request_is_cancelled():
     run(go())
 
 
-def test_fresh_summary_overrides_the_stream_and_a_stale_stream_only_alerts():
+def test_fresh_summary_overrides_stream_amounts():
     async def go():
         ib, c, seen = _client()
-        alerts = []
-        c.session.alert = lambda *a: alerts.append(a)
         await c.connect()
         fresh = _with(CASH, NetLiquidation="9000", TotalCashValue="9000")
-        ib.summary_values = ib.multi_values = fresh
-        await c.get_account()                          # stream still says 10000: normal lag
+        ib.summary_values = fresh
+        await c.get_account()                          # stream still says 10000: never used
         assert seen[-1][0][("TotalCashValue", "USD")] == "9000"
-        assert c.session.entry_blocks == {} and alerts == []
-        ib.now += timedelta(seconds=210)
-        await c.get_account()                          # still disagreeing after 3.5 min: alert
-        assert [a[3] for a in alerts] == ["ibkr:account_stream"]
-        assert c.session.entry_blocks == {}            # entries never depended on the stream
+        assert c.session.entry_blocks == {}
         await c.submit_order(req())
         assert len(ib.placed) == 1
         await c.aclose()
