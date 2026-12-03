@@ -531,6 +531,7 @@ class IbkrClient:
             at = min(await self._check_clock(), sent_at).astimezone(timezone.utc)
             account = self._map(rows, at)
             gaps = proof_gaps(summary)
+            self._check_settled_cash(summary)
             if (why := self.stream.reason()) is not None:
                 gaps.append(why)
             cap = getattr(account, "margin_capacity", None)
@@ -551,6 +552,17 @@ class IbkrClient:
         else:
             self.session.account_proven(gen)
         return account
+
+    def _check_settled_cash(self, summary: Any) -> None:
+        """With borrowing off, only this summary's SettledCash USD can fund a buy (lead
+        ruling, 3 Dec 2026); without it those buys are unavailable: alert once."""
+        if ("SettledCash", "USD") in summary.rows:
+            self.session._marker_alerted.discard("settled_cash_unavailable")
+            return
+        self.session._say("critical", "IBKR settled cash not reported",
+                          "The account summary has no USD SettledCash, so buys without borrowing "
+                          "are unavailable (no other figure stands in for it). Exits are unaffected.",
+                          "settled_cash_unavailable")
 
     def _map(self, rows: list[Any], at: datetime):
         mapper = self._account_mapper

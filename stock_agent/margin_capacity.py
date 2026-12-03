@@ -117,7 +117,12 @@ class MarginCapacity:
                        or self.equity < BORROWING_MIN_EQUITY)
         initial = min(self.available, self.full_available, ahead_available)
         if cash_funded:
-            if not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite():
+            # Lead ruling (3 Dec 2026): with borrowing off, in CASH and MARGIN regimes alike,
+            # only the broker's own SettledCash from this read may limit spending. A schedule
+            # or a ledger-derived figure cannot see FX value dates (a T+2 conversion credits
+            # trade-date USD that a T+1 stock buy would overdraw while unsettled).
+            if (self.settled_cash_source is not SettledCashSource.BROKER_SETTLED_CASH
+                    or not isinstance(self.settled_cash, Decimal) or not self.settled_cash.is_finite()):
                 return None
             initial = min(initial, self.settled_cash)
         if self.regime == MarginRegime.REG_T and (not isinstance(self.sma, Decimal) or not self.sma.is_finite()):

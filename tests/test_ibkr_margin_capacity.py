@@ -227,7 +227,9 @@ def test_missing_settled_tag_never_uses_foreign_or_aggregate_wallet():
                        unsettled_usd_debits=D(0)).margin_capacity.settled_cash is None
     cap = map_account([*data, Value("CashBalance", "600")], at=NOW, usd_ledger_cash=D(400),
                       unsettled_usd_debits=D(50)).margin_capacity
-    assert cap.settled_cash == D(550) and cap.project(NOW, borrowing=True).stock_funds == D(550)
+    assert cap.settled_cash == D(550)
+    assert cap.project(NOW, borrowing=True) is None    # foreign cash: cash-funded, and a derived
+    #                                                    figure is never broker-certified settlement
 
 
 def test_usd_settlement_schedule_caps_journal_and_rejects_unconfirmed_dates_or_segment():
@@ -263,9 +265,15 @@ def test_flat_singapore_no_pending_transition_uses_current_without_waiving_fundi
     assert cap.project(NOW, borrowing=borrowing) is None
     assert (cap.project(NOW, borrowing=borrowing, flat=True) is not None) is borrowing
     funded = cap.with_unsettled_usd_debits(D(125))
-    assert funded.project(NOW, borrowing=borrowing, flat=True).stock_funds == D(10000 if borrowing else 9875)
-    book = replace(snapshot(cash="10000", equity="10000", margin_capacity=funded), as_of=NOW)
     manager = RiskManager(Config(MARGIN_ENABLED=borrowing))
+    if not borrowing:
+        # No SettledCash from the broker: a journal-derived figure never funds a no-borrow buy.
+        assert funded.project(NOW, borrowing=False, flat=True) is None
+        book = replace(snapshot(cash="10000", equity="10000", margin_capacity=funded), as_of=NOW)
+        assert not manager.evaluate_trade(book, live_buy("1")).ok
+        return
+    assert funded.project(NOW, borrowing=borrowing, flat=True).stock_funds == D(10000)
+    book = replace(snapshot(cash="10000", equity="10000", margin_capacity=funded), as_of=NOW)
     assert manager.evaluate_trade(book, live_buy("1")).ok
     assert not manager.evaluate_trade(book, live_buy("100")).ok
     low_headroom = replace(book, margin_capacity=replace(
@@ -323,3 +331,33 @@ def test_account_stream_fx_exposes_only_exact_timestamped_usd_translation():
 def test_uncertain_currency_or_capture_does_not_convert_fees(extra):
     raw = rows() + [Value("ExchangeRate", "1", "USD"), Value("ExchangeRate", ".75", "SGD")]
     assert map_account(raw + extra, at=NOW).margin_capacity.fx_to_usd == {}
+
+
+# ------------------------------------------------------------------ no-borrow funding (lead ruling)
+
+
+def _regt(**overrides):
+    values = {"CashBalance": "10000", "TotalCashValue": "10000"} | overrides
+    return map_account(rows(**values), at=NOW).margin_capacity
+
+
+def test_no_borrow_margin_account_spends_only_broker_settled_cash():
+    """Risk's FX case: 200 settled USD plus 9,800 USD from a T+2 conversion shows 10,000 in
+    both trade-date USD fields; an 8,000 T+1 stock buy would overdraw settled USD. With
+    borrowing off only SettledCash limits it."""
+    cap = _regt(SettledCash="200")
+    assert cap.settled_cash_source is SettledCashSource.BROKER_SETTLED_CASH
+    assert cap.project(NOW, borrowing=False).stock_funds <= D(200)
+    assert cap.project(NOW, borrowing=True).stock_funds > D(200)   # borrowing on: margin path
+
+
+def test_no_borrow_without_broker_settled_cash_has_no_stock_funds_in_any_regime():
+    for regime in ("REGT", "CASH"):
+        base = rows(SettledCash=None, CashBalance="10000", **{"TradingType-S": regime})
+        data = [*base, Value("SettledCashByDate", "20261215:10000")]
+        cap = map_account(data, at=NOW).margin_capacity
+        assert cap.settled_cash_source is SettledCashSource.BROKER_SETTLEMENT_SCHEDULE
+        assert cap.project(NOW, borrowing=False) is None
+        derived = map_account(base, at=NOW, unsettled_usd_debits=D(0)).margin_capacity
+        assert derived.settled_cash_source is SettledCashSource.DERIVED_USD_LEDGER
+        assert derived.project(NOW, borrowing=False) is None

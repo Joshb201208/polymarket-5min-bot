@@ -102,11 +102,13 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
     snap = _book(world, gw, monkeypatch, tmp_path, epoch_age_days=7 if evidence == "derived" else 0)
     cap = snap.margin_capacity
     assert cap is not None and cap.ready and cap.regime is not None         # rows are realistic
-    if evidence == "settled_by_date":
+    if evidence == "settled_by_date" or not margin_enabled:
         # The schedule exists only on the change-only stream, which no request-scoped read
         # can vouch for (risk BLOCK on stream amounts): day one with no SettledCash in the
         # summary and no proven journal has no settled-cash proof, so no cash-only stock BUY.
-        assert cap.settled_cash is None
+        # Borrowing off never spends a journal-derived figure either (lead ruling 3 Dec 2026).
+        if evidence == "settled_by_date":
+            assert cap.settled_cash is None
         if margin_enabled:
             return
         from stock_agent.risk_manager import RiskManager

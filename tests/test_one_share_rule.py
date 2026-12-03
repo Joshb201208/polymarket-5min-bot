@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from stock_agent.config import Config
-from stock_agent.margin_capacity import MarginCapacity, MarginRegime
+from stock_agent.margin_capacity import MarginCapacity, MarginRegime, SettledCashSource
 from stock_agent.risk_manager import DrawdownState, RiskControls, RiskManager, StarterBook, TradeKind
 from tests.test_risk_projection import NOW, buy, snapshot
 
@@ -29,7 +29,7 @@ def _book():
         settled_cash=EQUITY, equity_with_loan=EQUITY, initial_margin=D(0), maintenance_margin=D(0),
         available=EQUITY, excess=EQUITY, full_initial_margin=D(0), full_maintenance_margin=D(0),
         full_available=EQUITY, full_excess=EQUITY, cushion=D(1), day_trades_remaining=3, ready=True,
-        no_pending_margin_change=True)
+        no_pending_margin_change=True, settled_cash_source=SettledCashSource.BROKER_SETTLED_CASH)
     return snapshot(cash="10000", equity="10000", margin_capacity=cap)
 
 

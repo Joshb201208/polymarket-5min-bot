@@ -450,3 +450,24 @@ def test_timed_out_then_successful_refresh_uses_only_its_own_rows():
         await c.submit_order(req())
         await c.aclose()
     run(go())
+
+
+# ------------------------------------------------------------------ settled cash (lead ruling)
+
+
+def test_missing_settled_cash_alerts_once_and_clears_when_reported():
+    async def go():
+        ib, c = await _connected()
+        alerts = []
+        c.session.alert = lambda *a: alerts.append(a)
+        ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
+        await c.get_account()
+        await c.get_account()
+        assert [a[3] for a in alerts] == ["ibkr:settled_cash_unavailable"]
+        ib.summary_values = None
+        await c.get_account()
+        ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
+        await c.get_account()
+        assert [a[3] for a in alerts].count("ibkr:settled_cash_unavailable") == 2
+        await c.aclose()
+    run(go())
