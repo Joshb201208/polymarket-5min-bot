@@ -131,11 +131,19 @@ def test_probe_limit_rounds_down_and_caps():
     ({"bid_age_s": float("nan")}, "bid age"),
     ({"open_interest": 99}, "open interest"),
     ({"open_interest": None}, "open interest"),
+    ({"open_interest": float("nan")}, "open interest"),
+    ({"open_interest": float("inf")}, "open interest"),
+    ({"open_interest": 99.0}, "open interest"),
+    ({"open_interest": True}, "open interest"),
     ({"error_codes": frozenset({354})}, "market data error"),
 ])
 def test_leg_quote_refusals(kw, why):
     with pytest.raises(FenceRefused, match=why):
         op.check_leg_quote(leg(LONG, "2.40", "2.50", **kw), str(LONG), epoch=EPOCH)
+
+
+def test_float_oi_from_ib_async_accepted():
+    op.check_leg_quote(leg(LONG, "2.40", "2.50", open_interest=500.0), str(LONG), epoch=EPOCH)
 
 
 def test_leg_spread_and_cross():
@@ -176,6 +184,7 @@ def test_apply_debits_f6_and_goes_pending_send():
 
 @pytest.mark.parametrize(("kw", "why"), [
     ({"limit": D("1.86")}, "limit"),
+    ({"limit": D("NaN")}, "limit"),
     ({"cost": D("194.38")}, "all-in"),                 # below limit x 100 + reserve
     ({"cost": D("200.01"), "limit": D("1.85")}, "all-in"),
     ({"guaranteed": False}, "guaranteed"),
@@ -308,21 +317,24 @@ def opened():
 
 def test_positions_match_exact_only():
     lane = opened()
-    assert op.positions_match(lane, HELD, days_left=5)
-    assert op.positions_match(lane, {}, days_left=5)
-    assert not op.positions_match(lane, {LONG: D(1)}, days_left=5)              # broken leg
-    assert not op.positions_match(lane, {SHORT: D(-1)}, days_left=5)            # assigned long?
-    assert not op.positions_match(lane, {LONG: D(2), SHORT: D(-1)}, days_left=5)
-    assert not op.positions_match(lane, HELD, days_left=1)                      # X1: M9 freeze
-    assert not op.positions_match(lane, HELD, days_left=None)
+    assert op.positions_match(lane, HELD, days_left=5, underlying_unexplained=D(0))
+    assert op.positions_match(lane, {}, days_left=5, underlying_unexplained=D(0))
+    assert not op.positions_match(lane, {LONG: D(1)}, days_left=5, underlying_unexplained=D(0))              # broken leg
+    assert not op.positions_match(lane, {SHORT: D(-1)}, days_left=5, underlying_unexplained=D(0))            # assigned long?
+    assert not op.positions_match(lane, {LONG: D(2), SHORT: D(-1)}, days_left=5, underlying_unexplained=D(0))
+    assert not op.positions_match(lane, HELD, days_left=1, underlying_unexplained=D(0))                      # X1: M9 freeze
+    assert not op.positions_match(lane, HELD, days_left=None, underlying_unexplained=D(0))
     held = op.on_load(consumed()[1])
-    assert op.positions_match(held, {}, days_left=5) and not op.positions_match(held, HELD, days_left=5)
-    assert not op.positions_match(op.fresh_state(), {}, days_left=5)
+    assert not op.positions_match(held, {}, days_left=5, underlying_unexplained=D(0))   # X3: hold never exempt
+    assert not op.positions_match(lane, HELD, days_left=5, underlying_unexplained=D(-100))   # assignment
+    assert not op.positions_match(lane, HELD, days_left=5, underlying_unexplained=None)
+    assert not op.positions_match(op.fresh_state(), {}, days_left=5, underlying_unexplained=D(0))
 
 
 def close_order(**kw):
     o = dict(bag_action="BUY", legs=((LONG, "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)), limit=D("-0.50"), qty=D(1),
-             tif="DAY", outside_rth=False, smart_routing=[], held=HELD)
+             tif="DAY", outside_rth=False, smart_routing=[], symbol="SMH", sec_type="BAG", exchange="SMART",
+             order_type="LMT", leg_exchanges=("SMART", "SMART"), held=HELD)
     o.update(kw)
     return o
 
@@ -337,25 +349,35 @@ def test_close_order_shape_b1():
                {"legs": ((LONG, "SELL", D(1), 0), (SHORT, "BUY", D(1), 2))},     # openClose not 2
                {"legs": ((LONG, "SELL", D(1), 2),)}, {"held": {LONG: D(1)}},
                {"smart_routing": [("NonGuaranteed", "1")]}, {"smart_routing": None},
+               {"sec_type": "OPT"}, {"symbol": "NVDA"}, {"exchange": "CBOE"}, {"order_type": "MKT"},
+               {"leg_exchanges": ("SMART", "CBOE")},
                {"bag_action": "SELL", "legs": ((LONG, "BUY", D(1), 2), (SHORT, "SELL", D(1), 2)),
                 "limit": D("0.50")}):
         assert not op.is_probe_close_order(lane, **close_order(**kw)), kw
     assert not op.is_probe_close_order(consumed()[1], **close_order())          # not open yet
 
 
+WO = dict(tif="DAY", outside_rth=False, smart_routing=(), symbol="SMH", sec_type="BAG", exchange="SMART",
+          order_type="LMT", leg_exchanges=("SMART", "SMART"))
+
+
 def test_working_match_b2():
     lane = opened()
-    close = op.WorkingOption("sa-opt-close-1", 55, "BUY", ((LONG, "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)), D(0), D(1))
+    close = op.WorkingOption("sa-opt-close-1", 55, "BUY", ((LONG, "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)), D(0), D(1),
+                             **WO)
     assert op.working_match(lane, [], HELD)
     assert op.working_match(lane, [close], HELD, close_refs=frozenset({"sa-opt-close-1"}))
     assert not op.working_match(lane, [close], HELD)                         # unrecorded close
     assert not op.working_match(lane, [close, close], HELD, close_refs=frozenset({"sa-opt-close-1"}))
     sent = op.transition(consumed()[1], "sent", ref=REF)
-    open_bag = op.WorkingOption(REF, 42, "BUY", ((LONG, "BUY", D(1), 0), (SHORT, "SELL", D(1), 0)), D("1.80"), D(1))
+    open_bag = op.WorkingOption(REF, 42, "BUY", ((LONG, "BUY", D(1), 0), (SHORT, "SELL", D(1), 0)), D("1.80"), D(1),
+                                **WO)
     assert op.working_match(sent, [open_bag], {}, probe_perm_id=42)
     assert not op.working_match(sent, [open_bag], {}, probe_perm_id=43)
     assert not op.working_match(sent, [open_bag], {LONG: D(1)})              # partial fill
     assert not op.working_match(sent, [replace(open_bag, qty=D(2))], {})
+    assert not op.working_match(sent, [replace(open_bag, exchange="CBOE")], {}, probe_perm_id=42)
+    assert not op.working_match(op.on_load(consumed()[1]), [], {})            # hold never exempt
 
 
 def test_exits_b4():

@@ -175,7 +175,7 @@ class LegQuote:
     ask_age_s: float | None
     market_data_type: int | None
     initial_cache_cleared: bool     # X6: no pre-epoch cached tick survives
-    open_interest: int | None
+    open_interest: float | int | None   # ib_async reports a float (nan when absent)
     min_tick: Decimal | None        # from the leg's contract details
     epoch: str                      # connection epoch the ticks arrived on
     error_codes: frozenset[int] = frozenset()
@@ -205,7 +205,8 @@ def check_leg_quote(q: LegQuote | None, con_id: str, *, epoch: str) -> None:
     elif (q.ask - q.bid) > LEG_SPREAD_MAX * (q.ask + q.bid) / 2:  # type: ignore[operator]
         why.append(f"leg spread over {LEG_SPREAD_MAX:%} of mid")
     why.extend(_age_faults(q.bid_age_s, q.ask_age_s))
-    if q.open_interest is None or q.open_interest < OI_MIN:
+    oi = q.open_interest     # ib_async defaults callOpenInterest to nan when tick 101 never came
+    if type(oi) not in (int, float) or not math.isfinite(oi) or oi < OI_MIN:
         why.append(f"open interest {q.open_interest} (min {OI_MIN})")
     if why:
         raise FenceRefused(f"leg {con_id}: " + "; ".join(why))
@@ -330,7 +331,7 @@ def check_ticket(o: OptionProbeOrder, t: Mapping[str, str]) -> None:
         ("tif", o.tif == "DAY" == t["tif"]), ("outsideRth", o.outside_rth is False and t["outside_rth"] == "false"),
         ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["debit_ceiling"])),
         # P1b + O1: the debit is the all-in cost: notional plus the round-trip fee reserve
-        ("all-in", o.cost is not None and o.cost.is_finite() and o.limit is not None
+        ("all-in", o.cost is not None and o.cost.is_finite() and o.limit is not None and o.limit.is_finite()
          and o.limit * MULTIPLIER + ROUND_TRIP_FEE_RESERVE <= o.cost <= Decimal(t["max_cost"])),
         ("session", hours is not None and hours[0] + OPEN_EDGE <= o.at < hours[1] - CLOSE_EDGE),
         ("session day", hours is not None and o.ny_day is not None
@@ -536,9 +537,14 @@ class WorkingOption:
     legs: tuple[tuple[int, str, Decimal, int], ...]   # (conId, leg action, ratio, openClose)
     limit: Decimal | None
     qty: Decimal | None
-    tif: str = "DAY"
-    outside_rth: bool | None = False
-    smart_routing: tuple = ()
+    tif: str
+    outside_rth: bool | None
+    smart_routing: Any
+    symbol: str
+    sec_type: str
+    exchange: str
+    order_type: str
+    leg_exchanges: tuple[str, ...]
 
 
 def _pins(lane: Mapping[str, Any]) -> tuple[int, int] | None:
@@ -557,14 +563,20 @@ def _close_legs(long_c: int, short_c: int) -> list[tuple[int, str, Decimal, int]
     return sorted([(long_c, "SELL", Decimal(1), 2), (short_c, "BUY", Decimal(1), 2)])
 
 
-def positions_match(lane: Mapping[str, Any], positions: Mapping[int, Decimal], *, days_left: int | None) -> bool:
+def positions_match(lane: Mapping[str, Any], positions: Mapping[int, Decimal], *, days_left: int | None,
+                    underlying_unexplained: Decimal | None) -> bool:
     """B2: broker positions carry no ref. Non-STK positions in the account are exempt
     only if they are empty or EXACTLY {long: +1, short: -1} for a live probe; the caller
     must ALSO prove +1/-1 from the fill journal (own_net_qty) under the probe ref/permId
     with zero foreign quantity. +1/0, 0/-1 (a broken or assigned leg) are never exempt.
-    X1: a held spread is no longer exempt at days_left <= 1 (or unknown): M9 freezes."""
+    X1: a held spread is no longer exempt at days_left <= 1 (or unknown): M9 freezes.
+    ``underlying_unexplained`` = broker STK qty of the underlying minus the bot's journaled
+    own STK qty; anything but exactly 0 (e.g. -100 after an assignment) freezes.
+    hold is never exempt (X3: M9a stays active until the audited clear)."""
     pins = _pins(lane)
-    if pins is None or lane.get("status") not in LIVE:
+    if pins is None or lane.get("status") not in ("pending_send", "sent", "open"):
+        return False
+    if not isinstance(underlying_unexplained, Decimal) or underlying_unexplained != 0:
         return False
     try:
         held = {int(c): Decimal(q) for c, q in positions.items() if Decimal(q) != 0}
@@ -583,7 +595,7 @@ def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], posi
     recorded bot-owned close BAG (close_refs) shaped as is_probe_close_order while the
     positions are exactly +1/-1. Anything else keeps M9 closed."""
     pins = _pins(lane)
-    if pins is None or lane.get("status") not in LIVE:
+    if pins is None or lane.get("status") not in ("pending_send", "sent", "open"):
         return False
     rows = list(orders)
     if not rows:
@@ -595,18 +607,22 @@ def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], posi
     r = lane["record"]
     if o.ref == r["ref"] and (not probe_perm_id or o.perm_id == probe_perm_id):
         return (lane.get("status") in ("pending_send", "sent") and not held and o.bag_action == "BUY"
-                and sorted((c, a, q) for c, a, q, _ in o.legs) == _open_legs(*pins) and o.qty == 1)
+                and sorted((c, a, q) for c, a, q, _ in o.legs) == _open_legs(*pins) and o.qty == 1
+                and o.sec_type == "BAG" and o.symbol == r["underlying"] and o.exchange == "SMART"
+                and o.order_type == "LMT" and o.leg_exchanges == ("SMART", "SMART"))
     if o.ref in close_refs:
         return (lane.get("status") == "open" and held == {pins[0]: Decimal(1), pins[1]: Decimal(-1)}
                 and is_probe_close_order(lane, bag_action=o.bag_action, legs=o.legs, limit=o.limit, qty=o.qty,
                                          tif=o.tif, outside_rth=o.outside_rth, smart_routing=o.smart_routing,
-                                         held=positions))
+                                         symbol=o.symbol, sec_type=o.sec_type, exchange=o.exchange,
+                                         order_type=o.order_type, leg_exchanges=o.leg_exchanges, held=positions))
     return False
 
 
 def is_probe_close_order(lane: Mapping[str, Any], *, bag_action: str,
                          legs: Iterable[tuple[int, str, Decimal, int]], limit: Decimal | None, qty: Decimal | None,
-                         tif: str, outside_rth: bool | None, smart_routing: Any,
+                         tif: str, outside_rth: bool | None, smart_routing: Any, symbol: str, sec_type: str,
+                         exchange: str, order_type: str, leg_exchanges: Iterable[str],
                          held: Mapping[int, Decimal]) -> bool:
     """B1 close permission. A BAG is always BUY (combos.build_option_order); the close of
     the bull call spread is BUY with ComboLegs (long SELL, short BUY, both openClose=2) at a
@@ -626,6 +642,8 @@ def is_probe_close_order(lane: Mapping[str, Any], *, bag_action: str,
     return (bag_action == "BUY" and got == _close_legs(*pins) and limit is not None and limit.is_finite()
             and limit <= 0 and qty == 1 and tif == "DAY" and outside_rth is False
             and isinstance(smart_routing, (list, tuple)) and len(smart_routing) == 0
+            and sec_type == "BAG" and symbol == lane["record"]["underlying"] and exchange == "SMART"
+            and order_type == "LMT" and tuple(leg_exchanges) == ("SMART", "SMART")
             and h == {pins[0]: Decimal(1), pins[1]: Decimal(-1)})
 
 
