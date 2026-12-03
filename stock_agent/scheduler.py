@@ -138,6 +138,10 @@ def _now_et() -> datetime:
     return datetime.now(ET)
 
 
+QUOTE_FEED_PROBE_SYMBOL = "SPY"
+QUOTE_FEED_PROBE_TTL_S = 60.0
+
+
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -306,6 +310,8 @@ class StockAgentScheduler:
         self._broker_recovery_generation: int | None = None
         self._broker_session_notice: str | None = None
         self._stock_data_notice = False
+        self._quote_feed_probe: tuple[datetime, str | None] | None = None  # (checked at, block reason)
+        self._quote_feed_notice = False
         self._broker_protection_key: tuple[int, date] | None = None
         self._broker_entry_generation: ContextVar[int | None] = ContextVar("broker_entry_generation", default=None)
         self._needs_rebuild = False
@@ -726,6 +732,40 @@ class StockAgentScheduler:
         status = getattr(self.health, "status", None)
         return status is not None and getattr(status("alpaca", "assets"), "state", None) == "healthy"
 
+    async def _stock_quote_feed_block(self) -> str | None:
+        """BROKER=ibkr keeps the existing PriceService (Alpaca) stock quotes for cutover, so a
+        new stock buy first needs proof that feed is live now: one order-sizing quote for
+        QUOTE_FEED_PROBE_SYMBOL, fresh and from regular hours, checked at most once per
+        QUOTE_FEED_PROBE_TTL_S. No proof (no service, error, missing or stale) refuses the
+        entry with a reason and one alert; exits and stops never consult it."""
+        now = _now_utc()
+        cached = self._quote_feed_probe
+        if cached is not None and 0 <= (now - cached[0]).total_seconds() < QUOTE_FEED_PROBE_TTL_S:
+            return cached[1]
+        reason: str | None = None
+        if self.prices is None:
+            reason = "stock quote feed not configured"
+        else:
+            try:
+                got = await self.prices.get_quotes((QUOTE_FEED_PROBE_SYMBOL,), purpose="order_sizing")
+                quote = got.quotes.get(QUOTE_FEED_PROBE_SYMBOL)
+                if quote is None:
+                    reason = ("stock quote feed not live: "
+                              + (got.missing.get(QUOTE_FEED_PROBE_SYMBOL) or "no quote"))
+                elif not quote.is_market_hours:
+                    reason = "stock quote feed not live: probe quote is outside regular hours"
+            except Exception as e:  # noqa: BLE001 - any failure is "not proven", never "live"
+                reason = f"stock quote feed not live: {type(e).__name__}"
+        self._quote_feed_probe = (now, reason)
+        if reason is None:
+            self._quote_feed_notice = False
+        elif not self._quote_feed_notice:
+            self._quote_feed_notice = True
+            await self._alert("critical", "Stock quote feed not live",
+                              f"{reason}. New stock buys are paused until a fresh quote arrives. "
+                              "This does not pause stock exits, stops or IBKR options.")
+        return reason
+
     async def _notify_stock_data_gap(self) -> None:
         if self._stock_data_notice:
             return
@@ -898,6 +938,8 @@ class StockAgentScheduler:
             return GateDecision(False, reason)
         if stock_open and not self._stock_research_data_ready():
             return GateDecision(False, "stock research data unavailable")
+        if stock_open and decision.allowed and (reason := await self._stock_quote_feed_block()):
+            return GateDecision(False, reason)
         # A signal or pause can arrive while awaiting the fresh market clock.
         if purpose == "entry" and (locks := self._entry_safety_locks()):
             return GateDecision(False, "; ".join(locks))

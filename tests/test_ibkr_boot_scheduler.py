@@ -247,3 +247,36 @@ def test_runtime_settings_boot_real_ibkr_factory_without_alpaca_secrets(world, m
             await sched._cleanup()
 
     asyncio.run(check())
+
+
+def test_native_broker_stock_entry_needs_a_live_quote_feed_proof(world, monkeypatch):
+    """Cutover keeps PriceService (Alpaca) stock quotes: a new stock buy needs a fresh
+    regular-hours probe quote; no proof pauses stock entries only, with one alert."""
+    from stock_agent import scheduler as sched_mod
+
+    async def check():
+        world.clock.set_et(2026, 11, 24, 10, 15)
+        world.price("SPY", 500.0)
+        sched, gateway = _make(ready=True, writable=True)
+        try:
+            await sched.startup()
+            monkeypatch.setattr(sched, "_stock_research_data_ready", lambda: True)  # separate gate
+            sched._normalised = True
+            assert (await sched.market_gate("entry")).allowed
+
+            world.alpaca.fail("/v2/stocks/snapshots", "5xx", times=None)
+            monkeypatch.setattr(sched_mod, "QUOTE_FEED_PROBE_TTL_S", 0.0, raising=False)
+            for _ in range(2):
+                denied = await sched.market_gate("entry")
+                assert not denied.allowed and "stock quote feed not live" in denied.reason
+            assert sum("Stock quote feed not live" in row.event.title for row in sched.alerts.outbox) == 1
+            assert (await sched.market_gate("exit")).allowed
+            assert (await sched.market_gate("protection")).allowed
+            assert (await sched._option_order_gate("entry")).allowed
+
+            world.alpaca.clear_faults()
+            assert (await sched.market_gate("entry")).allowed
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
