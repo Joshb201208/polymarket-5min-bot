@@ -14,7 +14,8 @@ runner adds no SQL, no new behaviour and no bypass:
   needs a fresh reconciled read. The runner refuses every order write on that connection
   (placeOrder, cancelOrder, global cancel, exercise, what-if, at both the IB and the
   socket-client level). If the resync wants to cancel an Inactive own SELL, the cancel is
-  refused and logged, and the sell stays blocked (fail closed). Cancel it at IBKR first,
+  refused and logged, and the sell stays blocked (fail closed). `set-stage 2` is refused before any config,
+lock, client or alert work (see Stage 2 below). Cancel it at IBKR first,
   as the operator actions doc says.
 
 Exclusivity: the runner takes the bot's own DATA_DIR/agent.lock (see
@@ -34,8 +35,9 @@ Alerts: every state-changing action that succeeds queues one audited alert throu
 existing AlertService. The account is scrubbed, and the alert goes to the persistent
 DATA_DIR outbox the bot uses. The runner prints the same line and flushes the outbox
 before it exits. An alert the runner could not deliver stays in the outbox, and the bot
-sends it on its next start. The adapter's own session alerts (for example a refused
-resolve_sell) are wired to the same service. The probe order itself is never sent from
+sends it on its next start. A refused or no-op action never flushes: its alerts, and any
+the bot left queued, stay in the outbox for the bot. The adapter's own session alerts
+(for example a refused resolve_sell) are queued in the same outbox. The probe order itself is never sent from
 here: the running bot sends it, with its normal fill alert and stop placement.
 
 Stage 2 (risk R1, 3 Dec 2026): the runner does not raise the stage to 2. Its proof must be
@@ -332,6 +334,9 @@ def main(argv: list[str] | None = None, *, config: Any = None,
     if not by:
         print(json.dumps({"ok": False, "error": "--by needs an operator name"}), file=out)
         return 2
+    if args.action == "set-stage" and args.stage == 2:     # before config, lock, client or alerts
+        print(json.dumps({"ok": False, "action": "set-stage", "error": STAGE_2_REFUSAL}), file=out)
+        return 1
     try:
         config = config if config is not None else _load_config()
         from stock_agent.broker_factory import broker_name
@@ -344,9 +349,7 @@ def main(argv: list[str] | None = None, *, config: Any = None,
                                "fresh install; see the restore rules)")
         lock = (data / LOCK_FILE).open("a")
     except (Precondition, ValueError) as e:      # SettingsError is a ValueError
-        red = Redactor(config=config)
-        print(json.dumps({"ok": False, "error": red.text(f"{type(e).__name__}: {e}")}), file=out)
-        return 3
+        return _fail(config, e, out)
     with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -354,8 +357,18 @@ def main(argv: list[str] | None = None, *, config: Any = None,
             print(json.dumps({"ok": False, "error": "the stock-agent lock is held: stop the bot first"}), file=out)
             return 3
         if args.action == "status":
-            return _status_locked(data / ORDER_DB, (settings_factory or _build_settings)(config), config, out)
+            try:
+                settings = (settings_factory or _build_settings)(config)
+            except Exception as e:  # noqa: BLE001 - precondition, redacted
+                return _fail(config, e, out)
+            return _status_locked(data / ORDER_DB, settings, config, out)
         return _locked(args, by, config, client_factory or _build_client, alert_factory or _build_alerts, out)
+
+
+def _fail(config: Any, e: BaseException, out: Any, red: "Redactor | None" = None) -> int:
+    red = red or Redactor(config=config)
+    print(json.dumps({"ok": False, "error": red.text(f"{type(e).__name__}: {e}")}), file=out)
+    return 3
 
 
 def _status_locked(path: Path, settings: Any, config: Any, out: Any) -> int:
@@ -381,14 +394,20 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
     from stock_agent.ibkr.settings import fingerprint
 
     with _Scrubbing(Redactor(config=config)) as red:
-        client = factory(config)
-        guard(client.ib)
-        account = str(client.settings.account or "").strip()
+        try:
+            client = factory(config)
+            guard(client.ib)
+            account = str(client.settings.account or "").strip()
+        except Exception as e:  # noqa: BLE001 - precondition, redacted
+            return _fail(config, e, out, red)
         if not account:
             print(json.dumps({"ok": False, "error": "no pinned IBKR account (IBKR_ACCOUNT)"}), file=out)
             return 3
         red.account, red.fp = account, f"fp:{fingerprint(account)}"
-        alerts = alert_factory(config)
+        try:
+            alerts = alert_factory(config)
+        except Exception as e:  # noqa: BLE001 - precondition, redacted
+            return _fail(config, e, out, red)
 
         def say(level: str, title: str, text: str, key: str | None = None, **kw: Any) -> None:
             alerts.alert(level, red.text(title), red.text(text), key=key, **kw)
@@ -420,10 +439,11 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
     finally:
         if args.action not in OFFLINE:
             await client.aclose()
-        try:
-            await alerts.flush()
-        except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
-            logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
+        if "alert" in box:          # only a done state change flushes; a refusal or no-op never does
+            try:
+                await alerts.flush()
+            except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
+                logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
         box["alerts_pending"] = len(getattr(alerts, "outbox", []) or [])
         for name in ("discord", "telegram"):         # flush opened their HTTP clients
             closer = getattr(getattr(alerts, name, None), "close", None)

@@ -265,19 +265,48 @@ def test_revoke_probe_and_reset_cumulative(tmp_path):
 
 # ================================================================ stage 2 (risk R1)
 
-@pytest.mark.parametrize("extra", [(), ("--risk-gate", "arbitrary-text")])
-def test_stage_2_is_never_set_by_the_runner(tmp_path, extra):
-    """Risk R1: the stage 2 proof belongs in one atomic adapter action; until then the
-    runner refuses (fresh DB, any gate text), changes nothing and sends no action alert."""
+def test_stage_2_is_refused_before_any_config_lock_client_or_alert_work(tmp_path, monkeypatch):
+    """Risk R1/R3: the stage 2 proof belongs in one atomic adapter action; until then the
+    runner refuses up front. Risk's repro: a queued bot alert is neither flushed nor touched."""
     env = Env(tmp_path, stage=2)
-    code, body = env("--by", "operator", "set-stage", "2", *extra)
-    if extra:
-        assert code == 2                                          # --risk-gate is no longer an option
-        return
-    ib, _c = env.clients[-1]
-    assert code == 1 and "risk R1" in body["error"] and "alert" not in body
-    assert env.store().fence_state()["stage"] == 1 and ib.placed == [] and ib.cancelled == []
-    assert [a for a in env.alerts.sent if a[1] == "IBKR operator action"] == []
+    env.alerts = Alerts(queued=[("critical", "bot alert", "queued by the bot", "k")])
+    monkeypatch.setattr(op, "_load_config", lambda: pytest.fail("config loaded"))
+    with (tmp_path / op.LOCK_FILE).open("a") as held:           # even with the bot running
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, body = env("--by", "operator", "set-stage", "2")
+    assert code == 1 and "risk R1" in body["error"] and "nothing changed" in body["error"]
+    assert env.clients == [] and env.alert_factories == 0 and env.alerts.sent == []
+    assert len(env.alerts.outbox) == 1 and env.store().fence_state()["stage"] == 1
+    assert env("--by", "operator", "set-stage", "2", "--risk-gate", "arbitrary-text")[0] == 2
+
+
+def test_a_refused_action_never_flushes_the_outbox(tmp_path):
+    env = Env(tmp_path)
+    env.alerts = Alerts(queued=[("critical", "bot alert", "queued by the bot", "k")])
+    code, body = env("--by", "operator", "resolve-sell", "sa-0000009")
+    assert code == 1 and env.alerts.sent == [] and body["alerts_pending"] == 1
+    code, body = env("--by", "operator", *_probe("--max-cost", "40"))
+    assert code == 1 and env.alerts.sent == [] and body["alerts_pending"] == 1
+
+
+@pytest.mark.parametrize("where", ["settings", "client", "alerts"])
+def test_factory_failures_are_redacted_precondition_errors(tmp_path, where):
+    """Risk: settings/client/alert construction errors stay inside the redaction (exit 3)."""
+    env = Env(tmp_path)
+
+    def boom(_cfg):
+        raise RuntimeError(f"init failed for {LIVE} and {OTHER}")
+    if where == "settings":
+        env.settings = boom
+        argv = ("status",)
+    elif where == "client":
+        env.factory = boom
+        argv = ("revoke-probe",)
+    else:
+        env._alerts = boom
+        argv = ("revoke-probe",)
+    code, body = env("--by", "operator", *argv)
+    assert code == 3 and "RuntimeError: init failed" in body["error"]
 
 
 def test_set_stage_1_is_an_audited_action(tmp_path):
@@ -351,7 +380,8 @@ def test_a_cancel_of_an_inactive_own_sell_is_refused_and_the_sell_stays_blocked(
     assert ib.cancelled == [] and len(ib.placed) == 1
     assert "sa-0000005" in env.store().open_sell_intents()
     assert "alert" not in body                                   # nothing changed: no operator alert
-    assert any("resolve_sell refused" in a[1] for a in env.alerts.sent)   # the adapter's own alert, flushed
+    assert env.alerts.sent == []                                  # refused: never flushed
+    assert any("resolve_sell refused" in a[1] for a in env.alerts.outbox)  # the adapter's alert, queued for the bot
 
 
 def test_resolve_sell_releases_on_broker_proof_with_one_alert(tmp_path):
@@ -409,7 +439,7 @@ def test_any_ibkr_account_id_in_an_error_or_alert_is_scrubbed(tmp_path):
         return c
     code, body = env("--by", "operator", "revoke-probe", factory=factory)
     assert code == 1 and FP in body["error"] and "FA0000001" not in body["error"]
-    sent = repr(env.alerts.sent)
+    sent = repr(env.alerts.outbox)                               # refused: queued, not flushed
     assert OTHER not in sent and "DU0000001" not in sent and LIVE not in sent and FP in sent
 
 
