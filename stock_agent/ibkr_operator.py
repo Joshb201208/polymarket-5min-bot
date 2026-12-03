@@ -304,17 +304,24 @@ def _offline_refusal(client: Any, action: str) -> None:
     path = wil.interlock_path(client.orders)
     if path is None:
         raise Precondition(f"{action} refused: no persistent orders DB")
-    state, why = wil.read_state(path)
     rec = wil.read_record(path)[0]
-    if why is not None or rec is None or rec.get("proof_started") is not None:
-        raise Precondition(f"{action} refused: the write interlock is {state or 'held'} "
-                           f"({why or 'a start proof is in progress'}); nothing changed")
+    if rec is not None and rec.get("proof_started") is not None:
+        raise Precondition(f"{action} refused: proof_started: an earlier start proof began at "
+                           f"{rec.get('proof_started')} and never finished (unfinished, hard stop); nothing changed")
+    state, why = wil.read_state(path)
+    if why is not None or rec is None:
+        raise Precondition(f"{action} refused: the write interlock is {state or 'held'} ({why}); nothing changed")
 
 
 async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
                say: Callable[..., None] = lambda *a, **k: None) -> tuple[int, Any]:
-    if args.action in OFFLINE and args.action != "clear-entry-freeze":   # that one always refuses
-        _offline_refusal(client, args.action)
+    if args.action in OFFLINE:
+        try:
+            _offline_refusal(client, args.action)
+        except Precondition as e:
+            if args.action == "clear-entry-freeze":       # it always refuses; the interlock reason leads
+                raise Precondition(f"{e}; clear-entry-freeze is not available in this release") from None
+            raise
     if args.action == "approve-probe":
         from stock_agent.ibkr import write_interlock as wil
 

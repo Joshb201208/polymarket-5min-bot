@@ -65,6 +65,8 @@ def _op(*argv):
     return code, body
 
 
+@pytest.mark.real_interlock
+@pytest.mark.real_admission
 def test_operator_init_and_status_unmocked(env):
     assert _op("init-orders-db")[0] == 0                           # _load_config + _build_alerts
     code, body = _op("status")                                     # _build_settings (e5d4bce: AttributeError)
@@ -73,6 +75,8 @@ def test_operator_init_and_status_unmocked(env):
 
 
 @real_sdk
+@pytest.mark.real_interlock
+@pytest.mark.real_admission
 def test_operator_connecting_verb_unmocked_is_refused_by_the_closed_port(env):
     assert _op("init-orders-db")[0] == 0
     code, body = _op("resolve-sell", "sa-sell-0001")               # _build_client: real make_broker(make_ib())
@@ -80,6 +84,8 @@ def test_operator_connecting_verb_unmocked_is_refused_by_the_closed_port(env):
 
 
 @real_sdk
+@pytest.mark.real_interlock
+@pytest.mark.real_admission
 def test_operator_build_client_is_the_guarded_ibkr_client(env):
     from stock_agent import ibkr_operator as op
     from stock_agent.ibkr.client import IbkrClient
@@ -92,6 +98,8 @@ def test_operator_build_client_is_the_guarded_ibkr_client(env):
 
 
 @real_sdk
+@pytest.mark.real_interlock
+@pytest.mark.real_admission
 def test_bot_start_make_broker_unmocked(env):
     from stock_agent import ibkr_operator as op
     from stock_agent.broker_factory import make_broker
@@ -105,6 +113,8 @@ def test_bot_start_make_broker_unmocked(env):
 
 
 @real_sdk
+@pytest.mark.real_interlock
+@pytest.mark.real_admission
 def test_dress_rehearsal_unmocked_fails_cleanly_on_the_closed_port(env, capsys):
     wt = Path(__file__).resolve().parents[1]
     m = _load(wt)
@@ -151,3 +161,23 @@ def test_se2_session_say_redacts_the_pinned_account():
     c.session.alert = lambda level, title, body, key: got.append((title, body))
     c.session._say("critical", f"t {c.settings.account}", f"body {c.settings.account} U0000009", "k-test")
     assert got and c.settings.account not in got[0][0] + got[0][1] and "U0000009" not in got[0][1]
+
+
+@pytest.mark.parametrize("verb", [("approve-probe", "--symbol", "SPYX", "--con-id", "1000", "--primary-exchange",
+                                   "ARCA", "--limit", "30", "--session", "2026-12-07",
+                                   "--not-after", "2026-12-07T20:00:00+00:00"),
+                                  ("declare-resubmit-off",), ("revoke-probe",), ("reset-cumulative",),
+                                  ("clear-entry-freeze", "--proof", "checked at IBKR (test)")])
+def test_se1_every_offline_verb_refuses_a_proof_started_record_naming_it(tmp_path, verb):
+    from tests.test_ibkr_operator import Env
+
+    env = Env(tmp_path)
+    store = env.store()
+    p = wil.interlock_path(store)
+    rec = wil.write_state(p, wil.CLEAN, epoch_id="0" * 15 + "1", init_complete=True)
+    wil.cas(p, rec["nonce"], wil.CLEAN, expect=wil.CLEAN, proof_started="2026-12-04T10:00:00+00:00")
+    store.close()
+    before = p.read_bytes()
+    code, body = env("--by", "operator", *verb)
+    assert code != 0 and "proof_started" in body["error"], body
+    assert p.read_bytes() == before
