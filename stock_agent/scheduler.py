@@ -19,7 +19,7 @@ from stock_agent.alerts import AlertService
 from stock_agent.analyst import Analyst
 from stock_agent.asset_registry import AssetRegistry, SymbolRenameEvent
 from stock_agent.broker_factory import make_broker
-from stock_agent.config import Config
+from stock_agent.config import Config, pause_marker_present
 from stock_agent.execution import ExecutionEngine
 from stock_agent.fmp_plan import FmpPlanDetector
 from stock_agent.fundamentals_service import UNIVERSE_CATALOGUE, FundamentalsService
@@ -662,9 +662,10 @@ class StockAgentScheduler:
         )
 
     def _manually_paused(self) -> bool:
-        if self.pause_file.exists() or getattr(self.config, "STOCK_TRADING_PAUSED", False):
-            return True
-        if isinstance(self.runtime, RuntimeStatus) and self.runtime.path.with_name("pause-trading").exists():
+        if pause_marker_present(self.pause_file) or getattr(self.config, "STOCK_TRADING_PAUSED", False):
+            return True        # security S3: symlink / OSError / non-regular = paused (openings only)
+        if isinstance(self.runtime, RuntimeStatus) and pause_marker_present(
+                self.runtime.path.with_name("pause-trading")):
             return True
         configured = getattr(self.config, "is_trading_paused", None)
         return bool(configured is not None and configured(self.config.DATA_DIR))

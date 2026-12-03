@@ -114,6 +114,30 @@ def _ibkr_entry_stage(monkeypatch):
     monkeypatch.setattr(entry_fence, "STAGE_CAP", 3)
 
 
+@pytest.fixture(autouse=True)
+def _ibkr_synthetic_clean_interlock(request, monkeypatch):
+    """Risk (a74bc63 BLOCK): in production a missing write interlock is HELD. Tests that
+    build a brand-new persistent orders store get an explicit synthetic CLEAN record (v2,
+    by="test-fixture"), as if an operator had bootstrapped it. Interlock tests opt out with
+    @pytest.mark.real_interlock."""
+    if request.node.get_closest_marker("real_interlock"):
+        return
+    from pathlib import Path as _P
+
+    from stock_agent.ibkr import orders_store
+    from stock_agent.ibkr import write_interlock as wil
+
+    real_init = orders_store.SqliteOrderStore.__init__
+
+    def init(self, path=":memory:", *a, **k):
+        new = str(path) != ":memory:" and not _P(path).exists()
+        real_init(self, path, *a, **k)
+        lock = wil.interlock_path(self)
+        if new and lock is not None and not lock.exists():
+            wil.write_state(lock, wil.CLEAN, by="test-fixture")
+    monkeypatch.setattr(orders_store.SqliteOrderStore, "__init__", init)
+
+
 @pytest.fixture
 def world(request, monkeypatch, tmp_path):
     """The simulated outside world (clock, broker, providers), installed.

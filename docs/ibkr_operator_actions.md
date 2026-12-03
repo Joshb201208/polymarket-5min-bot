@@ -40,41 +40,41 @@ The orders store also refuses, atomically, a second send of an already recorded 
 
 ## Write interlock and entry freezes (risk (b)/(c))
 
-The file `<db>.write-interlock`, next to the orders DB and its sidecar, is set to `running` at connect, before the process may send any order. Only a clean close of a process that had no failed sell-evidence write sets it back to `clean`. A failed sell-evidence (`.latch-wal`) write sets it to `fault`. If even that write fails, the file still says `running`, so the next start holds as well. At every start, a file that is `running`, `fault`, unreadable, or missing while the orders DB already has a sidecar holds every new order, stop and replace. Own exact cancels still go, and resting stops at IBKR stay. The hold raises a critical alert on every start. A restart never clears it.
+The file `<db>.write-interlock`, next to the orders DB and its sidecar, holds one versioned record (`v` 2, a state, a tz-aware time and a random nonce). Clean exists only as an explicitly written record: a missing, unreadable, unknown or incomplete record is HELD, never clean. At connect, before the process may send any order, a `clean` record is replaced by this process's own `running` record. While running, the order boundary and every automatic or resolve SELL release re-read the file right before they act and require that same `running` record; any change holds. A failed sell-evidence (`.latch-wal`) write sets `fault`. If even that write fails, the file still says `running`, so the next start holds as well. Only a clean close of a process that still owns its `running` record writes `clean`.
+
+Any other record at connect holds every new order, stop and replace, with a critical alert on every start. Own exact cancels and evidence recording still go, and resting stops at IBKR stay. A restart never clears a hold. A missing or corrupt record is first replaced by an explicit `held_unproven` record (the old bytes are kept beside it as `.prior-<nonce>`).
 
 Engine entry freezes, for example a filled probe whose stop was not proven, are saved in `<db>.entry-freeze` and reloaded at every start.
 
-Each is cleared only by an offline runner verb, after a staffed reconciliation with IBKR:
-
-- `python -m stock_agent.ibkr_operator --by NAME clear-write-interlock --dress-output FILE --proof "TEXT"`
-- `python -m stock_agent.ibkr_operator --by NAME clear-entry-freeze --proof "TEXT"`
-
-`FILE` is the full saved output of today's read-only dress rehearsal (`scripts/ibkr_dress_rehearsal.py`, run against this data dir with the bot stopped). The clear refuses unless its last line is `RESULT PASS`, its `started` time is on the same New York day and at most 12 hours old, and its connect and reconcile lines show one generation. For the `bootstrap_unproven` state it also needs zero open orders (all clients), zero positions and zero executions today. The file's sha256, its time, the generation and the counts are recorded in the interlock file and the alert. The proof text must be at least 20 characters. It is kept in the interlock file (with `by`, the time, and the prior state and reason) and in the audited alert. `status` reports both under `write_interlock`.
+No tool clears `fault`, `running`, `held_unproven` or an entry freeze in this release. `clear-entry-freeze` refuses, and there is no `clear-write-interlock` verb. A crash, a missing record or a sell-evidence fault is a staffed broker action: the operator acts at IBKR directly (Client Portal or TWS) and the bot's writes stay held. Both files are written through one secure writer (unique 0600 `O_EXCL|O_NOFOLLOW` temp file, fsync, atomic rename); names and proof text are redacted and capped first. `status` reports the state under `write_interlock`.
 
 Clean and held stops:
 - Clean: a graceful stop (SIGTERM from `systemctl stop` or `systemctl restart`, or a deploy restart) when no sell-evidence write failed. The client writes `clean` before it closes the socket, so the scheduler's 1-second close bound cannot turn a routine stop into a hold.
 - Held: SIGKILL, OOM, power loss, a crash, a second process started while one runs, or any failed sell-evidence write.
 
-The clear verbs are offline. They take the bot's `agent.lock`, so they refuse while the service is up, and they never connect. The bot itself never writes `clean` after a held start; only the verb does. Before running a clear, the operator checks at IBKR (Client Portal or TWS):
-- every open order on the account from all clients;
-- today's executions against the bot's fill journal;
-- the positions;
-- for a sell-evidence fault, the final fill count of the affected SELL.
+### Bootstrap of a new empty epoch (the only clear)
 
-The proof text says what was checked.
+The bootstrap clear proves that the account is empty and that the proof is fresh. It does not prove Gateway continuity, and it is never used for `fault`, `running` or `held_unproven`. Evidence and clearance happen in one process on one connection. Sequence, bot stopped:
 
-One start sequence for every epoch, bot stopped:
-1. `init-orders-db` (a new empty data dir only; refused if the orders DB, its sidecar, `.latch-wal`, `.write-interlock`, `.entry-freeze` or the fill journal exists; offline, takes `agent.lock`, never connects, one audited alert). It writes the interlock as held, `bootstrap_unproven`, because an empty directory is not evidence that the account has no history. An existing epoch skips this step; its first start after this release holds anyway (sidecar but no interlock file).
-2. `approve-probe`, then `declare-resubmit-off`. These are offline state changes and work while the interlock is held. The probe itself (`prepare_probe`) refuses while held.
-3. `status`.
-4. The dress rehearsal (read-only: all-client open orders, executions and positions through the production adapter). Save its full output.
-5. `clear-write-interlock --dress-output FILE --proof "..."`. For an existing epoch, also do the Client Portal checks above.
-6. `status` shows `clean`.
-7. Start.
+1. `python -m stock_agent.ibkr_operator --by NAME init-orders-db` on a new empty data dir. It is refused if the orders DB, its sidecar, `.latch-wal`, `.write-interlock`, `.entry-freeze` or the fill journal exists. It is offline, takes `agent.lock`, never connects, and sends one audited alert. It writes `bootstrap_unproven` (held) before it creates the DB, so a crash between the two leaves the dir held.
+2. With the Gateway health mode file reading `read_only`: `scripts/ibkr_dress_rehearsal.py --data-dir DIR --clear-bootstrap --by NAME --proof "TEXT"`. The dress sends no socket order call. On one connection generation, within 60 s from its first inventory read, it requires zero positions, zero open orders (all clients), zero executions, an empty bot history, every other check passing, and a still-unchanged `bootstrap_unproven` record (nonce compare-and-swap under the lock). It then writes `cleared_bootstrap`, bound to the build and producer hashes, the canonical data dir, the account fingerprint and the endpoint, with a one-hour expiry.
+3. The first production start, entries paused: the bot re-checks the binding and the expiry and re-reads the same inventories on its own connection (one generation, within 60 s; empty history, no quarantine, no ticket). Only then does it write its own `running` record. Any failure writes `held_unproven` and pages.
+4. A clean stop: `status` shows `clean`.
+5. `approve-probe` (refused unless the interlock is `clean`), then `declare-resubmit-off`.
+6. The write flip, then a fresh check of health, settings and resubmit OFF.
+7. The probe.
 
-`clear-entry-freeze` is recovery only: a fresh init has no freeze file. The runner refuses to start without the orders DB, so a production start always goes through this sequence. The client library alone still treats a dir with no sidecar and no interlock file as clean (the test fixtures rely on it).
+An existing production epoch with a missing interlock is held and cannot be cleared in this release: Friday needs a new empty epoch through `init-orders-db`.
 
-Stage 2 item: a crash with no failed write also holds new protective stops until an operator clears the interlock. This is acceptable at Stage 1, with one share whose GTC stop already rests at IBKR. With real positions, an unstaffed overnight crash would leave new stops blocked; this needs a design before Stage 2.
+### Stage 2 open items
+
+- FAULT clear: a staffed, broker-proven clear of `fault` / `running` / `held_unproven` (spec: risk ruling C). Until then writes stay held.
+- Entry-freeze clear with broker proof.
+- A crash with no failed write also holds new protective stops. This is acceptable at Stage 1, with one share whose GTC stop already rests at IBKR. With real positions, an unstaffed overnight crash would leave new stops blocked; this needs a design before Stage 2.
+
+### Opening-only pause markers (security S3)
+
+`PAUSED`, `pause-trading`, `OPTIONS_PAUSED`, `options-paused` and `options-deploy-freeze` fail closed: anything at the path except a clean "no such file" pauses new openings, including any symlink (even dangling), a directory, a FIFO or an unreadable parent. Exits and protection never read them.
 
 ## Restore rules (summary)
 

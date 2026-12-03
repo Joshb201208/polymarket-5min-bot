@@ -192,7 +192,9 @@ def test_dress_reports_the_real_write_interlock_and_copies_it_to_scratch(tmp_pat
     s.fence_operator(by="operator", at=datetime.now(timezone.utc), set_stage=1)       # history: a sidecar
     s.close()
     lock = data / "ibkr_orders.sqlite3.write-interlock"
-    if interlock != "missing_with_history":
+    if interlock == "missing_with_history":
+        lock.unlink(missing_ok=True)                 # drop the synthetic clean the fixture wrote
+    else:
         wil.write_state(lock, {"clean": wil.CLEAN, "fault": wil.FAULT, "bootstrap": wil.BOOTSTRAP}[interlock], why="test")
     pin = tmp_path / "account"
     pin.write_text("IBKR_ACCOUNT=U0000001\n")
@@ -218,5 +220,4 @@ def test_dress_reports_the_real_write_interlock_and_copies_it_to_scratch(tmp_pat
     assert "RESULT PASS" in out and rc == 0 and holder["ib"].placed == []
     if interlock != "clean":
         assert "write interlock held" in out                            # the local guard refused
-    bound = wil.check_dress(out, datetime.now(timezone.utc), bootstrap=True)   # the clear accepts this output
-    assert bound["open_orders"] == bound["positions"] == bound["executions_today"] == 0
+    assert '"check": "clear_bootstrap"' not in out                    # no clear without --clear-bootstrap

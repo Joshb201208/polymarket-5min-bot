@@ -567,43 +567,32 @@ def test_the_module_runs_and_shows_its_usage():
 
 # ================================================================ risk (b)/(c): the offline clears
 
-def test_clear_write_interlock_and_entry_freeze_are_offline_audited_and_need_proof(tmp_path):
+def test_no_offline_verb_lowers_a_write_interlock_or_an_entry_freeze(tmp_path):
+    """Security S1A / lead: no free-text clear in this release. clear-entry-freeze refuses,
+    there is no clear-write-interlock verb, and both leave the records byte-identical."""
     from stock_agent.ibkr import write_interlock as wil
 
     env = Env(tmp_path)
     store = env.store()
-    wil.write_state(wil.interlock_path(store), wil.FAULT, why="sell evidence write failed (test)")
-    wil.write_freezes(wil.freeze_path(store), {"probe_stop": "probe filled without a verified stop (test)"})
+    lock, frz = wil.interlock_path(store), wil.freeze_path(store)
+    wil.write_state(lock, wil.FAULT, why="sell evidence write failed (test)")
+    wil.write_freezes(frz, {"probe_stop": "probe filled without a verified stop (test)"})
     store.close()
+    before = lock.read_bytes(), frz.read_bytes()
     st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
     assert st["state"] == wil.FAULT and "sell-evidence" in st["held"] and st["entry_freezes"] == ["probe_stop"]
-    from datetime import datetime, timezone
-
-    from tests.test_ibkr_write_interlock import dress_text
-
-    dress = tmp_path / "dress.out"
-    dress.write_text(dress_text(datetime.now(timezone.utc), counts=(1, 1, 1)))
-    assert env("--by", "operator", "clear-write-interlock", "--dress-output", str(dress))[0] == 2   # --proof
-    assert env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)")[0] == 2
-    code, body = env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)",
-                     "--dress-output", str(tmp_path / "none.out"))
-    assert code == 1 and "dress-output unreadable" in body["error"]
-    code, body = env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)",
-                     "--dress-output", str(dress))
-    assert code == 0 and body["result"]["prior"] == wil.FAULT and "interlock cleared" in body["alert"]
-    assert "reconciled with IBKR" in body["alert"] and body["result"]["dress"]["sha256"] in body["alert"]
     code, body = env("--by", "operator", "clear-entry-freeze", "--proof", "stop placed by hand at IBKR (test)")
-    assert code == 0 and body["result"]["cleared"] == ["probe_stop"] and "probe_stop" in body["alert"]
+    assert code == 1 and "not available in this release" in body["error"]
+    code, _body = env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)")
+    assert code == 2                                                            # argparse: no such verb
+    assert (lock.read_bytes(), frz.read_bytes()) == before
     assert all(not c.session.started for _ib, c in env.clients)                # offline: never connected
-    st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
-    assert st == {"state": wil.CLEAN, "held": None, "entry_freezes": []}
-    code, body = env("--by", "operator", "clear-write-interlock", "--proof", " ", "--dress-output", str(dress))
-    assert code == 1 and "non-empty --proof" in body["error"]
 
 
 def test_init_orders_db_bootstraps_a_new_empty_data_dir_only(tmp_path):
-    """Bootstrap on a new empty epoch: no connect, an empty stage 1 DB and a clean write
-    interlock; the offline verbs then work and the first start is not held."""
+    """Bootstrap on a new empty epoch: no connect, an empty stage 1 DB and a write
+    interlock held as bootstrap_unproven; approve-probe is refused until the bootstrap clear and
+    a first start re-prove the account empty (tests/test_ibkr_bootstrap_interlock.py)."""
     from stock_agent.ibkr import write_interlock as wil
 
     data = tmp_path / "fresh"
@@ -615,25 +604,10 @@ def test_init_orders_db_bootstraps_a_new_empty_data_dir_only(tmp_path):
     code, body = env("--by", "operator", "init-orders-db")
     assert code == 0 and body["result"] == {"stage": 1, "ticket": None, "write_interlock": wil.BOOTSTRAP}
     assert env.clients == [] and "orders DB created" in env.alerts.sent[-1][2]    # offline, audited
-    assert env("--by", "operator", *_probe())[0] == 0                   # offline state changes work while held
-    assert env("--by", "operator", "declare-resubmit-off")[0] == 0
+    code, body = env("--by", "operator", *_probe())
+    assert code != 0 and "interlock" in body["error"]                   # approve-probe refused while held
     st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
     assert st["state"] == wil.BOOTSTRAP and "no broker proof" in st["held"]       # an empty dir is not evidence
-    from datetime import datetime, timezone
-
-    from tests.test_ibkr_write_interlock import dress_text
-
-    dress = tmp_path / "dress.out"
-    dress.write_text(dress_text(datetime.now(timezone.utc), counts=(0, 1, 0)))     # a working order somewhere
-    code, body = env("--by", "operator", "clear-write-interlock", "--proof", "bootstrap: dress flat at IBKR (test)",
-                     "--dress-output", str(dress))
-    assert code == 1 and "zero open orders" in body["error"]
-    dress.write_text(dress_text(datetime.now(timezone.utc)))
-    code, body = env("--by", "operator", "clear-write-interlock", "--proof", "bootstrap: dress flat at IBKR (test)",
-                     "--dress-output", str(dress))
-    assert code == 0 and body["result"]["prior"] == wil.BOOTSTRAP
-    st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
-    assert st == {"state": wil.CLEAN, "held": None, "entry_freezes": []}
     for name in op.INIT_REFUSES:                                                  # never over any history
         d = tmp_path / ("x" + name.replace(".", "_"))
         d.mkdir()

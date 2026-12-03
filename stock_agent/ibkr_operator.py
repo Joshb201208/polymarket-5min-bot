@@ -10,13 +10,12 @@ runner adds no SQL, no new behaviour and no bypass:
   queued by the bot is flushed and nothing is written.
 - init-orders-db: offline, on a new empty IBKR data dir only (refused if the orders DB,
   its sidecar, write-ahead folder, write interlock or the fill journal exists): creates
-  the empty orders DB (stage 1, no ticket) and writes the write interlock HELD
-  ("bootstrap_unproven": an empty directory is not broker evidence). One sequence for every
-  epoch: init-orders-db (empty epoch only), approve-probe, declare-resubmit-off, status,
-  dress rehearsal, clear-write-interlock --dress-output FILE --proof TEXT, status, start.
-- clear-write-interlock --dress-output --proof, clear-entry-freeze --proof: offline; the only way back from
-  a durable write interlock (risk (b)) or a durable entry freeze (risk (c)), after a staffed
-  reconciliation with IBKR. The proof text is kept in the file and the alert.
+  writes the write interlock HELD ("bootstrap_unproven": an empty directory is not broker
+  evidence) and only then creates the empty orders DB (stage 1, no ticket). The bootstrap
+  is cleared only by the dress rehearsal's single-connection --clear-bootstrap mode, and
+  re-proved by the bot's first start (docs/ibkr_operator_actions.md). There is no offline
+  clear of the write interlock or of an entry freeze in this release (clear-entry-freeze
+  refuses); approve-probe refuses unless the interlock is clean.
 - approve-probe, declare-resubmit-off, revoke-probe, reset-cumulative: offline. They never connect, so no
   reconnect resync runs.
 - set-stage, resolve-sell, clear-rollback: these connect, because the client method
@@ -82,8 +81,7 @@ WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions"
                "whatIfOrder", "whatIfOrderAsync")
 INIT_REFUSES = (ORDER_DB, ORDER_DB + ".hw", ORDER_DB + ".latch-wal", ORDER_DB + ".write-interlock",
                 ORDER_DB + ".entry-freeze", "ibkr_fills.sqlite3")
-OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-write-interlock",
-           "clear-entry-freeze")
+OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-entry-freeze")
 
 
 class WriteRefused(RuntimeError):
@@ -203,7 +201,7 @@ def _parser() -> argparse.ArgumentParser:
                                 description="Audited IBKR operator actions (bot must be stopped).")
     p.add_argument("--by", required=True, help="operator name, written to the audit log")
     sub = p.add_subparsers(dest="action", required=True)
-    sub.add_parser("init-orders-db", help="create the empty orders DB and a HELD (bootstrap_unproven) write interlock on a new "
+    sub.add_parser("init-orders-db", help="write a HELD (bootstrap_unproven) write interlock, then create the empty orders DB, on a new "
                    "empty IBKR data dir (offline; refused if any IBKR state file exists)")
     sub.add_parser("status", help="read the durable stage, ticket, budget and blockers (offline)")
     a = sub.add_parser("approve-probe", help="store the stage 1 one-share probe ticket (offline)")
@@ -225,13 +223,8 @@ def _parser() -> argparse.ArgumentParser:
     r = sub.add_parser("resolve-sell", help="release a blocked own SELL on broker proof (connects; reads only)")
     r.add_argument("client_order_id")
     sub.add_parser("clear-rollback", help="clear the orders DB rollback lock (connects; reads only)")
-    w = sub.add_parser("clear-write-interlock", help="clear the durable order-write interlock after a staffed "
-                       "reconciliation with IBKR (offline)")
-    w.add_argument("--proof", required=True, help="what was reconciled (kept in the interlock file and alert)")
-    w.add_argument("--dress-output", required=True, type=Path,
-                   help="file with the full output of today's read-only dress rehearsal (bound by sha256)")
-    f = sub.add_parser("clear-entry-freeze", help="clear the durable entry freezes (e.g. a probe without a "
-                       "proven stop) after a staffed reconciliation (offline)")
+    f = sub.add_parser("clear-entry-freeze", help="refused in this release (Stage 2: an entry-freeze clear with "
+                       "broker proof)")
     f.add_argument("--proof", required=True, help="what was reconciled (kept in the alert)")
     return p
 
@@ -306,6 +299,13 @@ def _interlock_status(store: Any) -> dict[str, Any]:
 async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
                say: Callable[..., None] = lambda *a, **k: None) -> tuple[int, Any]:
     if args.action == "approve-probe":
+        from stock_agent.ibkr import write_interlock as wil
+
+        path = wil.interlock_path(client.orders)
+        state, why = wil.read_state(path) if path is not None else (None, "no persistent orders DB")
+        if state != wil.CLEAN:
+            raise Precondition(f"approve-probe refused: the write interlock is {state or 'held'} ({why}); the "
+                               "bootstrap must be cleared and re-proved by a first start first")
         return 0, await client.entry_stage_action(by=by, approve_probe=_ticket(args, account))
     if args.action == "declare-resubmit-off":
         return 0, await client.entry_stage_action(by=by, resubmit_off=True)
@@ -322,12 +322,6 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
         return (0 if ok else 1), {"client_order_id": args.client_order_id, "proven": ok}
     if args.action == "clear-rollback":
         return 0, await client.entry_stage_action(by=by, clear_rollback=True)
-    if args.action == "clear-write-interlock":
-        try:
-            dress = args.dress_output.read_text(encoding="utf-8")
-        except OSError as e:
-            raise ValueError(f"--dress-output unreadable ({type(e).__name__})") from None
-        return 0, client.clear_write_interlock(by=by, proof=args.proof, dress=dress)
     if args.action == "clear-entry-freeze":
         return 0, client.clear_entry_freeze(by=by, proof=args.proof)
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
@@ -358,12 +352,6 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
         return f"own SELL {args.client_order_id} released on broker proof"
     if action == "clear-rollback":
         return f"orders DB rollback lock cleared (stage now {st.get('stage')}; budget reset is a separate step)"
-    if action == "clear-write-interlock":
-        d = st.get("dress") or {}
-        return (f"order-write interlock cleared (was {st.get('prior')}: {st.get('prior_why')}); dress rehearsal "
-                f"{d.get('at')} sha256 {d.get('sha256')} (open orders {d.get('open_orders')}, positions "
-                f"{d.get('positions')}, executions today {d.get('executions_today')}); proof: "
-                f"{str(args.proof).strip()[:200]}")
     if action == "clear-entry-freeze":
         return f"entry freezes cleared ({', '.join(st.get('cleared') or []) or 'none'}); proof: {str(args.proof).strip()[:200]}"
     return None  # pragma: no cover
@@ -444,8 +432,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
 
 
 def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any], Any], out: Any) -> int:
-    """Under agent.lock: re-check (nothing appeared), create the orders DB with the bot's
-    own store class and write the interlock clean; one audited alert, flushed."""
+    """Under agent.lock: re-check (nothing appeared), write the interlock BOOTSTRAP (held),
+    then create the orders DB with the bot's own store class; one audited alert, flushed."""
     from datetime import datetime, timezone
 
     from stock_agent.ibkr import write_interlock as wil
@@ -457,10 +445,11 @@ def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any]
                                               f"{', '.join(found)}"), out, red)
         try:
             alerts = alert_factory(config)
+            # held FIRST: a crash before the DB exists leaves BOOTSTRAP; after it, BOOTSTRAP too
+            wil.write_state(data / (ORDER_DB + ".write-interlock"), wil.BOOTSTRAP, by=by)
             store = SqliteOrderStore(data / ORDER_DB)
             try:
                 state = store.fence_state()
-                wil.write_state(wil.interlock_path(store), wil.BOOTSTRAP, by=by)
             finally:
                 store.close()
         except Exception as e:  # noqa: BLE001 - reported, exit 1
@@ -468,7 +457,7 @@ def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any]
                   file=out)
             return 1
         line = f"IBKR operator ({by}): new empty IBKR orders DB created (stage {state.get('stage')}, no ticket); " \
-               "write interlock held (bootstrap_unproven) until clear-write-interlock with today's dress rehearsal"
+               "write interlock held (bootstrap_unproven) until the dress rehearsal --clear-bootstrap and a first start"
         alerts.alert("warning", "IBKR operator action", red.text(line),
                      key=f"ibkr-operator:init-orders-db:{datetime.now(timezone.utc).isoformat()}", mirror_telegram=True)
 

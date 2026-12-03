@@ -349,27 +349,31 @@ def _candidate_data_dirs(data_dir: Path) -> list[Path]:
     return dirs
 
 
+def pause_marker_present(path: Path) -> bool:
+    """Security S3: an opening-only pause marker fails CLOSED. Only a clean "no such file"
+    (lstat FileNotFoundError) means not paused; a regular file, any symlink (dangling or
+    not), any non-regular file and any other OSError all mean PAUSED. Exits never read it."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return True
+
+
 def _pause_file_exists(data_dir: Path) -> bool:
-    for base in _candidate_data_dirs(data_dir):
-        try:
-            if (base / "PAUSED").exists():
-                return True
-        except OSError:
-            continue
-    return False
+    return any(pause_marker_present(base / "PAUSED") for base in _candidate_data_dirs(data_dir))
 
 
 def _options_pause_file_reasons(data_dir: Path) -> list[str]:
     found: list[str] = []
     for base in _candidate_data_dirs(data_dir):
         for marker in _OPTIONS_PAUSE_FILENAMES:
-            try:
-                if (base / marker).exists():
-                    reason = f"file:{marker}"
-                    if reason not in found:
-                        found.append(reason)
-            except OSError:
-                continue
+            if pause_marker_present(base / marker):
+                reason = f"file:{marker}"
+                if reason not in found:
+                    found.append(reason)
     return found
 
 

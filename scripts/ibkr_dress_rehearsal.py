@@ -18,7 +18,7 @@ The checks, in order:
    the account download is proven: a valid same-generation entry permit
    (``account_proof_reason() is None``). The account id and amounts are never printed.
 4a. ``write_interlock`` (informational): the real write interlock state and durable entry
-   freezes, read only; ``clean`` false names the clear verb the operator runs next.
+   freezes, read only.
 5. Inventories: ``positions``, ``open_orders`` (all clients) and ``executions``, each a
    positive answer. Counts are printed; symbols only with ``--detail``.
 6. ``reconcile``: the reconciled generation equals the connection generation.
@@ -26,6 +26,21 @@ The checks, in order:
    installed on every socket order call (``placeOrder``, ``cancelOrder``,
    ``reqGlobalCancel``, ``whatIfOrder``/``whatIfOrderAsync``, ``exerciseOptions``) before
    connect. Any call raises and fails the run.
+
+8. ``clear_bootstrap`` (only with ``--clear-bootstrap --by NAME --proof TEXT``): the ONE
+   tool path out of the write interlock in this release, for a new epoch made by
+   ``init-orders-db`` (state ``bootstrap_unproven``) only. In this same process and on this
+   same connection, with the Gateway health mode marker ``read_only``: every check above
+   passed; ``IbkrClient.bootstrap_inventory`` reads zero positions (pinned account, and no
+   other account), zero open orders (all clients) and zero executions, with empty durable
+   history (no intent, sell reservation, quarantine, pending latch, ticket, probe or fill),
+   on one unchanged connection generation within 60 s; the real interlock file is byte-
+   identical to the one read at start. Then it compare-and-swaps the real interlock to
+   ``cleared_bootstrap`` bound to the data dir, account fingerprint, endpoint, producer and
+   adapter build, with a 60 min expiry. That record is NOT clean: the bot's first start
+   re-proves all of it on its own connection before it arms writes. A bootstrap clear
+   proves account emptiness and freshness, not Gateway continuity: it is never a way out
+   of a FAULT, a crash (RUNNING) or a missing record (all stay held in this release).
 
 ``IBKR_ALLOW_LIVE`` is forced off inside this process whatever the environment says. The
 client never reads ``IBKR_READ_ONLY``. The second write layer is the gateway's read-only
@@ -84,6 +99,7 @@ class Report:
     def __init__(self) -> None:
         self.ok = True
         self.secrets: list[str] = []
+        self.interlock: tuple[Any, str | None] = (None, None)
 
     def line(self, check: str, ok: bool, **info: Any) -> None:
         from stock_agent.logging_setup import redact_text
@@ -222,12 +238,16 @@ def scratch_copy(data_dir: Path, scratch: Path) -> None:
 
 def interlock_line(rep: Report, data_dir: Path) -> None:
     """Risk (b)/(c): report the real write interlock and durable entry freezes (read only).
-    ``clean`` false means the bot's next start holds every new order and stop until the
-    operator runs the clear verb."""
+    The record and its file sha256 are kept for --clear-bootstrap."""
     from stock_agent.ibkr import write_interlock as wil
 
     p = data_dir / "ibkr_orders.sqlite3.write-interlock"
     state, held = wil.read_state(p)
+    rec, _ = wil.read_record(p)
+    try:
+        rep.interlock = (rec, wil.file_sha256(p) if rec is not None else None)
+    except OSError:
+        rep.interlock = (None, None)
     try:
         frozen = sorted(wil.read_freezes(data_dir / "ibkr_orders.sqlite3.entry-freeze"))
     except Exception as e:  # noqa: BLE001
@@ -235,8 +255,7 @@ def interlock_line(rep: Report, data_dir: Path) -> None:
     # informational (always PASS): on the first start after the R15 deploy the interlock is
     # missing and held by design; this read-only run is the broker evidence for the clear
     rep.line("write_interlock", True, clean=held is None and not frozen, state=state, held=held, entry_freezes=frozen,
-             fix=None if held is None and not frozen else "bot stopped: status, then clear-write-interlock / "
-             "clear-entry-freeze --proof after reconciling at IBKR")
+             nonce=None if rec is None else rec["nonce"], sha256=rep.interlock[1])
 
 
 async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None:
@@ -287,9 +306,13 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
             # ledger and stream proof), not merely that get_account returned (it also
             # returns a reporting-only account). No amounts are printed.
             why = s.account_proof_reason()
-            rep.line("account.download", why is None and s.permit is not None,
-                     has_equity=getattr(acct, "equity", None) is not None, permit=s.permit is not None,
-                     account_proof_reason=why)
+            # --clear-bootstrap runs on a read_only Gateway mode, where the bot never issues an
+            # entry permit by design: there the account download only has to answer
+            ro = bool(args.clear_bootstrap) and _mode_read_only(settings)
+            has_equity = getattr(acct, "equity", None) is not None
+            rep.line("account.download", (why is None and s.permit is not None) or (ro and has_equity),
+                     has_equity=has_equity, permit=s.permit is not None, account_proof_reason=why,
+                     read_only_mode=ro)
         except Exception as e:  # noqa: BLE001
             rep.line("account.download", False, error=f"{type(e).__name__}: {e}"[:300])
         await inventories(rep, args, c, ib, settings.account)
@@ -317,9 +340,71 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
                          socket_calls=calls[n:])
         rep.line("socket_order_calls", not calls, calls=calls,
                  write_capability="deliberately untested: no order or preview is ever sent")
+        if args.clear_bootstrap:
+            await clear_bootstrap(rep, args, c, settings)
+            rep.line("socket_order_calls.final", not calls, calls=calls)
     finally:
         rep.line("alerts", True, alerts=alerts)
         await c.aclose()
+
+
+def _mode_read_only(settings: Any) -> bool:
+    try:
+        return Path(settings.gateway_mode_file).read_text(encoding="utf-8") == "read_only\n"
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, settings: Any) -> None:
+    """Check 8 (see the module docstring). Writes only the real interlock file, by CAS."""
+    import secrets as _secrets
+    from datetime import datetime, timedelta, timezone
+
+    from stock_agent.ibkr import write_interlock as wil
+
+    real = Path(args.data_dir)
+    path = real / "ibkr_orders.sqlite3.write-interlock"
+    rec0, sha0 = rep.interlock
+
+    def fail(why: str) -> None:
+        rep.line("clear_bootstrap", False, why=why, cleared=False)
+
+    if not str(args.by or "").strip() or len(str(args.proof or "").strip()) < 20:
+        return fail("--by and a --proof of at least 20 characters are required")
+    if rec0 is None or rec0.get("state") != wil.BOOTSTRAP:
+        return fail("only a bootstrap_unproven interlock (a new epoch from init-orders-db) can be cleared in this "
+                    f"release; this one is {None if rec0 is None else rec0.get('state')}")
+    if not rep.ok:
+        return fail("an earlier check failed")
+    if not _mode_read_only(settings):
+        return fail("the Gateway health mode marker must read read_only for the bootstrap clear")
+    inv = await asyncio.wait_for(c.bootstrap_inventory(), timeout=args.timeout)
+    if not inv.get("ok"):
+        return fail(f"the account is not provably empty: {wil.inventory_text(inv)}")
+    bind = {**c.bootstrap_binding(), "data_dir": os.path.realpath(str(real))}
+    if any(v is None for v in bind.values()):
+        return fail("the account pin, endpoint or build is unknown")
+    try:
+        same = wil.file_sha256(path) == sha0
+    except OSError:
+        same = False
+    first = datetime.fromisoformat(inv["first_read_at"])
+    now = datetime.now(timezone.utc)
+    if not same:
+        return fail("the real interlock changed during the run")
+    if not _mode_read_only(settings) or c.session.connection_generation != inv["generation"] \
+            or (now - first).total_seconds() > c.BOOTSTRAP_READ_S:
+        return fail("the connection, the read_only mode or the 60 s bound did not hold up to the write")
+    try:
+        rec = wil.cas(path, rec0["nonce"], wil.CLEARED, by=args.by, proof=args.proof, prior_nonce=rec0["nonce"],
+                      run_id=_secrets.token_hex(8), binding=bind, first_read_at=inv["first_read_at"],
+                      inventory={k: inv[k] for k in ("positions", "open_orders", "executions", "generation")},
+                      expires_at=(now + timedelta(seconds=wil.CLEAR_TTL_S)).isoformat())
+    except Exception as e:  # noqa: BLE001
+        return fail(f"the interlock write failed ({type(e).__name__})")
+    rep.line("clear_bootstrap", True, cleared=True, state=wil.CLEARED, nonce=rec["nonce"], run_id=rec["run_id"],
+             expires_at=rec["expires_at"], inventory=rec["inventory"],
+             next="start the bot (it re-proves an empty account before arming writes), then approve-probe")
 
 
 async def _raw(ib: Any, name: str, timeout: float) -> list[Any]:
@@ -378,6 +463,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--detail", action="store_true", help="also print position symbols and quantities")
     ap.add_argument("--allow-holdings", dest="expect_flat", action="store_false",
                     help="do not require a flat account (default: no position, no working order)")
+    ap.add_argument("--clear-bootstrap", action="store_true",
+                    help="check 8: clear a new epoch's bootstrap_unproven interlock on proof of an empty account")
+    ap.add_argument("--by", default="", help="operator name (with --clear-bootstrap)")
+    ap.add_argument("--proof", default="", help="what the operator checked (with --clear-bootstrap)")
     args = ap.parse_args(argv)
     rep = Report()
     if not args.data_dir:
@@ -390,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     install_log_redaction(rep.secrets)
     from datetime import datetime, timezone
 
-    rep.line("started", True, at=datetime.now(timezone.utc).isoformat())   # bound by clear-write-interlock
+    rep.line("started", True, at=datetime.now(timezone.utc).isoformat())   # the bootstrap clear binds its first_read_at window
     lock = take_agent_lock(rep, data_dir)
     if lock is None:
         print("RESULT FAIL", flush=True)

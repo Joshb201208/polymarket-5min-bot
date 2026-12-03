@@ -12,6 +12,8 @@ import asyncio
 import dataclasses
 import inspect
 import logging
+import math
+import os
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,7 +63,7 @@ from stock_agent.ibkr.mapping import (
     whole_shares,
 )
 from stock_agent.ibkr.ports import FillJournal, LatchDeferred, LatchWalFailed, MemoryOrderStore, OrderStore
-from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings
+from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, fingerprint
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
@@ -260,6 +262,7 @@ SETTLE_S = 5.0
 _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
 HOLD_BOOK_KEY = "ibkr_hold_book"
+BOOTSTRAP_READ_S = 60.0     # risk: first inventory read to the clear / RUNNING write
 PROOF_TEXT_MIN = 20          # an operator clear names what was reconciled at IBKR
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 # M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
@@ -371,6 +374,8 @@ class IbkrClient:
         self._latch_failed = False                              # W8: a latch write failed: hold all
         self._interlock_hold: str | None = None                 # risk (b): durable write interlock
         self._interlock_armed = False                           # this process wrote "running"
+        self._interlock_nonce: str | None = None                # ... with this nonce (own_running)
+        self._bootstrap_pending: dict[str, Any] | None = None   # a cleared_bootstrap record to re-prove
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
         self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
         self._probe_lane: dict[str, Any] | None = None          # P2: the one in-flight probe send
@@ -421,30 +426,45 @@ class IbkrClient:
                               f"{rolled}. New entries are at stage 1 with no ticket until an operator "
                               "clear_rollback stage action; exits still go.", "orders-rollback")
         self._arm_interlock()
-        return await self.session.connect()
+        ok = await self.session.connect()
+        if self._bootstrap_pending is not None:
+            await self._verify_bootstrap()
+        return ok
 
     def _arm_interlock(self) -> None:
         """Risk (b)/(c): before this process gets any order write permission, read the
-        durable write interlock (not clean = every new order held, critical page on every
-        boot) and arm it ("running"); load the durable entry freezes."""
+        durable write interlock. Only a complete CLEAN record is replaced by this process's
+        own RUNNING record (fresh nonce). A cleared_bootstrap record stays held until this
+        process re-proves an empty account (_verify_bootstrap). A missing or corrupt record
+        becomes an explicit HELD record (old bytes kept); every other state holds. Held =
+        no new orders, stops or replaces (own exact cancels go), critical page every boot.
+        Then load the durable entry freezes."""
         path = wil.interlock_path(self.orders)
         if path is None or self._interlock_armed:
             return
         if self._interlock_hold == "the client is closing":     # a reconnect after a clean close
             self._interlock_hold = None
-        state, why = wil.read_state(path)
-        if why is None:
+        rec, why = wil.read_record(path)
+        if rec is None:
             try:
-                wil.write_state(path, wil.RUNNING)
+                wil.provision_held(path, why=str(why))
+            except Exception as e:  # noqa: BLE001 - still held in-process
+                why = f"{why}; the HELD record could not be written ({type(e).__name__})"
+        elif rec["state"] == wil.CLEAN:
+            try:
+                self._interlock_nonce = wil.write_state(path, wil.RUNNING)["nonce"]
                 self._interlock_armed = True
             except Exception as e:  # noqa: BLE001 - fail closed for this process
                 why = f"the write interlock could not be armed ({type(e).__name__})"
+        elif rec["state"] == wil.CLEARED:
+            self._bootstrap_pending = rec
+            why = "a bootstrap clear is re-proved by this process before any write"
+        else:
+            why = wil.read_state(path)[1] or "the write interlock is held"
         if why is not None:
             self._interlock_hold = why
-            self.session._say("critical", "IBKR order writes held: write interlock",
-                              f"{why}. No new orders, stops or replaces are sent (own cancels still go; resting "
-                              "stops at IBKR stay). Reconcile with IBKR, then an operator runs "
-                              "clear-write-interlock --dress-output --proof.", "write-interlock")
+            if rec is None or rec["state"] != wil.CLEARED:
+                self._page_interlock(why)
         fpath = wil.freeze_path(self.orders)
         try:
             frozen = wil.read_freezes(fpath) if fpath is not None else {}
@@ -455,42 +475,93 @@ class IbkrClient:
                                        f"{reason}. Kept across restarts; an operator clears it with "
                                        "clear-entry-freeze --proof after reconciling.")
 
-    def clear_write_interlock(self, *, by: str, proof: str, dress: str | None = None,
-                              now: datetime | None = None) -> dict[str, Any]:
-        """Offline operator verb (staffed reconciliation, bot stopped): the only path back
-        to clean. ``dress`` is the full output of the read-only dress rehearsal run on this
-        data dir today (wil.check_dress: RESULT PASS, same NY day, at most 12 h old; for the
-        init bootstrap state also zero open orders, positions and executions). Its sha256
-        and time are recorded with ``by`` and the proof text."""
-        path = wil.interlock_path(self.orders)
-        if path is None:
-            raise BrokerError("guard", "no persistent orders DB: no write interlock to clear")
-        if not str(by).strip() or len(str(proof).strip()) < PROOF_TEXT_MIN:
-            raise BrokerError("guard", f"clear-write-interlock needs --by and a non-empty --proof of at least "
-                              f"{PROOF_TEXT_MIN} characters (what was reconciled at IBKR)")
-        before, why = wil.read_state(path)
+    def _page_interlock(self, why: str) -> None:
+        self.session._say("critical", "IBKR order writes held: write interlock",
+                          f"{why}. No new orders, stops or replaces are sent (own cancels still go; resting "
+                          "stops at IBKR stay). No tool clears this in this release except the bootstrap of a new "
+                          "empty epoch (docs/ibkr_operator_actions.md); act at IBKR directly.", "write-interlock")
+
+    async def bootstrap_inventory(self) -> dict[str, Any]:
+        """The bootstrap proof (one process, one connection): authoritative all-client open
+        orders, the pinned account's positions and today's executions straight from the
+        Gateway, plus empty durable history, all on one unchanged connection generation
+        within BOOTSTRAP_READ_S. ``ok`` only when every count is zero."""
+        gen0, t0 = self.session.connection_generation, datetime.now(timezone.utc)
+        out: dict[str, Any] = {"generation": gen0, "first_read_at": t0.isoformat()}
         try:
-            bound = wil.check_dress(dress, now or datetime.now(timezone.utc), bootstrap=before == wil.BOOTSTRAP)
-        except ValueError as e:
-            raise BrokerError("guard", f"clear-write-interlock: {e}; nothing changed") from None
-        wil.write_state(path, wil.CLEAN, by=str(by).strip(), proof=str(proof).strip()[:500],
-                        prior=before or "unreadable", prior_why=why, dress=bound)
-        return {"write_interlock": wil.CLEAN, "prior": before or "unreadable", "prior_why": why, "dress": bound}
+            if not (self.session.connected() and self.session.ready and gen0 > 0):
+                raise BrokerError("guard", "not connected and ready")
+            pos = _strict_list(await self._req(self.ib.reqPositionsAsync, "reqPositions"), "reqPositions")
+            mine = [p for p in pos if getattr(p, "account", None) == self.account]
+            out["positions"] = sum(1 for p in mine if not (math.isfinite(float(p.position))
+                                                          and float(p.position) == 0))
+            out["positions_other_accounts"] = len(pos) - len(mine)
+            out["open_orders"] = len(_strict_list(await self._req(self.ib.reqAllOpenOrdersAsync,
+                                                                  "reqAllOpenOrders"), "reqAllOpenOrders"))
+            out["executions"] = len(_strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"),
+                                                 "reqExecutions"))
+            st = self.orders.fence_state()
+            out["history"] = {"open_intents": len(self.orders.open_intents()),
+                              "open_sell_intents": len(self.orders.open_sell_intents()),
+                              "quarantined": len(list(self.orders.quarantined())),
+                              "pending_latches": int(self.orders.pending_latches()),
+                              "ticket": st.get("ticket") is not None, "probe": st.get("probe") is not None,
+                              "fills": len(self.fills.exec_ids()) if self.fills is not None else 0}
+        except Exception as e:  # noqa: BLE001 - unknown = not proven
+            out["error"] = f"{type(e).__name__}: {e}"[:200]
+            out["ok"] = False
+            return out
+        out["generation_after"] = self.session.connection_generation
+        out["elapsed_s"] = (datetime.now(timezone.utc) - t0).total_seconds()
+        out["ok"] = (out["generation_after"] == gen0 and out["elapsed_s"] <= BOOTSTRAP_READ_S
+                     and out["positions"] == out["positions_other_accounts"] == out["open_orders"]
+                     == out["executions"] == 0 and not any(out["history"].values()))
+        return out
+
+    BOOTSTRAP_READ_S = BOOTSTRAP_READ_S
+
+    def bootstrap_binding(self) -> dict[str, Any]:
+        """What a bootstrap clear is bound to and what this process re-checks at boot."""
+        s = self.settings
+        return {"data_dir": os.path.realpath(str(wil.interlock_path(self.orders).parent)),
+                "account_fp": fingerprint(s.account) if s.account else None,
+                "endpoint": f"{s.host}:{s.port}/{s.client_id}", **wil.build_ids()}
+
+    async def _verify_bootstrap(self) -> None:
+        """Risk: a cleared_bootstrap record is not trusted alone. This process re-proves the
+        binding, the expiry and an empty account on its own connection, then CAS-writes its
+        own RUNNING record; anything else is HELD (not clearable) and paged."""
+        rec, self._bootstrap_pending = self._bootstrap_pending, None
+        path = wil.interlock_path(self.orders)
+        bind = self.bootstrap_binding()
+        exp = wil._parse_at(rec.get("expires_at"))
+        why = None
+        if any(rec.get("binding", {}).get(k) != v or v is None for k, v in bind.items()):
+            why = "the bootstrap clear was made for another data dir, account, endpoint or build"
+        elif exp is None or datetime.now(timezone.utc) > exp:
+            why = "the bootstrap clear has expired"
+        else:
+            inv = await self.bootstrap_inventory()
+            if not inv.get("ok"):
+                why = f"this process could not re-prove an empty account ({wil.inventory_text(inv)})"
+        try:
+            if why is None:
+                self._interlock_nonce = wil.cas(path, rec["nonce"], wil.RUNNING)["nonce"]
+                self._interlock_armed = True
+                self._interlock_hold = None
+                logger.warning("IBKR write interlock: bootstrap re-proved by this process; writes armed")
+                return
+            wil.cas(path, rec["nonce"], wil.HELD, why=why[:300], prior=wil.CLEARED)
+        except Exception as e:  # noqa: BLE001 - stays held
+            why = f"{why or 'bootstrap re-proved'}; the interlock write failed or changed ({type(e).__name__})"
+        self._interlock_hold = why
+        self._page_interlock(why)
 
     def clear_entry_freeze(self, *, by: str, proof: str) -> dict[str, Any]:
-        """Offline operator verb: drop every durable entry freeze after reconciliation."""
-        path = wil.freeze_path(self.orders)
-        if path is None:
-            raise BrokerError("guard", "no persistent orders DB: no entry freeze to clear")
-        if not str(by).strip() or len(str(proof).strip()) < PROOF_TEXT_MIN:
-            raise BrokerError("guard", f"clear-entry-freeze needs --by and a non-empty --proof of at least "
-                              f"{PROOF_TEXT_MIN} characters (what was reconciled at IBKR)")
-        try:
-            prior = wil.read_freezes(path)
-        except Exception as e:  # noqa: BLE001 - cleared anyway: the operator reconciled
-            prior = {"unreadable": type(e).__name__}
-        wil.write_freezes(path, {})
-        return {"cleared": sorted(prior)}
+        """Security S1A: no free-text clear of a durable entry freeze in this release (Stage 2
+        item "entry-freeze clear with broker proof"). Always refuses."""
+        raise BrokerError("guard", "clear-entry-freeze is not available in this release: a durable entry freeze "
+                          "stays until a reviewed Stage 2 clear with broker proof")
 
     def _interlock_fault(self, why: str) -> None:
         self._interlock_hold = self._interlock_hold or why
@@ -498,7 +569,9 @@ class IbkrClient:
         if path is None:
             return
         try:
-            wil.write_state(path, wil.FAULT, why=why)
+            if wil.own_running(path, self._interlock_nonce):
+                wil.cas(path, str(self._interlock_nonce), wil.FAULT, why=why[:300])
+                self._interlock_armed = False
         except Exception:  # noqa: BLE001 - the armed "running" state already holds the next boot
             logger.exception("IBKR write interlock fault not saved (the armed state still holds a restart)")
 
@@ -529,8 +602,8 @@ class IbkrClient:
             path = wil.interlock_path(self.orders)
             self._interlock_hold = "the client is closing"
             try:
-                if path is not None:
-                    wil.write_state(path, wil.CLEAN)
+                if path is not None:       # only while this process still owns its RUNNING record
+                    wil.cas(path, str(self._interlock_nonce), wil.CLEAN)
                 self._interlock_armed = False
             except Exception:  # noqa: BLE001 - stays "running": the next boot holds
                 logger.exception("IBKR write interlock not set clean on close")
@@ -696,9 +769,26 @@ class IbkrClient:
                               "and escalate to the owner.", f"sell-reblocked:{got['ref']}")
         return got
 
+    def _release_held(self) -> str | None:
+        """Risk (9): no automatic or resolve SELL release (and no new write) unless this
+        process holds its own RUNNING interlock record, re-read now. Any change holds."""
+        path = wil.interlock_path(self.orders)
+        if path is None:
+            return None
+        if self._interlock_hold:
+            return self._interlock_hold
+        if not self._interlock_armed or not wil.own_running(path, self._interlock_nonce):
+            why = "the write interlock record changed or is not this process's own"
+            if self._interlock_armed:
+                self._interlock_hold = why
+                self._interlock_armed = False
+                self._page_interlock(why)
+            return why
+        return None
+
     def _latch_held(self) -> bool:
         """W8b-2/W8g: evidence not (yet) in the DB, or a failed write: no automatic release."""
-        if self._latch_failed:
+        if self._latch_failed or self._release_held():
             return True
         try:
             return bool(self.orders.pending_latches()) and bool(self.orders.replay_latches())
@@ -1951,8 +2041,8 @@ class IbkrClient:
             return out(str(e))
         await self._started()
         self.session.require_read("probe")
-        if self._interlock_hold:
-            return out(f"write interlock held ({self._interlock_hold})")
+        if held := self._release_held():
+            return out(f"write interlock held ({held})")
         if self.session.entry_blocks:
             return out("new trades are paused: " + "; ".join(sorted(self.session.entry_blocks)))
         await self._check_clock()
@@ -2213,9 +2303,11 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - unknown = refused
             rolled, rows = f"rollback check failed ({type(e).__name__})", []
         why = None
+        if op != "cancel":
+            self._release_held()           # risk: the durable record is re-read at every write boundary
         if self._interlock_hold and op != "cancel":
-            why = (f"write interlock held ({self._interlock_hold}): no new orders, stops or replaces until "
-                   "clear-write-interlock")
+            why = (f"write interlock held ({self._interlock_hold}): no new orders, stops or replaces in this "
+                   "process")
         elif rolled:
             why = f"{rolled}: no orders until an operator clear_rollback"
         elif any(r.get("client_order_id") == "*" for r in rows):    # orders_store.WHOLE_ACCOUNT
@@ -2520,7 +2612,12 @@ class IbkrClient:
             if refused:
                 proven = {}
             released = set()
+            if proven and (held_why := self._release_held()):
+                refused.append(f"write interlock held ({held_why})")
+                proven = {}
             for ref, why in proven.items():
+                if self._release_held():          # re-checked synchronously before each release write
+                    break
                 try:
                     self.orders.resolve_sell_intent(ref, why=why, at=datetime.now(timezone.utc))
                     released.add(ref)

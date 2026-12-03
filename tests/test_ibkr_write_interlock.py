@@ -3,14 +3,14 @@
 The interlock file next to the orders DB is armed ("running") at connect before any order
 write, and set "clean" only by a clean close with no failed sell-evidence write. Anything
 else holds every new order, stop and replace from the next boot (own cancels still go),
-until the offline operator verb clears it. Synthetic data only.
+with no tool clear in this release (the only clear is the bootstrap of a new empty epoch,
+tests/test_ibkr_bootstrap_interlock.py). Synthetic data only; the conftest fixture writes
+an explicit synthetic clean record for new stores.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
-
 import pytest
 
 from stock_agent.broker import BrokerError
@@ -18,18 +18,6 @@ from stock_agent.ibkr import write_interlock as wil
 from tests.test_ibkr_entry_fence import _alerts, _client, _exit
 from tests.test_ibkr_equity import _MARKER, _gateway_marker, run  # noqa: F401
 from tests.test_ibkr_n_rulings import _restart
-
-
-def dress_text(at, *, counts=(0, 0, 0), result="RESULT PASS", gen=1):
-    """A synthetic read-only dress-rehearsal output (scripts/ibkr_dress_rehearsal.py lines)."""
-    pos, opn, exe = counts
-    rows = [{"check": "started", "ok": True, "at": at.isoformat()},
-            {"check": "connect", "ok": True, "generation": gen, "ready": True},
-            {"check": "positions", "ok": True, "count": pos, "adapter_count": pos},
-            {"check": "open_orders", "ok": True, "count": opn, "adapter_count": opn},
-            {"check": "executions", "ok": True, "today": exe, "journal": exe, "unjournaled": 0},
-            {"check": "reconcile", "ok": True, "generation": gen, "reconciled": gen}]
-    return "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n" + result + "\n"
 
 
 def _path(c):
@@ -106,7 +94,7 @@ def test_a_sell_evidence_write_failure_writes_fault_and_a_failed_fault_write_sti
     run(go())
 
 
-@pytest.mark.parametrize("damage", ["missing", "garbage", "unknown"])
+@pytest.mark.parametrize("damage", ["missing", "garbage", "unknown", "v1", "no_nonce", "naive_at"])
 def test_a_missing_or_unreadable_interlock_with_history_holds(tmp_path, damage):
     async def go():
         ib, c = await _client(tmp_path, stage=2, lot=29)
@@ -116,12 +104,23 @@ def test_a_missing_or_unreadable_interlock_with_history_holds(tmp_path, damage):
             p.unlink()
         elif damage == "garbage":
             p.write_text("{not json")
+        elif damage == "unknown":
+            p.write_text(json.dumps({**json.loads(p.read_text()), "state": "ok"}))
+        elif damage == "v1":
+            p.write_text(json.dumps({"state": "clean", "at": "2026-12-01T00:00:00+00:00"}))
+        elif damage == "no_nonce":
+            p.write_text(json.dumps({k: v for k, v in json.loads(p.read_text()).items() if k != "nonce"}))
         else:
-            p.write_text(json.dumps({"state": "ok"}))
+            p.write_text(json.dumps({**json.loads(p.read_text()), "at": "2026-12-01T00:00:00"}))
+        before = p.read_bytes() if p.exists() else None
         c.aclose = lambda: c.session.aclose()
         c2 = await _restart(tmp_path, c, ib)
         try:
             assert c2._interlock_hold
+            rec, _ = wil.read_record(p)                  # an explicit HELD record, fresh nonce
+            assert rec["state"] == wil.HELD and wil.read_state(p)[1]
+            kept = [q.read_bytes() for q in p.parent.glob(p.name + ".prior-*")]
+            assert kept == ([] if before is None else [before])     # the old bytes are kept, not discarded
             with pytest.raises(BrokerError, match="write interlock"):
                 await c2.submit_order(_exit(29, "sa-exit-0001"))
             assert ib.placed == []
@@ -131,40 +130,7 @@ def test_a_missing_or_unreadable_interlock_with_history_holds(tmp_path, damage):
     run(go())
 
 
-def test_only_the_operator_verb_clears_the_interlock(tmp_path):
-    async def go():
-        ib, c = await _client(tmp_path, stage=2, lot=29)
-        c.aclose = c.session.aclose
-        c2 = await _restart(tmp_path, c, ib)
-        assert c2._interlock_hold
-        await c2.aclose()
-        c2.aclose = c2.session.aclose
-        c3 = await _restart(tmp_path, c2, ib)                  # a second restart: still held
-        assert c3._interlock_hold
-        for bad in (" ", "ok", "x" * 19):
-            with pytest.raises(BrokerError, match="non-empty --proof"):
-                c3.clear_write_interlock(by="operator", proof=bad, dress=dress_text(ib.now))
-        with pytest.raises(BrokerError, match="dress-output is required"):
-            c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)")
-        assert c3._interlock_hold                              # a refused clear changes nothing
-        got = c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)",
-                                       dress=dress_text(ib.now - timedelta(minutes=5), counts=(1, 1, 2)), now=ib.now)
-        assert got["write_interlock"] == wil.CLEAN and got["prior"] == wil.RUNNING
-        body = json.loads(_path(c3).read_text())
-        assert body["by"] == "operator" and "reconciled" in body["proof"]
-        await c3.aclose()
-        c4 = await _restart(tmp_path, c3, ib)
-        try:
-            assert c4._interlock_hold is None
-            await c4.submit_order(_exit(29, "sa-exit-0001"))
-            assert len(ib.placed) == 1
-        finally:
-            await c4.aclose()
-            c4.orders.close()
-    run(go())
-
-
-def test_an_entry_freeze_survives_restarts_until_the_operator_clears_it(tmp_path):
+def test_an_entry_freeze_survives_restarts_and_has_no_free_text_clear(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=2, lot=29)
         c.freeze_entries("probe_stop", "probe filled without a verified stop (test)")
@@ -172,10 +138,11 @@ def test_an_entry_freeze_survives_restarts_until_the_operator_clears_it(tmp_path
         assert "probe_stop" in c2.session.entry_blocks
         c3 = await _restart(tmp_path, c2, ib)
         assert "probe_stop" in c3.session.entry_blocks
-        assert c3.clear_entry_freeze(by="operator", proof="stop placed by hand at IBKR (test)") == {"cleared": ["probe_stop"]}
+        with pytest.raises(BrokerError, match="not available in this release"):     # security S1A
+            c3.clear_entry_freeze(by="operator", proof="stop placed by hand at IBKR (test)")
         c4 = await _restart(tmp_path, c3, ib)
         try:
-            assert "probe_stop" not in c4.session.entry_blocks
+            assert "probe_stop" in c4.session.entry_blocks
         finally:
             await c4.aclose()
             c4.orders.close()
@@ -232,6 +199,8 @@ eq._MARKER["path"] = write_marker(Path(sys.argv[3]))
 
 async def main():
     ib, c = make()
+    from stock_agent.ibkr import write_interlock as wil
+    wil.write_state(Path(sys.argv[1] + ".write-interlock"), wil.CLEAN, by="test-fixture")   # synthetic
     c.orders = SqliteOrderStore(sys.argv[1])
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -282,37 +251,9 @@ def test_a_real_sigterm_stop_is_clean_and_a_sigkill_holds(tmp_path, sig):
         assert wil.read_state(p)[1] and "did not close cleanly" in wil.read_state(p)[1]
 
 
-# ================================================================ lead ruling: the dress-bound clear
-
-NOW = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)                  # 10:00 NY
-
-
-@pytest.mark.parametrize("bad,why", [
-    (dress_text(NOW, result="RESULT FAIL"), "RESULT PASS"),
-    (dress_text(NOW - timedelta(hours=13)), "not from today"),
-    (dress_text(NOW + timedelta(seconds=5)), "not from today"),
-    (dress_text(datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)), "not from today"),
-    (dress_text(NOW, gen=0), "reconciled generation"),
-    (dress_text(NOW).replace('"check": "started", ', '"check": "begun", '), "no started time"),
-    (dress_text(NOW).replace('"check": "positions", "count": 0, "ok": true', '"check": "positions", "count": 0, "ok": false'),
-     "positive answers"),
-    (dress_text(NOW, counts=(0, 1, 0)), "zero open orders"),
-    (dress_text(NOW, counts=(1, 0, 0)), "zero open orders"),
-    (dress_text(NOW, counts=(0, 0, 1)), "zero open orders"),
-])
-def test_a_bootstrap_clear_binds_a_flat_dress_rehearsal_of_today(bad, why):
-    with pytest.raises(ValueError, match=why):
-        wil.check_dress(bad, NOW, bootstrap=True)
-    got = wil.check_dress(dress_text(NOW - timedelta(hours=1)), NOW, bootstrap=True)
-    import hashlib
-    assert got["sha256"] == hashlib.sha256(dress_text(NOW - timedelta(hours=1)).encode()).hexdigest()
-    assert got["open_orders"] == got["positions"] == got["executions_today"] == 0 and got["generation"] == 1
-    assert wil.check_dress(dress_text(NOW, counts=(1, 1, 3)), NOW, bootstrap=False)["executions_today"] == 3
-
-
-def test_a_held_interlock_refuses_prepare_probe_but_not_offline_stage_actions(tmp_path):
-    """Lead: approve-probe / declare-resubmit-off are offline state changes and still work
-    while held; prepare_probe (the only probe send path) refuses."""
+def test_a_held_interlock_refuses_prepare_probe(tmp_path):
+    """prepare_probe (the only probe send path) refuses while held (the operator's
+    approve-probe refuses too: tests/test_ibkr_operator.py)."""
     from tests.test_ibkr_entry_fence import _ticket
     from tests.test_ibkr_probe_send import _quote
 
