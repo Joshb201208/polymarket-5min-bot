@@ -509,22 +509,113 @@ def test_close_record_extra_or_missing_key_is_hold():
 
 # --- P1 / P3 (option_probe.py) ----------------------------------------------------------------
 
-PROOF = {"by": "josh", "at": "2026-12-08T17:00:00+00:00", "open_orders": "none", "completed_orders": "none",
-         "executions": "none", "positions": "none"}
+T0 = "2026-12-08T17:00:00+00:00"
+T1 = "2026-12-08T17:00:31+00:00"
+T2 = "2026-12-08T17:01:00+00:00"
+ALL_OK = dict.fromkeys(h.CLEAR_READ_SOURCES, True)
 
 
-def test_clear_no_send_refused_once_an_id_is_bound_or_the_lane_was_sent():
-    held = _lane("hold")                                  # pending_send -> hold, order_id bound in consume
-    with pytest.raises(ValueError, match="clear_no_send is refused"):
-        op.operator_action(held, clear_no_send=PROOF)
+def fill(contract, *, ref="", oid=0, cid=0):
+    return NS(contract=contract, execution=NS(orderRef=ref, orderId=oid, clientId=cid, permId=0))
+
+
+def unrelated_trade(cid=3):
+    o = Order(action="BUY", totalQuantity=100.0, orderType="LMT", lmtPrice=10.0, orderRef="sa-stock-1",
+              account=ACCT, orderId=12, clientId=cid)                      # same orderId NUMBER, other client
+    return trade(Contract(secType="STK", symbol="XYZ", conId=999), o)
+
+
+def cread(lane, at, *, open_trades=(), completed=(), fills=(), positions=(), complete=None, fresh=True):
+    return h.clear_read(lane, at=at, account=ACCT, fresh_connection=fresh, complete=ALL_OK if complete is None
+                        else complete, open_trades=list(open_trades), completed_trades=list(completed),
+                        fills=list(fills), positions=list(positions))
+
+
+def xproof(lane, r1=None, r2=None, *, at=T2, gateway="gateway up; marker run-1"):
+    return h.clear_no_send_proof(lane, [r1 or cread(lane, T0), r2 or cread(lane, T1)], by="josh", at=at,
+                                 gateway=gateway)
+
+
+def test_x3a_crash_after_consume_before_place_order_clears_on_two_clean_reads():
+    held = _lane("hold")                     # consume bound orderId 12 / client 7; crash before placeOrder
+    assert held["order_id"] == 12 and held["perm_id"] is None and held["sent_ever"] is False
+    noise = [unrelated_trade(), unrelated_trade(cid=9)]                # orderId 12 under OTHER clients
+    r = cread(held, T0, open_trades=noise, positions=[pos(LONG, 0.0), pos(999, 5.0), pos(SHORT, 1.0, account="U9")])
+    assert r.problem == "", r.problem
+    cleared = op.operator_action(held, clear_no_send=xproof(held, r))
+    assert cleared["status"] == "cleared_no_send" and cleared["status"] not in op.LIVE     # M9a lifts
+    row = cleared["history"][-1]
+    assert row["outcome"] == "cleared_no_send" and row["by"] == "josh" and row["gateway"].startswith("gateway")
+    assert row["read1_digest"] != row["read2_digest"] and row["order_id"] == "12"
+    assert op.load(op.dump(cleared))["status"] == "cleared_no_send"
+    with pytest.raises(ValueError):                                       # O2: no replacement from here
+        op.operator_action(cleared, approve=dict(cleared["history"][-1]))
+    with pytest.raises(ValueError, match="only a held"):
+        op.operator_action(cleared, clear_no_send=xproof(held))
+
+
+@pytest.mark.parametrize("kw", [
+    dict(open_trades=[trade(Contract(secType="STK", symbol="XYZ", conId=999),
+                            Order(orderRef=REF, orderId=5, clientId=3, action="BUY", totalQuantity=1.0))]),
+    dict(open_trades=[trade(bag(OPEN_LEGS), Order(orderRef="manual", orderId=5, clientId=3, action="BUY",
+                                                  totalQuantity=1.0))]),     # another client, our legs
+    dict(open_trades=[trade(Contract(secType="STK", symbol="XYZ", conId=999),
+                            Order(orderRef="x", orderId=12, clientId=7, action="BUY", totalQuantity=1.0))]),
+    dict(completed=[trade(bag(OPEN_LEGS), Order(orderRef=REF, action="BUY", totalQuantity=1.0))]),
+    dict(fills=[fill(Contract(secType="OPT", conId=SHORT), ref="", oid=77, cid=3)]),   # execution on one leg
+    dict(fills=[fill(Contract(secType="STK", conId=999), oid=12, cid=7)]),
+    dict(fills=[fill(Contract(secType="STK", conId=999), ref=REF)]),
+    dict(positions=[pos(LONG, 1.0)]),
+    dict(positions=[pos(SHORT, -1.0)]),
+    dict(positions=[NS(account=None, contract=NS(conId=LONG), position=0.0)]),
+    dict(complete=dict(ALL_OK, executions=False)),
+    dict(complete={k: True for k in h.CLEAR_READ_SOURCES[:3]}),
+    dict(fresh=False),
+])
+def test_x3a_refuses_on_any_trace_or_partial_read(kw):
+    held = _lane("hold")
+    bad = cread(held, T0, **kw)
+    assert bad.problem
+    with pytest.raises(ValueError, match="not clean"):
+        xproof(held, bad)
+    with pytest.raises(ValueError, match="not clean"):
+        xproof(held, None, cread(held, T1, **kw))
+
+
+def test_x3a_needs_two_reads_30s_apart_fresh_and_an_audit_row():
+    held = _lane("hold")
+    r0 = cread(held, T0)
+    with pytest.raises(ValueError, match="exactly two"):
+        h.clear_no_send_proof(held, [r0], by="josh", at=T2, gateway="up")
+    with pytest.raises(ValueError, match="30 s"):
+        xproof(held, r0, cread(held, "2026-12-08T17:00:29+00:00"))
+    with pytest.raises(ValueError, match="30 s"):
+        xproof(held, cread(held, T1), r0)                                  # out of order
+    with pytest.raises(ValueError, match="10 minutes"):
+        xproof(held, at="2026-12-08T17:11:00+00:00")
+    with pytest.raises(ValueError, match="10 minutes"):
+        xproof(held, at=T0)
+    with pytest.raises(ValueError, match="UTC"):
+        xproof(held, cread(held, "2026-12-08T12:00:00-05:00"))
+    with pytest.raises(ValueError, match="Gateway"):
+        xproof(held, gateway=" ")
+    with pytest.raises(ValueError, match="different"):
+        xproof(held, cread(dict(held, order_id=13), T0))
+    with pytest.raises(ValueError, match="ClearProof"):                  # raw dicts / hand-made: refused
+        op.operator_action(held, clear_no_send={"by": "josh", "at": T2})
+    with pytest.raises(ValueError, match="ClearProof"):
+        op.operator_action(held, clear_no_send=h.ClearProof(by="josh", at=T2, gateway="up", reads=(r0, r0)))
+
+
+def test_clear_no_send_refused_once_confirmed_or_sent():
+    held = _lane("hold")
+    p = xproof(held)
     after_open = op.transition(_lane("open"), "hold", ref=REF)
     with pytest.raises(ValueError, match="clear_no_send is refused"):
-        op.operator_action(after_open, clear_no_send=PROOF)
-    unbound = dict(held, order_id=None, client_id=None)   # a hold with no broker id ever bound
-    assert op.operator_action(unbound, clear_no_send=PROOF)["status"] == "cleared_no_send"
-    for bad in (dict(unbound, sent_ever=True), dict(unbound, perm_id=42)):
-        with pytest.raises(ValueError):
-            op.operator_action(bad, clear_no_send=PROOF)
+        op.operator_action(after_open, clear_no_send=p)
+    for bad in (dict(held, sent_ever=True), dict(held, perm_id=42)):
+        with pytest.raises(ValueError, match="clear_no_send is refused"):
+            op.operator_action(bad, clear_no_send=p)
 
 
 def test_load_rejects_inconsistent_ids_and_sent_ever():

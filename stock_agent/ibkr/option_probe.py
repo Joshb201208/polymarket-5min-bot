@@ -372,7 +372,6 @@ _TRANSITIONS = {
     "open": {"sent", "hold"},
     "closed": {"sent", "open", "hold"},
 }
-CLEAR_PROOF_KEYS = ("by", "at", "open_orders", "completed_orders", "executions", "positions")
 
 
 def fresh_state() -> dict[str, Any]:
@@ -474,7 +473,7 @@ def transition(lane: dict[str, Any], to: str, *, ref: str, perm_id: int | None =
 
 
 def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None = None, revoke: bool = False,
-                    clear_no_send: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                    clear_no_send: Any = None) -> dict[str, Any]:
     """approve-option-probe / revoke-option-probe / audited clear. Every approve or revoke
     bumps ticket_rev. A replacement ticket only from not_sent_recheck_failed, at most once
     (O2); the clear (X3) never re-arms."""
@@ -500,22 +499,19 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
         # turns it into hold at restart (operator process never clears a live send).
         if lane["status"] != "hold" or lane["record"] is None:
             raise ValueError("only a held option probe can be cleared")
-        if lane.get("perm_id") is not None or lane.get("order_id") is not None or lane.get("sent_ever") is not False:
-            # P1: once a broker id is bound or the lane ever reached sent/open, "no send"
-            # cannot be proven by empty reads (they roll over); resolve by identity instead
-            raise ValueError("the option probe has a bound broker id or was sent; clear_no_send is refused")
-        proof = {k: str(clear_no_send.get(k) or "").strip() for k in CLEAR_PROOF_KEYS}
-        try:
-            at = datetime.fromisoformat(proof["at"])
-        except ValueError:
-            at = None
-        if at is None or at.tzinfo is None or at.utcoffset() != timedelta(0):
-            raise ValueError("the clear 'at' must be a UTC ISO timestamp with a time zone")
-        if set(clear_no_send) != set(CLEAR_PROOF_KEYS) or not all(proof.values()) \
-                or any(proof[k] != "none" for k in CLEAR_PROOF_KEYS[2:]):
-            raise ValueError(f"the clear needs {list(CLEAR_PROOF_KEYS)} with every broker read = 'none'")
+        if lane.get("perm_id") is not None or lane.get("sent_ever") is not False:
+            # P1: once the broker confirmed an id or the lane ever reached sent/open, "no
+            # send" cannot be proven by empty reads; resolve by the lifecycle instead. A
+            # locally pre-allocated order_id (P2a, never proven on the wire) is X3a-clearable.
+            raise ValueError("the option probe has a broker-confirmed id or was sent; clear_no_send is refused")
+        from stock_agent.ibkr import option_probe_hooks as hooks  # local: hooks imports this module
+        bad = hooks.clear_proof_problem(lane, clear_no_send)
+        if bad:
+            raise ValueError(bad)
         new.update(status="cleared_no_send",
-                   history=[*lane["history"], dict(lane["record"], outcome="cleared_no_send", **proof)])
+                   history=[*lane["history"], dict(lane["record"], outcome="cleared_no_send",
+                                                   order_id=str(lane.get("order_id")),
+                                                   client_id=str(lane.get("client_id")), **clear_no_send.audit())])
     return new
 
 
@@ -564,7 +560,7 @@ def load(text: str | None) -> dict[str, Any]:
                                                                "cleared_no_send")) \
             or (st["sent_ever"] and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
                                                      "cleared_no_send")) \
-            or (st["order_id"] is not None and st["status"] in ("idle", "cleared_no_send")) \
+            or (st["order_id"] is not None and st["status"] == "idle") \
             or (st["status"] in ("sent", "open") and not st["sent_ever"]) \
             or (st["sent_ever"] and st["order_id"] is None):
         raise ValueError("option probe state is inconsistent")

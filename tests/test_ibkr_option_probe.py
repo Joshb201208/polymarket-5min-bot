@@ -264,26 +264,18 @@ def test_one_replacement_only_from_not_sent():
         op.operator_action(ns2, approve=ticket())
 
 
-def test_audited_clear_needs_every_read_none_and_never_rearms():
+def test_audited_clear_needs_a_minted_x3a_proof_and_only_from_hold():
+    # the X3a proof itself is tested with SDK objects in test_ibkr_option_probe_hooks.py
     _, lane = consumed()
     held = op.on_load(lane)
-    proof = {"by": "josh", "at": "2026-12-08T17:00:00+00:00", "open_orders": "none", "completed_orders": "none",
-             "executions": "none", "positions": "none"}
-    with pytest.raises(ValueError, match="'none'"):
-        op.operator_action(held, clear_no_send=dict(proof, executions="1 fill"))
-    for at in ("yesterday", "2026-12-08T17:00:00", "2026-12-08T12:00:00-05:00"):
-        with pytest.raises(ValueError, match="UTC ISO"):
-            op.operator_action(held, clear_no_send=dict(proof, at=at))
-    with pytest.raises(ValueError, match="'none'"):
-        op.operator_action(held, clear_no_send={k: v for k, v in proof.items() if k != "positions"})
-    cleared = op.operator_action(held, clear_no_send=proof)
-    assert cleared["status"] == "cleared_no_send" and cleared["history"][-1]["executions"] == "none"
-    with pytest.raises(ValueError):
-        op.operator_action(cleared, approve=ticket())
+    old = {"by": "josh", "at": "2026-12-08T17:00:00+00:00", "open_orders": "none", "completed_orders": "none",
+           "executions": "none", "positions": "none"}
+    with pytest.raises(ValueError, match="ClearProof"):
+        op.operator_action(held, clear_no_send=old)                         # operator-typed 'none' is not proof
     with pytest.raises(ValueError, match="only a held"):
-        op.operator_action(op.transition(_bound(lane), "sent", ref=REF), clear_no_send=proof)
+        op.operator_action(op.transition(_bound(lane), "sent", ref=REF), clear_no_send=old)
     with pytest.raises(ValueError, match="only a held"):
-        op.operator_action(lane, clear_no_send=proof)            # pending_send may be in flight
+        op.operator_action(lane, clear_no_send=old)            # pending_send may be in flight
 
 
 def test_perm_id_binds_once():

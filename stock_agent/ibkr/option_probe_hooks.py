@@ -8,10 +8,12 @@ input = not exempt / not permitted (fail closed).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -582,3 +584,169 @@ __all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", 
            "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
            "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]
+
+
+# ------------------------------------------------------------------ X3a audited clear of an OPEN-lane hold
+CLEAR_READ_SOURCES = ("open_orders", "completed_orders", "executions", "positions")
+CLEAR_MIN_GAP_S = 30
+CLEAR_MAX_AGE_S = 600       # the first read may be at most 10 min old when the clear is written
+
+
+def _utc(v: Any) -> datetime | None:
+    if type(v) is not str:
+        return None
+    try:
+        t = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None and t.utcoffset() == timedelta(0) else None
+
+
+def _touches(c: Any, legs: tuple[int, int]) -> bool | None:
+    """True if a contract is (or has a combo leg on) either probe leg conId; None if unreadable."""
+    try:
+        cons = [getattr(c, "conId", 0)] + [cl.conId for cl in (getattr(c, "comboLegs", None) or [])]
+    except Exception:  # noqa: BLE001
+        return None
+    if any(type(x) is not int for x in cons):
+        return None
+    return any(x in legs for x in cons)
+
+
+@dataclass(frozen=True)
+class ClearRead:
+    at: str
+    digest: str
+    problem: str            # '' = clean
+    ref: str
+    order_id: int | None
+    client_id: int | None
+    _mint: object = field(default=None, repr=False, compare=False)
+
+
+def clear_read(lane: Mapping[str, Any], *, at: str, account: str, fresh_connection: bool,
+               complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
+               fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
+    """One X3a proof read (all-client: reqAllOpenOrders, reqCompletedOrders(apiOnly=False),
+    reqExecutions with an empty filter, reqPositions) on a fresh connection. Clean only if
+    every source completed and NOTHING carries our orderRef, our pre-allocated orderId under
+    our clientId, or either leg conId, and both legs are exactly zero in ``account``."""
+    r = lane.get("record") or {}
+    ref, oid, cid, legs = _str(r.get("ref")), _pos_int(lane.get("order_id")), _client(lane.get("client_id")), \
+        op._pins(lane)  # noqa: SLF001
+    problems: list[str] = []
+    counts: dict[str, int] = {}
+    if _utc(at) is None:
+        problems.append("read 'at' is not a UTC ISO timestamp")
+    if fresh_connection is not True:
+        problems.append("read not on a fresh connection")
+    if not isinstance(complete, Mapping) or set(complete) != set(CLEAR_READ_SOURCES) \
+            or any(complete[k] is not True for k in CLEAR_READ_SOURCES):
+        problems.append("a proof read failed, was partial or timed out")
+    if not ref or legs is None or type(account) is not str or not account:
+        problems.append("lane record / account unreadable")
+        legs = (-1, -1)
+
+    def orders(name: str, rows: Iterable[Any], *, by_order_id: bool) -> None:
+        n = 0
+        try:
+            for t in rows:
+                n += 1
+                o = t.order
+                if _str(getattr(o, "orderRef", "")) == ref:
+                    problems.append(f"{name}: a row carries our orderRef")
+                if by_order_id and oid is not None and getattr(o, "orderId", None) == oid \
+                        and getattr(o, "clientId", None) == cid:
+                    problems.append(f"{name}: our pre-allocated orderId under our clientId")
+                hit = _touches(t.contract, legs)
+                if hit is not False:
+                    problems.append(f"{name}: a row is on a probe leg conId (or unreadable)")
+        except Exception:  # noqa: BLE001
+            problems.append(f"{name}: unreadable")
+        counts[name] = n
+
+    orders("open_orders", open_trades, by_order_id=True)
+    orders("completed_orders", completed_trades, by_order_id=False)   # ib_async: no orderId there
+    n = 0
+    try:
+        for f in fills:
+            n += 1
+            e = f.execution
+            if _str(getattr(e, "orderRef", "")) == ref:
+                problems.append("executions: a fill carries our orderRef")
+            if oid is not None and getattr(e, "orderId", None) == oid and getattr(e, "clientId", None) == cid:
+                problems.append("executions: a fill for our pre-allocated orderId under our clientId")
+            if _touches(f.contract, legs) is not False:
+                problems.append("executions: a fill on a probe leg conId (or unreadable)")
+    except Exception:  # noqa: BLE001
+        problems.append("executions: unreadable")
+    counts["executions"] = n
+    n = 0
+    try:
+        for p in positions:
+            n += 1
+            acct, con = getattr(p, "account", None), getattr(p.contract, "conId", None)
+            if type(acct) is not str or not acct or type(con) is not int:
+                problems.append("positions: a row is unreadable")
+                continue
+            if acct == account and con in legs and _qty(getattr(p, "position", None)) != 0:
+                problems.append("positions: a probe leg is not exactly zero")
+    except Exception:  # noqa: BLE001
+        problems.append("positions: unreadable")
+    counts["positions"] = n
+    digest = hashlib.sha256(json.dumps({"at": at, "account": account, "ref": ref, "order_id": oid,
+                                        "client_id": cid, "legs": list(legs), "counts": counts,
+                                        "problems": problems}, sort_keys=True).encode()).hexdigest()
+    return ClearRead(at=at if isinstance(at, str) else "", digest=digest, problem="; ".join(problems), ref=ref,
+                     order_id=oid, client_id=cid, _mint=_MINT)
+
+
+@dataclass(frozen=True)
+class ClearProof:
+    by: str
+    at: str
+    gateway: str
+    reads: tuple[ClearRead, ClearRead]
+    _mint: object = field(default=None, repr=False, compare=False)
+
+    def audit(self) -> dict[str, str]:
+        return {"by": self.by, "at": self.at, "gateway": self.gateway,
+                "read1_at": self.reads[0].at, "read1_digest": self.reads[0].digest,
+                "read2_at": self.reads[1].at, "read2_digest": self.reads[1].digest}
+
+
+def clear_proof_problem(lane: Mapping[str, Any], proof: Any) -> str:
+    """'' if ``proof`` satisfies X3a for this lane; else why the clear is refused."""
+    if not isinstance(proof, ClearProof) or proof._mint is not _MINT:
+        return "the clear needs a ClearProof from clear_no_send_proof"
+    r = lane.get("record") or {}
+    if len(proof.reads) != 2 or not all(isinstance(x, ClearRead) and x._mint is _MINT for x in proof.reads):
+        return "the clear needs exactly two adapter-built proof reads"
+    for x in proof.reads:
+        if x.problem:
+            return f"proof read at {x.at!r} not clean: {x.problem}"
+        if x.ref != r.get("ref") or x.order_id != _pos_int(lane.get("order_id")) \
+                or x.client_id != _client(lane.get("client_id")):
+            return "a proof read is for a different ref / orderId / clientId"
+    t1, t2, now = _utc(proof.reads[0].at), _utc(proof.reads[1].at), _utc(proof.at)
+    if None in (t1, t2, now):
+        return "proof timestamps must be UTC ISO"
+    if (t2 - t1).total_seconds() < CLEAR_MIN_GAP_S:
+        return f"the two proof reads must be at least {CLEAR_MIN_GAP_S} s apart, in order"
+    if now < t2 or (now - t1).total_seconds() > CLEAR_MAX_AGE_S:
+        return "the clear must follow the reads within 10 minutes"
+    if not proof.by.strip() or not proof.gateway.strip():
+        return "the clear needs the operator and the Gateway / marker state"
+    return ""
+
+
+def clear_no_send_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, by: str, at: str,
+                        gateway: str) -> ClearProof:
+    rs = tuple(reads)
+    p = ClearProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
+                   gateway=gateway if type(gateway) is str else "",
+                   reads=rs if len(rs) == 2 else (), _mint=_MINT)  # type: ignore[arg-type]
+    bad = clear_proof_problem(lane, p)
+    if bad:
+        raise ValueError(bad)
+    return p
