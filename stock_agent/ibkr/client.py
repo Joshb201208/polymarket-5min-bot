@@ -131,7 +131,24 @@ def _default_order_store(config: Any) -> Any:
         from stock_agent.ibkr.orders_store import make_order_store  # type: ignore[attr-defined]
     except ImportError:
         return MemoryOrderStore()
-    return make_order_store(config)
+    try:
+        return make_order_store(config)
+    except Exception as e:  # noqa: BLE001 - T4: the client will not start, with an alert at connect
+        logger.critical("IBKR orders DB unavailable: %s", type(e).__name__)
+        return UnavailableOrderStore(f"{type(e).__name__}: {e}")
+
+
+class UnavailableOrderStore:
+    """T4: the orders DB could not be opened (e.g. read-only). Every use raises, and
+    connect() alerts and refuses to start, so nothing is ever sent without it."""
+
+    persistent = True
+
+    def __init__(self, reason: str) -> None:
+        self.unavailable = reason
+
+    def __getattr__(self, name: str) -> Any:
+        raise OSError(f"IBKR orders DB unavailable ({self.unavailable})")
 
 
 # ib_async 2.1.0's reqAccountSummaryAsync tags without DayTradesRemainingT+1..T+4, plus the
@@ -165,8 +182,21 @@ HOLD_BOOK_KEY = "ibkr_hold_book"
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 # M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
 _PROVEN_TERMINAL = frozenset({"Filled", "Cancelled", "ApiCancelled"})
+# T1: a sell whose intent could not be saved is retried: 3 attempts, about 2 s in all
+# (2 pauses + 3 x orders_store.BUSY_TIMEOUT_S)
+SELL_SAVE_ATTEMPTS = 3
+SELL_SAVE_PAUSE_S = 0.7
 PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
 PERMIT_BUDGET_S = 20.0
+
+
+def _last_code(t: Any) -> int:
+    log = list(getattr(t, "log", []) or [])
+    return int(getattr(log[-1], "errorCode", 0) or 0) if log else 0
+
+
+class _NotSaved(BrokerError):
+    """The id map / sell reservation write failed: known not sent."""
 
 
 class IbkrClient:
@@ -255,6 +285,19 @@ class IbkrClient:
             await self.session.connect()  # also runs a pending resync inline (bounded)
 
     async def connect(self) -> bool:
+        if why := getattr(self.orders, "unavailable", None):
+            self.session._say("critical", "IBKR orders DB unavailable: client not started",
+                              f"{why}. No orders, cancels or exits are sent by the bot (resting stops at IBKR "
+                              "stay); fix the file (permissions / disk) and restart.", "orders-db")
+            return False
+        try:
+            rolled = getattr(self.orders, "fence_rollback", lambda: None)()
+        except Exception as e:  # noqa: BLE001 - unknown = rolled back
+            rolled = f"high-water check failed ({type(e).__name__})"
+        if rolled:   # T2(b): fence_state reads stage 1 / no ticket and debits refuse until cleared
+            self.session._say("critical", "IBKR orders DB rolled back: forced stage 1",
+                              f"{rolled}. New entries are at stage 1 with no ticket until an operator "
+                              "clear_rollback stage action; exits still go.", "orders-rollback")
         return await self.session.connect()
 
     async def aclose(self) -> None:
@@ -347,8 +390,13 @@ class IbkrClient:
     async def _refresh_open(self) -> list[Any]:
         """Server re-read of every open order in the account (all clients; does not bind):
         https://interactivebrokers.github.io/tws-api/open_orders.html"""
-        trades = await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders")
         gen = self.session.connection_generation
+        # T3/M8a: orders whose IBKR 202 "Order Canceled" had arrived BEFORE this request; one
+        # this read then does not list is proven cancelled (see _broker_terminal)
+        had_202 = [t for t in self.ib.trades() if _last_code(t) == 202]
+        trades = await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders")
+        listed = {order_id_of(t.order, t.orderStatus) for t in trades or []}
+        self._cancel_proof = (gen, {id(t) for t in had_202 if order_id_of(t.order, t.orderStatus) not in listed})
         out = []
         for t in trades or []:
             if not self._in_account(t.order):
@@ -1381,8 +1429,23 @@ class IbkrClient:
         sell = req.side == "sell"      # M1: a sell is only ever a reduction (no shorts in scope)
         if not sell:
             await self._renew_permit()  # outside the write lock (it may wait for a settle)
-        async with self._write_lock:
-            sent = await self._submit_stock_locked(req, sell=sell, skip_guard=skip_guard)
+        for attempt in range(1, (SELL_SAVE_ATTEMPTS if sell else 1) + 1):
+            try:
+                async with self._write_lock:
+                    sent = await self._submit_stock_locked(req, sell=sell, skip_guard=skip_guard)
+                break
+            except _NotSaved as e:
+                # T1: a protective exit refused because its sell intent could not be saved
+                # (e.g. a locked orders DB) is retried, bounded (about 2 s in all), with every
+                # check re-run; never sent without the intent; then an alert
+                if not sell or attempt == SELL_SAVE_ATTEMPTS:
+                    if sell:
+                        self.session._say("critical", f"IBKR {req.symbol} exit not sent: orders DB not writable",
+                                          f"{req.client_order_id}: {e.message} after {attempt} attempts; nothing "
+                                          "sent, any resting stop stays; check the orders DB",
+                                          f"sell-save:{req.client_order_id}")
+                    raise
+                await asyncio.sleep(SELL_SAVE_PAUSE_S)
         if not isinstance(sent, tuple):
             return sent
         return await self._await_ack(*sent)
@@ -1431,13 +1494,19 @@ class IbkrClient:
             raise
         return held
 
-    @staticmethod
-    def _broker_terminal(t: Any) -> bool:
+    def _broker_terminal(self, t: Any) -> bool:
         """Terminal on broker evidence only: the server's own last status, never ib_async's
-        local Cancelled after an error, and never mere absence from an open-order list."""
+        local Cancelled after any other error, and never mere absence from an open-order
+        list. A cancel IBKR confirms with its error 202 ("Order Canceled"), which ib_async
+        records as an error entry, counts once a server open-orders read on this
+        connection, taken after that 202, no longer lists the order."""
         st = server_status(t)
-        return (st in _PROVEN_TERMINAL and not locally_cancelled_after_error(t)
-                and str(getattr(t.orderStatus, "status", "")) == st)
+        status = str(getattr(t.orderStatus, "status", ""))
+        if st in _PROVEN_TERMINAL and not locally_cancelled_after_error(t) and status == st:
+            return True
+        gen, ids = getattr(self, "_cancel_proof", (None, set()))
+        return (status == "Cancelled" and _last_code(t) == 202 and gen == self.session.connection_generation
+                and id(t) in ids)
 
     def _terminal_proof(self, ref: str, con_id: int) -> str | None:
         """M8a: the proof that releases a sell reservation, tied to the same broker order
@@ -1480,6 +1549,11 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - unknown = no send
             raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
                               path="ibkr:submit") from e
+        if any(sym == symbol for sym, _q, _c in intents.values()):
+            try:
+                await self._refresh_open()     # a server read after any 202 cancel (see _broker_terminal)
+            except Exception as e:  # noqa: BLE001 - no read = no 202 proof (fail closed)
+                logger.info("IBKR open-order read for sell proof failed: %s", e)
         proven = {ref: why for ref, (sym, _q, con) in intents.items()
                   if sym == symbol and (why := self._terminal_proof(ref, con))}
         held = await self.own_held_qty(symbol)     # newly requested, after the proof
@@ -1741,7 +1815,7 @@ class IbkrClient:
                 kw["qty"] = qty
             self.orders.record_intent(cid, **kw)
         except Exception as e:  # noqa: BLE001 - write failure (e.g. a locked DB) = no send
-            raise BrokerError("guard", f"IBKR order id map / sell reservation not saved ({type(e).__name__}); "
+            raise _NotSaved("guard", f"IBKR order id map / sell reservation not saved ({type(e).__name__}); "
                               "not sent",
                               path=f"ibkr:{op}") from e
 
@@ -1763,6 +1837,8 @@ class IbkrClient:
         trade = self._own_trade(order_id, "cancel")
         if self._view(trade).is_terminal and not locally_cancelled_after_error(trade):
             return
+        if getattr(trade.contract, "secType", "") == "STK" and trade.order.action == "SELL":
+            await self._sell_write_ready(trade.order.orderRef or order_id)
         self._final_admission(gen, "cancel", risk_reducing=True)
         self.ib.cancelOrder(trade.order)
 
@@ -1848,13 +1924,51 @@ class IbkrClient:
         return n_log
 
     async def wait_terminal(self, order_id: str, *, timeout_s: float, poll_s: float = 2.0) -> BrokerOrder:
+        """T3: an own stock SELL is terminal here only with M8a proof (broker terminal for
+        that order, every share reconciled, a fresh positions read: its sell reservation
+        released); until then it reads "pending_proof", so the caller sends no next SELL."""
         waited = 0.0
-        order = await self.get_order(order_id)
+        order = await self._proven(order_id, await self.get_order(order_id))
         while not order.is_terminal and waited < timeout_s:
             await asyncio.sleep(poll_s)
             waited += poll_s
-            order = await self.get_order(order_id)
+            order = await self._proven(order_id, await self.get_order(order_id))
         return order
+
+    async def _proven(self, order_id: str, order: BrokerOrder) -> BrokerOrder:
+        if not order.is_terminal or order.side != "sell" or _OCC_RE.match(order.symbol or ""):
+            return order
+        trade = self._find(order_id)
+        ref = (trade.order.orderRef or "") if trade is not None else order.client_order_id
+        pending = order.model_copy(update={"status": "pending_proof"})
+        try:
+            if ref not in self.orders.open_sell_intents():
+                return order
+            async with self._write_lock:
+                await self._settle_sells(order.symbol)
+            return pending if ref in self.orders.open_sell_intents() else order
+        except Exception as e:  # noqa: BLE001 - unknown = not proven
+            logger.info("IBKR %s sell proof not available yet: %s", ref, e)
+            return pending
+
+    async def _sell_write_ready(self, ref: str) -> None:
+        """T1: an own SELL (a resting stop, a working exit) is cancelled only when the orders
+        DB can take the next sell intent now (bounded retry); otherwise it stays resting."""
+        probe = getattr(self.orders, "write_probe", None)
+        if probe is None:
+            return
+        for attempt in range(1, SELL_SAVE_ATTEMPTS + 1):
+            try:
+                probe()
+                return
+            except Exception as e:  # noqa: BLE001
+                if attempt == SELL_SAVE_ATTEMPTS:
+                    self.session._say("critical", "IBKR sell not cancelled: orders DB not writable",
+                                      f"{ref}: {type(e).__name__} after {attempt} attempts; the resting SELL "
+                                      "stays in place; check the orders DB", f"sell-save:cancel:{ref}")
+                    raise BrokerError("guard", f"IBKR orders DB not writable ({type(e).__name__}); {ref} stays "
+                                      "resting (not cancelled)", path="ibkr:cancel") from e
+                await asyncio.sleep(SELL_SAVE_PAUSE_S)
 
     # ------------------------------------------------------------ protective stops (I23)
 

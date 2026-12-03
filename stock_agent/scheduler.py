@@ -367,6 +367,14 @@ class StockAgentScheduler:
         else:
             logger.log(logging.WARNING if severity != "info" else logging.INFO, "%s: %s", title, body)
 
+    def _wire_broker_alerts(self) -> None:
+        """T1/T4: the IBKR session's own alerts (orders DB, rollback, markers) reach the
+        alert service instead of the log only."""
+        session = getattr(self.broker, "session", None)
+        if session is not None and hasattr(session, "alert") and session.alert is None:
+            session.alert = lambda severity, title, body, key: self._queue_ledger_alert(
+                severity, title, body, key=key)
+
     def _queue_ledger_alert(self, severity: str, title: str, body: str, *, key: str | None = None) -> None:
         if isinstance(self.alerts, AlertService):
             self.alerts.alert(severity, title, body, key=key)
@@ -1274,6 +1282,7 @@ class StockAgentScheduler:
         if self._session_broker():
             if set_write_admission := getattr(self.broker, "set_write_admission", None):
                 set_write_admission(self._broker_write_admission)
+            self._wire_broker_alerts()
             try:
                 async with asyncio.timeout(8):
                     await self.broker.connect()

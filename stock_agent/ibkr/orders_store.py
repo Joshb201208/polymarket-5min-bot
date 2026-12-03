@@ -10,6 +10,8 @@ so the stored clientId is checked against the configured one before any cancel.
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -248,7 +250,52 @@ class _EntryIntents:
 
 class _EntryFence:
     """Lead ruling F6: the staged entry budget, checked and debited in one IMMEDIATE
-    transaction (other processes on the same file wait), committed before the send."""
+    transaction (other processes on the same file wait), committed before the send.
+
+    T2(b): a fsynced high-water sidecar (``<db>.hw``, outside the DB) holds the fence
+    log sequence, cum_usd and probe_used, written inside every debit / stage action's
+    transaction (before the send). A DB behind it (a restore or rollback of the orders
+    file) reads as stage 1 with no ticket and refuses every debit and stage action until
+    an operator ``clear_rollback`` (which forces stage 1 and re-syncs the sidecar)."""
+
+    _hw: Path | None = None
+
+    def _fence_seq(self, db: Any) -> int:
+        return int(db.execute("SELECT COUNT(*) FROM entry_fence_log").fetchone()[0])
+
+    def fence_rollback(self) -> str | None:
+        """None, or why the orders DB is behind its high-water (restored / rolled back)."""
+        if self._hw is None:
+            return None
+        seq = self._fence_seq(self._db)  # type: ignore[attr-defined]
+        try:
+            hw = json.loads(self._hw.read_text())
+            want = int(hw["seq"])
+        except FileNotFoundError:
+            return None if seq == 0 else f"the entry high-water file is missing ({seq} fence entries in the DB)"
+        except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
+            return f"the entry high-water file is unreadable ({type(e).__name__})"
+        if want > seq:
+            return (f"the orders DB is behind its high-water (fence entry {seq} < {want}, cum_usd "
+                    f"{hw.get('cum_usd')}, probe_used {hw.get('probe_used')}): restored or rolled back")
+        return None
+
+    def _write_hw(self, db: Any, state: dict[str, Any]) -> None:
+        if self._hw is None:
+            return
+        body = json.dumps({"seq": self._fence_seq(db), "cum_usd": str(state["cum_usd"]),
+                           "probe_used": bool(state["probe_used"])}, sort_keys=True)
+        tmp = self._hw.with_name(f"{self._hw.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._hw)
+        fd = os.open(str(self._hw.parent), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def fence_debit(self, order: Any, *, at: datetime) -> None:
         from stock_agent.ibkr import entry_fence
@@ -257,6 +304,9 @@ class _EntryFence:
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             try:
+                if why := self.fence_rollback():
+                    raise entry_fence.FenceRefused(f"{why}; forced stage 1, ticket revoked, operator "
+                                                   "clear_rollback needed")
                 r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
                 new = entry_fence.apply(entry_fence.load(None if r is None else r[0]), order)
                 text = entry_fence.dump(new)
@@ -264,6 +314,7 @@ class _EntryFence:
                            " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
                 db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
                            (order.ref, order.stage, str(order.cost), text, at.isoformat()))
+                self._write_hw(db, new)   # before COMMIT: a failed commit leaves it ahead (fail closed)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -273,10 +324,15 @@ class _EntryFence:
         from stock_agent.ibkr import entry_fence
 
         r = self._db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()  # type: ignore[attr-defined]
-        return entry_fence.load(None if r is None else r[0])
+        st = entry_fence.load(None if r is None else r[0])
+        if self.fence_rollback():
+            st.update(stage=1, ticket=None)      # T2(b): a rolled-back DB is stage 1, no ticket
+        return st
 
-    def fence_operator(self, *, by: str, at: datetime, **action: Any) -> dict[str, Any]:
-        """Operator stage action (reset_cumulative / cumulative_cap / reset_probe), logged."""
+    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False, **action: Any) -> dict[str, Any]:
+        """Operator stage action (reset_cumulative / cumulative_cap / reset_probe), logged.
+        While the DB is behind its high-water only ``clear_rollback`` is accepted: it forces
+        stage 1, revokes the ticket and re-syncs the high-water to this DB."""
         from stock_agent.ibkr import entry_fence
 
         if not str(by or "").strip():
@@ -285,13 +341,20 @@ class _EntryFence:
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
             try:
+                why = self.fence_rollback()
+                if why and not clear_rollback:
+                    raise ValueError(f"{why}: only an operator clear_rollback is accepted (forces stage 1)")
                 r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
                 new = entry_fence.operator_action(entry_fence.load(None if r is None else r[0]), **action)
+                if clear_rollback:
+                    new.update(stage=1, ticket=None)
                 text = entry_fence.dump(new)
                 db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
                            " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
                 db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
-                           (f"operator {by}", 0, "0", text, at.isoformat()))
+                           (f"operator {by}" + (" clear_rollback" if clear_rollback else ""), 0, "0", text,
+                            at.isoformat()))
+                self._write_hw(db, new)
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -307,6 +370,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         self.persistent = str(path) != ":memory:"
         if self.persistent:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
+            self._hw = Path(str(path) + ".hw")     # T2(b) high-water sidecar, outside the DB
         # S1: a locked DB refuses within BUSY_TIMEOUT_S instead of sqlite's default 5 s, so
         # entry bookkeeping can never stall the event loop that exits and stops run on
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None,
@@ -322,6 +386,12 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
 
     def close(self) -> None:
         self._db.close()
+
+    def write_probe(self) -> None:
+        """T1: raises when the file cannot take a write lock now (locked / read-only)."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute("ROLLBACK")
 
     def record_intent(self, client_order_id: str, *, client_id: int, submitted_at: datetime,
                       qty: float | None = None, fee_cap: float | None = None, route: str | None = None) -> None:

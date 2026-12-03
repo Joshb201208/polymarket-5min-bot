@@ -856,3 +856,209 @@ def test_s3_a_fence_refused_order_is_not_left_looking_uncertain(tmp_path):
         return ib, found
     ib, found = run(go())
     assert ib.placed == [] and found is None
+
+
+# ============================================ T1-T4 (lead rulings on the e229104 review)
+
+def _alerts(c):
+    out = []
+    c.session.alert = lambda level, title, body, key: out.append((level, title, body))
+    return out
+
+
+def _flaky(store, fails):
+    """record_send raises `fails` times (a locked orders DB), then writes for real."""
+    real, calls = store.record_send, []
+
+    def send(*a, **k):
+        calls.append(1)
+        if len(calls) <= fails:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+    store.record_send = send
+    return calls
+
+
+def test_t1_an_exit_refused_by_a_locked_orders_db_is_retried_and_sent(tmp_path, monkeypatch):
+    from stock_agent.ibkr import client as client_mod
+    monkeypatch.setattr(client_mod, "SELL_SAVE_PAUSE_S", 0)
+
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=2)
+        calls = _flaky(c.orders, 2)
+        await c.submit_order(_exit(qty=2, cid="sa-exit-t1"))
+        assert len(calls) == 3 and len(ib.placed) == 1
+        assert set(c.orders.open_sell_intents()) == {"sa-exit-t1"}
+        await c.aclose()
+    run(go())
+
+
+def test_t1_the_exit_retry_is_bounded_alerts_and_never_sends_without_the_intent(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=2)
+        alerts = _alerts(c)
+        other = sqlite3.connect(str(tmp_path / "orders.sqlite3"), isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")                  # held for the whole exit
+        t0 = time.monotonic()
+        out, gap = await _loop_stall(c.submit_order(_exit(qty=2, cid="sa-exit-t1b")))
+        took = time.monotonic() - t0
+        other.execute("ROLLBACK")
+        assert isinstance(out, BrokerError) and "not sent" in out.message
+        assert ib.placed == [] and c.orders.open_sell_intents() == {}
+        assert 1.4 <= took < 3.5 and gap < 1.0, (took, gap)          # about 2 s, loop never stalled
+        assert [a[0] for a in alerts if "exit not sent" in a[1]] == ["critical"]
+        await c.submit_order(_exit(qty=2, cid="sa-exit-t1c"))         # unlocked: the exit goes
+        assert len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+def test_t1_a_resting_stop_is_not_cancelled_while_the_orders_db_is_locked(tmp_path, monkeypatch):
+    from stock_agent.ibkr import client as client_mod
+    monkeypatch.setattr(client_mod, "SELL_SAVE_PAUSE_S", 0)
+
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=2)
+        alerts = _alerts(c)
+        stop = await c.submit_order(req(side="sell", qty=2, position_intent="sell_to_close", type="stop",
+                                        stop_price=40.0, limit_price=None, time_in_force="gtc",
+                                        client_order_id="sa-stop-t1"))
+        other = sqlite3.connect(str(tmp_path / "orders.sqlite3"), isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(BrokerError, match="stays resting"):
+            await c.cancel_order(stop.id)
+        other.execute("ROLLBACK")
+        assert ib.cancelled == [] and ib._trades[-1].orderStatus.status != "Cancelled"
+        assert [a[0] for a in alerts if "not cancelled" in a[1]] == ["critical"]
+        await c.cancel_order(stop.id)                                 # writable again: cancels
+        assert len(ib.cancelled) == 1
+        await c.aclose()
+    run(go())
+
+
+def _restorable(tmp_path):
+    """A stage 1 client on a file DB, its ticket armed, and an operator backup of that DB."""
+    async def go():
+        ib, c = await _client(tmp_path, stage=1)
+        await c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+        src, dst = sqlite3.connect(str(tmp_path / "orders.sqlite3")), sqlite3.connect(str(tmp_path / "backup"))
+        src.backup(dst)
+        src.close()
+        dst.close()
+        await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        assert len(ib.placed) == 1
+        return ib, c
+    return go()
+
+
+async def _restore_and_restart(tmp_path, c):
+    """Close, put the older orders file back (the high-water sidecar is outside it), and
+    start a new process on a gateway that no longer lists the probe (filled and gone)."""
+    import os
+    import shutil
+    await c.aclose()
+    c.orders.close()
+    for side in ("", "-wal", "-shm"):
+        p = tmp_path / f"orders.sqlite3{side}"
+        if p.exists():
+            os.remove(p)
+    shutil.copy(tmp_path / "backup", tmp_path / "orders.sqlite3")
+    ib2, c2 = make()
+    c2.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
+    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="cash", entry_stage=1)
+    alerts = _alerts(c2)
+    own_lot(c2, ib2, 2)
+    assert await c2.connect()
+    await c2.get_account()
+    return ib2, c2, alerts
+
+
+def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_probe(tmp_path):
+    """test_harness test_m2_restoring[filled_and_gone]: the restored file had the ticket
+    armed and no debit, so the same one-share probe was sent again (undetected)."""
+    async def go():
+        ib, c = await _restorable(tmp_path)
+        ib2, c2, alerts = await _restore_and_restart(tmp_path, c)
+        st = c2.orders.fence_state()
+        assert st["stage"] == 1 and st["ticket"] is None
+        with pytest.raises(BrokerError, match="behind its high-water"):
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        assert ib2.placed == []
+        assert [a[0] for a in alerts if "rolled back" in a[1]] == ["critical"]
+        with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
+            await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib2))
+        await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits still go
+        assert len(ib2.placed) == 1
+        st = await c2.entry_stage_action(by="operator", clear_rollback=True)
+        assert st["stage"] == 1 and st["ticket"] is None and c2.orders.fence_rollback() is None
+        with pytest.raises(BrokerError, match="probe ticket"):         # still no ticket: operator re-arm
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        assert len(ib2.placed) == 1
+        await c2.aclose()
+    run(go())
+
+
+def test_t2_a_missing_high_water_with_fence_history_counts_as_rolled_back(tmp_path):
+    s = _store(tmp_path, stage=2)
+    s.fence_debit(_fo("sa-a", cost=100), at=AT)
+    assert s.fence_rollback() is None
+    (tmp_path / "f.sqlite3.hw").unlink()
+    assert "missing" in s.fence_rollback() and s.fence_state()["stage"] == 1
+    with pytest.raises(FenceRefused, match="missing"):
+        s.fence_debit(_fo("sa-b", cost=100), at=AT)
+    fresh = SqliteOrderStore(tmp_path / "g.sqlite3")                   # a new DB: nothing to compare
+    assert fresh.fence_rollback() is None
+
+
+def test_t3_a_cancel_with_a_late_partial_fill_is_not_terminal_until_proven():
+    """Exit sequence: cancel -> proof -> next SELL. The cancel is broker-confirmed but the
+    10 shares it filled first have not been delivered as executions yet."""
+    async def go():
+        ib, c, t = await _sell_29()
+        oid = str(t.order.permId)
+        t.orderStatus.filled, t.orderStatus.remaining = 10, 19         # status only, executions late
+        await c.cancel_order(oid)
+        o = await c.wait_terminal(oid, timeout_s=0.05, poll_s=0.01)
+        assert not o.is_terminal and o.status == "pending_proof"
+        with pytest.raises(BrokerError, match="one live SELL per contract"):
+            await c.submit_order(_exit(qty=19, cid="sa-exit-m"))
+        t.orderStatus.filled, t.orderStatus.remaining = 0, 29
+        ib.fill(t, 10, 50.0, "0000ex.10")                              # the executions arrive
+        ib.positions = [Position(LIVE, stock(), 19, 40.0)]
+        o = await c.wait_terminal(oid, timeout_s=0.05, poll_s=0.01)
+        assert o.is_terminal and o.filled_qty == 10
+        with pytest.raises(BrokerError, match="opening short"):        # sized by the fresh 19
+            await c.submit_order(_exit(qty=20, cid="sa-exit-m20"))
+        await c.submit_order(_exit(qty=19, cid="sa-exit-m19"))
+        assert len(ib.placed) == 2
+        await c.aclose()
+    run(go())
+
+
+def test_t4_an_unopenable_orders_db_means_no_start_and_an_alert(tmp_path):
+    from stock_agent.ibkr.client import _default_order_store
+    (tmp_path / "ibkr_orders.sqlite3").mkdir()                        # not a DB file: cannot open
+    store = _default_order_store(SimpleNamespace(DATA_DIR=tmp_path))
+    assert getattr(store, "unavailable", None)
+
+    async def go():
+        ib, c = make()
+        c.orders = store
+        alerts = _alerts(c)
+        assert await c.connect() is False
+        with pytest.raises(BrokerError):
+            await c.submit_order(_exit())
+        assert ib.placed == [] and [a[0] for a in alerts] == ["critical"]
+    run(go())
+
+
+def test_t4_the_scheduler_routes_ibkr_session_alerts_to_the_alert_service():
+    """Before: IbkrSession.alert was never set in production, so its critical alerts
+    (orders DB, rollback, markers) reached the log only."""
+    from stock_agent.scheduler import StockAgentScheduler
+    got = []
+    fake = SimpleNamespace(broker=SimpleNamespace(session=SimpleNamespace(alert=None)),
+                           _queue_ledger_alert=lambda sev, title, body, key=None: got.append((sev, title, key)))
+    StockAgentScheduler._wire_broker_alerts(fake)
+    fake.broker.session.alert("critical", "IBKR orders DB unavailable", "x", "ibkr:orders-db")
+    assert got == [("critical", "IBKR orders DB unavailable", "ibkr:orders-db")]

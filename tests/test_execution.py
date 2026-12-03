@@ -1393,3 +1393,33 @@ def test_verify_protection_replaces_missing_and_never_churns_unconfirmed(world, 
     assert rep.placed == ["AAA"] and len(_stops(a, "AAA")) == 1
     titles = [t for _, t, _ in eng.alerts]
     assert titles.count("AAA: stop was not proven at the broker") == 1
+
+
+def test_t3_ibkr_exit_sends_nothing_new_while_the_stop_cancel_is_unproven(world, tmp_path, monkeypatch):
+    """Lead ruling T3: cancel stop -> proof -> sell. Without proof within the budget: alert,
+    no sell and no replacement stop (on IBKR the adapter reports pending_proof)."""
+    from stock_agent.ibkr import IBKR_CAPABILITIES
+
+    a = world.alpaca
+    world.clock.set_et(2026, 11, 23, 10, 0)
+    world.price("AAA", 50, spread=0.02)
+    a.seed_position("AAA", 10, 45.0)
+    eng = make_engine(world, tmp_path, monkeypatch)
+    run(eng.ledger.refresh("t"))
+    run(eng.ensure_protection())
+    stop = _stops(a, "AAA")[0]
+    monkeypatch.setattr(type(eng.broker), "capabilities", IBKR_CAPABILITIES, raising=False)
+
+    async def unproven(order_id, *, timeout_s, poll_s=2.0):
+        o = await eng.broker.get_order(order_id)
+        return o.model_copy(update={"status": "pending_proof"})
+    monkeypatch.setattr(eng.broker, "wait_terminal", unproven)
+    before = len(world.orders_sent())
+    try:
+        run(eng.execute_intent(enqueue(eng, "AAA", "sell", rule="model")))
+    except Exception as e:  # noqa: BLE001 - the exit reports the unproven cancel
+        assert "not confirmed" in str(e)
+    assert len(world.orders_sent()) == before                       # no sell, no new stop
+    assert a.position("AAA").qty == 10
+    assert any(s == "critical" and "cancel not confirmed" in t for s, t, _ in eng.alerts), eng.alerts
+    assert stop.id

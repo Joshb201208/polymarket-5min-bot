@@ -340,8 +340,15 @@ class ExecutionEngine:
         final = await self.broker.wait_terminal(order.id, timeout_s=self.s.cancel_confirm_seconds,
                                                 poll_s=self.s.fill_poll_seconds)
         if not final.is_terminal:
-            raise BrokerError("conflict", f"cancel of {order.symbol} order not confirmed (status {final.status})",
+            # T3: no next SELL without terminal proof of this one; keep whatever is resting
+            await self.alert("critical", f"{order.symbol}: cancel not confirmed",
+                             f"Cancel of {order.side} order {order.id} is not confirmed terminal (status "
+                             f"{final.status}); nothing new is sent and resting orders stay.",
+                             key=f"cancel-unproven-{order.id}")
+            err = BrokerError("conflict", f"cancel of {order.symbol} order not confirmed (status {final.status})",
                               uncertain=True)
+            err.cancel_unproven = True  # type: ignore[attr-defined]
+            raise err
         return final
 
     async def _place_and_wait(self, req: OrderRequest, *, wait_s: float | None = None) -> BrokerOrder:
@@ -1441,11 +1448,13 @@ class ExecutionEngine:
             filled, avg, last, confirmed = await self._sell_qty(
                 intent.symbol, want_qty, claimed.client_order_id, reason=rule, own_only=margin_trim,
             )
-        except BaseException:
+        except BaseException as e:
             if capped:  # an order may have reached the broker: count it, never under-count
                 self._count_model_exit()
-            # the stop was cancelled for this exit: put it back before reporting the failure
-            await self._protect_symbol(intent.symbol)
+            # the stop was cancelled for this exit: put it back before reporting the failure,
+            # unless, on IBKR, a cancel is unproven (T3: send nothing new, keep what rests)
+            if not (getattr(e, "cancel_unproven", False) and getattr(self._caps(), "name", "") == "ibkr"):
+                await self._protect_symbol(intent.symbol)
             raise
         if last is None:
             # No sell order was placed, so no model-exit slot is used.

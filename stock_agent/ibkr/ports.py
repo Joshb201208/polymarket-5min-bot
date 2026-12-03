@@ -138,12 +138,15 @@ class MemoryOrderStore:
 
         return dict(self.__dict__.get("fence") or entry_fence.fresh_state())
 
-    def fence_operator(self, *, by: str, at: datetime, **action: Any) -> dict[str, Any]:
+    def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False, **action: Any) -> dict[str, Any]:
         from stock_agent.ibkr import entry_fence
 
         if not str(by or "").strip():
             raise ValueError("an operator name is required for a stage action")
-        self.__dict__["fence"] = entry_fence.operator_action(self.fence_state(), **action)
+        new = entry_fence.operator_action(self.fence_state(), **action)
+        if clear_rollback:   # nothing to roll back in process memory; same forced stage 1
+            new.update(stage=1, ticket=None)
+        self.__dict__["fence"] = new
         return self.fence_state()
 
     def clear_foreign(self, *, by: str, at: datetime) -> int:
