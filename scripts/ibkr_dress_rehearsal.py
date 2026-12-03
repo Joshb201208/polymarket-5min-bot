@@ -92,13 +92,29 @@ class Report:
 
 def install_log_redaction(secrets: list[str]) -> None:
     """Scrub every log record the adapter or a library emits: the root logger, its
-    handlers, logging.lastResort, and handlers on named loggers (propagated records)."""
-    from stock_agent.logging_setup import SecretRedactingFilter
+    handlers, logging.lastResort, and handlers on named loggers (propagated records).
+    The message, its args, any exception traceback and stack info are all redacted (the
+    filter renders exc_info itself), and lastResort also gets a redacting formatter."""
+    from stock_agent.logging_setup import SecretRedactingFilter, SecretRedactingFormatter, redact_text
 
-    f = SecretRedactingFilter(secrets)
+    class _Filter(SecretRedactingFilter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            super().filter(record)
+            scrub = lambda t: redact_text(t, secrets, include_config_secrets=True)  # noqa: E731
+            if record.exc_info:
+                record.exc_text = scrub(logging.Formatter().formatException(record.exc_info))
+                record.exc_info = None
+            elif record.exc_text:
+                record.exc_text = scrub(record.exc_text)
+            if record.stack_info:
+                record.stack_info = scrub(record.stack_info)
+            return True
+
+    f = _Filter(secrets)
     targets: list[Any] = [logging.getLogger(), *logging.getLogger().handlers]
     if logging.lastResort is not None:
         targets.append(logging.lastResort)
+        logging.lastResort.setFormatter(SecretRedactingFormatter("%(message)s", secrets=secrets))
     for lg in list(logging.Logger.manager.loggerDict.values()):
         if isinstance(lg, logging.Logger):
             targets += [lg, *lg.handlers]

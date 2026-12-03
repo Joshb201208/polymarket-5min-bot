@@ -113,3 +113,28 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
         assert "RESULT FAIL" in out and rc == 1 and any(bad in ln for ln in fails), fails
     else:
         assert "RESULT PASS" in out and rc == 0
+
+
+def test_log_redaction_covers_last_resort_tracebacks_in_a_fresh_process(tmp_path):
+    """Security: with no root handlers, a library .exception() whose traceback holds the
+    account id goes to logging.lastResort; neither the message nor the traceback leaks."""
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib.util, logging, sys\n"
+        "spec = importlib.util.spec_from_file_location('dress', 'scripts/ibkr_dress_rehearsal.py')\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "assert logging.getLogger().handlers == []\n"
+        "m.install_log_redaction(['U0000001'])\n"
+        "lg = logging.getLogger('ib_async.wrapper')\n"
+        "try:\n"
+        "    raise ValueError('account U0000001 failed')\n"
+        "except ValueError:\n"
+        "    lg.exception('msg U0000001')\n"
+        "logging.getLogger('late.logger').error('late U0000001', stack_info=True)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path.cwd(), timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert "U0000001" not in r.stderr + r.stdout
+    assert "msg [REDACTED]" in r.stderr and "ValueError" in r.stderr and "late [REDACTED]" in r.stderr
