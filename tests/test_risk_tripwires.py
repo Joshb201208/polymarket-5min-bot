@@ -97,6 +97,19 @@ def test_common_issuer_and_overlapping_cluster_classification():
     assert set(classify_symbol("NVDA").clusters) == {"Semiconductors", "MegaCapTech"}
 
 
+@pytest.mark.parametrize(("symbol", "expected"), [
+    ("SMH", CanonicalSector.INFORMATION_TECHNOLOGY),
+    ("SOXX", CanonicalSector.INFORMATION_TECHNOLOGY),
+    ("SPY", CanonicalSector.UNKNOWN),
+    ("TLT", CanonicalSector.UNKNOWN),
+])
+def test_etf_sector_policy_overrides_provider_and_config_metadata(monkeypatch, symbol, expected):
+    assert classify_symbol(symbol).sector == expected
+    monkeypatch.setattr(Config, "SECTOR_MAP", {**Config.SECTOR_MAP, symbol: "Financials"})
+    assert classify_symbol(symbol, "Unknown").sector == expected
+    assert classify_symbol(symbol, "Financial Services").sector == expected
+
+
 @dataclass
 class Bar:
     high: int

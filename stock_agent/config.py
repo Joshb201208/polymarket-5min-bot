@@ -57,10 +57,12 @@ _DEFAULT_DISCORD_CHANNEL_ENV: tuple[tuple[str, str, str], ...] = (
 
 _DEFAULT_PRIORITY_SYMBOLS = ["ANET", "BK", "GS", "JPM"]
 
+_REQUIRED_SEMICONDUCTOR_CLUSTER_MEMBERS = ("NVDA", "AMD", "SMH", "SOXX")
+
 _DEFAULT_SYMBOL_CLUSTERS: dict[str, list[str]] = {
     "Semiconductors": [
         "NVDA", "AMD", "AVGO", "TSM", "ASML", "MU", "INTC", "AMAT", "LRCX",
-        "KLAC", "MRVL", "QCOM", "TXN", "ON", "ARM", "MCHP", "NXPI", "ADI",
+        "KLAC", "MRVL", "QCOM", "TXN", "ON", "ARM", "MCHP", "NXPI", "ADI", "SMH", "SOXX",
     ],
     "MegaCapTech": [
         "AAPL", "MSFT", "GOOGL", "GOOG", "META", "AMZN", "NVDA", "TSLA",
@@ -93,7 +95,7 @@ _DEFAULT_SECTOR_MAP: dict[str, str] = {
     "INTC": "Technology", "AMAT": "Technology", "LRCX": "Technology",
     "KLAC": "Technology", "MRVL": "Technology", "QCOM": "Technology",
     "TXN": "Technology", "ON": "Technology", "ARM": "Technology",
-    "ANET": "Technology",
+    "ANET": "Technology", "SMH": "Technology", "SOXX": "Technology",
     # Technology / Software & Platforms
     "AAPL": "Technology", "MSFT": "Technology", "GOOGL": "Technology",
     "GOOG": "Technology", "META": "Technology", "ORCL": "Technology",
@@ -422,6 +424,14 @@ class Settings(BaseModel):
             return _default_data_dir()
         path = Path(value)
         return path if path.name else _default_data_dir()
+
+    @field_validator("SYMBOL_CLUSTERS")
+    @classmethod
+    def _retain_required_semiconductor_members(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        # Typed overrides may add custom clusters but must not separate the ETF
+        # exposure from NVDA/AMD and thereby sidestep the concentration cap.
+        members = value.get("Semiconductors", _DEFAULT_SYMBOL_CLUSTERS["Semiconductors"])
+        return {**value, "Semiconductors": list(dict.fromkeys((*members, *_REQUIRED_SEMICONDUCTOR_CLUSTER_MEMBERS)))}
 
     @field_validator(
         "DRAWDOWN_ROLLING_SESSIONS",

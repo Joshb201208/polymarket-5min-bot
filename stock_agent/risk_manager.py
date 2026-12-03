@@ -574,9 +574,11 @@ def classify_symbol(symbol: str, raw_sector: str | None = None) -> Classificatio
     canonical = _ISSUER_ALIASES.get(symbol, symbol)
     aliases = {alias for alias, issuer in _ISSUER_ALIASES.items() if issuer == canonical}
     aliases.update((symbol, canonical))
-    sector = _SECTOR_OVERRIDES.get(canonical, normalize_sector(raw_sector))
-    if sector == CanonicalSector.UNKNOWN:
-        sector = normalize_sector(Config.SECTOR_MAP.get(symbol) or Config.SECTOR_MAP.get(canonical))
+    sector = _SECTOR_OVERRIDES.get(canonical)
+    if sector is None:
+        sector = normalize_sector(raw_sector)
+        if sector == CanonicalSector.UNKNOWN:
+            sector = normalize_sector(Config.SECTOR_MAP.get(symbol) or Config.SECTOR_MAP.get(canonical))
     clusters = tuple(name for name, members in Config.SYMBOL_CLUSTERS.items()
                      if aliases.intersection(members))
     return Classification(canonical, sector, clusters)
@@ -628,6 +630,11 @@ _ISSUER_ALIASES = {"GOOG": "GOOGL", "BRK.A": "BRK.B", "BRK-A": "BRK.B", "BRK-B":
 _SECTOR_OVERRIDES = {
     "GOOGL": CanonicalSector.COMMUNICATION_SERVICES,
     "META": CanonicalSector.COMMUNICATION_SERVICES,
+    "SMH": CanonicalSector.INFORMATION_TECHNOLOGY,
+    "SOXX": CanonicalSector.INFORMATION_TECHNOLOGY,
+    # Do not mistake fund-provider industry labels for these ETFs' exposures.
+    "SPY": CanonicalSector.UNKNOWN,
+    "TLT": CanonicalSector.UNKNOWN,
 }
 
 
