@@ -838,7 +838,7 @@ def test_boot_holds_the_lane_on_a_pending_send_close_and_only_the_audited_clear_
     assert v["close"] == rec(status="cleared") and v["status"] == "hold"     # ids kept, the try stays counted
     assert hooks.close_record_problem(v["close"]) == "" and hw(tmp_path)["option_close"]["status"] == "cleared"
     (label,) = [x for (x,) in r._db.execute("SELECT label FROM option_probe_log WHERE label LIKE 'close clear %'")]
-    assert "clear_kind=same_session_api_proven" in label and proof.audit()["read2_digest"] in label
+    assert "clear_kind=close_clear_api_proven" in label and proof.audit()["read2_digest"] in label
     with pytest.raises(ValueError, match="in flight"):
         r.option_probe_close_terminal(CLOSE, at=AT, filled=True, evidence=cev(r, filled=True))            # cleared is finished
     with pytest.raises(ValueError, match="pending_send"):
@@ -1494,3 +1494,22 @@ def test_r4_a_close_record_status_and_perm_id_agree(status, perm):
         load_close(json.dumps(rec(status=status, perm_id=perm)))
     ok = 9100 if perm is None else None
     assert load_close(json.dumps(rec(status=status, perm_id=ok)))["status"] == status
+
+
+def test_the_store_view_feeds_the_ladder_bind_window(tmp_path):
+    """ecf1586: the ladder takes the store's close_placed_at; <= 45 s = wait, past it = critical hold."""
+    s = store(tmp_path)
+    opened(s)
+    intent(s)
+    s.option_probe_close_bind(CLOSE, at=AT)
+    v = s.option_probe_state()
+
+    def step(now):
+        return hooks.close_ladder_step(v, v["close"], [], list(PAIR), account="U0000001", session=SESSION,
+                                       in_account=lambda o: True, terminal=lambda t: False, want_close=True,
+                                       want_reprice=True, journal_holds_pair=True, placed_at=v["close_placed_at"],
+                                       now=now)
+    w = step((AT + timedelta(seconds=hooks.CLOSE_BIND_WAIT_S)).isoformat())
+    assert w.action == "wait" and not w.critical
+    late = step((AT + timedelta(seconds=hooks.CLOSE_BIND_WAIT_S + 1)).isoformat())
+    assert late.action == "hold" and late.critical
