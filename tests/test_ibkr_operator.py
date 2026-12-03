@@ -528,7 +528,10 @@ def test_log_records_during_the_action_are_scrubbed(tmp_path, caplog):
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(op, "_act", act)
             assert env("--by", "operator", "revoke-probe")[0] == 0
-    assert LIVE not in caplog.text and OTHER not in caplog.text and f"pinned {FP}" in caplog.text
+    assert LIVE not in caplog.text and OTHER not in caplog.text
+    # order-independent: another test may leave logging_setup's own filter installed, which
+    # redacts the id to [REDACTED] before the runner fingerprints it; either way no raw id
+    assert f"pinned {FP}" in caplog.text or "pinned [REDACTED]" in caplog.text
 
 
 _LAST_RESORT = r"""
