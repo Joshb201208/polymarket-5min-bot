@@ -551,3 +551,28 @@ def test_stale_opposite_research_does_not_break_thesis(world, tmp_path):
     seed_chain(world)
     gate.set("AAA", Direction.BEARISH, 8, ok=False, reasons=("stale_or_invalid_thesis",))
     assert run(m.monitor()).exits == []
+
+
+@pytest.mark.parametrize("mdt", [3, 4, 2])
+def test_ibkr_delayed_or_frozen_quotes_fail_the_quote_age_gate(world, tmp_path, mdt):
+    # an IBKR delayed (3) quote carries the gateway's receipt time; delayed-frozen (4) and
+    # frozen (2) carry none. None of them may pass the 120 s quote gate as if live.
+    from datetime import timedelta
+
+    from stock_agent.options_policy import mark_problem, quote_problem
+
+    m = make_manager(world, tmp_path)
+    now = world.clock.now()
+    sym = occ_symbol("AAA", EXP, "C", 100)
+
+    async def snaps(symbols, **_kw):
+        return {sym: {"latestQuote": {"bp": 1.0, "ap": 1.1, "t": (now - timedelta(seconds=5)).isoformat()},
+                      "greeks": {}, "ibkr_meta": {"market_data_type": mdt, "grade": "delayed",
+                                                  "source": "ibkr_delayed", "initial_cache_cleared": False}}}
+
+    m.broker.get_option_snapshots = snaps
+    q = run(m._quotes([sym]))[sym]
+    assert quote_problem(q, now, m.settings) is not None
+    assert mark_problem(q, now, m.settings) is not None
+    if mdt == 3:
+        assert (now - q.quote_at) > timedelta(seconds=m.settings.max_quote_age_s)

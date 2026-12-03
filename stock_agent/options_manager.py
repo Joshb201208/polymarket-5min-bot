@@ -83,6 +83,7 @@ from stock_agent.options_structs import LegSpec, QuoteGrade, weakest
 from stock_agent.risk_manager import OptionCommitment, RiskControls, TradeIntent, TradeKind
 
 logger = logging.getLogger(__name__)
+IBKR_DELAYED_QUOTE_LAG = timedelta(minutes=15)  # IBKR delayed (type 3) data: 15-20 min old
 ET = ZoneInfo("America/New_York")
 
 # estimated counts are trusted only this many sessions past the exit threshold
@@ -730,8 +731,12 @@ class OptionsManager(DeskEngineMixin):
                 if mdt == 1 and cleared and bid_at is not None and ask_at is not None:
                     quote_at = min(bid_at, ask_at)
                 elif mdt == 3:
-                    quote_at = _parse_ts(q.get("t"))
-                else:
+                    # Delayed data is 15-20 min behind the market, and its clock is the gateway's
+                    # receipt time. Date it back by the minimum delay so it can never pass the
+                    # quote-age gate (max_quote_age_s, 120 s) as if it were live.
+                    t = _parse_ts(q.get("t"))
+                    quote_at = t - IBKR_DELAYED_QUOTE_LAG if t is not None else None
+                else:  # frozen (2), delayed-frozen (4), unverified live: no quote time
                     quote_at = None
                 oi = c.get("open_interest")
                 if oi in (None, ""):
