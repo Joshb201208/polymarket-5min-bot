@@ -694,9 +694,13 @@ def is_probe_close_order(lane: Mapping[str, Any], *, bag_action: str,
     except Exception:  # noqa: BLE001
         return False
     h = _held(held)
-    if h is None or not isinstance(limit, Decimal):
+    if h is None or not isinstance(limit, Decimal) or not limit.is_finite():
         return False
-    return (bag_action == "BUY" and got == _close_legs(*pins) and limit is not None and limit.is_finite()
+    try:
+        penny = limit == limit.quantize(TICK)     # harness F2: whole cents only (IBKR error 110)
+    except Exception:  # noqa: BLE001
+        return False
+    return (penny and bag_action == "BUY" and got == _close_legs(*pins) and limit is not None and limit.is_finite()
             and limit <= 0 and qty == 1 and tif == "DAY" and outside_rth is False
             and isinstance(smart_routing, (list, tuple)) and len(smart_routing) == 0
             and sec_type == "BAG" and symbol == lane["record"]["underlying"] and exchange == "SMART"

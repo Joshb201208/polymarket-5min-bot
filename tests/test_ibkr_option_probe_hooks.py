@@ -174,3 +174,43 @@ def test_default_constructed_sdk_objects_fail_closed():
     lane = _lane("open")
     assert explain(lane, HELD, [trade(Contract(secType="BAG"), Order())]) is not None
     assert not h.close_permitted(lane, Contract(secType="BAG"), Order(), HELD, account=ACCT)
+
+
+def test_one_shape_definition_refuses_any_unlisted_field():
+    c, o = bag(CLOSE_LEGS), order(ref="c", lmt=0.0)
+    assert h.shape_violations(c, o) == []
+    o.someFutureSdkField = "x"            # a field the allowlist never heard of
+    assert h.shape_violations(c, o) == ["order.someFutureSdkField"]
+    assert not h.close_permitted(_lane("open"), c, o, HELD, account=ACCT)
+    for setter in (lambda c, o: setattr(o, "transmit", False), lambda c, o: setattr(o, "whatIf", True),
+                   lambda c, o: setattr(c, "currency", "EUR"), lambda c, o: setattr(c, "conId", 9),
+                   lambda c, o: setattr(c.comboLegs[1], "shortSaleSlot", 2)):
+        c2, o2 = bag(CLOSE_LEGS), order(ref="c", lmt=0.0)
+        setter(c2, o2)
+        assert h.shape_violations(c2, o2)
+        assert not h.close_permitted(_lane("open"), c2, o2, HELD, account=ACCT)
+        c3, o3 = bag(OPEN_LEGS), order()
+        setter(c3, o3)
+        assert explain(_lane("sent"), [], [trade(c3, o3)]) is not None
+
+
+def test_sub_cent_close_limit_refused():
+    assert not h.close_permitted(_lane("open"), bag(CLOSE_LEGS), order(ref="c", lmt=-0.255), HELD, account=ACCT)
+
+
+def test_string_positions_refused():
+    assert h.held_non_stk([pos(LONG, "1")], ACCT) is None
+    assert h.held_non_stk([pos(LONG, D(1)), pos(SHORT, -1)], ACCT) == {LONG: 1, SHORT: -1}
+
+
+def test_open_permitted_is_the_m9_shape_at_send_time():
+    lane = _lane("pending_send")
+    assert h.open_permitted(lane, bag(OPEN_LEGS), order(perm=0), account=ACCT)
+    assert not h.open_permitted(lane, bag(OPEN_LEGS), order(perm=0, lmt=1.79), account=ACCT)   # not the record
+    assert not h.open_permitted(lane, bag(OPEN_LEGS), order(ref="sa-other", perm=0), account=ACCT)
+    assert not h.open_permitted(lane, bag(CLOSE_LEGS), order(perm=0), account=ACCT)
+    o = order(perm=0)
+    o.transmit = False
+    assert not h.open_permitted(lane, bag(OPEN_LEGS), o, account=ACCT)
+    assert not h.open_permitted(_lane("sent"), bag(OPEN_LEGS), order(perm=0), account=ACCT)
+    assert not h.open_permitted(lane, bag(OPEN_LEGS), order(perm=0), account="U9")

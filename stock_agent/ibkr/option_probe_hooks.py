@@ -8,6 +8,7 @@ input = not exempt / not permitted (fail closed).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from typing import Any
@@ -34,6 +35,65 @@ def _str(v: Any) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _qty(v: Any) -> Decimal | None:
+    """A position quantity: strictly int / float / Decimal (never str or bool), finite, not UNSET."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, Decimal)):
+        return None
+    return _num(v)
+
+
+# The ONE canonical-shape definition (lead ruling on harness F1/F3): every probe BAG we
+# send, exempt from M9 or allow to close is diffed against a default-constructed object of
+# the same class, and ANY field outside these allowlists that differs from its default
+# refuses - including fields a future SDK adds. Values of the allowed fields are then
+# checked by option_probe (working_match / is_probe_close_order).
+ORDER_ALLOWED = frozenset({"action", "totalQuantity", "orderType", "lmtPrice", "tif", "outsideRth", "orderRef",
+                           "account", "transmit", "smartComboRoutingParams"})
+ORDER_IGNORED = frozenset({"orderId", "clientId", "permId"})   # identity, set by the client / gateway
+CONTRACT_ALLOWED = frozenset({"secType", "symbol", "exchange", "currency", "comboLegs"})
+LEG_ALLOWED = frozenset({"conId", "ratio", "action", "exchange", "openClose"})
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return type(a) is type(b) and a == b
+
+
+def _non_default(obj: Any, allowed: frozenset[str]) -> set[str] | None:
+    """Field names outside ``allowed`` whose value differs from a default ``type(obj)()``;
+    None if the object cannot be compared (fail closed)."""
+    try:
+        mine, base = dict(vars(obj)), dict(vars(type(obj)()))
+    except Exception:  # noqa: BLE001
+        return None
+    missing = object()
+    return {k for k in set(mine) | set(base)
+            if k not in allowed and not _same(mine.get(k, missing), base.get(k, missing))}
+
+
+def shape_violations(contract: Any, order: Any) -> list[str]:
+    """Empty iff the BAG contract, its legs and the order carry no field outside the
+    allowlists, transmit is True, currency is USD and the BAG has no conId."""
+    why: list[str] = []
+    o = _non_default(order, ORDER_ALLOWED | ORDER_IGNORED)
+    c = _non_default(contract, CONTRACT_ALLOWED)
+    if o is None or c is None:
+        return ["order or contract not comparable"]
+    why += [f"order.{k}" for k in sorted(o)] + [f"contract.{k}" for k in sorted(c)]
+    if getattr(order, "transmit", None) is not True:
+        why.append("order.transmit is not True")
+    if getattr(contract, "currency", None) != "USD":
+        why.append("contract.currency is not USD")
+    legs = getattr(contract, "comboLegs", None)
+    if not isinstance(legs, list) or not legs:
+        return [*why, "contract.comboLegs"]
+    for i, leg in enumerate(legs):
+        lv = _non_default(leg, LEG_ALLOWED)
+        why += ["leg not comparable"] if lv is None else [f"leg{i}.{k}" for k in sorted(lv)]
+    return why
+
+
 def held_non_stk(positions: Iterable[Any], account: str) -> dict[int, Decimal] | None:
     """Non-zero non-STK positions in ``account`` by conId; None if any row is malformed."""
     out: dict[int, Decimal] = {}
@@ -44,7 +104,7 @@ def held_non_stk(positions: Iterable[Any], account: str) -> dict[int, Decimal] |
             c = p.contract
             if _str(getattr(c, "secType", "")) == "STK":
                 continue
-            q, con = _num(getattr(p, "position", None)), getattr(c, "conId", None)
+            q, con = _qty(getattr(p, "position", None)), getattr(c, "conId", None)
             if q is None or type(con) is not int or con <= 0:
                 return None
             if q != 0:
@@ -55,11 +115,11 @@ def held_non_stk(positions: Iterable[Any], account: str) -> dict[int, Decimal] |
 
 
 def working_from_trade(t: Any) -> op.WorkingOption | None:
-    """The working non-STK order as op.WorkingOption; None if it is not a well-formed BAG
-    (a single-leg option order is never the probe)."""
+    """The working non-STK order as op.WorkingOption; None if it is not a well-formed BAG in
+    the canonical shape (shape_violations) - a single-leg option order is never the probe."""
     try:
         c, o = t.contract, t.order
-        if _str(getattr(c, "secType", "")) != "BAG":
+        if _str(getattr(c, "secType", "")) != "BAG" or shape_violations(c, o):
             return None
         legs = tuple((cl.conId, _str(cl.action), _num(cl.ratio), cl.openClose) for cl in (c.comboLegs or []))
         if any(type(con) is not int or r is None or isinstance(oc, bool) for con, _, r, oc in legs):
@@ -132,4 +192,25 @@ def close_permitted(lane: Mapping[str, Any], contract: Any, order: Any, position
         exchange=w.exchange, order_type=w.order_type, leg_exchanges=w.leg_exchanges, held=held)
 
 
-__all__ = ["close_permitted", "held_non_stk", "m9_probe_explains", "working_from_trade"]
+def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, account: str) -> bool:
+    """G4 send-time check of the open BAG exactly as built for the socket, by the SAME
+    definition M9 later exempts (working_from_trade + op.working_match as a not-yet-bound
+    sent order with nothing held), plus: lane pending_send, this ref, the recorded limit."""
+    if lane.get("status") != "pending_send" or _str(getattr(order, "account", "")) != account:
+        return False
+    t = type("T", (), {"contract": contract, "order": order})()
+    w = working_from_trade(t)
+    rec = lane.get("record")
+    if w is None or not isinstance(rec, Mapping) or w.ref != rec.get("ref"):
+        return False
+    try:
+        if w.limit != Decimal(rec["limit"]):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    as_sent = dict(lane, status="sent", perm_id=None)
+    return op.working_match(as_sent, [w], {})
+
+
+__all__ = ["close_permitted", "held_non_stk", "m9_probe_explains", "open_permitted", "shape_violations",
+           "working_from_trade"]
