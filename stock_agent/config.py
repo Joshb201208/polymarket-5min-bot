@@ -747,6 +747,8 @@ class Settings(BaseModel):
         "IBKR_ALLOW_LIVE",
         "IBKR_READ_ONLY",
         "RESEARCH_SHARE_NOTES",
+        "RESEARCH_SHADOW_WEEKLY_DEEP",
+        "RESEARCH_SHADOW_BUY_SECOND_OPINION",
     })
 
     # ── Broker, mode & safety locks (owned by security_config / broker_execution) ──
@@ -791,6 +793,8 @@ class Settings(BaseModel):
     RESEARCH_EXIT_RESERVE_PCT: int = Field(default=20, ge=0, lt=100)
     RESEARCH_MAX_MODEL_EXITS_PER_SESSION: int = Field(default=4, ge=1)
     RESEARCH_SHARE_NOTES: bool = False
+    RESEARCH_SHADOW_WEEKLY_DEEP: bool = False
+    RESEARCH_SHADOW_BUY_SECOND_OPINION: bool = False
 
     # ── News, options data & market data providers (owned by news_data / security_config) ──
     FMP_API_KEY: str = ""
