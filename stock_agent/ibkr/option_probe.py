@@ -627,9 +627,10 @@ def positions_match(lane: Mapping[str, Any], positions: Mapping[int, Decimal], *
 
 
 def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], positions: Mapping[int, Decimal], *,
-                  probe_perm_id: int = 0, close_refs: frozenset[str] = frozenset()) -> bool:
+                  close_refs: frozenset[str] = frozenset()) -> bool:
     """B2/D1/D2: working non-STK orders are exempt only as (i) in status sent, the one open
-    BAG under the probe ref (and its permId once known) with option positions empty and
+    BAG under the probe ref (and the lane's bound permId once known: a reused ref with
+    another permId is refused) with option positions empty and
     every field as recorded (BUY, qty 1, LMT <= the recorded limit in whole cents, DAY,
     outsideRth False, SMART BAG and legs, no smartComboRoutingParams, openClose 0/1); or
     (ii) in status open, at most one recorded bot-owned close BAG (close_refs) shaped as
@@ -648,7 +649,10 @@ def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], posi
     if held is None:
         return False
     r = lane["record"]
-    if o.ref == r["ref"] and (not probe_perm_id or o.perm_id == probe_perm_id):
+    bound = lane.get("perm_id")          # the lane's own binding; never a caller-supplied value
+    if o.ref == r["ref"]:
+        if bound is not None and (type(o.perm_id) is not int or o.perm_id != bound):
+            return False
         try:
             legs = sorted((int(c), str(a), Decimal(q)) for c, a, q, _ in o.legs)
             oc_ok = all(type(oc) is int and oc in (0, 1) for *_, oc in o.legs)

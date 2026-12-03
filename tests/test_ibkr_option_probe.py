@@ -394,19 +394,21 @@ def test_working_match_b2():
     sent = op.transition(consumed()[1], "sent", ref=REF)
     open_bag = op.WorkingOption(REF, 42, "BUY", ((LONG, "BUY", D(1), 0), (SHORT, "SELL", D(1), 0)), D("1.80"), D(1),
                                 **WO)
-    assert op.working_match(sent, [open_bag], {}, probe_perm_id=42)
-    assert not op.working_match(sent, [open_bag], {}, probe_perm_id=43)
+    assert op.working_match(sent, [open_bag], {})                             # permId not bound yet
+    bound = op.transition(consumed()[1], "sent", ref=REF, perm_id=42)
+    assert op.working_match(bound, [open_bag], {})
+    assert not op.working_match(bound, [replace(open_bag, perm_id=43)], {})   # reused ref, other permId
     assert not op.working_match(sent, [open_bag], {LONG: D(1)})              # partial fill
     assert not op.working_match(sent, [replace(open_bag, qty=D(2))], {})
-    assert not op.working_match(sent, [replace(open_bag, exchange="CBOE")], {}, probe_perm_id=42)
+    assert not op.working_match(sent, [replace(open_bag, exchange="CBOE")], {})
     assert not op.working_match(op.on_load(consumed()[1]), [], {})            # hold never exempt
     assert not op.working_match(consumed()[1], [open_bag], {})               # D1: pending_send freezes
     for kw in ({"limit": D("4.95")}, {"limit": D("1.815")}, {"limit": D("NaN")}, {"limit": None}, {"tif": "GTC"},
                {"outside_rth": True}, {"smart_routing": (("NonGuaranteed", "1"),)}, {"leg_exchanges": ("SMART",)},
                {"legs": ((LONG, "BUY", D(1), 2), (SHORT, "SELL", D(1), 0))},
                {"legs": ((LONG, "BUY", D(1), True), (SHORT, "SELL", D(1), 0))}):
-        assert not op.working_match(sent, [replace(open_bag, **kw)], {}, probe_perm_id=42), kw   # D2
-    assert not op.working_match(sent, [open_bag], {LONG: "junk"}, probe_perm_id=42)        # D3
+        assert not op.working_match(sent, [replace(open_bag, **kw)], {}), kw   # D2
+    assert not op.working_match(sent, [open_bag], {LONG: "junk"})        # D3
 
 
 def test_exits_b4():
