@@ -1243,6 +1243,48 @@ def test_s_r4_1_the_rollback_clear_keeps_durable_frozen_clues_in_the_db_and_the_
     assert read_option_probe(tmp_path / "orders.sqlite3")["frozen_clues"] == c
 
 
+EVIDENCE = ("option_probe_state", "option_perm_id", "option_order_id", "option_client_id", "option_sent_ever",
+            "option_record", "option_close", "option_close_placed_at")
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_s_r4_1_freezing_never_lowers_the_hw_top_level_evidence_until_a_proven_unfreeze(tmp_path, sent):
+    """Lead BLOCKER on a6f7324 (fail-before): freezing, a later operator write, a restart and a
+    second rollback clear keep every top-level .hw evidence field; only the proven unfreeze
+    lowers them, after its audit row has recorded them."""
+    s = store(tmp_path)
+    backup(tmp_path)
+    consume(s)
+    if sent:
+        s.option_probe_transition(REF, "sent", at=AT, perm_id=9001)
+    r = restore(tmp_path, s)
+    _tamper(tmp_path, option_record=None)
+    before = {k: hw(tmp_path)[k] for k in EVIDENCE}
+    assert before["option_order_id"] == 41 and before["option_perm_id"] == (9001 if sent else 0)
+    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    assert r.option_probe_state()["frozen"] == 1
+    assert {k: hw(tmp_path)[k] for k in EVIDENCE} == before                  # freezing lowers nothing
+    r.fence_operator(by="operator", at=AT, reset_cumulative=True)
+    assert {k: hw(tmp_path)[k] for k in EVIDENCE} == before
+    r.close()
+    r = SqliteOrderStore(tmp_path / "orders.sqlite3")                       # restart: no rollback, same story
+    assert r.fence_rollback() is None and {k: hw(tmp_path)[k] for k in EVIDENCE} == before
+    backup(tmp_path)
+    r.fence_operator(by="operator", at=AT, reset_cumulative=True)            # one more .hw sequence
+    r = restore(tmp_path, r)                                                 # rolled back again while frozen
+    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    assert r.option_probe_state()["frozen"] == 1 and {k: hw(tmp_path)[k] for k in EVIDENCE} == before
+    if sent:
+        with pytest.raises(ValueError, match="IBKR"):                       # had_send: no tool exit
+            r.option_probe_operator(by="operator", at=AT, unfreeze=u1(r))
+        assert {k: hw(tmp_path)[k] for k in EVIDENCE} == before
+        return
+    v = r.option_probe_operator(by="operator", at=AT, unfreeze=u1(r))      # the proven unfreeze
+    assert v["frozen"] == 0 and hw(tmp_path)["option_order_id"] == 0
+    (label,) = [x for (x,) in r._db.execute("SELECT label FROM option_probe_log WHERE label LIKE '%unfreeze (U1)%'")]
+    assert '"option_order_id": 41' in label and '"option_probe_state": "pending_send"' in label
+
+
 def test_u1_unfreeze_resolves_every_probe_trace_keeps_the_lock_and_logs_the_proof(tmp_path):
     s = _frozen_known(tmp_path)
     assert REF in s.open_intents()

@@ -508,7 +508,35 @@ _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state
                                      "option_order_id": 0, "option_client_id": None, "option_sent_ever": False,
                                      "option_close": None, "option_record": None, "option_frozen": 0,
                                      "option_close_placed_at": None, "option_frozen_clues": None}
-FROZEN_CLUE_KEYS = ("had_send", "why", "refs", "ids", "client_ids", "con_ids", "first_at", "last_at", "session")
+FROZEN_CLUE_KEYS = ("had_send", "why", "refs", "ids", "client_ids", "con_ids", "first_at", "last_at", "session",
+                    "hw")
+# lead ruling (3 Dec, BLOCKER on a6f7324): the .hw top-level evidence a freezing clear would
+# lower is retained (kept in the clues' "hw" and mirrored back at top level) until a proven
+# unfreeze has written it to its audit row; freezing, rollback and restart never lower it
+HW_EVIDENCE_KEYS = ("option_probe_state", "option_perm_id", "option_order_id", "option_client_id",
+                    "option_sent_ever", "option_record", "option_close", "option_close_placed_at")
+
+
+def _stronger_hw(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]:
+    """Field by field the stronger of two .hw evidence views (a wins ties): a permId /
+    orderId / clientId / record / close / stamp beats none, sent_ever is an OR, a non-idle
+    state beats idle."""
+    a, b = a or {}, b or {}
+
+    def empty(k: str, v: Any) -> bool:
+        if k in ("option_perm_id", "option_order_id"):
+            return not _pos_id(v)
+        if k == "option_sent_ever":
+            return v is not True
+        if k == "option_probe_state":
+            return v in (None, "idle")
+        return v is None
+
+    out = {k: (b.get(k) if empty(k, a.get(k)) and k in b else a.get(k)) for k in HW_EVIDENCE_KEYS}
+    out["option_sent_ever"] = a.get("option_sent_ever") is True or b.get("option_sent_ever") is True
+    out["option_perm_id"] = int(out["option_perm_id"] or 0)
+    out["option_order_id"] = int(out["option_order_id"] or 0)
+    return out
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
@@ -687,13 +715,17 @@ class _EntryFence:
         the fence dollars: any restore of an older DB or sidecar reads as rolled back)."""
         lane, used, locked = cls._lane_row(db)
         close = cls._lane_close(db)
-        return {"option_probe_used": used, "option_probe_state": lane["status"],
-                "option_replaces_used": int(lane["replaces_used"]), "option_ticket_rev": int(lane["ticket_rev"]),
-                "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked,
-                "option_order_id": int(lane["order_id"] or 0), "option_client_id": lane["client_id"],
-                "option_sent_ever": lane["sent_ever"], "option_close": close, "option_record": lane["record"],
-                "option_frozen": cls._lane_frozen(db), "option_close_placed_at": cls._close_placed_at(db),
-                "option_frozen_clues": cls._frozen_clues(db)}
+        frozen, clues = cls._lane_frozen(db), cls._frozen_clues(db)
+        out = {"option_probe_used": used, "option_probe_state": lane["status"],
+               "option_replaces_used": int(lane["replaces_used"]), "option_ticket_rev": int(lane["ticket_rev"]),
+               "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked,
+               "option_order_id": int(lane["order_id"] or 0), "option_client_id": lane["client_id"],
+               "option_sent_ever": lane["sent_ever"], "option_close": close, "option_record": lane["record"],
+               "option_frozen": frozen, "option_close_placed_at": cls._close_placed_at(db),
+               "option_frozen_clues": clues}
+        if frozen and clues is not None and clues["hw"]:   # retained top-level evidence (never lowered)
+            out.update(_stronger_hw(out, clues["hw"]))
+        return out
 
     def _read_hw(self) -> dict[str, Any] | None:
         """None = no sidecar file; raises when unreadable or of another version."""
@@ -1136,9 +1168,12 @@ class _EntryFence:
             priors.append(self._frozen_clues(db))
         except Exception:  # noqa: BLE001 - malformed earlier clues = unknown session
             known = False
+        kept: dict[str, Any] | None = None
         for prior in priors:
             if not isinstance(prior, dict):
                 continue
+            if isinstance(prior.get("hw"), dict):
+                kept = _stronger_hw(kept, prior["hw"])
             if prior.get("had_send"):
                 why.add("earlier clues: had_send")
             why |= {str(x) for x in prior.get("why") or []}
@@ -1237,6 +1272,8 @@ class _EntryFence:
             session = None
         return {"had_send": bool(why), "why": sorted(why), "refs": sorted(refs),
                 "ids": sorted([list(x) for x in ids]), "client_ids": sorted(cids), "con_ids": sorted(cons),
+                "hw": _stronger_hw(kept, {k: side[k] for k in HW_EVIDENCE_KEYS if k in side}) if side or kept
+                else None,
                 "first_at": None if first is None else first.isoformat(),
                 "last_at": None if last is None else last.isoformat(), "session": session}
 
@@ -1845,7 +1882,8 @@ class _EntryFence:
             # (audit row, had_send in the clues, frozen = 1, M9a kept) so no later no_trade
             # unfreeze can lift it; reconciled by hand, no tool exit
             c = self._frozen_clues(db) or {"had_send": False, "why": [], "refs": [], "ids": [], "client_ids": [],
-                                           "con_ids": [], "first_at": None, "last_at": None, "session": None}
+                                           "con_ids": [], "first_at": None, "last_at": None, "session": None,
+                                           "hw": None}
             c = dict(c, had_send=True, why=sorted({*c["why"], "owner attested trade"}))
             db.execute("UPDATE option_probe SET frozen_clues=? WHERE id=1", (json.dumps(c, sort_keys=True),))
             self._write_lane(db, dict(lane), used, 1, f"{label}; stays FROZEN, M9a kept", at)
