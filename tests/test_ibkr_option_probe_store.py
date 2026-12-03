@@ -1301,6 +1301,22 @@ def test_3254713_1_the_retained_hw_view_never_lowers_state_close_perm_or_placed_
         "option_probe_state"] == "manual_reconcile"
     assert _stronger_hw({"option_close": dict(c1, status="terminal")}, {"option_close": c1})["option_close"][
         "status"] == "terminal"
+    w2, ps2 = dict(c1, tries=2), dict(c0, tries=3)                         # same close: tries max, perm OR
+    assert _stronger_hw({"option_close": w2}, {"option_close": ps2})["option_close"] == dict(c1, tries=3)
+    assert _stronger_hw({"option_probe_state": "hold"}, {"option_probe_state": "sent"})["option_probe_state"] == \
+        "hold"                                                               # hold = sent on input (tie: a)
+
+
+def test_conflicting_perm_ids_are_recorded_and_the_freeze_stays(tmp_path):
+    s = _frozen_known(tmp_path, sent=True)                                   # retained permId 9001
+    backup(tmp_path)
+    s.fence_operator(by="operator", at=AT, reset_cumulative=True)
+    r = restore(tmp_path, s)
+    _tamper(tmp_path, option_perm_id=9002)                                   # a different permId appears
+    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    st = r.option_probe_state()
+    assert st["frozen"] == 1 and any("conflicting permIds [9001, 9002]" in w for w in st["frozen_clues"]["why"])
+    assert hw(tmp_path)["option_perm_id"] in (9001, 9002) and st["frozen_clues"]["had_send"] is True
 
 
 def test_u1_unfreeze_resolves_every_probe_trace_keeps_the_lock_and_logs_the_proof(tmp_path):
@@ -1386,6 +1402,7 @@ def test_u1_manual_attested_trade_without_a_record_is_committed_frozen_and_block
     v = s.option_probe_operator(by="operator", at=lc, unfreeze=muproof(uv["hw_view"], finding="trade", **kw))
     assert v["frozen"] == 1 and REF in s.open_intents() and op.m9_lane_freeze_reason(v)
     assert (v["status"], v["ticket"]) == ("hold", None)                     # S1 clamp on the return (3254713-2)
+    assert v == {k: x for k, x in s.option_probe_state().items() if k != "rolled_back"}
     c = v["frozen_clues"]
     assert c["had_send"] is True and "owner attested trade" in c["why"] and hw(tmp_path)["option_frozen_clues"] == c
     assert any("manual unfreeze (U1)" in x and "attest_finding=trade" in x and "stays FROZEN" in x

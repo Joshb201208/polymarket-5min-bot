@@ -518,7 +518,7 @@ HW_EVIDENCE_KEYS = ("option_probe_state", "option_perm_id", "option_order_id", "
 
 
 _STATE_RANK = {None: 0, "idle": 0, "cleared_no_send": 1, "not_sent_recheck_failed": 2, "pending_send": 3,
-               "hold": 4, "sent": 5, "open": 6, "closed": 7, "manual_reconcile": 8}
+               "hold": 5, "sent": 5, "open": 6, "closed": 7, "manual_reconcile": 8}
 _CLOSE_RANK = {"pending_send": 0, "terminal_unfilled": 1, "cleared": 2, "working": 3, "terminal": 4}
 
 
@@ -546,6 +546,13 @@ def _stronger_hw(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str
     out["option_probe_state"] = sb if _STATE_RANK.get(sb, 0) > _STATE_RANK.get(sa, 0) else (sa or sb or "idle")
     ca, cb = a.get("option_close"), b.get("option_close")
     out["option_close"] = cb if _close_rank(cb) > _close_rank(ca) else ca
+    if isinstance(ca, dict) and isinstance(cb, dict) and (ca.get("ref"), ca.get("session")) == \
+            (cb.get("ref"), cb.get("session")):                # same close: tries = max, permId an OR
+        tr = [x for x in (ca.get("tries"), cb.get("tries")) if type(x) is int]
+        perm = ca.get("perm_id") if _pos_id(ca.get("perm_id")) else cb.get("perm_id")
+        out["option_close"] = dict(out["option_close"], tries=max(tr) if tr else out["option_close"].get("tries"),
+                                   perm_id=out["option_close"].get("perm_id") if _pos_id(
+                                       out["option_close"].get("perm_id")) else perm)
     pa, pb = a.get("option_close_placed_at"), b.get("option_close_placed_at")
     ta, tb = _utc_or_none(pa), _utc_or_none(pb)
     out["option_close_placed_at"] = (pb if tb < ta else pa) if ta and tb else (pa if pa is not None else pb)
@@ -1188,6 +1195,9 @@ class _EntryFence:
             if not isinstance(prior, dict):
                 continue
             if isinstance(prior.get("hw"), dict):
+                pa, pb = (kept or {}).get("option_perm_id"), prior["hw"].get("option_perm_id")
+                if _pos_id(pa) and _pos_id(pb) and pa != pb:
+                    why.add(f"conflicting permIds {sorted([pa, pb])}")
                 kept = _stronger_hw(kept, prior["hw"])
             if prior.get("had_send"):
                 why.add("earlier clues: had_send")
@@ -1206,6 +1216,9 @@ class _EntryFence:
                 known = False            # an earlier unknown session stays unknown
         if _pos_id(side.get("option_perm_id")):
             why.add(f".hw permId {side['option_perm_id']}")
+            kp = (kept or {}).get("option_perm_id")
+            if _pos_id(kp) and kp != side["option_perm_id"]:
+                why.add(f"conflicting permIds {sorted([kp, side['option_perm_id']])}: the freeze stays")
         if side.get("option_sent_ever") is True:
             why.add(".hw sent_ever")
         if side.get("option_probe_state") in ("sent", "open", "closed"):
@@ -1902,7 +1915,9 @@ class _EntryFence:
             c = dict(c, had_send=True, why=sorted({*c["why"], "owner attested trade"}))
             db.execute("UPDATE option_probe SET frozen_clues=? WHERE id=1", (json.dumps(c, sort_keys=True),))
             self._write_lane(db, dict(lane), used, 1, f"{label}; stays FROZEN, M9a kept", at)
-            return _clamped(db, None)                      # S1: frozen = hold, no ticket
+            view = _clamped(db, None)                      # S1: frozen = hold, no ticket
+            view.pop("rolled_back")                        # == option_probe_state() minus its state-only key
+            return view
         new = dict(lane, ticket=None)
         if rec is not None:
             new = option_probe.load(option_probe.dump(dict(
