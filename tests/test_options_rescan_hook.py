@@ -311,7 +311,8 @@ def test_only_the_stock_buy_step_takes_the_shared_capital_lock():
     takers = sorted(name for name, fn in inspect.getmembers(ExecutionEngine, inspect.isfunction)
                     if re.search(r"async with \(?self\._(?:capital_lock|buy_capital\(self\._capital_lock)",
                                   inspect.getsource(fn)))
-    assert takers == ["buy"]
+    # the IBKR stage 1 probe is a stock buy too (its fill booking and stop run after the lock)
+    assert takers == ["buy", "run_ibkr_probe"]
     # the locked section may be factored into a helper, but only buy() may call it
     src = inspect.getsource(ExecutionEngine)
     if "_authorise_and_submit_buy" in src:

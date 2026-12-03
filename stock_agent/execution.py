@@ -815,6 +815,8 @@ class ExecutionEngine:
                 or self.ledger.trading_block() or not (await self._gate("entry")).allowed):
             return None
         async with self._workflow():
+            # as buy(): the capital lock covers prepare through submit/confirm only; the
+            # fill booking and the stop run after it, so protection never waits on options
             async with self._buy_capital(self._capital_lock) as acquired:
                 if not acquired:
                     return None
@@ -823,11 +825,19 @@ class ExecutionEngine:
                 if req is None:
                     return None
                 try:
-                    return await self._send_probe(req, prep)
+                    got = await self._send_probe(req, prep)
                 finally:
                     self.broker.drop_probe_lane(req.client_order_id)
+            if not isinstance(got, tuple):
+                return got
+            intent, order = got
+            res = await self._finish(intent, order)
+            if res.filled_qty > 0:
+                await self._verify_probe_stop(intent.symbol, intent.client_order_id)
+            return res
 
-    async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]) -> ExecResult | None:
+    async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]
+                          ) -> tuple[OrderIntent, BrokerOrder] | ExecResult | None:
         ref = req.client_order_id
         try:
             [iid] = self.ledger.enqueue_intents([NewIntent(
@@ -843,13 +853,9 @@ class ExecutionEngine:
                              "sent and the ticket is unchanged.", key=f"probe-ledger:{ref}")
             return None
         try:
-            order = await self._place_and_wait(req)
+            return intent, await self._place_and_wait(req)
         except Exception as e:  # noqa: BLE001 - every failure pages; an unknown one stays unresolved
             return await self._probe_failed(intent, e)
-        res = await self._finish(intent, order)
-        if res.filled_qty > 0:
-            await self._verify_probe_stop(intent.symbol, ref)
-        return res
 
     async def _probe_failed(self, intent: OrderIntent, e: Exception) -> ExecResult:
         cur = self.ledger.get_intent(intent.intent_id)

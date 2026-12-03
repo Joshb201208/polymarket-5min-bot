@@ -134,3 +134,17 @@ def test_a_closed_entry_gate_never_reaches_the_broker(world, tmp_path, monkeypat
     calls = _lane(eng, world)
     assert run(eng.run_ibkr_probe(_book)) is None and calls["prepare"] == 0
     world.assert_no_orders()
+
+
+def test_the_capital_lock_covers_the_probe_send_but_never_its_stop(world, tmp_path, monkeypatch):
+    """As buy(): options cannot spend the probe's cash mid-send; protection never waits on it."""
+    eng, _ = _setup(world, tmp_path, monkeypatch)
+    eng._capital_lock = lock = asyncio.Lock()
+    real, held = eng.broker.submit_order, {}
+
+    async def submit(req):
+        held[req.type] = lock.locked()
+        return await real(req)
+    eng.broker.submit_order = submit
+    assert run(eng.run_ibkr_probe(_book)).filled_qty == 1
+    assert held == {"limit": True, "stop": False} and not lock.locked()
