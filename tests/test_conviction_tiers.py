@@ -522,6 +522,19 @@ def test_ibkr_live_trading_counts_as_live_for_the_floors(monkeypatch):
     assert s.STARTER_ALLOW_LIVE is False and s.OPTIONS_SPREAD_7_ALLOW_LIVE is False
 
 
+@pytest.mark.parametrize("allow_live", ["unset", None, "false", "False", 0, ""])
+def test_ibkr_paper_needs_allow_live_exactly_false(allow_live):
+    from stock_agent.config import is_paper
+
+    cfg = SimpleNamespace(MODE="PAPER", BROKER="ibkr")
+    if allow_live != "unset":
+        cfg.IBKR_ALLOW_LIVE = allow_live
+    assert is_paper(cfg) is False
+    cfg.IBKR_ALLOW_LIVE = False
+    assert is_paper(cfg) is True
+    assert is_paper(SimpleNamespace(MODE="PAPER", BROKER="alpaca")) is True
+
+
 def test_live_isolation_settings_never_fail_startup():
     s = load_settings({})
     assert s.STARTER_ALLOW_LIVE is False and s.OPTIONS_SPREAD_7_ALLOW_LIVE is False
