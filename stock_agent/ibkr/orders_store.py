@@ -517,26 +517,41 @@ HW_EVIDENCE_KEYS = ("option_probe_state", "option_perm_id", "option_order_id", "
                     "option_sent_ever", "option_record", "option_close", "option_close_placed_at")
 
 
+_STATE_RANK = {None: 0, "idle": 0, "cleared_no_send": 1, "not_sent_recheck_failed": 2, "pending_send": 3,
+               "hold": 4, "sent": 5, "open": 6, "closed": 7, "manual_reconcile": 8}
+_CLOSE_RANK = {"pending_send": 0, "terminal_unfilled": 1, "cleared": 2, "working": 3, "terminal": 4}
+
+
+def _close_rank(c: Any) -> tuple[int, int, int]:
+    if not isinstance(c, dict):
+        return (-1, -1, -1)
+    tries = c.get("tries")
+    return (1 if _pos_id(c.get("perm_id")) else 0, _CLOSE_RANK.get(c.get("status"), 0),
+            tries if type(tries) is int else 0)
+
+
 def _stronger_hw(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]:
-    """Field by field the stronger of two .hw evidence views (a wins ties): a permId /
-    orderId / clientId / record / close / stamp beats none, sent_ever is an OR, a non-idle
-    state beats idle."""
+    """Field by field the stronger of two .hw evidence views (a wins ties; 3254713-1 review):
+    a permId / orderId / clientId / record beats none; sent_ever is an OR; the state by
+    progress rank; the close by (bound permId, status progress, tries); the placed-at
+    stamp the earlier of two parseable ones."""
     a, b = a or {}, b or {}
-
-    def empty(k: str, v: Any) -> bool:
-        if k in ("option_perm_id", "option_order_id"):
-            return not _pos_id(v)
-        if k == "option_sent_ever":
-            return v is not True
-        if k == "option_probe_state":
-            return v in (None, "idle")
-        return v is None
-
-    out = {k: (b.get(k) if empty(k, a.get(k)) and k in b else a.get(k)) for k in HW_EVIDENCE_KEYS}
+    out: dict[str, Any] = {}
+    for k in ("option_perm_id", "option_order_id"):
+        out[k] = int(a.get(k) if _pos_id(a.get(k)) else b.get(k) if _pos_id(b.get(k)) else 0)
+    for k in ("option_client_id", "option_record"):
+        out[k] = a.get(k) if a.get(k) is not None else b.get(k)
     out["option_sent_ever"] = a.get("option_sent_ever") is True or b.get("option_sent_ever") is True
-    out["option_perm_id"] = int(out["option_perm_id"] or 0)
-    out["option_order_id"] = int(out["option_order_id"] or 0)
+    sa, sb = a.get("option_probe_state"), b.get("option_probe_state")
+    out["option_probe_state"] = sb if _STATE_RANK.get(sb, 0) > _STATE_RANK.get(sa, 0) else (sa or sb or "idle")
+    ca, cb = a.get("option_close"), b.get("option_close")
+    out["option_close"] = cb if _close_rank(cb) > _close_rank(ca) else ca
+    pa, pb = a.get("option_close_placed_at"), b.get("option_close_placed_at")
+    ta, tb = _utc_or_none(pa), _utc_or_none(pb)
+    out["option_close_placed_at"] = (pb if tb < ta else pa) if ta and tb else (pa if pa is not None else pb)
     return out
+
+
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
@@ -1887,7 +1902,7 @@ class _EntryFence:
             c = dict(c, had_send=True, why=sorted({*c["why"], "owner attested trade"}))
             db.execute("UPDATE option_probe SET frozen_clues=? WHERE id=1", (json.dumps(c, sort_keys=True),))
             self._write_lane(db, dict(lane), used, 1, f"{label}; stays FROZEN, M9a kept", at)
-            return self._lane_view(db)
+            return _clamped(db, None)                      # S1: frozen = hold, no ticket
         new = dict(lane, ticket=None)
         if rec is not None:
             new = option_probe.load(option_probe.dump(dict(

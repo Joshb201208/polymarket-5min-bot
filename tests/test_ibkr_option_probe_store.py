@@ -1285,6 +1285,24 @@ def test_s_r4_1_freezing_never_lowers_the_hw_top_level_evidence_until_a_proven_u
     assert '"option_order_id": 41' in label and '"option_probe_state": "pending_send"' in label
 
 
+def test_3254713_1_the_retained_hw_view_never_lowers_state_close_perm_or_placed_at():
+    from stock_agent.ibkr.orders_store import _stronger_hw
+
+    c0 = {"ref": "c", "client_id": 7, "order_id": 50, "perm_id": None, "limit": "0.90", "status": "pending_send",
+          "tries": 1, "session": "2026-12-08"}
+    c1 = dict(c0, perm_id=999999, status="working")
+    kept = {"option_probe_state": "pending_send", "option_close": c0, "option_close_placed_at": AT.isoformat()}
+    side = {"option_probe_state": "open", "option_close": c1,
+            "option_close_placed_at": (AT + timedelta(seconds=5)).isoformat(), "option_perm_id": 9001}
+    for out in (_stronger_hw(kept, side), _stronger_hw(side, kept)):
+        assert out["option_probe_state"] == "open" and out["option_close"] == c1 and out["option_perm_id"] == 9001
+        assert out["option_close_placed_at"] == AT.isoformat()                 # the earlier stamp
+    assert _stronger_hw({"option_probe_state": "manual_reconcile"}, {"option_probe_state": "closed"})[
+        "option_probe_state"] == "manual_reconcile"
+    assert _stronger_hw({"option_close": dict(c1, status="terminal")}, {"option_close": c1})["option_close"][
+        "status"] == "terminal"
+
+
 def test_u1_unfreeze_resolves_every_probe_trace_keeps_the_lock_and_logs_the_proof(tmp_path):
     s = _frozen_known(tmp_path)
     assert REF in s.open_intents()
@@ -1367,6 +1385,7 @@ def test_u1_manual_attested_trade_without_a_record_is_committed_frozen_and_block
     lc = datetime.fromisoformat(LC)
     v = s.option_probe_operator(by="operator", at=lc, unfreeze=muproof(uv["hw_view"], finding="trade", **kw))
     assert v["frozen"] == 1 and REF in s.open_intents() and op.m9_lane_freeze_reason(v)
+    assert (v["status"], v["ticket"]) == ("hold", None)                     # S1 clamp on the return (3254713-2)
     c = v["frozen_clues"]
     assert c["had_send"] is True and "owner attested trade" in c["why"] and hw(tmp_path)["option_frozen_clues"] == c
     assert any("manual unfreeze (U1)" in x and "attest_finding=trade" in x and "stays FROZEN" in x
