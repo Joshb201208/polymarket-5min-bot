@@ -308,6 +308,21 @@ class SimClock:
 
             monkeypatch.setattr(asyncio, "sleep", sim_sleep)
 
+        # A default bound at definition time escapes the patches above: SecRateLimiter's
+        # `clock=time.monotonic, sleep=asyncio.sleep` would space SEC requests in REAL time while
+        # every other task runs on this clock, so how far they move simulated time during that
+        # real wait depended on CPU load (the owner fix-first day1/day2 scenario flake).
+        try:
+            sec = importlib.import_module(f"{modules_prefix}.sec_filings")
+        except ImportError:
+            sec = None
+        limiter = getattr(sec, "SecRateLimiter", None)
+        defaults = getattr(getattr(limiter, "__init__", None), "__kwdefaults__", None)
+        if isinstance(defaults, dict) and "clock" in defaults:
+            monkeypatch.setitem(defaults, "clock", sim_time.monotonic)
+            if patch_sleep and "sleep" in defaults:
+                monkeypatch.setitem(defaults, "sleep", sim_sleep)
+
 
 _time_mod = __import__("time")
 

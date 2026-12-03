@@ -88,3 +88,24 @@ def test_install_patches_scheduler_now_and_datetime_and_sleep(monkeypatch):
     assert c.now_et() == datetime(2026, 11, 26, 9, 31, 3, tzinfo=ET)
     assert c.sleeps == [3]
 
+
+def test_install_puts_the_sec_rate_limiter_on_the_simulated_clock(monkeypatch):
+    """SecRateLimiter binds clock=time.monotonic and sleep=asyncio.sleep at definition time; left
+    alone it would space requests in real time while other tasks run on the simulated clock."""
+    import time
+
+    from stock_agent.sec_filings import SecRateLimiter
+
+    c = SimClock.at_et(2026, 11, 26, 9, 31)
+    c.install(monkeypatch)
+    limiter = SecRateLimiter(max_per_second=1.0)   # 1 s spacing: a real wait would be visible
+
+    async def go():
+        for _ in range(3):
+            await limiter.acquire()
+
+    t0 = time.monotonic()
+    asyncio.run(go())
+    assert time.monotonic() - t0 < 0.5                       # no real second was spent
+    assert c.sleeps == [pytest.approx(1.0), pytest.approx(1.0)]
+    assert c.now_et() == datetime(2026, 11, 26, 9, 31, 2, tzinfo=ET)
