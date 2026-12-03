@@ -72,6 +72,20 @@ def stock(sym="SPYX"):
     return Contract(secType="STK", symbol=sym, localSymbol=sym, conId=5)
 
 
+def own_lot(c, ib, qty, sym="SPYX", *, perm=900900):
+    """M1: an exit needs shares the bot itself bought: journal an own (prior-day) buy of
+    `qty` and let IBKR show the position."""
+    ref = f"sa-lot-{sym.lower()}"
+    c.orders.record_intent(ref, client_id=c.settings.client_id, submitted_at=datetime(2026, 11, 2, tzinfo=timezone.utc),
+                           qty=qty)
+    c.orders.record_ids(ref, order_id=900, perm_id=perm)
+    ex = Execution(execId=f"0000lot.{sym}", time=datetime(2026, 11, 2, 15, tzinfo=timezone.utc), acctNumber=LIVE,
+                   side="BOT", shares=qty, price=40.0, permId=perm, clientId=c.settings.client_id, orderId=900,
+                   cumQty=qty, orderRef=ref)
+    c.fills.record_execution(stock(sym), ex)
+    ib.positions = [Position(LIVE, stock(sym), qty, 40.0)]
+
+
 def req(**kw):
     base = dict(symbol="SPYX", side="buy", qty=1, type="limit", time_in_force="day", client_order_id="sa-1",
                 position_intent="buy_to_open", limit_price=50.0)
@@ -291,7 +305,7 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
             await c.submit_order(req(side="sell", qty=2, position_intent="sell_to_close"))
         # not reducing (over the free shares): refused as an entry, and R3 latches the
         # phone stop as foreign activity, so the entry path refuses first
-        assert "exceeds available" in e.value.message or "foreign activity" in e.value.message
+        assert "opening short" in e.value.message or "foreign activity" in e.value.message
         with pytest.raises(BrokerError):
             await c.submit_order(req(symbol="ZZZ", side="sell", position_intent="sell_to_close"))
         with pytest.raises(BrokerError):
@@ -323,7 +337,7 @@ def test_foreign_orders_are_watch_only_and_never_look_ours():
 def test_modify_error_does_not_fake_a_cancel():
     async def go():
         ib, c = make()
-        ib.positions = [Position(LIVE, stock(), 1, 40.0)]
+        own_lot(c, ib, 1)
         await connected(c)
         o = await c.submit_order(req(side="sell", type="stop", stop_price=30.0, limit_price=None,
                                      time_in_force="gtc", position_intent="sell_to_close"))
@@ -350,7 +364,7 @@ def test_modify_error_does_not_fake_a_cancel():
 def test_verify_stops_proof():
     async def go():
         ib, c = make()
-        ib.positions = [Position(LIVE, stock(), 1, 40.0)]
+        own_lot(c, ib, 1)
         await connected(c)
         stop = req(side="sell", type="stop", stop_price=30.0, limit_price=None, time_in_force="gtc",
                    position_intent="sell_to_close", client_order_id="sa-stop")
@@ -567,7 +581,10 @@ def test_marker_split_degraded_allows_only_risk_reducing(tmp_path):
         with pytest.raises(BrokerError):
             await c.submit_order(sell(1, cid="sa-exit-extra"))                 # own 3 already under a stop
         await c.cancel_order(stop.id)                                          # cancel own: allowed
-        assert [a[0] for a in alerts] == ["critical"] and "not reporting" in alerts[0][1]
+        stale = [a for a in alerts if "not reporting" in a[1]]
+        assert len(stale) == 1 and stale[0][0] == "critical"
+        # the 5 TWS shares are foreign activity under exclusive mode (lead, F6/R3)
+        assert {a[1] for a in alerts if a not in stale} <= {"IBKR foreign activity", "IBKR account not proven"}
         await c.aclose()
     run(go())
 

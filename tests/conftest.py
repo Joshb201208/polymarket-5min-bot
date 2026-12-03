@@ -97,6 +97,17 @@ def _ibkr_entry_stage(monkeypatch):
     import os
     if not os.environ.get("IBKR_ENTRY_STAGE"):
         monkeypatch.setenv("IBKR_ENTRY_STAGE", "3")
+    # M3: the effective stage is min(config, the durable stage in the state DB); a fresh
+    # DB is stage 1 in production. Pre-F6 tests start from a durable stage 3 here; the
+    # production default is proven in tests/test_ibkr_entry_fence.py with this undone.
+    from stock_agent.ibkr import entry_fence
+
+    production = entry_fence.fresh_state
+
+    def stage_3_state():
+        return {**production(), "stage": 3}
+    stage_3_state.production = production  # type: ignore[attr-defined]
+    monkeypatch.setattr(entry_fence, "fresh_state", stage_3_state)
 
 
 @pytest.fixture

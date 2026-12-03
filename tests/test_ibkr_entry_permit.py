@@ -22,7 +22,7 @@ from stock_agent.ibkr.entry_permit import ExecBook, stock_fee_reserve
 from stock_agent.ibkr.ib_types import Contract, Order
 from tests.ibkr_ibsg_fake import ibsg_summary_rows, make_ibsg
 from tests.ibkr_mini_fake import AccountValue, CommissionReport, Position, Trade, proven_rows
-from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
+from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, own_lot, req, run, stock  # noqa: F401 - fixture
 
 D = Decimal
 
@@ -36,7 +36,7 @@ async def _connected(prep=None, *, regime="cash", **kw):
     c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime=regime)
     if prep is not None:
         prep(ib)
-    ib.positions = [Position(LIVE, stock(), 2, 40.0)]
+    own_lot(c, ib, 2)                     # 2 SPYX the bot bought (exits are real)
     assert await c.connect()
 
     async def held(symbol):
@@ -625,7 +625,7 @@ def test_r4_option_openings_are_refused_on_an_underlying_traded_today_or_when_un
     from stock_agent.ibkr.client import IbkrClient
     from stock_agent.ibkr.entry_permit import EntryPermit
 
-    c = SimpleNamespace(session=SimpleNamespace(permit=None), _stage=lambda: 3)
+    c = SimpleNamespace(session=SimpleNamespace(permit=None), _option_write_gate=lambda op: None)
     occ = ["XSP261218P00500000", "XSP261218P00490000"]
     for today in (None, frozenset({"XSP"})):
         c.session.permit = EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0, options_today=today)

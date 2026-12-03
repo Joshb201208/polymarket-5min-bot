@@ -9,6 +9,7 @@ pinned account. It never sends a market order, a NonGuaranteed combo or a global
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -145,6 +146,8 @@ class IbkrOptions:
         # the client's session gate, re-checked right at send (no await in between)
         self.require_write = require_write
         self.entry_gate: Callable[..., None] | None = None   # the client's final option-entry gate
+        self.write_gate: Callable[[str], None] | None = None  # M5: every option write (stage < 3: none)
+        self.write_lock: Any = None                            # M1: the client's per-account write lock
         # the client's ack wait: learns the permId into the shared id map (B4)
         self.await_ack = await_ack
 
@@ -463,7 +466,17 @@ class IbkrOptions:
             self.latch_dark(family, code=int(code), reason=str(msg), account_fp=fp, epoch_id=epoch)
 
     # ------------------------------------------------------------ writes
+    def _lock(self) -> Any:
+        return self.write_lock if self.write_lock is not None else contextlib.nullcontext()
+
     async def submit_raw_order(self, body: dict[str, Any], *, risk_reducing: bool = False) -> Any:
+        async with self._lock():
+            trade, order, cid, fp, epoch, family = await self._send_raw(body, risk_reducing=risk_reducing)
+        return await self._after_send(trade, order, cid, fp, epoch, family)
+
+    async def _send_raw(self, body: dict[str, Any], *, risk_reducing: bool) -> Any:
+        if self.write_gate is not None:
+            self.write_gate("submit_raw_order")
         cid = str(body.get("client_order_id") or "")
         if not cid:
             raise ValueError("client_order_id is required")
@@ -490,6 +503,8 @@ class IbkrOptions:
                 raise BrokerError("guard", f"IBKR options permission changed for {family}; open refused",
                                   method="submit_raw_order", path="ibkr")
             self._refuse_dark_route(str(contract.exchange), "submit_raw_order")
+        if self.write_gate is not None:  # M5, no await before the send
+            self.write_gate("submit_raw_order")
         self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock(),  # write-ahead
                                  qty=float(order.totalQuantity), fee_cap=cap, route=str(contract.exchange))
         try:
@@ -497,6 +512,9 @@ class IbkrOptions:
         except Exception as e:
             raise BrokerError("network", f"placeOrder failed: {type(e).__name__}", uncertain=True,
                               method="submit_raw_order", path="ibkr") from e
+        return trade, order, cid, fp, epoch, family
+
+    async def _after_send(self, trade: Any, order: Any, cid: str, fp: str, epoch: str, family: str) -> Any:
         o = getattr(trade, "order", order)
         self.store.record_ids(cid, order_id=getattr(o, "orderId", 0) or None, perm_id=getattr(o, "permId", 0) or None)
         if getattr(o, "orderId", 0):
@@ -522,6 +540,12 @@ class IbkrOptions:
         return 0
 
     async def _exercise(self, symbol: str, *, exercise: bool) -> None:
+        async with self._lock():
+            await self._exercise_locked(symbol, exercise=exercise)
+
+    async def _exercise_locked(self, symbol: str, *, exercise: bool) -> None:
+        if self.write_gate is not None:
+            self.write_gate("exercise")
         qty = await self._long_qty(symbol)
         if qty <= 0:
             raise BrokerError("not_found", f"no long position in {symbol} to instruct", method="exercise",
@@ -529,6 +553,8 @@ class IbkrOptions:
         contract, action, n, account, override = exercise_args(symbol, qty, account=self.account, exercise=exercise)
         con = await self.cache.resolve(self.ib, [symbol])
         contract.conId = con[symbol]
+        if self.write_gate is not None:  # M5, no await before the instruction
+            self.write_gate("exercise")
         self.ib.exerciseOptions(contract, action, n, account, override)
 
     async def exercise(self, symbol: str) -> None:
@@ -570,6 +596,8 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
                        require_write=getattr(getattr(client, "session", None), "require_write", None), await_ack=getattr(client, "_await_ack", None),
                        clock=(lambda: client.now()) if hasattr(client, "now") else None)
     opts.entry_gate = getattr(client, "_option_entry_gate", None)
+    opts.write_gate = getattr(client, "_option_write_gate", None)
+    opts.write_lock = getattr(client, "_write_lock", None)
     try:  # news_data's neutral factory (notes/ibkr/options_data.md)
         from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]
     except ImportError:

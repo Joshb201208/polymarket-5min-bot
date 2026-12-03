@@ -87,9 +87,17 @@ class MemoryOrderStore:
                 out[ref] = (c0 + cost, m0 + margin)
         return out
 
+    def reserve_sell_intent(self, client_order_id: str, symbol: str, qty: Any, *, at: datetime) -> None:
+        if not client_order_id or not symbol:
+            raise ValueError("client_order_id and symbol are required")
+        self.__dict__.setdefault("sell_intents", []).append([client_order_id, symbol, qty, None])
+
+    def open_sell_intents(self) -> dict[str, tuple[str, Any]]:
+        return {ref: (sym, qty) for ref, sym, qty, done in self.__dict__.get("sell_intents", []) if done is None}
+
     def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
         n = 0
-        for row in self.__dict__.get("intents", []):
+        for row in self.__dict__.get("intents", []) + self.__dict__.get("sell_intents", []):
             if row[0] == client_order_id and row[3] is None:
                 row[3], n = why, n + 1
         return n
@@ -98,7 +106,7 @@ class MemoryOrderStore:
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear an intent")
         n = 0
-        for row in self.__dict__.get("intents", []):
+        for row in self.__dict__.get("intents", []) + self.__dict__.get("sell_intents", []):
             if row[3] is None and (client_order_id is None or row[0] == client_order_id):
                 row[3], n = f"operator {by}", n + 1
         return n

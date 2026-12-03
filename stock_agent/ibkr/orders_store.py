@@ -55,6 +55,15 @@ CREATE TABLE IF NOT EXISTS entry_intents (
   resolved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS entry_intents_ref ON entry_intents(client_order_id);
+CREATE TABLE IF NOT EXISTS sell_intents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_order_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  qty TEXT NOT NULL,
+  at TEXT NOT NULL,
+  resolved_by TEXT,
+  resolved_at TEXT
+);
 CREATE TABLE IF NOT EXISTS adapter_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -190,11 +199,28 @@ class _EntryIntents:
             out[ref] = (c0 + Decimal(cost), m0 + Decimal(margin))
         return out
 
+    def reserve_sell_intent(self, client_order_id: str, symbol: str, qty: Decimal, *, at: datetime) -> None:
+        """M1: a durable record of every sell before its send (a restart cannot double-send
+        an exit of the same lot); resolved like the entry intents."""
+        if not client_order_id or not symbol:
+            raise ValueError("client_order_id and symbol are required")
+        with self._lock:  # type: ignore[attr-defined]
+            self._db.execute(  # type: ignore[attr-defined]
+                "INSERT INTO sell_intents (client_order_id, symbol, qty, at) VALUES (?,?,?,?)",
+                (client_order_id, symbol, str(qty), at.isoformat()))
+
+    def open_sell_intents(self) -> dict[str, tuple[str, Decimal]]:
+        out: dict[str, tuple[str, Decimal]] = {}
+        for ref, sym, qty in self._db.execute(  # type: ignore[attr-defined]
+                "SELECT client_order_id, symbol, qty FROM sell_intents WHERE resolved_at IS NULL ORDER BY id"):
+            out[ref] = (sym, max(out.get(ref, (sym, Decimal(0)))[1], Decimal(qty)))
+        return out
+
     def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
         with self._lock:  # type: ignore[attr-defined]
-            return self._db.execute(  # type: ignore[attr-defined]
-                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
-                (why, at.isoformat(), client_order_id)).rowcount
+            return sum(self._db.execute(  # type: ignore[attr-defined]
+                f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
+                (why, at.isoformat(), client_order_id)).rowcount for t in ("entry_intents", "sell_intents"))
 
     def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
         """Operator clear (the operator has checked the orders at IBKR)."""
@@ -203,9 +229,9 @@ class _EntryIntents:
         if client_order_id:
             return self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
         with self._lock:  # type: ignore[attr-defined]
-            return self._db.execute(  # type: ignore[attr-defined]
-                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
-                (f"operator {by}", at.isoformat())).rowcount
+            return sum(self._db.execute(  # type: ignore[attr-defined]
+                f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
+                (f"operator {by}", at.isoformat())).rowcount for t in ("entry_intents", "sell_intents"))
 
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
         with self._lock:  # type: ignore[attr-defined]

@@ -28,7 +28,7 @@ from stock_agent.broker import BrokerError
 from stock_agent.ibkr import session as session_mod
 from stock_agent.ibkr.ib_types import Order
 from tests.ibkr_mini_fake import AccountValue, Position, proven_rows
-from tests.test_ibkr_equity import LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
+from tests.test_ibkr_equity import LIVE, _gateway_marker, make, own_lot, req, run, stock  # noqa: F401 - fixture
 
 D = Decimal
 
@@ -46,7 +46,7 @@ async def _connected(prep=None, **kw):
     ib, c = make(**kw)
     if prep is not None:
         prep(ib)
-    ib.positions = [Position(LIVE, stock(), 2, 40.0)]
+    own_lot(c, ib, 2)                     # M1: 2 SPYX the bot bought (exits are real)
     assert await c.connect()
     return ib, c
 

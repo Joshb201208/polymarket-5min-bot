@@ -234,6 +234,9 @@ class IbkrClient:
         self._clock_lock = asyncio.Lock()                # reqCurrentTime uses one fixed key
         self._completed_lock = asyncio.Lock()            # so does reqCompletedOrders
         self._contracts: dict[str, Any] = {}
+        # M1: one per-account lock serialises every order write (send, replace) from the
+        # reduction check to the socket write; released before the ack wait.
+        self._write_lock = asyncio.Lock()
         self.options: Any = None                  # attached by broker_execution (combos / options data)
         for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission),
                               ("openOrderEvent", self._on_order), ("orderStatusEvent", self._on_order)):
@@ -838,14 +841,11 @@ class IbkrClient:
         logger.warning("IBKR write-ahead intents cleared by %s (%d)", by, n)
         return n
 
-    def entry_stage_action(self, *, by: str, reset_cumulative: bool = False,
-                           cumulative_cap: Decimal | None = None, reset_probe: bool = False) -> dict[str, Any]:
-        """F6 operator stage action: the only way the cumulative entry budget is reset or
-        raised (or the stage 1 probe re-armed). Logged in the store with who and when."""
-        st = self.orders.fence_operator(by=by, at=datetime.now(timezone.utc), reset_cumulative=reset_cumulative,
-                                        cumulative_cap=cumulative_cap, reset_probe=reset_probe)
-        logger.warning("IBKR entry fence operator action by %s: reset_cumulative=%s cap=%s reset_probe=%s",
-                       by, reset_cumulative, cumulative_cap, reset_probe)
+    def entry_stage_action(self, *, by: str, **action: Any) -> dict[str, Any]:
+        """F6/M3 operator stage action, the only way to change the durable stage, its caps
+        or the stage 1 probe ticket (entry_fence.operator_action); logged with who and when."""
+        st = self.orders.fence_operator(by=by, at=datetime.now(timezone.utc), **action)
+        logger.warning("IBKR entry fence operator action by %s: %s", by, sorted(action))
         return st
 
     def clear_foreign_activity(self, *, by: str) -> int:
@@ -1053,9 +1053,7 @@ class IbkrClient:
         with an option execution today (or when today's are unreadable) is hard-refused."""
         from stock_agent.ibkr import day_trades
 
-        if (stage := self._stage()) != 3:
-            raise BrokerError("guard", f"IBKR entry stage {stage}: option openings need stage 3; not sent",
-                              path=f"ibkr:{op}")
+        self._option_write_gate(op)
         p = self.session.permit
         today = getattr(p, "options_today", None)
         if today is None:
@@ -1241,7 +1239,7 @@ class IbkrClient:
             except Exception as e:  # noqa: BLE001 - refusal or write failure = no send
                 self.session.unspend(ref, cost, margin)
                 why = str(e) if isinstance(e, entry_fence.FenceRefused) else f"budget not saved ({type(e).__name__})"
-                raise BrokerError("guard", f"IBKR entry stage {fence.stage}: {why}; not sent",
+                raise BrokerError("guard", f"IBKR entry stage {self._stage()}: {why}; not sent",
                                   path=f"ibkr:{op}") from e
             try:      # R2: fsync'd (synchronous=FULL) write-ahead reservation, or no send
                 self.orders.reserve_intent(ref, cost, margin, at=datetime.now(timezone.utc))
@@ -1253,20 +1251,35 @@ class IbkrClient:
                                                       # charged until a refresh sees it
 
     def _stage(self) -> int:
-        return entry_fence.entry_stage(getattr(self.settings, "entry_stage", 1))
+        """M3: min(durable stage, process config); unreadable state = 1."""
+        try:
+            return entry_fence.effective_stage(self.orders.fence_state(), getattr(self.settings, "entry_stage", 1))
+        except Exception:  # noqa: BLE001 - fail closed
+            return 1
+
+    def _option_write_gate(self, op: str) -> None:
+        """M5: every option write (open, close, combo, replace, exercise, lapse) is refused
+        below stage 3, synchronously before the socket write."""
+        if (stage := self._stage()) < 3:
+            raise BrokerError("guard", f"IBKR entry stage {stage}: options are off below stage 3; not sent",
+                              path=f"ibkr:{op}")
 
     def _fence_order(self, ref: str, order: Any, contract: Any, cost: Decimal | None) -> Any:
         """F6 inputs from the order as built for the socket (never the caller's intent)."""
-        day = None
+        day = at = None
         if "clock_skew" not in self.session.entry_blocks:
             try:
-                day = self.now().astimezone(_NY).date()
+                at = self.now()
+                day = at.astimezone(_NY).date()
             except Exception:  # noqa: BLE001 - unknown clock = no send
-                day = None
+                day = at = None
         return entry_fence.FenceOrder(
             ref=ref, stage=self._stage(), buy=getattr(order, "action", "") == "BUY",
             sec_type=str(getattr(contract, "secType", "") or ""), currency=str(getattr(contract, "currency", "") or ""),
-            qty=_dec(getattr(order, "totalQuantity", None)), cost=cost, ny_day=day)
+            qty=_dec(getattr(order, "totalQuantity", None)), cost=cost, ny_day=day, account=self.account,
+            symbol=bot_symbol(contract) if contract is not None else "",
+            order_type=str(getattr(order, "orderType", "") or ""), limit=_dec(getattr(order, "lmtPrice", None)),
+            at=at)
 
     @staticmethod
     def _margin_use(order: Any, symbol: str) -> Decimal | None:
@@ -1322,14 +1335,23 @@ class IbkrClient:
             if self.options is None or not hasattr(self.options, "submit_order"):
                 raise BrokerError("guard", "IBKR options orders go through the options desk (not attached)",
                                   path="ibkr:placeOrder")
+            self._option_write_gate("submit")
             self.session.require_write("submit")
             return await self.options.submit_order(req)
         await self._started()
         self.session.require_read("submit")
-        reducing = await self._is_risk_reducing(req)
-        if not reducing:
-            await self._renew_permit()
-        gen = self.session.require_write("submit", risk_reducing=reducing)
+        sell = req.side == "sell"      # M1: a sell is only ever a reduction (no shorts in scope)
+        if not sell:
+            await self._renew_permit()  # outside the write lock (it may wait for a settle)
+        async with self._write_lock:
+            sent = await self._submit_stock_locked(req, sell=sell, skip_guard=skip_guard)
+        if not isinstance(sent, tuple):
+            return sent
+        return await self._await_ack(*sent)
+
+    async def _submit_stock_locked(self, req: OrderRequest, *, sell: bool, skip_guard: bool) -> Any:
+        held = await self._reduction_snapshot(req.symbol, float(req.qty), req.client_order_id) if sell else None
+        gen = self.session.require_write("submit", risk_reducing=sell)
         fields = stock_order_fields(req, account=self.account)
         if not skip_guard:
             await self._guard(req)
@@ -1339,15 +1361,78 @@ class IbkrClient:
         if existing is not None:
             return existing
         contract = await self._stock_contract(req.symbol)
+        if not sell:
+            await self._no_option_positions("submit")
         order = Order(**fields)
         cid = req.client_order_id
         self._record_intent(cid, float(order.totalQuantity))
         cost = self._order_cost(order)
-        self._final_admission(gen, "submit", risk_reducing=reducing, cost=cost, order=order, symbol=req.symbol,
+        if sell:      # no await from here to the socket write
+            self._final_reduction(req.symbol, float(order.totalQuantity), held, "submit")
+        self._final_admission(gen, "submit", risk_reducing=sell, cost=cost, order=order, symbol=req.symbol,
                               contract=contract)
+        if sell:
+            self._reserve_sell(cid, req.symbol, order.totalQuantity, "submit")
         trade = self.ib.placeOrder(contract, order)
         self.orders.record_ids(cid, order_id=trade.order.orderId)
-        return await self._await_ack(trade, cid)
+        return trade, cid
+
+    async def _reduction_snapshot(self, symbol: str, qty: float, cid: str) -> float:
+        """M1, under the write lock: the broker-confirmed own long (own journal bounded by
+        IBKR's positions read). Refuses now when the sell is already beyond it."""
+        held = await self.own_held_qty(symbol)
+        try:
+            self._final_reduction(symbol, qty, held, "submit")
+        except BrokerError:
+            await self._latch_unexplained_long(symbol)
+            raise
+        return held
+
+    def _final_reduction(self, symbol: str, qty: float, held: float | None, op: str, *,
+                         exclude: Any = None) -> None:
+        """M1, synchronous, immediately before the socket write: the sell must fit in the
+        owned quantity (the locked snapshot, or the journal now if lower) minus every
+        working sell of the stock (all clients) minus unresolved sell intents not seen
+        working. Anything beyond is an opening short: refused in every stage."""
+        own = min(held or 0.0, max(0.0, self._journal_net(symbol, foreign=False)))
+        working, refs = 0.0, set()
+        for t in self.ib.openTrades():
+            if t.contract.secType == "STK" and bot_symbol(t.contract) == symbol and t.order.action == "SELL":
+                refs.add(t.order.orderRef or "")
+                if t is not exclude:
+                    working += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
+        try:
+            pending = sum(float(q) for ref, (sym, q) in self.orders.open_sell_intents().items()
+                          if sym == symbol and ref not in refs)
+        except Exception as e:  # noqa: BLE001 - unknown = no send
+            raise BrokerError("guard", f"IBKR sell intents unreadable ({type(e).__name__}); not sent",
+                              path=f"ibkr:{op}") from e
+        if not 0 < qty <= own - working - pending + 1e-9:
+            raise BrokerError("guard", f"IBKR sell of {qty:g} {symbol} is beyond the shares the bot owns ({own:g}) "
+                              f"net of working sells ({working:g}) and unresolved sell intents ({pending:g}): "
+                              "an opening short; not sent", path=f"ibkr:{op}")
+
+    def _reserve_sell(self, cid: str, symbol: str, qty: Any, op: str) -> None:
+        try:      # M1: durable before the send, so a restart cannot double-send the lot
+            self.orders.reserve_sell_intent(cid, symbol, _dec(qty), at=datetime.now(timezone.utc))
+        except Exception as e:  # noqa: BLE001 - write failure = no send
+            raise BrokerError("guard", f"IBKR sell intent not saved ({type(e).__name__}); not sent",
+                              path=f"ibkr:{op}") from e
+
+    async def _no_option_positions(self, op: str) -> None:
+        """M5: below stage 3 a stock entry needs IBKR to show no option position on the
+        account at all (exercise or assignment would create stock outside the fence)."""
+        if self._stage() >= 3:
+            return
+        bad = [p for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []
+               if getattr(p, "account", self.account) in ("", self.account)
+               and getattr(p.contract, "secType", "") != "STK" and float(p.position or 0) != 0]
+        if bad:
+            self.session._say("critical", "IBKR option position below stage 3",
+                              f"{len(bad)} non-stock position(s) on the account; new trades refused.",
+                              "option_positions")
+            raise BrokerError("guard", f"IBKR stage {self._stage()}: the account holds an option position; "
+                              "no entries; not sent", path=f"ibkr:{op}")
 
     async def _renew_permit(self) -> None:
         """Lead ruling (one entry per permit): an entry finding no valid permit asks for a
@@ -1464,6 +1549,19 @@ class IbkrClient:
             return min(0.0, max(own, rest, held))
         return 0.0
 
+    async def _latch_unexplained_long(self, symbol: str) -> None:
+        """Lead (F6/R3): a close of shares IBKR holds but the bot did not buy cannot happen
+        under exclusive mode; it is foreign activity (durable latch, no entries)."""
+        held = 0.0
+        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+            if p.account == self.account and getattr(p.contract, "secType", "") == "STK" \
+                    and bot_symbol(p.contract) == symbol:
+                held += float(p.position)
+        own = await self.own_held_qty(symbol)
+        if held > own + 1e-9:
+            self._foreign_seen(f"position:{symbol}",
+                               f"IBKR holds {held:g} {symbol} but the bot's own record is {own:g}")
+
     async def own_held_qty(self, symbol: str) -> float:
         """The bot's own long shares (0 when it is not long)."""
         return max(0.0, await self.own_net_qty(symbol))
@@ -1500,18 +1598,6 @@ class IbkrClient:
                     or side not in ("buy", "sell"):
                 return False
         return True
-
-    async def _is_risk_reducing(self, req: OrderRequest) -> bool:
-        """A sell_to_close of whole shares no larger than the bot's own held quantity minus
-        its other working sells (lead ruling: classification from the bot's own journal)."""
-        if req.side != "sell" or req.position_intent != "sell_to_close" or _OCC_RE.match(req.symbol):
-            return False
-        working = 0.0
-        for t in self.ib.openTrades():
-            if t.contract.secType == "STK" and bot_symbol(t.contract) == req.symbol and t.order.action == "SELL" \
-                    and self._origin(t.order) == OWN and (t.order.orderRef or "") != req.client_order_id:
-                working += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
-        return 0 < float(req.qty) <= await self.own_held_qty(req.symbol) - working + 1e-9
 
     def _record_intent(self, cid: str, qty: float) -> None:
         kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": self.now()}
@@ -1550,38 +1636,14 @@ class IbkrClient:
         await self._started()
         self.session.require_read("replace")
         trade = self._own_trade(order_id, "replace")
-        new_qty = whole_shares(float(fields["qty"])) if fields.get("qty") is not None else None
-        reducing = trade.order.action == "SELL" and (
-            new_qty is None or new_qty <= float(trade.order.totalQuantity)) and \
-            float(new_qty if new_qty is not None else trade.order.totalQuantity) <= await self.own_held_qty(
-                bot_symbol(trade.contract))
-        if not reducing:
-            await self._renew_permit()
-        gen = self.session.require_write("replace", risk_reducing=reducing)
-        allowed = {"qty", "limit_price", "stop_price"}
-        bad = set(k for k, v in fields.items() if v is not None) - allowed
-        if bad:
-            raise BrokerError("guard", f"refused: IBKR modify supports only {sorted(allowed)} (got {sorted(bad)})",
-                              path="ibkr:replace")
-        if self._view(trade).is_terminal:
-            raise BrokerError("conflict", f"order {order_id} is already terminal", path="ibkr:replace")
-        order = trade.order
-        # the whole new order is charged again (conservative)
-        cost = self._order_cost(order, new_qty, fields.get("limit_price"))
-        after = SimpleNamespace(action=order.action, orderRef=getattr(order, "orderRef", ""),
-                                totalQuantity=new_qty if new_qty is not None else order.totalQuantity,
-                                lmtPrice=(round_price(float(fields["limit_price"])) if fields.get("limit_price")
-                                          is not None else order.lmtPrice))
-        self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
-                              symbol=bot_symbol(trade.contract), contract=trade.contract)  # before mutating anything
-        if new_qty is not None:
-            order.totalQuantity = new_qty
-        if fields.get("limit_price") is not None:
-            order.lmtPrice = round_price(float(fields["limit_price"]))
-        if fields.get("stop_price") is not None:
-            order.auxPrice = round_price(float(fields["stop_price"]))
-        n_log = len(trade.log)
-        self.ib.placeOrder(trade.contract, order)
+        stock = trade.contract.secType == "STK"
+        if not stock:
+            self._option_write_gate("replace")
+        sell = trade.order.action == "SELL"
+        if not (stock and sell):
+            await self._renew_permit()                 # outside the write lock
+        async with self._write_lock:
+            n_log = await self._replace_locked(trade, order_id, stock=stock, sell=sell, fields=fields)
         waited = 0.0
         while waited < self.settings.ack_timeout:
             err = [e for e in trade.log[n_log:] if getattr(e, "errorCode", 0)]
@@ -1594,6 +1656,51 @@ class IbkrClient:
             await asyncio.sleep(self._poll_s)
             waited += self._poll_s
         return self._view(trade)
+
+    async def _replace_locked(self, trade: Any, order_id: str, *, stock: bool, sell: bool,
+                              fields: dict[str, Any]) -> int:
+        allowed = {"qty", "limit_price", "stop_price"}
+        bad = set(k for k, v in fields.items() if v is not None) - allowed
+        if bad:
+            raise BrokerError("guard", f"refused: IBKR modify supports only {sorted(allowed)} (got {sorted(bad)})",
+                              path="ibkr:replace")
+        symbol = bot_symbol(trade.contract)
+        new_qty = whole_shares(float(fields["qty"])) if fields.get("qty") is not None else None
+        qty_after = float(new_qty if new_qty is not None else trade.order.totalQuantity)
+        if stock and sell:   # M1: the same reduction check, counting sibling working sells
+            held: float | None = await self.own_held_qty(symbol)
+            self._final_reduction(symbol, qty_after, held, "replace", exclude=trade)
+            reducing = True
+        else:
+            held = None
+            reducing = (not stock and sell and (new_qty is None or new_qty <= float(trade.order.totalQuantity))
+                        and qty_after <= await self.own_held_qty(symbol))
+        if not stock:
+            self._option_write_gate("replace")
+        gen = self.session.require_write("replace", risk_reducing=reducing)
+        if self._view(trade).is_terminal:
+            raise BrokerError("conflict", f"order {order_id} is already terminal", path="ibkr:replace")
+        order = trade.order
+        lmt = round_price(float(fields["limit_price"])) if fields.get("limit_price") is not None else order.lmtPrice
+        aux = round_price(float(fields["stop_price"])) if fields.get("stop_price") is not None else None
+        after = SimpleNamespace(action=order.action, orderRef=getattr(order, "orderRef", ""), orderType=order.orderType,
+                                totalQuantity=new_qty if new_qty is not None else order.totalQuantity,
+                                lmtPrice=lmt, auxPrice=aux if aux is not None else getattr(order, "auxPrice", None))
+        # M4: the whole new order, priced from the fields actually sent (conservative)
+        cost = self._order_cost(after)
+        if stock and sell:      # no await from here to the socket write
+            self._final_reduction(symbol, qty_after, held, "replace", exclude=trade)
+        self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
+                              symbol=symbol, contract=trade.contract)  # before mutating anything
+        if new_qty is not None:
+            order.totalQuantity = new_qty
+        if fields.get("limit_price") is not None:
+            order.lmtPrice = lmt
+        if aux is not None:
+            order.auxPrice = aux
+        n_log = len(trade.log)
+        self.ib.placeOrder(trade.contract, order)
+        return n_log
 
     async def wait_terminal(self, order_id: str, *, timeout_s: float, poll_s: float = 2.0) -> BrokerOrder:
         waited = 0.0
@@ -1696,6 +1803,7 @@ class IbkrClient:
 
     async def submit_raw_order(self, body: dict[str, Any]) -> BrokerOrder:
         fn = self._need_options("submit_raw_order")
+        self._option_write_gate("submit_raw_order")
         await self._started()
         self.session.require_read("submit_raw_order")
         reducing = await self.raw_is_risk_reducing(body)
@@ -1713,12 +1821,14 @@ class IbkrClient:
 
     async def exercise(self, symbol: str) -> None:
         fn = self._need_options("exercise")
+        self._option_write_gate("exercise")
         await self._started()
         self.session.require_write("exercise")
         await fn(symbol)
 
     async def do_not_exercise(self, symbol: str) -> None:
         fn = self._need_options("do_not_exercise")
+        self._option_write_gate("do_not_exercise")
         await self._started()
         self.session.require_write("do_not_exercise")
         await fn(symbol)

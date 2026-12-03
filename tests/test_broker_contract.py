@@ -151,7 +151,21 @@ class IbkrDriver:
         return sym
 
     def seed(self, sym: str, qty: float, avg: float) -> None:
-        self.gw.seed_position(self._any(sym), qty, avg)
+        """A position the bot itself bought (M1: only the bot's own shares can be sold):
+        IBKR shows it and the bot's journal and id map record its (prior-day) buy."""
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        con = self._any(sym)
+        self.gw.seed_position(con, qty, avg)
+        c, ref, perm = self.broker, f"ct-seed-{sym.lower()}", 880000 + len(sym)
+        c.orders.record_intent(ref, client_id=c.settings.client_id, submitted_at=datetime(2026, 11, 2, tzinfo=timezone.utc),
+                               qty=qty)
+        c.orders.record_ids(ref, order_id=880, perm_id=perm)
+        c.fills.record_execution(con, SimpleNamespace(
+            execId=f"0000seed.{sym}", time=datetime(2026, 11, 2, 15, tzinfo=timezone.utc), acctNumber=ACCOUNT,
+            side="BOT", shares=qty, price=avg, permId=perm, clientId=c.settings.client_id, orderId=880, cumQty=qty,
+            orderRef=ref, liquidation=0))
 
     def partial(self, sym: str, cid: str, chunks: list[float]) -> None:
         self.gw.script_partial_fills(cid, chunks)

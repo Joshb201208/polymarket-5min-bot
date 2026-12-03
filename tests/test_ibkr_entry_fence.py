@@ -1,13 +1,16 @@
-"""Lead ruling F6 (3 Dec 2026): the staged, durable write-ahead entry budget.
+"""Lead rulings F6 and M1-M5 (3 Dec 2026): the staged, durable entry budget, the
+serialised reduction check, the pinned stage 1 ticket, the durable stage, the replace
+cost and options off below stage 3.
 
 Synthetic data only: account U0000001, round prices, 0000-padded ids.
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -16,77 +19,407 @@ import pytest
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.entry_fence import FenceOrder, FenceRefused
+from stock_agent.ibkr.ib_types import Contract
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from stock_agent.ibkr.session import IbkrSettings
 from tests.ibkr_mini_fake import Position
-from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
+from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, own_lot, req, run, stock  # noqa: F401
 
 D = Decimal
-AT = datetime(2026, 12, 3, tzinfo=timezone.utc)
+AT = datetime(2026, 12, 3, 15, tzinfo=timezone.utc)
 DAY1, DAY2, DAY3 = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)
 
 
-def _fo(ref, *, stage=2, cost=1000, day=DAY1, qty=10, buy=True, sec="STK", ccy="USD"):
+def _production_defaults(monkeypatch):
+    """Undo the test-suite defaults (conftest): a fresh DB is durable stage 1."""
+    monkeypatch.setattr(entry_fence, "fresh_state",
+                        getattr(entry_fence.fresh_state, "production", entry_fence.fresh_state))
+    monkeypatch.delenv("IBKR_ENTRY_STAGE", raising=False)
+
+
+def _fo(ref, *, stage=2, cost=1000, day=DAY1, qty=10, buy=True, sec="STK", ccy="USD", **kw):
     return FenceOrder(ref=ref, stage=stage, buy=buy, sec_type=sec, currency=ccy,
-                      qty=None if qty is None else D(qty), cost=None if cost is None else D(cost), ny_day=day)
+                      qty=None if qty is None else D(qty), cost=None if cost is None else D(cost), ny_day=day, **kw)
 
 
-async def _client(tmp_path=None, *, stage, positions=2):
+def _ticket(ib=None, **kw):
+    base = dict(account=LIVE, symbol="SPYX", side="BUY", qty=1, order_type="LMT", limit="30", max_cost="37.50",
+                ref="sa-probe-1", expires=((ib.now if ib is not None else AT) + timedelta(hours=1)).isoformat())
+    base.update(kw)
+    return base
+
+
+def _store(tmp_path, *, stage, name="f.sqlite3"):
+    s = SqliteOrderStore(tmp_path / name)
+    s.fence_operator(by="operator", at=AT, set_stage=stage)
+    return s
+
+
+async def _client(tmp_path=None, *, stage, durable=None, lot=2):
+    """A connected client: config stage `stage`, durable stage `durable` (default the
+    same), owning `lot` SPYX the bot bought."""
     ib, c = make()
     if tmp_path is not None:
         c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
     c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash", entry_stage=stage)
-    ib.positions = [Position(LIVE, stock(), positions, 40.0)] if positions else []
+    c.entry_stage_action(by="operator", set_stage=durable or stage)
+    if lot:
+        own_lot(c, ib, lot)
+    else:
+        ib.positions = []
     assert await c.connect()
     await c.get_account()
     return ib, c
-
-
-def _own_fill(ib, qty, exec_id):
-    """The bot's last order fills and IBKR then shows the position (an own holding)."""
-    t = ib._trades[-1]
-    ib.fill(t, qty, 50.0, exec_id)
-    ib.positions = [Position(LIVE, t.contract, qty, 50.0)]
 
 
 def _exit(qty=1, cid="sa-exit-1"):
     return req(side="sell", qty=qty, position_intent="sell_to_close", client_order_id=cid)
 
 
-# ------------------------------------------------------------------ stage selection
+# ================================================================== M3: the durable stage
 
 @pytest.mark.parametrize("raw,want", [(None, 1), ("", 1), ("1", 1), ("2", 2), ("3", 3), (" 2 ", 2),
                                       ("0", 1), ("4", 1), ("3.0", 1), ("two", 1), (3, 3)])
-def test_f6_entry_stage_defaults_and_invalid_values_are_stage_1(raw, want):
+def test_f6_entry_stage_config_defaults_and_invalid_values_are_stage_1(raw, want):
     assert entry_fence.entry_stage(raw) == want
     env = {} if raw is None else {"IBKR_ENTRY_STAGE": str(raw)}
     assert IbkrSettings.from_config(None, env).entry_stage == want
     assert IbkrSettings().entry_stage == 1
 
 
-# ------------------------------------------------------------------ stage 1: the probe
+@pytest.mark.parametrize("raw", [None, "", "0", "9", "two", "3.0", "3"])
+def test_m3_production_config_and_a_fresh_db_are_stage_1_with_no_ticket(monkeypatch, raw):
+    """Without the test-suite defaults: the production path (boot Settings -> IbkrClient,
+    fresh state DB) is stage 1, even when IBKR_ENTRY_STAGE says 3, and with no ticket."""
+    import os
 
-def test_f6_stage_1_sends_exactly_one_one_share_probe_even_across_a_restart(tmp_path):
+    from stock_agent.config import load_settings
+    from stock_agent.ibkr.client import IbkrClient
+    from tests.ibkr_mini_fake import MiniIB
+
+    _production_defaults(monkeypatch)
+    if raw is not None:
+        monkeypatch.setenv("IBKR_ENTRY_STAGE", raw)
+    assert os.environ.get("IBKR_ENTRY_STAGE") == raw
+    cfg = load_settings()
+    assert IbkrSettings.from_config(cfg).entry_stage == (3 if raw == "3" else 1)
+    c = IbkrClient(config=cfg, ib=MiniIB((LIVE,)))
+    assert c._stage() == 1 and c.orders.fence_state()["ticket"] is None
+
+
+def test_m3_a_fresh_db_sends_nothing_until_an_operator_ticket(monkeypatch):
+    _production_defaults(monkeypatch)
+
+    async def go():
+        ib, c = make()                       # the helper's config says stage 3
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        assert await c.connect()
+        await c.get_account()
+        with pytest.raises(BrokerError, match="needs an operator-approved probe ticket"):
+            await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("config,durable,want", [(3, 2, 2), (3, 1, 1), (2, 3, 2), (1, 3, 1), (2, 2, 2)])
+def test_m3_config_can_only_lower_the_durable_stage(config, durable, want):
+    state = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=durable)
+    assert entry_fence.effective_stage(state, config) == want
+
+
+def test_m3_config_3_over_durable_2_keeps_the_stage_2_caps():
+    async def go():
+        ib, c = await _client(stage=3, durable=2)
+        with pytest.raises(BrokerError, match="per-order cap of 1500"):
+            await c.submit_order(req(qty=30, limit_price=50.0, client_order_id="sa-big-1"))
+        assert ib.placed == [] and c._stage() == 2
+        await c.aclose()
+    run(go())
+
+
+def test_m3_an_unreadable_stage_means_stage_1_and_no_sends(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=3)
+        c.orders._db.execute("UPDATE entry_fence SET state='{bad' WHERE id=1")
+        assert c._stage() == 1
+        with pytest.raises(BrokerError, match="budget not saved"):
+            await c.submit_order(req(qty=1, client_order_id="sa-bad-1"))
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_m3_a_stage_change_revokes_an_unused_ticket_and_2_to_1_never_rearms(tmp_path):
+    s = _store(tmp_path, stage=1)
+    s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    assert s.fence_state()["ticket"] is not None
+    s.fence_operator(by="operator", at=AT, set_stage=2)
+    s.fence_operator(by="operator", at=AT, set_stage=1)
+    assert s.fence_state()["ticket"] is None
+    with pytest.raises(FenceRefused, match="needs an operator-approved probe ticket"):
+        s.fence_debit(_fo("sa-probe-1", stage=3, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
+                          order_type="LMT", limit=D(30), at=AT), at=AT)
+
+
+def test_m3_stage_3_still_records_every_debit(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=3)
+        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-s3-1"))   # 5000 + fees
+        assert len(ib.placed) == 1
+        st = c.orders.fence_state()
+        assert st["cum_usd"] > D(5000) and st["day_usd"] == st["cum_usd"]
+        rows = c.orders._db.execute("SELECT client_order_id, stage FROM entry_fence_log").fetchall()
+        assert ("sa-s3-1", 3) in rows
+        await c.aclose()
+    run(go())
+
+
+def test_m3_stage_actions_are_logged_with_who_and_need_a_name(tmp_path):
+    s = _store(tmp_path, stage=2)
+    with pytest.raises(ValueError):
+        s.fence_operator(by="", at=AT, set_stage=3)
+    with pytest.raises(ValueError):
+        s.fence_operator(by="operator", at=AT, set_stage=4)
+    rows = s._db.execute("SELECT client_order_id, at FROM entry_fence_log").fetchall()
+    assert rows == [("operator operator", AT.isoformat())]
+
+
+# ================================================================== M2: the stage 1 ticket
+
+def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=1)
-        with pytest.raises(BrokerError, match="stage 1 allows only the one-share probe"):
-            await c.submit_order(req(qty=2, client_order_id="sa-probe-0"))
+        c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+        # (a refused attempt keeps its id-map row, so each uses its own ref)
+        for bad, why in ((req(symbol="OTHER", qty=1, limit_price=30.0, client_order_id="sa-probe-a"), "symbol"),
+                         (req(qty=1, limit_price=30.0, client_order_id="sa-probe-x"), "order ref"),
+                         (req(qty=1, limit_price=31.0, client_order_id="sa-probe-b"), "limit"),
+                         (req(qty=2, limit_price=15.0, client_order_id="sa-probe-c"), "quantity")):
+            with pytest.raises(BrokerError, match=why):
+                await c.submit_order(bad)
         assert ib.placed == []
-        await c.submit_order(req(qty=1, client_order_id="sa-probe-1"))
-        assert len(ib.placed) == 1
-        _own_fill(ib, 1, "0000f6.01")
-        await c.submit_order(_exit())                                # exits are never fenced
-        assert len(ib.placed) == 2
+        await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
+        assert len(ib.placed) == 1 and c.orders.fence_state()["ticket"] is None
         await c.aclose()
-        ib2, c2 = await _client(tmp_path, stage=1)                    # restart, same state DB
+        ib2, c2 = await _client(tmp_path, stage=1)                   # restart, same state DB
         with pytest.raises(BrokerError, match="probe was already sent"):
-            await c2.submit_order(req(qty=1, client_order_id="sa-probe-2"))   # a new ref
+            await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
         assert ib2.placed == []
+        await c2.submit_order(_exit())                                # exits are never fenced
+        assert len(ib2.placed) == 1
         await c2.aclose()
     run(go())
 
 
-# ------------------------------------------------------------------ stage 2 via the client
+def test_m2_an_expired_or_other_account_ticket_is_refused():
+    o = _fo("sa-probe-1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX", order_type="LMT",
+            limit=D(30), at=AT)
+    for ticket, why in ((_ticket(expires=(AT - timedelta(seconds=1)).isoformat()), "expiry"),
+                        (_ticket(account="U0000002"), "account"), (_ticket(max_cost="30"), "all-in")):
+        st = entry_fence.operator_action(entry_fence.operator_action(entry_fence.fresh_state(), set_stage=1),
+                                         approve_probe=ticket)
+        with pytest.raises(FenceRefused, match=why):
+            entry_fence.apply(st, o)
+    st = entry_fence.operator_action(entry_fence.operator_action(entry_fence.fresh_state(), set_stage=1),
+                                     approve_probe=_ticket())
+    new = entry_fence.apply(st, o)
+    assert new["ticket"] is None and new["probe_used"] and new["cum_usd"] == D(31)
+
+
+@pytest.mark.parametrize("bad", [dict(max_cost="37.51"), dict(qty=2), dict(side="SELL"), dict(order_type="MKT"),
+                                 dict(expires="2026-12-03T16:00:00"), dict(ref=""), dict(extra="x")])
+def test_m2_an_invalid_ticket_cannot_be_stored(bad):
+    with pytest.raises(ValueError):
+        entry_fence.operator_action(entry_fence.fresh_state(), approve_probe=_ticket(**bad))
+
+
+# ================================================================== M1: sells are reductions only
+
+def _barrier_qualify(ib, n):
+    """Every caller waits (up to 0.2 s) at contract qualification for the other n-1:
+    risk's repro of overlapping sends."""
+    real, arrived, gate = ib.qualifyContractsAsync, [], asyncio.Event()
+
+    async def qualify(*cs):
+        arrived.append(1)
+        if len(arrived) >= n:
+            gate.set()
+        try:
+            await asyncio.wait_for(gate.wait(), 0.2)
+        except asyncio.TimeoutError:
+            pass
+        return await real(*cs)
+    ib.qualifyContractsAsync = qualify
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_m1_concurrent_sells_of_the_same_lot_send_exactly_one(stage):
+    async def go():
+        ib, c = await _client(stage=stage, lot=29)
+        c._contracts.clear()
+        _barrier_qualify(ib, 3)
+        got = await asyncio.gather(*(c.submit_order(_exit(qty=29, cid=f"sa-exit-{i}")) for i in range(3)),
+                                   return_exceptions=True)
+        assert len(ib.placed) == 1
+        assert sum(isinstance(g, BrokerError) and "opening short" in g.message for g in got) == 2
+        await c.aclose()
+    run(go())
+
+
+def test_m1_a_sell_beyond_our_own_shares_is_refused_at_stage_3_and_latches_foreign(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=3, lot=2)
+        ib.positions = [Position(LIVE, stock(), 5, 40.0)]              # 3 more IBKR shares, not ours
+        with pytest.raises(BrokerError, match="opening short"):
+            await c.submit_order(_exit(qty=3, cid="sa-exit-3"))
+        assert ib.placed == [] and c.orders.foreign_open()
+        await c.submit_order(_exit(qty=2, cid="sa-exit-2"))            # our own 2 still exit
+        assert len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+def test_m1_an_ack_lost_sell_is_not_sent_again_after_a_restart(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=3, lot=2)
+        ib.ack = ""                                                   # the gateway never answers
+        with pytest.raises(BrokerError):
+            await c.submit_order(_exit(qty=2, cid="sa-exit-lost"))
+        assert len(ib.placed) == 1
+        await c.aclose()
+        ib2, c2 = await _client(tmp_path, stage=3, lot=2)             # IBKR shows nothing open
+        with pytest.raises(BrokerError, match="unresolved sell intents \\(2\\)"):
+            await c2.submit_order(_exit(qty=2, cid="sa-exit-again"))
+        assert ib2.placed == []
+        assert c2.clear_intents(by="operator", client_order_id="sa-exit-lost") == 1   # checked at IBKR
+        await c2.submit_order(_exit(qty=2, cid="sa-exit-again"))
+        assert len(ib2.placed) == 1
+        await c2.aclose()
+    run(go())
+
+
+def test_m1_a_sell_intent_write_failure_means_no_send():
+    async def go():
+        ib, c = await _client(stage=3, lot=2)
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+        c.orders.reserve_sell_intent = broken
+        with pytest.raises(BrokerError, match="sell intent not saved"):
+            await c.submit_order(_exit())
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_m1_replace_counts_sibling_working_sells():
+    async def go():
+        ib, c = await _client(stage=3, lot=10)
+        await c.submit_order(_exit(qty=5, cid="sa-exit-a"))
+        b = await c.submit_order(_exit(qty=5, cid="sa-exit-b"))
+        n = len(ib.placed)
+        with pytest.raises(BrokerError, match="opening short"):
+            await c.replace_order(b.id, qty=6)
+        assert len(ib.placed) == n
+        await c.replace_order(b.id, limit_price=48.0)                 # same quantity: fine
+        await c.aclose()
+    run(go())
+
+
+# ================================================================== M4: replace is charged as sent
+
+def test_m4_replace_is_charged_from_the_rounded_fields_sent():
+    from stock_agent.ibkr.client import IbkrClient
+
+    async def go():
+        ib, c = await _client(stage=2, lot=0)
+        o = await c.submit_order(req(qty=3, limit_price=10.0, client_order_id="sa-rep-1"))
+        c.skip += 6
+        await c.get_account()
+        before = c.orders.fence_state()["cum_usd"]
+        # risk's repro: 3 x 494.245 is sent as 3 x 494.25 = 1500.01 all-in: over the cap
+        with pytest.raises(BrokerError, match="1500.01 USD all-in is over"):
+            await c.replace_order(o.id, limit_price=494.245)
+        assert ib._trades[-1].order.lmtPrice == 10.0 and c.orders.fence_state()["cum_usd"] == before
+        c.skip += 6
+        await c.get_account()
+        await c.replace_order(o.id, limit_price=400.245)
+        sent = ib._trades[-1].order.lmtPrice
+        assert sent != 400.245
+        assert c.orders.fence_state()["cum_usd"] - before == IbkrClient._buy_cost(3, D(str(sent)))
+        await c.aclose()
+    run(go())
+
+
+# ================================================================== M5: options off below stage 3
+
+@pytest.mark.parametrize("stage", [1, 2])
+def test_m5_every_option_write_is_refused_below_stage_3(stage):
+    async def go():
+        ib, c = await _client(stage=stage)
+        calls = []
+
+        async def record(*a, **k):
+            calls.append(a)
+        c.options = SimpleNamespace(submit_raw_order=record, exercise=record, do_not_exercise=record,
+                                    submit_order=record)
+        occ = "SPYX261218C00050000"
+        for coro in (c.submit_raw_order({"client_order_id": "sa-o-1", "symbol": occ, "qty": "1", "side": "sell",
+                                         "position_intent": "sell_to_close"}),
+                     c.exercise(occ), c.do_not_exercise(occ),
+                     c.submit_order(req(symbol=occ, side="sell", position_intent="sell_to_close",
+                                        client_order_id="sa-o-2"))):
+            with pytest.raises(BrokerError, match="options are off below stage 3"):
+                await coro
+        assert calls == [] and ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_m5_the_option_write_gate_is_at_the_socket_in_the_options_desk():
+    from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
+
+    async def go():
+        ib, c = await _client(stage=2)
+        opts = attach_ibkr_options(c)
+        assert opts.write_lock is c._write_lock
+        with pytest.raises(BrokerError, match="options are off below stage 3"):
+            opts.write_gate("exercise")
+        sent = []
+        ib.exerciseOptions = lambda *a: sent.append(a)
+        with pytest.raises(BrokerError, match="options are off below stage 3"):
+            await opts.exercise("SPYX261218C00050000")
+        with pytest.raises(BrokerError, match="options are off below stage 3"):
+            await opts.submit_raw_order({"client_order_id": "sa-o-3", "symbol": "SPYX261218C00050000"},
+                                        risk_reducing=True)
+        assert sent == [] and ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("stage,refused", [(2, True), (3, False)])
+def test_m5_an_option_position_on_the_account_blocks_stock_entries_below_stage_3(stage, refused):
+    async def go():
+        ib, c = await _client(stage=stage)
+        alerts = []
+        c.session.alert = lambda *a: alerts.append(a)
+        opt = Contract(secType="OPT", symbol="SPYX", localSymbol="SPYX  261218C00050000", conId=77)
+        ib.positions = ib.positions + [Position(LIVE, opt, 1, 100.0)]
+        if refused:
+            with pytest.raises(BrokerError, match="holds an option position"):
+                await c.submit_order(req(qty=1, client_order_id="sa-opt-pos"))
+            assert ib.placed == [] and [a[1] for a in alerts] == ["IBKR option position below stage 3"]
+            await c.submit_order(_exit())                                 # exits still go
+            assert len(ib.placed) == 1
+        else:
+            await c.submit_order(req(qty=1, client_order_id="sa-opt-pos"))
+            assert len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+# ================================================================== F6: stage 2 via the client
 
 def test_f6_stage_2_refuses_an_order_over_1500_all_in_and_sends_one_under():
     async def go():
@@ -101,44 +434,9 @@ def test_f6_stage_2_refuses_an_order_over_1500_all_in_and_sends_one_under():
     run(go())
 
 
-def test_f6_stage_2_refuses_a_sell_that_is_not_a_reduction_of_our_own_ibkr_position():
-    """IBKR shows 2 shares the bot did not buy: a caller's "sell_to_close" for them is not
-    a reduction (own_net_qty is bounded by IBKR's positions and the journal), so at stage 2
-    it is an opening sell and refused; a sell of shares the bot bought is an exit."""
-    async def go():
-        ib, c = await _client(stage=2, positions=2)
-        with pytest.raises(BrokerError, match="opening longs only"):
-            await c.submit_order(_exit(qty=1, cid="sa-exit-0"))
-        assert ib.placed == []
-        await c.submit_order(req(qty=2, client_order_id="sa-buy-2"))
-        _own_fill(ib, 2, "0000f6.02")
-        with pytest.raises(BrokerError, match="opening longs only|exceeds available"):
-            await c.submit_order(_exit(qty=3, cid="sa-exit-3"))        # beyond IBKR's long
-        assert len(ib.placed) == 1
-        await c.submit_order(_exit(qty=2, cid="sa-exit-2"))
-        assert len(ib.placed) == 2
-        await c.aclose()
-    run(go())
-
-
-def test_f6_option_openings_need_stage_3():
-    from stock_agent.ibkr.client import IbkrClient
-    from stock_agent.ibkr.entry_permit import EntryPermit
-
-    for stage in (1, 2):
-        c = SimpleNamespace(session=SimpleNamespace(permit=EntryPermit(1, 1, "cash", D(1000), 0.0, 1.0,
-                                                                       options_today=frozenset())),
-                            _stage=lambda s=stage: s)
-        with pytest.raises(BrokerError, match="option openings need stage 3"):
-            IbkrClient._option_entry_gate(c, "submit_raw_order", ["XSP261218P00500000"])
-
-
 def test_f6_a_fence_write_failure_means_no_send_and_exits_still_go():
     async def go():
         ib, c = await _client(stage=2)
-        await c.submit_order(req(qty=1, client_order_id="sa-f6-own"))
-        _own_fill(ib, 1, "0000f6.03")
-        ib.placed.clear()
 
         def broken(*a, **k):
             raise OSError("disk full")
@@ -163,19 +461,10 @@ def test_f6_an_unknown_ny_day_means_no_send():
     run(go())
 
 
-def test_f6_stage_3_is_not_fenced_by_the_stage_2_caps():
-    async def go():
-        ib, c = await _client(stage=3)
-        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-s3-1"))   # 5000 all-in
-        assert len(ib.placed) == 1
-        await c.aclose()
-    run(go())
-
-
-# ------------------------------------------------------------------ stage 2 counters (durable)
+# ================================================================== F6: stage 2 counters (durable)
 
 def test_f6_stage_2_day_cap_resets_only_on_a_forward_ny_day(tmp_path):
-    s = SqliteOrderStore(tmp_path / "f.sqlite3")
+    s = _store(tmp_path, stage=2)
     for i in range(3):
         s.fence_debit(_fo(f"sa-d1-{i}", cost=1000, day=DAY2), at=AT)
     with pytest.raises(FenceRefused, match="day cap"):
@@ -189,19 +478,17 @@ def test_f6_stage_2_day_cap_resets_only_on_a_forward_ny_day(tmp_path):
 
 def test_f6_cumulative_cap_never_replenishes_until_an_operator_stage_action(tmp_path):
     path = tmp_path / "f.sqlite3"
-    s = SqliteOrderStore(path)
+    s = _store(tmp_path, stage=2)
     for i, day in enumerate((DAY1, DAY1, DAY2, DAY2)):
         s.fence_debit(_fo(f"sa-c-{i}", cost=1500, day=day), at=AT)    # 6000: the cap
     s2 = SqliteOrderStore(path)                                      # restart; fills/cancels refund nothing
     with pytest.raises(FenceRefused, match="cumulative"):
         s2.fence_debit(_fo("sa-c-x", cost=1, day=DAY3), at=AT)
-    with pytest.raises(ValueError):
-        s2.fence_operator(by="", at=AT, cumulative_cap=D(9000))
     s2.fence_operator(by="operator", at=AT, cumulative_cap=D(9000))
     s2.fence_debit(_fo("sa-c-4", cost=1500, day=DAY3), at=AT)
     assert SqliteOrderStore(path).fence_state()["cum_usd"] == D(7500)
     rows = s2._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
-    assert ("operator operator",) in rows and len(rows) == 6
+    assert rows.count(("operator operator",)) == 2 and len(rows) == 7
 
 
 @pytest.mark.parametrize("order,why", [
@@ -213,22 +500,16 @@ def test_f6_cumulative_cap_never_replenishes_until_an_operator_stage_action(tmp_
     (_fo("sa-r", cost=1501), "per-order cap"),
 ])
 def test_f6_stage_2_refusals_leave_the_counters_untouched(tmp_path, order, why):
-    s = SqliteOrderStore(tmp_path / "f.sqlite3")
+    s = _store(tmp_path, stage=2)
+    before = s.fence_state()
     with pytest.raises(FenceRefused, match=why):
         s.fence_debit(order, at=AT)
-    assert s.fence_state() == entry_fence.fresh_state()
-
-
-def test_f6_a_corrupt_fence_state_refuses(tmp_path):
-    s = SqliteOrderStore(tmp_path / "f.sqlite3")
-    s._db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1, '{bad', 'x')")
-    with pytest.raises(ValueError):
-        s.fence_debit(_fo("sa-bad"), at=AT)
+    assert s.fence_state() == before
 
 
 def test_f6_parallel_debits_from_two_processes_never_exceed_the_day_cap(tmp_path):
     path = tmp_path / "f.sqlite3"
-    SqliteOrderStore(path)
+    _store(tmp_path, stage=2)
     stores = [SqliteOrderStore(path), SqliteOrderStore(path)]
     ok: list[str] = []
 
