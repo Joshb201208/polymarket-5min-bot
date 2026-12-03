@@ -444,7 +444,7 @@ class IbkrClient:
             self.session._say("critical", "IBKR order writes held: write interlock",
                               f"{why}. No new orders, stops or replaces are sent (own cancels still go; resting "
                               "stops at IBKR stay). Reconcile with IBKR, then an operator runs "
-                              "clear-write-interlock --proof.", "write-interlock")
+                              "clear-write-interlock --dress-output --proof.", "write-interlock")
         fpath = wil.freeze_path(self.orders)
         try:
             frozen = wil.read_freezes(fpath) if fpath is not None else {}
@@ -455,8 +455,13 @@ class IbkrClient:
                                        f"{reason}. Kept across restarts; an operator clears it with "
                                        "clear-entry-freeze --proof after reconciling.")
 
-    def clear_write_interlock(self, *, by: str, proof: str) -> dict[str, Any]:
-        """Offline operator verb (staffed reconciliation): the only path back to clean."""
+    def clear_write_interlock(self, *, by: str, proof: str, dress: str | None = None,
+                              now: datetime | None = None) -> dict[str, Any]:
+        """Offline operator verb (staffed reconciliation, bot stopped): the only path back
+        to clean. ``dress`` is the full output of the read-only dress rehearsal run on this
+        data dir today (wil.check_dress: RESULT PASS, same NY day, at most 12 h old; for the
+        init bootstrap state also zero open orders, positions and executions). Its sha256
+        and time are recorded with ``by`` and the proof text."""
         path = wil.interlock_path(self.orders)
         if path is None:
             raise BrokerError("guard", "no persistent orders DB: no write interlock to clear")
@@ -464,9 +469,13 @@ class IbkrClient:
             raise BrokerError("guard", f"clear-write-interlock needs --by and a non-empty --proof of at least "
                               f"{PROOF_TEXT_MIN} characters (what was reconciled at IBKR)")
         before, why = wil.read_state(path)
+        try:
+            bound = wil.check_dress(dress, now or datetime.now(timezone.utc), bootstrap=before == wil.BOOTSTRAP)
+        except ValueError as e:
+            raise BrokerError("guard", f"clear-write-interlock: {e}; nothing changed") from None
         wil.write_state(path, wil.CLEAN, by=str(by).strip(), proof=str(proof).strip()[:500],
-                        prior=before or "unreadable", prior_why=why)
-        return {"write_interlock": wil.CLEAN, "prior": before or "unreadable", "prior_why": why}
+                        prior=before or "unreadable", prior_why=why, dress=bound)
+        return {"write_interlock": wil.CLEAN, "prior": before or "unreadable", "prior_why": why, "dress": bound}
 
     def clear_entry_freeze(self, *, by: str, proof: str) -> dict[str, Any]:
         """Offline operator verb: drop every durable entry freeze after reconciliation."""
@@ -1942,6 +1951,8 @@ class IbkrClient:
             return out(str(e))
         await self._started()
         self.session.require_read("probe")
+        if self._interlock_hold:
+            return out(f"write interlock held ({self._interlock_hold})")
         if self.session.entry_blocks:
             return out("new trades are paused: " + "; ".join(sorted(self.session.entry_blocks)))
         await self._check_clock()

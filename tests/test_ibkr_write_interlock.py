@@ -9,6 +9,7 @@ until the offline operator verb clears it. Synthetic data only.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -17,6 +18,18 @@ from stock_agent.ibkr import write_interlock as wil
 from tests.test_ibkr_entry_fence import _alerts, _client, _exit
 from tests.test_ibkr_equity import _MARKER, _gateway_marker, run  # noqa: F401
 from tests.test_ibkr_n_rulings import _restart
+
+
+def dress_text(at, *, counts=(0, 0, 0), result="RESULT PASS", gen=1):
+    """A synthetic read-only dress-rehearsal output (scripts/ibkr_dress_rehearsal.py lines)."""
+    pos, opn, exe = counts
+    rows = [{"check": "started", "ok": True, "at": at.isoformat()},
+            {"check": "connect", "ok": True, "generation": gen, "ready": True},
+            {"check": "positions", "ok": True, "count": pos, "adapter_count": pos},
+            {"check": "open_orders", "ok": True, "count": opn, "adapter_count": opn},
+            {"check": "executions", "ok": True, "today": exe, "journal": exe, "unjournaled": 0},
+            {"check": "reconcile", "ok": True, "generation": gen, "reconciled": gen}]
+    return "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n" + result + "\n"
 
 
 def _path(c):
@@ -130,9 +143,12 @@ def test_only_the_operator_verb_clears_the_interlock(tmp_path):
         assert c3._interlock_hold
         for bad in (" ", "ok", "x" * 19):
             with pytest.raises(BrokerError, match="non-empty --proof"):
-                c3.clear_write_interlock(by="operator", proof=bad)
+                c3.clear_write_interlock(by="operator", proof=bad, dress=dress_text(ib.now))
+        with pytest.raises(BrokerError, match="dress-output is required"):
+            c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)")
         assert c3._interlock_hold                              # a refused clear changes nothing
-        got = c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)")
+        got = c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)",
+                                       dress=dress_text(ib.now - timedelta(minutes=5), counts=(1, 1, 2)), now=ib.now)
         assert got["write_interlock"] == wil.CLEAN and got["prior"] == wil.RUNNING
         body = json.loads(_path(c3).read_text())
         assert body["by"] == "operator" and "reconciled" in body["proof"]
@@ -264,3 +280,53 @@ def test_a_real_sigterm_stop_is_clean_and_a_sigkill_holds(tmp_path, sig):
     else:
         assert child.returncode == -signal.SIGKILL and state == wil.RUNNING   # kill/OOM/power loss: held
         assert wil.read_state(p)[1] and "did not close cleanly" in wil.read_state(p)[1]
+
+
+# ================================================================ lead ruling: the dress-bound clear
+
+NOW = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)                  # 10:00 NY
+
+
+@pytest.mark.parametrize("bad,why", [
+    (dress_text(NOW, result="RESULT FAIL"), "RESULT PASS"),
+    (dress_text(NOW - timedelta(hours=13)), "not from today"),
+    (dress_text(NOW + timedelta(seconds=5)), "not from today"),
+    (dress_text(datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)), "not from today"),
+    (dress_text(NOW, gen=0), "reconciled generation"),
+    (dress_text(NOW).replace('"check": "started", ', '"check": "begun", '), "no started time"),
+    (dress_text(NOW).replace('"check": "positions", "count": 0, "ok": true', '"check": "positions", "count": 0, "ok": false'),
+     "positive answers"),
+    (dress_text(NOW, counts=(0, 1, 0)), "zero open orders"),
+    (dress_text(NOW, counts=(1, 0, 0)), "zero open orders"),
+    (dress_text(NOW, counts=(0, 0, 1)), "zero open orders"),
+])
+def test_a_bootstrap_clear_binds_a_flat_dress_rehearsal_of_today(bad, why):
+    with pytest.raises(ValueError, match=why):
+        wil.check_dress(bad, NOW, bootstrap=True)
+    got = wil.check_dress(dress_text(NOW - timedelta(hours=1)), NOW, bootstrap=True)
+    import hashlib
+    assert got["sha256"] == hashlib.sha256(dress_text(NOW - timedelta(hours=1)).encode()).hexdigest()
+    assert got["open_orders"] == got["positions"] == got["executions_today"] == 0 and got["generation"] == 1
+    assert wil.check_dress(dress_text(NOW, counts=(1, 1, 3)), NOW, bootstrap=False)["executions_today"] == 3
+
+
+def test_a_held_interlock_refuses_prepare_probe_but_not_offline_stage_actions(tmp_path):
+    """Lead: approve-probe / declare-resubmit-off are offline state changes and still work
+    while held; prepare_probe (the only probe send path) refuses."""
+    from tests.test_ibkr_entry_fence import _ticket
+    from tests.test_ibkr_probe_send import _quote
+
+    async def go():
+        ib, c = await _client(tmp_path, stage=1, lot=0)
+        c.aclose = c.session.aclose
+        c2 = await _restart(tmp_path, c, ib, stage=1)
+        try:
+            assert c2._interlock_hold
+            await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+            await c2.entry_stage_action(by="operator", resubmit_off=True)
+            got = await c2.prepare_probe(quote=_quote(ib))
+            assert got["req"] is None and "write interlock held" in got["reason"] and ib.placed == []
+        finally:
+            await c2.aclose()
+            c2.orders.close()
+    run(go())

@@ -8,7 +8,13 @@ runner adds no SQL, no new behaviour and no bypass:
 - status: a read-only open (sqlite mode=ro) of the orders DB and its high-water sidecar.
   No client, no fill journal, no Gateway connection and no alert service, so nothing
   queued by the bot is flushed and nothing is written.
-- clear-write-interlock --proof, clear-entry-freeze --proof: offline; the only way back from
+- init-orders-db: offline, on a new empty IBKR data dir only (refused if the orders DB,
+  its sidecar, write-ahead folder, write interlock or the fill journal exists): creates
+  the empty orders DB (stage 1, no ticket) and writes the write interlock HELD
+  ("bootstrap_unproven": an empty directory is not broker evidence). One sequence for every
+  epoch: init-orders-db (empty epoch only), approve-probe, declare-resubmit-off, status,
+  dress rehearsal, clear-write-interlock --dress-output FILE --proof TEXT, status, start.
+- clear-write-interlock --dress-output --proof, clear-entry-freeze --proof: offline; the only way back from
   a durable write interlock (risk (b)) or a durable entry freeze (risk (c)), after a staffed
   reconciliation with IBKR. The proof text is kept in the file and the alert.
 - approve-probe, declare-resubmit-off, revoke-probe, reset-cumulative: offline. They never connect, so no
@@ -74,6 +80,8 @@ LOCK_FILE = "agent.lock"
 # Every order write on ib_async.IB, and the socket-client calls below them.
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
+INIT_REFUSES = (ORDER_DB, ORDER_DB + ".hw", ORDER_DB + ".latch-wal", ORDER_DB + ".write-interlock",
+                ORDER_DB + ".entry-freeze", "ibkr_fills.sqlite3")
 OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-write-interlock",
            "clear-entry-freeze")
 
@@ -195,6 +203,8 @@ def _parser() -> argparse.ArgumentParser:
                                 description="Audited IBKR operator actions (bot must be stopped).")
     p.add_argument("--by", required=True, help="operator name, written to the audit log")
     sub = p.add_subparsers(dest="action", required=True)
+    sub.add_parser("init-orders-db", help="create the empty orders DB and a HELD (bootstrap_unproven) write interlock on a new "
+                   "empty IBKR data dir (offline; refused if any IBKR state file exists)")
     sub.add_parser("status", help="read the durable stage, ticket, budget and blockers (offline)")
     a = sub.add_parser("approve-probe", help="store the stage 1 one-share probe ticket (offline)")
     a.add_argument("--symbol", required=True)
@@ -218,6 +228,8 @@ def _parser() -> argparse.ArgumentParser:
     w = sub.add_parser("clear-write-interlock", help="clear the durable order-write interlock after a staffed "
                        "reconciliation with IBKR (offline)")
     w.add_argument("--proof", required=True, help="what was reconciled (kept in the interlock file and alert)")
+    w.add_argument("--dress-output", required=True, type=Path,
+                   help="file with the full output of today's read-only dress rehearsal (bound by sha256)")
     f = sub.add_parser("clear-entry-freeze", help="clear the durable entry freezes (e.g. a probe without a "
                        "proven stop) after a staffed reconciliation (offline)")
     f.add_argument("--proof", required=True, help="what was reconciled (kept in the alert)")
@@ -311,7 +323,11 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
     if args.action == "clear-rollback":
         return 0, await client.entry_stage_action(by=by, clear_rollback=True)
     if args.action == "clear-write-interlock":
-        return 0, client.clear_write_interlock(by=by, proof=args.proof)
+        try:
+            dress = args.dress_output.read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"--dress-output unreadable ({type(e).__name__})") from None
+        return 0, client.clear_write_interlock(by=by, proof=args.proof, dress=dress)
     if args.action == "clear-entry-freeze":
         return 0, client.clear_entry_freeze(by=by, proof=args.proof)
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
@@ -343,7 +359,10 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
     if action == "clear-rollback":
         return f"orders DB rollback lock cleared (stage now {st.get('stage')}; budget reset is a separate step)"
     if action == "clear-write-interlock":
-        return (f"order-write interlock cleared (was {st.get('prior')}: {st.get('prior_why')}); proof: "
+        d = st.get("dress") or {}
+        return (f"order-write interlock cleared (was {st.get('prior')}: {st.get('prior_why')}); dress rehearsal "
+                f"{d.get('at')} sha256 {d.get('sha256')} (open orders {d.get('open_orders')}, positions "
+                f"{d.get('positions')}, executions today {d.get('executions_today')}); proof: "
                 f"{str(args.proof).strip()[:200]}")
     if action == "clear-entry-freeze":
         return f"entry freezes cleared ({', '.join(st.get('cleared') or []) or 'none'}); proof: {str(args.proof).strip()[:200]}"
@@ -398,7 +417,10 @@ def main(argv: list[str] | None = None, *, config: Any = None,
         if broker_name(config) != "ibkr":
             raise Precondition("BROKER is not ibkr")
         data = Path(config.DATA_DIR)
-        if not (data / ORDER_DB).is_file():
+        if args.action == "init-orders-db":
+            if found := [n for n in INIT_REFUSES if (data / n).exists()]:
+                raise Precondition(f"init-orders-db is for a new empty data dir only; found {', '.join(found)}")
+        elif not (data / ORDER_DB).is_file():
             raise Precondition(f"no {ORDER_DB} in DATA_DIR: refusing (an empty data directory looks like a "
                                "fresh install; see the restore rules)")
         lock = (data / LOCK_FILE).open("a")
@@ -410,6 +432,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
         except BlockingIOError:
             print(json.dumps({"ok": False, "error": "the stock-agent lock is held: stop the bot first"}), file=out)
             return 3
+        if args.action == "init-orders-db":
+            return _init_locked(data, by, config, alert_factory or _build_alerts, out)
         if args.action == "status":
             try:
                 settings = (settings_factory or _build_settings)(config)
@@ -417,6 +441,54 @@ def main(argv: list[str] | None = None, *, config: Any = None,
                 return _fail(config, e, out)
             return _status_locked(data / ORDER_DB, settings, config, out)
         return _locked(args, by, config, client_factory or _build_client, alert_factory or _build_alerts, out)
+
+
+def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any], Any], out: Any) -> int:
+    """Under agent.lock: re-check (nothing appeared), create the orders DB with the bot's
+    own store class and write the interlock clean; one audited alert, flushed."""
+    from datetime import datetime, timezone
+
+    from stock_agent.ibkr import write_interlock as wil
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    with _Scrubbing(Redactor(config=config)) as red:
+        if found := [n for n in INIT_REFUSES if (data / n).exists()]:
+            return _fail(config, Precondition(f"init-orders-db is for a new empty data dir only; found "
+                                              f"{', '.join(found)}"), out, red)
+        try:
+            alerts = alert_factory(config)
+            store = SqliteOrderStore(data / ORDER_DB)
+            try:
+                state = store.fence_state()
+                wil.write_state(wil.interlock_path(store), wil.BOOTSTRAP, by=by)
+            finally:
+                store.close()
+        except Exception as e:  # noqa: BLE001 - reported, exit 1
+            print(json.dumps({"ok": False, "action": "init-orders-db", "error": red.text(f"{type(e).__name__}: {e}")}),
+                  file=out)
+            return 1
+        line = f"IBKR operator ({by}): new empty IBKR orders DB created (stage {state.get('stage')}, no ticket); " \
+               "write interlock held (bootstrap_unproven) until clear-write-interlock with today's dress rehearsal"
+        alerts.alert("warning", "IBKR operator action", red.text(line),
+                     key=f"ibkr-operator:init-orders-db:{datetime.now(timezone.utc).isoformat()}", mirror_telegram=True)
+
+        async def flush() -> None:
+            try:
+                await alerts.flush()
+            except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
+                logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
+            for name in ("discord", "telegram"):         # flush opened their HTTP clients
+                closer = getattr(getattr(alerts, name, None), "close", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except Exception:  # noqa: BLE001 - shutdown only
+                        pass
+        asyncio.run(flush())
+        print(json.dumps(red.value({"ok": True, "action": "init-orders-db", "alert": line,
+                                    "result": {"stage": state.get("stage"), "ticket": state.get("ticket"),
+                                               "write_interlock": wil.BOOTSTRAP}}), sort_keys=True), file=out)
+        return 0
 
 
 def _fail(config: Any, e: BaseException, out: Any, red: "Redactor | None" = None) -> int:
