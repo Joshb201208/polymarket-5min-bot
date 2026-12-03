@@ -128,8 +128,10 @@ def test_only_the_operator_verb_clears_the_interlock(tmp_path):
         c2.aclose = c2.session.aclose
         c3 = await _restart(tmp_path, c2, ib)                  # a second restart: still held
         assert c3._interlock_hold
-        with pytest.raises(BrokerError, match="non-empty --proof"):
-            c3.clear_write_interlock(by="operator", proof=" ")
+        for bad in (" ", "ok", "x" * 19):
+            with pytest.raises(BrokerError, match="non-empty --proof"):
+                c3.clear_write_interlock(by="operator", proof=bad)
+        assert c3._interlock_hold                              # a refused clear changes nothing
         got = c3.clear_write_interlock(by="operator", proof="reconciled with IBKR (test)")
         assert got["write_interlock"] == wil.CLEAN and got["prior"] == wil.RUNNING
         body = json.loads(_path(c3).read_text())
@@ -154,7 +156,7 @@ def test_an_entry_freeze_survives_restarts_until_the_operator_clears_it(tmp_path
         assert "probe_stop" in c2.session.entry_blocks
         c3 = await _restart(tmp_path, c2, ib)
         assert "probe_stop" in c3.session.entry_blocks
-        assert c3.clear_entry_freeze(by="operator", proof="stop placed by hand (test)") == {"cleared": ["probe_stop"]}
+        assert c3.clear_entry_freeze(by="operator", proof="stop placed by hand at IBKR (test)") == {"cleared": ["probe_stop"]}
         c4 = await _restart(tmp_path, c3, ib)
         try:
             assert "probe_stop" not in c4.session.entry_blocks
@@ -198,3 +200,67 @@ def test_an_unreadable_freeze_file_freezes_entries(tmp_path):
             c2.orders.close()
     run(go())
 
+
+
+# ================================================================ lead (1): which stops are clean
+
+_CHILD = r'''
+import asyncio, dataclasses, os, signal, sys
+sys.path.insert(0, os.getcwd())
+from stock_agent.ibkr.orders_store import SqliteOrderStore
+from tests.test_ibkr_equity import make, write_marker
+import tests.test_ibkr_equity as eq
+
+from pathlib import Path
+eq._MARKER["path"] = write_marker(Path(sys.argv[3]))
+
+async def main():
+    ib, c = make()
+    c.orders = SqliteOrderStore(sys.argv[1])
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, stop.set)        # as stock_agent.__main__
+    assert await c.connect()
+
+    async def slow_close():                                  # a socket close slower than 1 s
+        await asyncio.sleep(5)
+    c.session.aclose = slow_close
+    print("armed", flush=True)
+    await stop.wait()
+    try:
+        async with asyncio.timeout(1):                       # as the scheduler's cleanup
+            await c.aclose()
+    except TimeoutError:
+        pass
+    print("closed", flush=True)
+
+asyncio.run(main())
+'''
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGKILL"])
+def test_a_real_sigterm_stop_is_clean_and_a_sigkill_holds(tmp_path, sig):
+    import signal
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    db = tmp_path / "orders.sqlite3"
+    (tmp_path / "m").mkdir()
+    child = subprocess.Popen([sys.executable, "-c", _CHILD, str(db), sig, str(tmp_path / "m")], cwd=str(Path(__file__).resolve().parent.parent),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "armed", child.stderr.read()
+        p = Path(str(db) + ".write-interlock")
+        assert json.loads(p.read_text())["state"] == wil.RUNNING
+        child.send_signal(getattr(signal, sig))
+        child.wait(timeout=20)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    state = json.loads(p.read_text())["state"]
+    if sig == "SIGTERM":
+        assert child.returncode == 0 and state == wil.CLEAN       # routine stop/restart/deploy
+    else:
+        assert child.returncode == -signal.SIGKILL and state == wil.RUNNING   # kill/OOM/power loss: held
+        assert wil.read_state(p)[1] and "did not close cleanly" in wil.read_state(p)[1]

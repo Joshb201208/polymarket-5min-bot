@@ -49,7 +49,23 @@ Each is cleared only by an offline runner verb, after a staffed reconciliation w
 - `python -m stock_agent.ibkr_operator --by NAME clear-write-interlock --proof "TEXT"`
 - `python -m stock_agent.ibkr_operator --by NAME clear-entry-freeze --proof "TEXT"`
 
-The proof text is kept in the interlock file and in the audited alert. `status` reports both under `write_interlock`.
+The proof text must be at least 20 characters. It is kept in the interlock file (with `by`, the time, and the prior state and reason) and in the audited alert. `status` reports both under `write_interlock`.
+
+Clean and held stops:
+- Clean: a graceful stop (SIGTERM from `systemctl stop` or `systemctl restart`, or a deploy restart) when no sell-evidence write failed. The client writes `clean` before it closes the socket, so the scheduler's 1-second close bound cannot turn a routine stop into a hold.
+- Held: SIGKILL, OOM, power loss, a crash, a second process started while one runs, or any failed sell-evidence write.
+
+The clear verbs are offline. They take the bot's `agent.lock`, so they refuse while the service is up, and they never connect. The bot itself never writes `clean` after a held start; only the verb does. Before running a clear, the operator checks at IBKR (Client Portal or TWS):
+- every open order on the account from all clients;
+- today's executions against the bot's fill journal;
+- the positions;
+- for a sell-evidence fault, the final fill count of the affected SELL.
+
+The proof text says what was checked.
+
+First start after this release: the orders DB already has a sidecar but no interlock file, so the first start holds. Before the first start, with the bot stopped, run `status`, then `clear-write-interlock --proof "..."`. A fresh install (no sidecar yet) starts clean.
+
+Stage 2 item: a crash with no failed write also holds new protective stops until an operator clears the interlock. This is acceptable at Stage 1, with one share whose GTC stop already rests at IBKR. With real positions, an unstaffed overnight crash would leave new stops blocked; this needs a design before Stage 2.
 
 ## Restore rules (summary)
 

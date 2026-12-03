@@ -260,6 +260,7 @@ SETTLE_S = 5.0
 _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
 HOLD_BOOK_KEY = "ibkr_hold_book"
+PROOF_TEXT_MIN = 20          # an operator clear names what was reconciled at IBKR
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 # M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
 _PROVEN_TERMINAL = frozenset({"Filled", "Cancelled", "ApiCancelled"})
@@ -429,6 +430,8 @@ class IbkrClient:
         path = wil.interlock_path(self.orders)
         if path is None or self._interlock_armed:
             return
+        if self._interlock_hold == "the client is closing":     # a reconnect after a clean close
+            self._interlock_hold = None
         state, why = wil.read_state(path)
         if why is None:
             try:
@@ -457,8 +460,9 @@ class IbkrClient:
         path = wil.interlock_path(self.orders)
         if path is None:
             raise BrokerError("guard", "no persistent orders DB: no write interlock to clear")
-        if not str(by).strip() or not str(proof).strip():
-            raise BrokerError("guard", "clear-write-interlock needs --by and a non-empty --proof")
+        if not str(by).strip() or len(str(proof).strip()) < PROOF_TEXT_MIN:
+            raise BrokerError("guard", f"clear-write-interlock needs --by and a non-empty --proof of at least "
+                              f"{PROOF_TEXT_MIN} characters (what was reconciled at IBKR)")
         before, why = wil.read_state(path)
         wil.write_state(path, wil.CLEAN, by=str(by).strip(), proof=str(proof).strip()[:500],
                         prior=before or "unreadable", prior_why=why)
@@ -469,8 +473,9 @@ class IbkrClient:
         path = wil.freeze_path(self.orders)
         if path is None:
             raise BrokerError("guard", "no persistent orders DB: no entry freeze to clear")
-        if not str(by).strip() or not str(proof).strip():
-            raise BrokerError("guard", "clear-entry-freeze needs --by and a non-empty --proof")
+        if not str(by).strip() or len(str(proof).strip()) < PROOF_TEXT_MIN:
+            raise BrokerError("guard", f"clear-entry-freeze needs --by and a non-empty --proof of at least "
+                              f"{PROOF_TEXT_MIN} characters (what was reconciled at IBKR)")
         try:
             prior = wil.read_freezes(path)
         except Exception as e:  # noqa: BLE001 - cleared anyway: the operator reconciled
@@ -507,15 +512,20 @@ class IbkrClient:
 
     async def aclose(self) -> None:
         self._raw_off = True           # a closed client records no more broker evidence
-        await self.session.aclose()
+        # Risk (b): a graceful stop (SIGTERM from systemctl stop/restart or a deploy) is clean
+        # when no sell-evidence write failed. Written BEFORE the session close, which the
+        # scheduler bounds to 1 s: a slow socket close never turns a routine stop into a hold.
+        # From here this client sends nothing new (the interlock holds it in-process).
         if self._interlock_armed and self._interlock_hold is None and not self._latch_failed:
             path = wil.interlock_path(self.orders)
+            self._interlock_hold = "the client is closing"
             try:
                 if path is not None:
                     wil.write_state(path, wil.CLEAN)
                 self._interlock_armed = False
             except Exception:  # noqa: BLE001 - stays "running": the next boot holds
                 logger.exception("IBKR write interlock not set clean on close")
+        await self.session.aclose()
 
     async def close(self) -> None:
         await self.aclose()

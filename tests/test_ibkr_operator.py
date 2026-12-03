@@ -581,7 +581,7 @@ def test_clear_write_interlock_and_entry_freeze_are_offline_audited_and_need_pro
     code, body = env("--by", "operator", "clear-write-interlock", "--proof", "reconciled with IBKR (test)")
     assert code == 0 and body["result"]["prior"] == wil.FAULT and "interlock cleared" in body["alert"]
     assert "reconciled with IBKR" in body["alert"]
-    code, body = env("--by", "operator", "clear-entry-freeze", "--proof", "stop placed by hand (test)")
+    code, body = env("--by", "operator", "clear-entry-freeze", "--proof", "stop placed by hand at IBKR (test)")
     assert code == 0 and body["result"]["cleared"] == ["probe_stop"] and "probe_stop" in body["alert"]
     assert all(not c.session.started for _ib, c in env.clients)                # offline: never connected
     st = env("--by", "operator", "status")[1]["result"]["write_interlock"]
