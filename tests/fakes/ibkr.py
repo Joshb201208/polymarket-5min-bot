@@ -1803,7 +1803,9 @@ def client_kwargs(gw: FakeGateway, config: object) -> dict[str, object]:
 
             store = _DiskLikeStore()
         gw._client_order_store = store
-    return {"order_store": store}
+    # the client's local (NTP) clock is the simulated clock: the gateway reports the same time
+    # unless a test skews it, whatever import order the world fixture's datetime patch saw
+    return {"order_store": store, "clock": gw.clock.now}
 
 
 def write_gateway_marker(d, *, status: str | None = "ready\n", mode: str | None = "write_enabled\n",

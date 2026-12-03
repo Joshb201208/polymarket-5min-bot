@@ -443,3 +443,42 @@ def test_commission_currency_and_gst_come_from_the_report(world, gw, monkeypatch
         assert [round(float(a["commission"]), 2) for a in acts] == [1.09]  # 1.00 minimum + 9% GST
         assert [a["commission_currency"] for a in acts] == ["USD"]
     run(go())
+
+
+# ------------------------------------------------ starter close proof over IBKR fills
+def test_starter_close_proof_links_ibkr_perm_id_and_bot_sld_sides(world, gw, monkeypatch, tmp_path):
+    """Replaces "verified by reading the code": the IBKR FILL rows the ledger replays carry
+    order_id == the submitted order's id (str(permId)) and side BOT->buy / SLD->sell, so
+    Ledger._starter_close_proven links a starter's entry and proves its close."""
+    from decimal import Decimal
+
+    from stock_agent.reconcile import _ingest_activities
+    from tests.ledger_helpers import make_ledger
+
+    async def go():
+        b = make(world, gw, monkeypatch)
+        led = make_ledger(tmp_path / "ledger", broker=b, alerts=[], clock=world.clock.now)
+        o = await b.submit_order(buy("sa-starter-1", qty=2))
+        assert o.id.isdigit() and int(o.id) > 0                       # permId, known at submit
+        world.clock.advance(61)
+        await asyncio.sleep(0)
+        gw.pump()
+        entry = await b.wait_terminal(o.id, timeout_s=60)
+        assert entry.status == "filled" and entry.id == o.id
+        _ingest_activities(led, await b.get_activities(("FILL",)))
+        rows = led.store.query("SELECT order_id, side, qty FROM broker_activities WHERE symbol='AAA'")
+        assert [(r["order_id"], r["side"], r["qty"]) for r in rows] == [(o.id, "buy", 2.0)]
+        assert not led._starter_close_proven("AAA", o.id, Decimal(2))   # still held at the broker
+
+        s = await b.submit_order(sell("sa-starter-exit-1", 2))
+        world.clock.advance(61)
+        await asyncio.sleep(0)
+        gw.pump()
+        assert (await b.wait_terminal(s.id, timeout_s=60)).status == "filled"
+        _ingest_activities(led, await b.get_activities(("FILL",)))
+        sides = led.store.query("SELECT side FROM broker_activities WHERE symbol='AAA' AND order_id=?", (s.id,))
+        assert [r["side"] for r in sides] == ["sell"]
+        assert led._starter_close_proven("AAA", o.id, Decimal(2))
+        assert not led._starter_close_proven("AAA", s.id, Decimal(2))   # a sell id never anchors an entry
+        assert not led._starter_close_proven("AAA", o.id, Decimal(3))   # entry fills must cover filled_qty
+    run(go())
