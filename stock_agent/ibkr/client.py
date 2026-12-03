@@ -163,6 +163,8 @@ _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
 HOLD_BOOK_KEY = "ibkr_hold_book"
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
+# M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
+_PROVEN_TERMINAL = frozenset({"Filled", "Cancelled", "ApiCancelled"})
 PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
 PERMIT_BUDGET_S = 20.0
 
@@ -841,9 +843,41 @@ class IbkrClient:
         logger.warning("IBKR write-ahead intents cleared by %s (%d)", by, n)
         return n
 
-    def entry_stage_action(self, *, by: str, **action: Any) -> dict[str, Any]:
+    async def entry_stage_action(self, *, by: str, **action: Any) -> dict[str, Any]:
         """F6/M3 operator stage action, the only way to change the durable stage, its caps
-        or the stage 1 probe ticket (entry_fence.operator_action); logged with who and when."""
+        or the stage 1 probe ticket (entry_fence.operator_action); logged with who and when.
+        M9/M9a: a move to stage 1 or 2 needs, at the time of the action, a fresh reconciled
+        read with no option position, no working or unresolved option order and no working
+        stock BUY (all clients), and no unresolved write-ahead entry intent, so no stage 3
+        option send or stock modify crosses the downgrade unaccounted."""
+        stage = action.get("set_stage")
+        try:
+            current = self.orders.fence_state()["stage"]
+        except Exception:  # noqa: BLE001 - unknown: treat as a transition (gated)
+            current = None
+        if stage in (1, 2) and stage != current:
+            await self._started()
+            self.session.require_read("stage_action")
+            async with self._write_lock:
+                await self._no_option_inventory("stage_action", always=True)
+                bad = []
+                for t in await self._refresh_open() + list(self.ib.trades()):
+                    if (getattr(t.contract, "secType", "") == "STK" and t.order.action == "BUY"
+                            and self._in_account(t.order) and not self._broker_terminal(t)):
+                        bad.append(t.order.orderRef or str(t.order.orderId))
+                try:
+                    unresolved = list(self.orders.open_intents())
+                except Exception as e:  # noqa: BLE001 - unknown = refused
+                    raise BrokerError("guard", f"IBKR entry intents unreadable ({type(e).__name__}); stage "
+                                      "action refused", path="ibkr:stage_action") from e
+                if bad or unresolved:
+                    raise BrokerError("guard", f"IBKR stage {stage} action refused: working stock BUY {sorted(set(bad))}"
+                                      f", unresolved entry intents {sorted(unresolved)} (cancel/confirm or "
+                                      "clear after checking IBKR)", path="ibkr:stage_action")
+                return self._fence_action(by, action)
+        return self._fence_action(by, action)
+
+    def _fence_action(self, by: str, action: dict[str, Any]) -> dict[str, Any]:
         st = self.orders.fence_operator(by=by, at=datetime.now(timezone.utc), **action)
         logger.warning("IBKR entry fence operator action by %s: %s", by, sorted(action))
         return st
@@ -1279,7 +1313,11 @@ class IbkrClient:
             qty=_dec(getattr(order, "totalQuantity", None)), cost=cost, ny_day=day, account=self.account,
             symbol=bot_symbol(contract) if contract is not None else "",
             order_type=str(getattr(order, "orderType", "") or ""), limit=_dec(getattr(order, "lmtPrice", None)),
-            at=at)
+            at=at, con_id=int(getattr(contract, "conId", 0) or 0) or None,
+            primary_exchange=str(getattr(contract, "primaryExchange", "") or ""),
+            tif=str(getattr(order, "tif", "") or ""),
+            outside_rth=getattr(order, "outsideRth", None) if isinstance(getattr(order, "outsideRth", None), bool)
+            else None)
 
     @staticmethod
     def _margin_use(order: Any, symbol: str) -> Decimal | None:
@@ -1362,79 +1400,158 @@ class IbkrClient:
             return existing
         contract = await self._stock_contract(req.symbol)
         if not sell:
-            await self._no_option_positions("submit")
+            await self._no_option_inventory("submit")
         order = Order(**fields)
         cid = req.client_order_id
         cost = self._order_cost(order)
         if sell:      # no await from here to the socket write
-            self._final_reduction(req.symbol, float(order.totalQuantity), held, "submit")
+            self._one_live_sell(req.symbol, "submit")
+            self._within_own(req.symbol, float(order.totalQuantity), held, "submit")
         self._final_admission(gen, "submit", risk_reducing=sell, cost=cost, order=order, symbol=req.symbol,
                               contract=contract)
-        if sell:
-            self._reserve_sell(cid, req.symbol, order.totalQuantity, "submit")
-        # S3: the id-map row only once every check has passed, so a refusal leaves no
-        # "outcome unknown" id behind; S2: a failed write is a refusal, never a raw error
-        self._record_intent(cid, float(order.totalQuantity), op="submit")
+        # S3/S5: the id-map row and a sell's durable reservation, in one transaction, only
+        # once every check has passed: a refusal leaves no "outcome unknown" id, and a failed
+        # write (known not sent) leaves no phantom sell reservation; never a raw error (S2)
+        sell_res = (req.symbol, _dec(order.totalQuantity), int(getattr(contract, "conId", 0) or 0)) if sell else None
+        self._record_intent(cid, float(order.totalQuantity), op="submit", sell=sell_res)
         trade = self.ib.placeOrder(contract, order)
         self._note_ids(cid, order_id=trade.order.orderId)
         return trade, cid
 
     async def _reduction_snapshot(self, symbol: str, qty: float, cid: str) -> float:
-        """M1, under the write lock: the broker-confirmed own long (own journal bounded by
-        IBKR's positions read). Refuses now when the sell is already beyond it."""
-        held = await self.own_held_qty(symbol)
+        """M8/M8a, under the write lock: release sells with broker terminal proof, then take
+        a NEWLY requested positions snapshot; the new sell must be the only live SELL of the
+        contract and fit in min(fresh broker long, reconciled own long)."""
+        held = await self._settle_sells(symbol)
+        self._one_live_sell(symbol, "submit")
         try:
-            self._final_reduction(symbol, qty, held, "submit")
+            self._within_own(symbol, qty, held, "submit")
         except BrokerError:
             await self._latch_unexplained_long(symbol)
             raise
         return held
 
-    def _final_reduction(self, symbol: str, qty: float, held: float | None, op: str, *,
-                         exclude: Any = None) -> None:
-        """M1, synchronous, immediately before the socket write: the sell must fit in the
-        owned quantity (the locked snapshot, or the journal now if lower) minus every
-        working sell of the stock (all clients) minus unresolved sell intents not seen
-        working. Anything beyond is an opening short: refused in every stage."""
-        own = min(held or 0.0, max(0.0, self._journal_net(symbol, foreign=False)))
-        working, refs = 0.0, set()
-        for t in self.ib.openTrades():
-            if t.contract.secType == "STK" and bot_symbol(t.contract) == symbol and t.order.action == "SELL":
-                refs.add(t.order.orderRef or "")
-                if t is not exclude:
-                    working += max(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0), 0.0)
+    @staticmethod
+    def _broker_terminal(t: Any) -> bool:
+        """Terminal on broker evidence only: the server's own last status, never ib_async's
+        local Cancelled after an error, and never mere absence from an open-order list."""
+        st = server_status(t)
+        return (st in _PROVEN_TERMINAL and not locally_cancelled_after_error(t)
+                and str(getattr(t.orderStatus, "status", "")) == st)
+
+    def _terminal_proof(self, ref: str, con_id: int) -> str | None:
+        """M8a: the proof that releases a sell reservation, tied to the same broker order
+        (permId where delivered, else orderId + clientId), conId and account: a broker
+        terminal status and every executed share journaled to the broker's cumulative fill
+        (or a broker-confirmed zero fill). None = not proven (stays reserved)."""
+        rec = self.orders.lookup(ref)
+        if rec is None or not con_id:
+            return None
+        hits = []
+        for t in self.ib.trades():
+            o = t.order
+            perm = int(o.permId or t.orderStatus.permId or 0)
+            same = (perm == rec.perm_id) if rec.perm_id else (bool(rec.order_id) and o.orderId == rec.order_id)
+            if ((o.orderRef or "") == ref and o.clientId == rec.client_id and same and o.action == "SELL"
+                    and getattr(o, "account", "") in ("", self.account)
+                    and int(getattr(t.contract, "conId", 0) or 0) == con_id):
+                hits.append(t)
+        if len(hits) != 1 or not self._broker_terminal(hits[0]):
+            return None
+        t = hits[0]
+        broker = _dec(t.orderStatus.filled)
+        perm = int(t.order.permId or t.orderStatus.permId or 0)
+        if broker is None or broker < 0:
+            return None
+        journaled = Decimal(0)
+        for a in self.fills.activities():
+            a = self._classify(a)
+            if a.get("client_order_id") == ref and not a.get("foreign"):
+                if a.get("side") != "sell" or (perm and str(a.get("order_id")) != str(perm)):
+                    return None
+                journaled += _dec(a["qty"]) or Decimal(0)
+        if journaled != broker:
+            return None
+        return f"broker {server_status(t)}, {broker:g} filled and journaled (perm {perm or 'n/a'})"
+
+    async def _settle_sells(self, symbol: str) -> float:
         try:
-            pending = sum(float(q) for ref, (sym, q) in self.orders.open_sell_intents().items()
-                          if sym == symbol and ref not in refs)
+            intents = self.orders.open_sell_intents()
         except Exception as e:  # noqa: BLE001 - unknown = no send
-            raise BrokerError("guard", f"IBKR sell intents unreadable ({type(e).__name__}); not sent",
-                              path=f"ibkr:{op}") from e
-        if not 0 < qty <= own - working - pending + 1e-9:
-            raise BrokerError("guard", f"IBKR sell of {qty:g} {symbol} is beyond the shares the bot owns ({own:g}) "
-                              f"net of working sells ({working:g}) and unresolved sell intents ({pending:g}): "
-                              "an opening short; not sent", path=f"ibkr:{op}")
+            raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
+                              path="ibkr:submit") from e
+        proven = {ref: why for ref, (sym, _q, con) in intents.items()
+                  if sym == symbol and (why := self._terminal_proof(ref, con))}
+        held = await self.own_held_qty(symbol)     # newly requested, after the proof
+        for ref, why in proven.items():
+            try:
+                self.orders.resolve_sell_intent(ref, why=why, at=datetime.now(timezone.utc))
+            except Exception as e:  # noqa: BLE001 - stays reserved (fail closed)
+                logger.exception("IBKR sell reservation release failed: %s", e)
+        return held
 
-    def _reserve_sell(self, cid: str, symbol: str, qty: Any, op: str) -> None:
-        try:      # M1: durable before the send, so a restart cannot double-send the lot
-            self.orders.reserve_sell_intent(cid, symbol, _dec(qty), at=datetime.now(timezone.utc))
-        except Exception as e:  # noqa: BLE001 - write failure = no send
-            raise BrokerError("guard", f"IBKR sell intent not saved ({type(e).__name__}); not sent",
+    def _one_live_sell(self, symbol: str, op: str, *, exclude_ref: str = "") -> None:
+        """M8: one live SELL per contract. Any other unreleased own sell reservation, or any
+        SELL of the stock (any client) without broker terminal proof, refuses this one."""
+        try:
+            live = [ref for ref, (sym, _q, _c) in self.orders.open_sell_intents().items()
+                    if sym == symbol and ref != exclude_ref]
+        except Exception as e:  # noqa: BLE001 - unknown = no send
+            raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
                               path=f"ibkr:{op}") from e
+        seen: dict[int, Any] = {}
+        for t in list(self.ib.trades()) + list(self.ib.openTrades()):
+            seen[id(t)] = t
+        for t in seen.values():
+            if (getattr(t.contract, "secType", "") == "STK" and bot_symbol(t.contract) == symbol
+                    and t.order.action == "SELL" and self._in_account(t.order)
+                    and (t.order.orderRef or "") != exclude_ref and not self._broker_terminal(t)):
+                live.append(t.order.orderRef or f"order {t.order.permId or t.order.orderId}")
+        if live:
+            raise BrokerError("guard", f"IBKR {symbol}: another SELL is live or unresolved ({sorted(set(live))}); "
+                              "one live SELL per contract: cancel it, wait for a confirmed terminal, then "
+                              "resend; not sent", path=f"ibkr:{op}")
 
-    async def _no_option_positions(self, op: str) -> None:
-        """M5: below stage 3 a stock entry needs IBKR to show no option position on the
-        account at all (exercise or assignment would create stock outside the fence)."""
-        if self._stage() >= 3:
+    def _within_own(self, symbol: str, qty: float, held: float | None, op: str) -> None:
+        """Synchronous, immediately before the socket write: at most min(the fresh broker
+        long snapshot, the reconciled own journal now). Beyond = an opening short."""
+        own = min(held or 0.0, max(0.0, self._journal_net(symbol, foreign=False)))
+        if not 0 < qty <= own + 1e-9:
+            raise BrokerError("guard", f"IBKR sell of {qty:g} {symbol} is beyond the shares the bot owns "
+                              f"({own:g}): an opening short; not sent", path=f"ibkr:{op}")
+
+    async def _no_option_inventory(self, op: str, *, always: bool = False) -> None:
+        """M9/M9a: below stage 3 (or for a stage action) a stock opening needs a fresh read
+        showing no option position, no working option order (all clients, and none
+        unresolved in this session) and no unresolved option write-ahead intent. Unknown =
+        refused. Cancelling our own option orders stays allowed (not gated here)."""
+        if not always and self._stage() >= 3:
             return
-        bad = [p for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []
-               if getattr(p, "account", self.account) in ("", self.account)
-               and getattr(p.contract, "secType", "") != "STK" and float(p.position or 0) != 0]
-        if bad:
+        why = []
+        try:
+            for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+                if (getattr(p, "account", self.account) in ("", self.account)
+                        and getattr(p.contract, "secType", "") != "STK" and float(p.position or 0) != 0):
+                    why.append(f"position {bot_symbol(p.contract)}")
+            for t in await self._refresh_open() + list(self.ib.trades()):
+                if (getattr(t.contract, "secType", "") != "STK" and self._in_account(t.order)
+                        and not self._broker_terminal(t)):
+                    why.append(f"order {t.order.orderRef or t.order.permId or t.order.orderId}")
+            for ref in self.orders.open_intents():
+                rec = self.orders.lookup(ref)
+                if rec is None or getattr(rec, "route", None):
+                    why.append(f"unresolved option intent {ref}")
+        except BrokerError:
+            raise
+        except Exception as e:  # noqa: BLE001 - unknown inventory = refused
+            raise BrokerError("guard", f"IBKR option inventory unknown ({type(e).__name__}); no entries; not sent",
+                              path=f"ibkr:{op}") from e
+        if why:
             self.session._say("critical", "IBKR option position below stage 3",
-                              f"{len(bad)} non-stock position(s) on the account; new trades refused.",
+                              f"{len(why)} option position/order(s) on the account; new trades refused.",
                               "option_positions")
-            raise BrokerError("guard", f"IBKR stage {self._stage()}: the account holds an option position; "
-                              "no entries; not sent", path=f"ibkr:{op}")
+            raise BrokerError("guard", f"IBKR stage {self._stage()}: the account holds an option position or order "
+                              f"({', '.join(sorted(set(why)))}); no entries; not sent", path=f"ibkr:{op}")
 
     async def _renew_permit(self) -> None:
         """Lead ruling (one entry per permit): an entry finding no valid permit asks for a
@@ -1610,17 +1727,22 @@ class IbkrClient:
             self.session._say("warning", "IBKR order id write failed",
                               f"{cid}: {type(e).__name__}; the order was sent", f"ids:{cid}")
 
-    def _record_intent(self, cid: str, qty: float, *, op: str = "submit") -> None:
+    def _record_intent(self, cid: str, qty: float, *, op: str = "submit",
+                       sell: tuple[str, Any, int] | None = None) -> None:
         kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": self.now()}
+        send = getattr(self.orders, "record_send", None)
         try:
+            if send is not None:
+                send(cid, qty=qty, sell=sell, **kw)
+                return
+            if sell is not None:
+                raise TypeError("the order store cannot reserve a sell")
             if "qty" in inspect.signature(self.orders.record_intent).parameters:
                 kw["qty"] = qty
-        except (TypeError, ValueError):
-            pass
-        try:
             self.orders.record_intent(cid, **kw)
         except Exception as e:  # noqa: BLE001 - write failure (e.g. a locked DB) = no send
-            raise BrokerError("guard", f"IBKR order id map not saved ({type(e).__name__}); not sent",
+            raise BrokerError("guard", f"IBKR order id map / sell reservation not saved ({type(e).__name__}); "
+                              "not sent",
                               path=f"ibkr:{op}") from e
 
     def _own_trade(self, order_id: str, op: str) -> Any:
@@ -1654,6 +1776,11 @@ class IbkrClient:
         stock = trade.contract.secType == "STK"
         if not stock:
             self._option_write_gate("replace")
+        elif (stage := self._stage()) < 3:
+            # M7: no order modification below stage 3 (cancel, confirm terminal, resend)
+            raise BrokerError("guard", f"IBKR entry stage {stage}: order modification is off below stage 3 "
+                              "(cancel, wait for a confirmed terminal, then send a new order); not sent",
+                              path="ibkr:replace")
         sell = trade.order.action == "SELL"
         if not (stock and sell):
             await self._renew_permit()                 # outside the write lock
@@ -1682,9 +1809,11 @@ class IbkrClient:
         symbol = bot_symbol(trade.contract)
         new_qty = whole_shares(float(fields["qty"])) if fields.get("qty") is not None else None
         qty_after = float(new_qty if new_qty is not None else trade.order.totalQuantity)
-        if stock and sell:   # M1: the same reduction check, counting sibling working sells
-            held: float | None = await self.own_held_qty(symbol)
-            self._final_reduction(symbol, qty_after, held, "replace", exclude=trade)
+        ref = getattr(trade.order, "orderRef", "") or ""
+        if stock and sell:   # stage 3 only (M7); replace re-enable is a stage 3 must-fix
+            held: float | None = await self._settle_sells(symbol)
+            self._one_live_sell(symbol, "replace", exclude_ref=ref)
+            self._within_own(symbol, qty_after, held, "replace")
             reducing = True
         else:
             held = None
@@ -1704,7 +1833,8 @@ class IbkrClient:
         # M4: the whole new order, priced from the fields actually sent (conservative)
         cost = self._order_cost(after)
         if stock and sell:      # no await from here to the socket write
-            self._final_reduction(symbol, qty_after, held, "replace", exclude=trade)
+            self._one_live_sell(symbol, "replace", exclude_ref=ref)
+            self._within_own(symbol, qty_after, held, "replace")
         self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
                               symbol=symbol, contract=trade.contract)  # before mutating anything
         if new_qty is not None:

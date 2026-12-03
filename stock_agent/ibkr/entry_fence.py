@@ -11,9 +11,13 @@ else = 1) can only LOWER it: effective = min(config, durable). A missing DB row 
 with no ticket, i.e. no entries.
 
 - Stage 1: exactly one pinned probe ticket, stored by an operator action (account,
-  symbol, BUY, quantity 1, order type, limit ceiling, all-in ceiling <= PROBE_ALL_IN_MAX,
-  order ref, expiry). No ticket = no send; the ticket is consumed by its one send; any
-  stage change revokes an unused ticket (2 -> 1 never re-arms a probe).
+  symbol, conId, BUY, quantity 1, order type, limit ceiling, all-in ceiling <=
+  PROBE_ALL_IN_MAX, order ref, TIF DAY, outsideRth false, one NY regular session, expiry
+  at or after that session's calendar close). It is sent only inside that session's
+  regular hours, so IBKR's own DAY expiry is the execution deadline (M10a). No ticket =
+  no send; the ticket is consumed by its one send; any stage change revokes an unused
+  ticket (2 -> 1 never re-arms a probe).
+- Stages 1-2 (M10): qualified STK, USD, primary exchange in US_PRIMARY_EXCHANGES only.
 - Stage 2: US stock opening longs only (no shorts, options or non-USD); each order at
   most the per-order cap all-in; new-entry notional at most the day cap per New York day
   (resets only on a forward NY-day change of the gateway-checked clock); and the
@@ -36,7 +40,20 @@ DAY_USD = Decimal(3000)
 CUMULATIVE_USD = Decimal(6000)
 PROBE_ALL_IN_MAX = Decimal("37.50")     # risk-approved all-in ceiling of the stage 1 probe
 STAGES = (1, 2, 3)
-_TICKET_KEYS = ("account", "symbol", "side", "qty", "order_type", "limit", "max_cost", "ref", "expires")
+# M10: the code-pinned US primary listing venues for stages 1-2 (anything else refused)
+US_PRIMARY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS", "IEX"})
+_TICKET_KEYS = ("account", "symbol", "con_id", "side", "qty", "order_type", "limit", "max_cost", "ref", "tif",
+                "outside_rth", "session", "expires")
+
+
+def session_hours(day: date) -> tuple[datetime, datetime] | None:
+    """The NY regular session (calendar open, close incl. early closes); None = no session.
+    Raises outside the reviewed calendar coverage."""
+    from stock_agent.ibkr.calendar import ET, _hours
+    hours = _hours(day)
+    if hours is None:
+        return None
+    return (datetime.combine(day, hours[0], tzinfo=ET), datetime.combine(day, hours[1], tzinfo=ET))
 
 
 def entry_stage(raw: Any) -> int:
@@ -66,7 +83,11 @@ class FenceOrder:
     symbol: str = ""
     order_type: str = ""
     limit: Decimal | None = None
-    at: datetime | None = None  # the gateway-checked clock (ticket expiry)
+    at: datetime | None = None  # the gateway-checked clock (ticket session and expiry)
+    con_id: int | None = None
+    primary_exchange: str = ""
+    tif: str = ""
+    outside_rth: bool | None = None
 
 
 def effective_stage(state: dict[str, Any], config_stage: Any) -> int:
@@ -82,6 +103,9 @@ def _check_shape(o: FenceOrder, stage: int, state: dict[str, Any]) -> None:
         return
     if o.sec_type != "STK" or o.currency != "USD":
         raise FenceRefused(f"stage {stage} allows US stock entries only (not {o.sec_type} {o.currency})")
+    if o.primary_exchange not in US_PRIMARY_EXCHANGES or not o.con_id:
+        raise FenceRefused(f"stage {stage} allows qualified US-listed stocks only (primary exchange "
+                           f"{o.primary_exchange or 'unknown'}, conId {o.con_id or 'unknown'})")
     if not o.buy:
         raise FenceRefused(f"stage {stage} allows opening longs only (no shorts)")
     if o.cost > state["per_order_cap"]:
@@ -95,8 +119,15 @@ def _check_ticket(o: FenceOrder, t: dict[str, Any] | None, used: bool) -> None:
                            else "stage 1 needs an operator-approved probe ticket (none stored)")
     if o.at is None or o.at.tzinfo is None:
         raise FenceRefused("the clock is unknown (probe ticket expiry)")
+    try:
+        hours = session_hours(date.fromisoformat(t["session"]))
+    except Exception:  # noqa: BLE001 - unknown session = no send
+        hours = None
     checks = (
         ("account", o.account == t["account"]), ("symbol", o.symbol == t["symbol"]),
+        ("conId", o.con_id is not None and str(o.con_id) == t["con_id"]),
+        ("tif", o.tif == "DAY" == t["tif"]), ("outsideRth", o.outside_rth is False and t["outside_rth"] == "false"),
+        ("session", hours is not None and hours[0] <= o.at < hours[1]),
         ("side", o.buy and t["side"] == "BUY"), ("quantity", o.qty == 1 == Decimal(t["qty"])),
         ("order type", o.order_type == t["order_type"]),
         ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["limit"])),
@@ -156,9 +187,20 @@ def _ticket(t: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("the probe ticket is a limit order")
     if not 0 < _amount(out["limit"], "limit") or not 0 < _amount(out["max_cost"], "all-in") <= PROBE_ALL_IN_MAX:
         raise ValueError(f"the probe ticket needs a positive limit and an all-in ceiling <= {PROBE_ALL_IN_MAX} USD")
+    if not out["con_id"].isdigit() or int(out["con_id"]) <= 0:
+        raise ValueError("the probe ticket pins a qualified conId")
+    if out["tif"] != "DAY" or out["outside_rth"].lower() != "false":
+        raise ValueError("the probe ticket is DAY with outsideRth false")
+    out["outside_rth"] = "false"
     exp = datetime.fromisoformat(out["expires"])
     if exp.tzinfo is None:
         raise ValueError("the probe ticket expiry needs a time zone")
+    hours = session_hours(date.fromisoformat(out["session"]))
+    if hours is None:
+        raise ValueError(f"the probe ticket session {out['session']} is not a NY trading day")
+    if exp < hours[1]:
+        raise ValueError(f"the probe ticket expires before its session's close ({hours[1].isoformat()}): "
+                         "a DAY order could fill after the ticket lapsed")
     out["expires"] = exp.isoformat()
     return out
 
@@ -206,5 +248,6 @@ def load(text: str | None) -> dict[str, Any]:
     return st
 
 
-__all__ = ["CUMULATIVE_USD", "DAY_USD", "FenceOrder", "FenceRefused", "PER_ORDER_USD", "PROBE_ALL_IN_MAX", "apply",
-           "dump", "effective_stage", "entry_stage", "fresh_state", "load", "operator_action"]
+__all__ = ["CUMULATIVE_USD", "DAY_USD", "FenceOrder", "FenceRefused", "PER_ORDER_USD", "PROBE_ALL_IN_MAX",
+           "US_PRIMARY_EXCHANGES", "apply", "dump", "effective_stage", "entry_stage", "fresh_state", "load",
+           "operator_action", "session_hours"]

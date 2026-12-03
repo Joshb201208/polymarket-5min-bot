@@ -507,6 +507,13 @@ class IbkrOptions:
             self.write_gate("submit_raw_order")
         self.store.record_intent(cid, client_id=self.client_id, submitted_at=self.clock(),  # write-ahead
                                  qty=float(order.totalQuantity), fee_cap=cap, route=str(contract.exchange))
+        reserve = getattr(self.store, "reserve_intent", None)
+        if reserve is not None:  # M9a: a durable zero-cost marker, so a downgrade to stage 1-2
+            try:                 # cannot happen while this option send is unresolved
+                reserve(cid, Decimal(0), Decimal(0), at=self.clock())
+            except Exception as e:  # noqa: BLE001 - write failure = no send
+                raise BrokerError("guard", f"IBKR option intent not saved ({type(e).__name__}); not sent",
+                                  method="submit_raw_order", path="ibkr") from e
         try:
             trade = self.ib.placeOrder(contract, order)
         except Exception as e:

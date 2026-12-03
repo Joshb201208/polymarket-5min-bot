@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS sell_intents (
   client_order_id TEXT NOT NULL,
   symbol TEXT NOT NULL,
   qty TEXT NOT NULL,
+  con_id INTEGER NOT NULL DEFAULT 0,
   at TEXT NOT NULL,
   resolved_by TEXT,
   resolved_at TEXT
@@ -199,35 +200,36 @@ class _EntryIntents:
             out[ref] = (c0 + Decimal(cost), m0 + Decimal(margin))
         return out
 
-    def reserve_sell_intent(self, client_order_id: str, symbol: str, qty: Decimal, *, at: datetime) -> None:
-        """M1: a durable record of every sell before its send (a restart cannot double-send
-        an exit of the same lot); resolved like the entry intents."""
-        if not client_order_id or not symbol:
-            raise ValueError("client_order_id and symbol are required")
-        with self._lock:  # type: ignore[attr-defined]
-            self._db.execute(  # type: ignore[attr-defined]
-                "INSERT INTO sell_intents (client_order_id, symbol, qty, at) VALUES (?,?,?,?)",
-                (client_order_id, symbol, str(qty), at.isoformat()))
-
-    def open_sell_intents(self) -> dict[str, tuple[str, Decimal]]:
-        out: dict[str, tuple[str, Decimal]] = {}
-        for ref, sym, qty in self._db.execute(  # type: ignore[attr-defined]
-                "SELECT client_order_id, symbol, qty FROM sell_intents WHERE resolved_at IS NULL ORDER BY id"):
-            out[ref] = (sym, max(out.get(ref, (sym, Decimal(0)))[1], Decimal(qty)))
+    def open_sell_intents(self) -> dict[str, tuple[str, Decimal, int]]:
+        """M8: ref -> (symbol, full original quantity, conId) of every unreleased sell."""
+        out: dict[str, tuple[str, Decimal, int]] = {}
+        for ref, sym, qty, con in self._db.execute(  # type: ignore[attr-defined]
+                "SELECT client_order_id, symbol, qty, con_id FROM sell_intents WHERE resolved_at IS NULL ORDER BY id"):
+            prev = out.get(ref)
+            out[ref] = (sym, max(prev[1] if prev else Decimal(0), Decimal(qty)), int(con or 0))
         return out
 
     def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+        """R2 entry intents only; a sell reservation is released by resolve_sell_intent."""
         with self._lock:  # type: ignore[attr-defined]
-            return sum(self._db.execute(  # type: ignore[attr-defined]
-                f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
-                (why, at.isoformat(), client_order_id)).rowcount for t in ("entry_intents", "sell_intents"))
+            return self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
+                (why, at.isoformat(), client_order_id)).rowcount
+
+    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+        """M8a: only after broker terminal proof, reconciled fills and a fresh positions read."""
+        with self._lock:  # type: ignore[attr-defined]
+            return self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE sell_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=? AND resolved_at IS NULL",
+                (why, at.isoformat(), client_order_id)).rowcount
 
     def clear_intents(self, *, by: str, at: datetime, client_order_id: str | None = None) -> int:
         """Operator clear (the operator has checked the orders at IBKR)."""
         if not str(by or "").strip():
             raise ValueError("an operator name is required to clear an intent")
         if client_order_id:
-            return self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
+            return (self.resolve_intent(client_order_id, why=f"operator {by}", at=at)
+                    + self.resolve_sell_intent(client_order_id, why=f"operator {by}", at=at))
         with self._lock:  # type: ignore[attr-defined]
             return sum(self._db.execute(  # type: ignore[attr-defined]
                 f"UPDATE {t} SET resolved_by=?, resolved_at=? WHERE resolved_at IS NULL",
@@ -331,6 +333,31 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                              " route) VALUES (?,?,?,?,?,?)",
                              (client_order_id, int(client_id), at.isoformat(), None if qty is None else float(qty),
                               None if fee_cap is None else float(fee_cap), route))
+
+    def record_send(self, client_order_id: str, *, client_id: int, submitted_at: datetime, qty: float | None = None,
+                    sell: tuple[str, Any, int] | None = None) -> None:
+        """S5: the id-map row and (for a sell) its durable reservation in ONE transaction,
+        immediately before the socket write: either both are saved or neither (and then
+        nothing is sent, so there is nothing to release)."""
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        if sell is not None and (not sell[0] or not int(sell[2] or 0)):
+            raise ValueError("a sell reservation needs a symbol and a qualified conId")
+        at = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty)"
+                                 " VALUES (?,?,?,?)", (client_order_id, int(client_id), at.isoformat(),
+                                                       None if qty is None else float(qty)))
+                if sell is not None:
+                    self._db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at)"
+                                     " VALUES (?,?,?,?,?)",
+                                     (client_order_id, sell[0], str(sell[1]), int(sell[2]), at.isoformat()))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     def record_ids(self, client_order_id: str, *, order_id: int | None = None, perm_id: int | None = None) -> None:
         with self._lock:

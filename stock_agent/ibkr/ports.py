@@ -87,17 +87,27 @@ class MemoryOrderStore:
                 out[ref] = (c0 + cost, m0 + margin)
         return out
 
-    def reserve_sell_intent(self, client_order_id: str, symbol: str, qty: Any, *, at: datetime) -> None:
-        if not client_order_id or not symbol:
-            raise ValueError("client_order_id and symbol are required")
-        self.__dict__.setdefault("sell_intents", []).append([client_order_id, symbol, qty, None])
+    def record_send(self, client_order_id: str, *, client_id: int, submitted_at: datetime, qty: float | None = None,
+                    sell: tuple[str, Any, int] | None = None) -> None:
+        if sell is not None and (not sell[0] or not int(sell[2] or 0)):
+            raise ValueError("a sell reservation needs a symbol and a qualified conId")
+        self.record_intent(client_order_id, client_id=client_id, submitted_at=submitted_at, qty=qty)
+        if sell is not None:
+            self.__dict__.setdefault("sell_intents", []).append([client_order_id, sell[0], sell[1], None, sell[2]])
 
-    def open_sell_intents(self) -> dict[str, tuple[str, Any]]:
-        return {ref: (sym, qty) for ref, sym, qty, done in self.__dict__.get("sell_intents", []) if done is None}
+    def open_sell_intents(self) -> dict[str, tuple[str, Any, int]]:
+        return {r[0]: (r[1], r[2], r[4]) for r in self.__dict__.get("sell_intents", []) if r[3] is None}
 
     def resolve_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
         n = 0
-        for row in self.__dict__.get("intents", []) + self.__dict__.get("sell_intents", []):
+        for row in self.__dict__.get("intents", []):
+            if row[0] == client_order_id and row[3] is None:
+                row[3], n = why, n + 1
+        return n
+
+    def resolve_sell_intent(self, client_order_id: str, *, why: str, at: datetime) -> int:
+        n = 0
+        for row in self.__dict__.get("sell_intents", []):
             if row[0] == client_order_id and row[3] is None:
                 row[3], n = why, n + 1
         return n
