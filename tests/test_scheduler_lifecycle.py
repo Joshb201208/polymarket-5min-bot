@@ -9,12 +9,13 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from stock_agent import __main__ as entrypoint
 from stock_agent import scheduler as module
 from stock_agent.asset_registry import SymbolRenameEvent
-from stock_agent.broker import OrderRequest
+from stock_agent.broker import AlpacaClient, OrderRequest
 from stock_agent.config import Config
 from stock_agent.ledger import BookSnapshot, CashFlow, Holding, IntentStatus, JobStatus, NewIntent
 from stock_agent.market_calendar import ET, GateDecision, MarketSource, MarketState, MarketStatus, Session
@@ -24,6 +25,22 @@ from stock_agent.research_schemas import Direction
 from stock_agent.risk_manager import DRAWDOWN_STATE_KEY, DrawdownState, TradeIntent, TradeKind, update_drawdown
 from stock_agent.state_store import StateStore
 from tests.exec_helpers import FakePrices, enqueue
+
+
+@pytest.fixture(autouse=True)
+def _offline_alpaca(monkeypatch):
+    """No test here reaches the network. Without this, a scheduler built without an injected
+    broker transport sent GET https://paper-api.alpaca.markets/v2/positions (unauthenticated,
+    401) during startup, so READY waited on real network latency and the 1 s wait_for bounds
+    below failed under load. Same answer, served in-process: an offline 401."""
+    real_http = AlpacaClient._http
+
+    def _http(self):
+        if self._transport is None:
+            self._transport = httpx.MockTransport(
+                lambda request: httpx.Response(401, json={"message": "unauthorized (offline test transport)"}))
+        return real_http(self)
+    monkeypatch.setattr(AlpacaClient, "_http", _http)
 
 
 class CalendarStub:
