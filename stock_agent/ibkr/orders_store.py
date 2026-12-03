@@ -508,7 +508,7 @@ _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state
                                      "option_order_id": 0, "option_client_id": None, "option_sent_ever": False,
                                      "option_close": None, "option_record": None, "option_frozen": 0,
                                      "option_close_placed_at": None, "option_frozen_clues": None}
-FROZEN_CLUE_KEYS = ("had_send", "why", "refs", "ids", "client_ids", "con_ids", "last_at", "session")
+FROZEN_CLUE_KEYS = ("had_send", "why", "refs", "ids", "client_ids", "con_ids", "first_at", "last_at", "session")
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
@@ -1089,7 +1089,7 @@ class _EntryFence:
         clues = None
         if frozen:
             note += " (no provable option record: FROZEN until the audited account-wide clear)"
-            clues = self._collect_frozen_clues(db, hw, lane)
+            clues = self._collect_frozen_clues(db, hw, lane, at)
         lane, conflict = self._merge_lane_ids(lane, side)
         close, c2 = self._merge_close(db, side, by, at)
         conflict |= c2
@@ -1106,14 +1106,20 @@ class _EntryFence:
                        (f"operator {by} clear_rollback froze the option probe: clues", json.dumps(clues, sort_keys=True),
                         at.isoformat()))
 
-    def _collect_frozen_clues(self, db: Any, hw: dict[str, Any] | None, lane: dict[str, Any]) -> dict[str, Any]:
+    def _collect_frozen_clues(self, db: Any, hw: dict[str, Any] | None, lane: dict[str, Any],
+                              clear_at: datetime) -> dict[str, Any]:
         """S-R4-1 (lead ruling, 3 Dec), read BEFORE the clear rewrites the .hw: the facts the
         old .hw and the DB still hold, unioned with any earlier clues (only ever gained).
         had_send = .hw permId > 0 / sent_ever / state sent-open-closed (lane or close), an
         orders row with a permId for a probe ref, or a log row '-> sent' / '-> open'. A
         consume-time "send" identity (hw sends, quarantine) is a CLUE: its ref / clientId /
         conId must be searched and its timestamp fixes the probe's NY session. An unknown
-        .hw makes the session unknown (owner-attested unfreeze only)."""
+        .hw makes the session unknown (owner-attested unfreeze only). Timestamps: the .hw
+        record / probe sends, the DB's probe intents / quarantine / orders.submitted_at and
+        probe log rows, never the rows this clear itself stamps with ``clear_at``. first_at
+        (the hooks' ``after``) = the earliest, last_at = the latest; the session = the
+        record's, else the one NY day all stamps share (two days = unknown).
+        """
         from stock_agent.ibkr.option_probe import is_probe_ref
 
         why: set[str] = set()
@@ -1140,9 +1146,10 @@ class _EntryFence:
             ids |= {(x[0], x[1]) for x in prior.get("ids") or [] if isinstance(x, list) and len(x) == 2}
             cids |= {x for x in prior.get("client_ids") or [] if type(x) is int}
             cons |= {x for x in prior.get("con_ids") or [] if _pos_id(x)}
-            t = _utc_or_none(prior.get("last_at"))
-            if t is not None:
-                stamps.append(t)
+            for k in ("first_at", "last_at"):
+                t = _utc_or_none(prior.get(k))
+                if t is not None:
+                    stamps.append(t)
             if type(prior.get("session")) is str:
                 session = prior["session"]
             elif prior.get("refs"):
@@ -1189,32 +1196,48 @@ class _EntryFence:
                 known = False            # an unparseable send timestamp = unknown session
             else:
                 stamps.append(t)
+        def stamp(v: Any) -> None:
+            t = _utc_or_none(v)
+            if t is not None and t != clear_at:          # never this clear's own synthetic rows
+                stamps.append(t)
+
         for t in ("quarantine", "entry_intents"):
-            q = "client_order_id, client_id, con_id" if t == "quarantine" else "client_order_id, 0, 0"
-            for ref, cid, con in db.execute(f"SELECT {q} FROM {t} WHERE resolved_at IS NULL"):
+            q = "client_order_id, client_id, con_id, at" if t == "quarantine" else "client_order_id, 0, 0, at"
+            for ref, cid, con, when in db.execute(f"SELECT {q} FROM {t} WHERE resolved_at IS NULL"):
                 if is_probe_ref(ref):
                     refs.add(ref)
                     if t == "quarantine" and cid:
                         cids.add(int(cid))
                     if _pos_id(con):
                         cons.add(int(con))
-        for ref, cid, perm in db.execute("SELECT client_order_id, client_id, perm_id FROM orders"):
+                    stamp(when)
+        for ref, cid, oid, perm, when in db.execute(
+                "SELECT client_order_id, client_id, order_id, perm_id, submitted_at FROM orders"):
             if is_probe_ref(ref):
                 refs.add(ref)
+                if type(cid) is int and cid > 0:
+                    cids.add(cid)
+                    if _pos_id(oid):
+                        ids.add((oid, cid))
                 if _pos_id(perm):
                     why.add(f"orders permId for {ref}")
-        for (label,) in db.execute("SELECT label FROM option_probe_log WHERE label LIKE '% -> sent%' "
-                                   "OR label LIKE '% -> open%'"):
+                stamp(when)
+        for label, when in db.execute("SELECT label, at FROM option_probe_log"):
             head = str(label).split(" ", 1)[0]
             if is_probe_ref(head):
-                why.add(f"log: {head} sent / open")
+                if head in refs:                         # a log row names no new ref (old tickets)
+                    stamp(when)
+                if " -> sent" in str(label) or " -> open" in str(label):
+                    why.add(f"log: {head} sent / open")
+        first = min(stamps) if stamps else None
         last = max(stamps) if stamps else None
-        if last is not None and session is None:
-            session = _ny_session(last)
-        if not known or last is None:
+        if first is not None and session is None and _ny_session(first) == _ny_session(last):  # type: ignore[arg-type]
+            session = _ny_session(first)
+        if not known or first is None:
             session = None
         return {"had_send": bool(why), "why": sorted(why), "refs": sorted(refs),
                 "ids": sorted([list(x) for x in ids]), "client_ids": sorted(cids), "con_ids": sorted(cons),
+                "first_at": None if first is None else first.isoformat(),
                 "last_at": None if last is None else last.isoformat(), "session": session}
 
     @staticmethod
@@ -1719,8 +1742,9 @@ class _EntryFence:
 
     @classmethod
     def _unfreeze_view(cls, db: Any, lane: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None,
-                                                                    int | None]:
-        """S-R4-1: (hooks hw_view, NY session, latest timestamp, clientId to evict) for the U1
+                                                                    str | None, int | None]:
+        """S-R4-1: (hooks hw_view, NY session, earliest timestamp = the hooks' ``after``, latest
+        timestamp, clientId to evict) for the U1
         unfreeze from the lane record or, without one, the durable frozen clues. Raises on
         had_send or conflicting clues (two refs, two clientIds / id pairs, > 2 conIds)."""
         clues = cls._frozen_clues(db)
@@ -1739,10 +1763,12 @@ class _EntryFence:
             cid = lane["client_id"] if oid is not None and type(lane["client_id"]) is int else None
             view = {"ref": rec.get("ref"), "order_id": oid, "client_id": cid,
                     "long_con_id": con("long_con_id"), "short_con_id": con("short_con_id")}
+            ts = [t for t in (_utc_or_none(rec.get("at")),
+                              *(_utc_or_none((clues or {}).get(k)) for k in ("first_at", "last_at"))) if t]
             return view, rec.get("session") if type(rec.get("session")) is str else None, \
-                rec.get("at") if _utc_or_none(rec.get("at")) else None, cid
+                min(ts).isoformat() if ts else None, max(ts).isoformat() if ts else None, cid
         if clues is None:
-            return None, None, None, None            # frozen before clues existed = unknown session
+            return None, None, None, None, None      # frozen before clues existed = unknown session
         refs, ids, cids, cons = clues["refs"], clues["ids"], clues["client_ids"], clues["con_ids"]
         cids_all = set(cids) | {x[1] for x in ids}
         if len(refs) > 1 or len(ids) > 1 or len(cids_all) > 1 or len(cons) > 2:
@@ -1754,17 +1780,18 @@ class _EntryFence:
                 "long_con_id": legs[0], "short_con_id": legs[1]}
         if all(v is None for v in view.values()):
             view = None
-        return view, clues["session"], clues["last_at"], next(iter(cids_all)) if cids_all else None
+        return view, clues["session"], clues["first_at"], clues["last_at"], next(iter(cids_all)) if cids_all else None
 
     def option_probe_unfreeze_view(self) -> dict[str, Any]:
         """For the operator tool, before minting the U1 reads: {"hw_view", "session",
-        "after", "evict_client_id"} exactly as _unfreeze will check them (raises on had_send
+        "after", "last_at", "evict_client_id"} exactly as _unfreeze will check them (read 1
+        must also be >= last_at) (raises on had_send
         or conflicting clues)."""
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
             lane, _, _ = self._lane_row(db)
-            view, session, after, cid = self._unfreeze_view(db, lane)
-        return {"hw_view": view, "session": session, "after": after, "evict_client_id": cid}
+            view, session, after, last, cid = self._unfreeze_view(db, lane)
+        return {"hw_view": view, "session": session, "after": after, "last_at": last, "evict_client_id": cid}
 
     def _unfreeze(self, db: Any, lane: dict[str, Any], used: int, by: str, proof: Any, at: datetime) -> dict[str, Any]:
         """U1 (lead, 3 Dec): ``proof`` is a minted hooks.UnfreezeProof (two all-client reads
@@ -1792,27 +1819,37 @@ class _EntryFence:
                 or lane["perm_id"] is not None or lane["sent_ever"]:
             raise ValueError("the high-water mirror or the lane shows a broker permId or a send: the probe reached "
                              "IBKR; the unfreeze is refused (resolve it by its lifecycle)")
-        view, session, last_at, cid_known = self._unfreeze_view(db, lane)
+        view, session, first_at, last_at, cid_known = self._unfreeze_view(db, lane)
         rec = lane["record"]
         oid = None if view is None else view["order_id"]
         cid = None if view is None else view["client_id"]
         # S-R4-2 (hooks bb99af5): API-only = both reads in the probe's proven NY session,
         # read 1 >= its latest recorded timestamp; unknown / later session = manual only
-        bad = hooks.unfreeze_proof_problem(view, proof, session=session, after=last_at)
+        bad = hooks.unfreeze_proof_problem(view, proof, session=session, after=first_at)
         if bad:
             raise ValueError(f"the unfreeze is refused: {bad}")
+        r1 = _utc_or_none(proof.reads[0].at) if proof.reads else None
+        if last_at is not None and (r1 is None or r1 < _utc_or_none(last_at)):  # type: ignore[operator]
+            raise ValueError(f"the unfreeze read 1 must be at or after the probe's latest recorded timestamp {last_at}")
         if cid_known is not None and proof.evicted_client_id != cid_known:
             raise ValueError(f"Way 2: the tool must first connect on clientId {cid_known} (evicting any lingering "
                              "socket) before read 1")
         trade = manual and proof.finding == "trade"
-        if trade and rec is None:
-            raise ValueError("the owner attests a trade but no option record is provable: the lane stays frozen "
-                             "(reconcile the position by hand; there is no tool exit)")
-        outcome = "manual_reconcile" if trade else "cleared_no_send"
+        outcome = ("frozen_attested_trade" if rec is None else "manual_reconcile") if trade else "cleared_no_send"
         audit = " ".join(f"{k}={v}" for k, v in proof.audit().items())
         label = (f"operator {by} option probe {'manual ' if manual else ''}unfreeze (U1) "
                  f"{view['ref'] if view else 'no record'} session {session} -> {outcome}"
                  f": {audit}; clues {json.dumps(self._frozen_clues(db), sort_keys=True)}")
+        if trade and rec is None:
+            # the owner attests a trade but no option record is provable: committed durably
+            # (audit row, had_send in the clues, frozen = 1, M9a kept) so no later no_trade
+            # unfreeze can lift it; reconciled by hand, no tool exit
+            c = self._frozen_clues(db) or {"had_send": False, "why": [], "refs": [], "ids": [], "client_ids": [],
+                                           "con_ids": [], "first_at": None, "last_at": None, "session": None}
+            c = dict(c, had_send=True, why=sorted({*c["why"], "owner attested trade"}))
+            db.execute("UPDATE option_probe SET frozen_clues=? WHERE id=1", (json.dumps(c, sort_keys=True),))
+            self._write_lane(db, dict(lane), used, 1, f"{label}; stays FROZEN, M9a kept", at)
+            return self._lane_view(db)
         new = dict(lane, ticket=None)
         if rec is not None:
             new = option_probe.load(option_probe.dump(dict(

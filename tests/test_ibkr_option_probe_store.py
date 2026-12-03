@@ -1140,7 +1140,7 @@ def test_s2_an_unknown_sidecar_over_an_idle_lane_freezes_until_the_audited_accou
     assert (st["frozen"], st["status"]) == (1, "hold") and hw(tmp_path)["option_frozen"] == 1
     assert op.m9_lane_freeze_reason(st) and s.fence_rollback() is None
     uv = s.option_probe_unfreeze_view()                                      # nothing known: no session
-    assert uv == {"hw_view": None, "session": None, "after": None, "evict_client_id": None}
+    assert uv == {"hw_view": None, "session": None, "after": None, "last_at": None, "evict_client_id": None}
     with pytest.raises(ValueError, match="owner-attested manual unfreeze"):   # S-R4-2: API-only refused
         s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None, session=None, after=None))
     assert s.option_probe_state()["frozen"] == 1
@@ -1203,7 +1203,7 @@ def _frozen(tmp_path):
     return s
 
 
-def _frozen_known(tmp_path, *, sent=False, orphan=False):
+def _frozen_known(tmp_path, *, sent=False, orphan=False, clear_at=AT, late_row=None):
     """S-R4-1 scenario (reviewer 1b): consumed, the DB restored from before the consume and the
     .hw record lost, then clear_rollback -> frozen, but the .hw send row / ids / conId and the
     NY session survive as durable frozen clues (mirrored in the .hw)."""
@@ -1219,7 +1219,9 @@ def _frozen_known(tmp_path, *, sent=False, orphan=False):
     if orphan:                                                               # a second probe ref: conflict
         r._db.execute("INSERT INTO quarantine (seq, client_order_id, at) VALUES (?, ?, ?)",
                       (1, REF2, AT.isoformat()))
-    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    if late_row:                                                             # a later same-ref DB trace
+        r._db.execute("INSERT INTO quarantine (seq, client_order_id, at) VALUES (?, ?, ?)", (2, REF, late_row))
+    r.fence_operator(by="operator", at=clear_at, clear_rollback=True)
     assert r.option_probe_state()["frozen"] == 1
     return r
 
@@ -1228,8 +1230,8 @@ def test_s_r4_1_the_rollback_clear_keeps_durable_frozen_clues_in_the_db_and_the_
     s = _frozen_known(tmp_path)
     c = s.option_probe_state()["frozen_clues"]
     assert c == hw(tmp_path)["option_frozen_clues"]
-    assert (c["had_send"], c["refs"], c["ids"], c["client_ids"], c["session"], c["last_at"]) == \
-        (False, [REF], [[41, 7]], [7], "2026-12-08", AT.isoformat())
+    assert (c["had_send"], c["refs"], c["ids"], c["client_ids"], c["session"], c["first_at"], c["last_at"]) == \
+        (False, [REF], [[41, 7]], [7], "2026-12-08", AT.isoformat(), AT.isoformat())
     assert LONG in c["con_ids"]
     assert any("froze the option probe: clues" in x for (x,) in s._db.execute("SELECT label FROM option_probe_log"))
     s.fence_operator(by="operator", at=AT, reset_cumulative=True)            # another operator write keeps them
@@ -1237,7 +1239,7 @@ def test_s_r4_1_the_rollback_clear_keeps_durable_frozen_clues_in_the_db_and_the_
     uv = s.option_probe_unfreeze_view()
     assert uv == {"hw_view": {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": c["con_ids"][0],
                               "short_con_id": c["con_ids"][1] if len(c["con_ids"]) > 1 else None},
-                  "session": "2026-12-08", "after": AT.isoformat(), "evict_client_id": 7}
+                  "session": "2026-12-08", "after": AT.isoformat(), "last_at": AT.isoformat(), "evict_client_id": 7}
     assert read_option_probe(tmp_path / "orders.sqlite3")["frozen_clues"] == c
 
 
@@ -1316,16 +1318,47 @@ def test_u1_had_send_clues_refuse_every_unfreeze_and_the_hw_keeps_them(tmp_path)
     assert s.option_probe_state()["frozen"] == 1 and hw(tmp_path)["option_frozen_clues"] == c
 
 
-def test_u1_manual_unfreeze_later_session_no_trade_lifts_and_trade_without_record_stays_frozen(tmp_path):
+def test_u1_manual_attested_trade_without_a_record_is_committed_frozen_and_blocks_a_later_no_trade(tmp_path):
     s = _frozen_known(tmp_path)
     uv = s.option_probe_unfreeze_view()
     kw = {"session": uv["session"], "after": uv["after"]}
-    with pytest.raises(ValueError, match="no option record"):
-        s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(uv["hw_view"], finding="trade", **kw))
-    assert s.option_probe_state()["frozen"] == 1 and REF in s.open_intents()
+    lc = datetime.fromisoformat(LC)
+    v = s.option_probe_operator(by="operator", at=lc, unfreeze=muproof(uv["hw_view"], finding="trade", **kw))
+    assert v["frozen"] == 1 and REF in s.open_intents() and op.m9_lane_freeze_reason(v)
+    c = v["frozen_clues"]
+    assert c["had_send"] is True and "owner attested trade" in c["why"] and hw(tmp_path)["option_frozen_clues"] == c
+    assert any("manual unfreeze (U1)" in x and "attest_finding=trade" in x and "stays FROZEN" in x
+               for (x,) in s._db.execute("SELECT label FROM option_probe_log"))   # the audit row is durable
+    with pytest.raises(ValueError, match="IBKR"):                           # no later no_trade can lift it
+        s.option_probe_operator(by="operator", at=lc, unfreeze=muproof(uv["hw_view"], **kw))
+    assert s.option_probe_state()["frozen"] == 1
+
+
+def test_u1_manual_unfreeze_later_session_no_trade_lifts(tmp_path):
+    s = _frozen_known(tmp_path)
+    uv = s.option_probe_unfreeze_view()
+    kw = {"session": uv["session"], "after": uv["after"]}
     v = s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(uv["hw_view"], **kw))
     assert (v["frozen"], v["status"], v["locked"]) == (0, "idle", 1) and REF not in s.open_intents()
     assert hw(tmp_path)["option_frozen_clues"] is None
+
+
+def test_u1_after_is_the_earliest_probe_stamp_a_later_day_clear_never_moves_it(tmp_path):
+    s = _frozen_known(tmp_path, clear_at=datetime.fromisoformat(LA))         # cleared on Day 2
+    uv = s.option_probe_unfreeze_view()
+    assert (uv["session"], uv["after"]) == ("2026-12-08", AT.isoformat())
+
+
+def test_u1_read_one_must_follow_the_latest_probe_stamp_while_after_is_the_earliest(tmp_path):
+    late = "2026-12-08T16:30:00+00:00"
+    s = _frozen_known(tmp_path, late_row=late)
+    uv = s.option_probe_unfreeze_view()
+    assert (uv["session"], uv["after"], uv["last_at"]) == ("2026-12-08", AT.isoformat(), late)
+    with pytest.raises(ValueError, match="latest recorded timestamp"):
+        s.option_probe_operator(by="operator", at=AT, unfreeze=u1(s))       # reads 16:00 / 16:00:31
+    t = ("2026-12-08T16:31:00+00:00", "2026-12-08T16:31:31+00:00")
+    v = s.option_probe_operator(by="operator", at=AT, unfreeze=u1(s, t=t, at="2026-12-08T16:32:00+00:00"))
+    assert v["frozen"] == 0
 
 
 def xproof_like():
