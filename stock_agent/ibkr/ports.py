@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Protocol
 
 from stock_agent.ibkr.mapping import correction_key
@@ -130,10 +131,11 @@ class MemoryOrderStore:
         return n
 
     def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Any, terminal: bool,
-                       at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
-        """W8/W8d (process memory only; SqliteOrderStore keeps it durable)."""
+                       at: datetime, ref: str | None = None, con_id: int = 0, status: str | None = None,
+                       remaining: Any = None, invalid: str | None = None) -> dict[str, Any] | None:
+        """W8/W8d/W9a (process memory only; SqliteOrderStore keeps it durable)."""
         perm, client_id, order_id = int(perm or 0), int(client_id or 0), int(order_id or 0)
-        if not (perm or order_id) or filled is None or filled < 0:
+        if not (perm or order_id) or filled is None:
             return None
         rows = []
         for r in self.__dict__.get("sell_intents", []):
@@ -151,6 +153,12 @@ class MemoryOrderStore:
             return None
         got, last = rows[0][0], rows[-1]
         released = all(r[3] is not None for r in rows)
+        want = max(Decimal(str(r[2])) for r in rows)
+        unsafe = invalid or (f"cumulative {filled} outside 0..{want}" if not 0 <= filled <= want
+                  else f"Filled with {filled} of {want} (remaining {remaining})"
+                  if status == "Filled" and (filled != want or (remaining is not None and remaining != 0))
+                  else None)
+        filled = max(filled, Decimal(0))
         latch = self.__dict__.setdefault("latch", {})
         old = latch.get(got)
         new = {"max": filled if old is None else max(old["max"], filled),
@@ -162,8 +170,10 @@ class MemoryOrderStore:
         if reblock:
             new["term_min"] = -1
             self.__dict__["sell_intents"].append([got, last[1], last[2], None, last[4]])
+        if unsafe is not None:
+            new["term_min"], new["term_max"] = Decimal(-1), new["term_max"] if new["term_max"] is not None else filled
         latch[got] = new
-        return {"ref": got, "reblocked": reblock}
+        return {"ref": got, "reblocked": reblock, **({"unsafe": unsafe} if unsafe else {})}
 
     def pending_latches(self) -> int:
         return 0

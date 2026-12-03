@@ -34,7 +34,7 @@ CON = 1340
 
 @pytest.fixture(autouse=True)
 def _production(monkeypatch):
-    """Undo the suite's stage-3 test default: a fresh DB is durable stage 1, cap 2."""
+    """Undo the suite's stage-3 test default: a fresh DB is durable stage 1, production cap."""
     monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 2))
     monkeypatch.setattr(entry_fence, "fresh_state", getattr(entry_fence.fresh_state, "production",
                                                             entry_fence.fresh_state))
@@ -119,7 +119,8 @@ def test_stage_1_ordinary_opening_with_identical_fields_is_refused(tmp_path, mk)
     assert s.fence_state()["ticket"] is not None and not s.fence_state()["probe_used"]
 
 
-def test_probe_flag_is_refused_at_stage_2():
+def test_probe_flag_is_refused_at_stage_2(monkeypatch):
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)        # a stage 2 store (a later release)
     st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=2)
     with pytest.raises(FenceRefused, match="only at stage 1"):
         entry_fence.apply(st, _order(stage=2))
@@ -272,7 +273,8 @@ def test_old_state_without_consumed_record_still_loads():
 
 
 @pytest.mark.parametrize("mk", STORES)
-def test_the_probe_record_is_exactly_the_pinned_fields_plus_ref_and_utc_time(tmp_path, mk):
+def test_the_probe_record_is_exactly_the_pinned_fields_plus_ref_and_utc_time(tmp_path, mk, monkeypatch):
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)        # the stage change below is a later release's
     s = mk(tmp_path)
     assert s.probe_record() is None and s.fence_state()["probe"] is None
     sgt = timezone(timedelta(hours=8))
@@ -386,7 +388,8 @@ def test_an_intent_from_before_a_revoke_and_reapprove_cannot_consume_the_new_tic
     assert out["ticket"]["ticket_rev"] == str(rev + 2)
 
 
-def test_every_ticket_change_bumps_the_revision():
+def test_every_ticket_change_bumps_the_revision(monkeypatch):
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)
     st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=1)
     assert st["ticket_rev"] == 0
     st = entry_fence.operator_action(st, approve_probe=_ticket())

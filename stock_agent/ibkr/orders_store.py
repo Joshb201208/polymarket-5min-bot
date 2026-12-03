@@ -293,17 +293,20 @@ class _EntryIntents:
                 (f"operator {by}", at.isoformat())).rowcount
 
     def latch_sell_cum(self, *, perm: int, client_id: int, order_id: int, filled: Decimal, terminal: bool,
-                       at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
+                       at: datetime, ref: str | None = None, con_id: int = 0, status: str | None = None,
+                       remaining: Decimal | None = None, invalid: str | None = None) -> dict[str, Any] | None:
         """W8g: the evidence is first written (fsynced) to a write-ahead file next to the DB
         and removed only once the DB has it, so a failed or deferred write (or a crash) is
         replayed by the next process before any proof; while a file is pending every
         automatic release is held."""
         ev = {"perm": int(perm or 0), "client_id": int(client_id or 0), "order_id": int(order_id or 0),
               "filled": None if filled is None else str(filled), "terminal": bool(terminal), "at": at.isoformat(),
-              "ref": ref, "con_id": int(con_id or 0)}
+              "ref": ref, "con_id": int(con_id or 0), "status": status,
+              "remaining": None if remaining is None else str(remaining), "invalid": invalid}
         path = self._latch_wal_write(ev)
         got = self._latch_tx(perm=perm, client_id=client_id, order_id=order_id, filled=filled, terminal=terminal,
-                             at=at, ref=ref, con_id=con_id)      # raises: the file stays (replayed later)
+                             at=at, ref=ref, con_id=con_id, status=status, remaining=remaining,
+                             invalid=invalid)                   # raises: the file stays (replayed later)
         if path is not None:
             path.unlink()
         return got
@@ -378,14 +381,17 @@ class _EntryIntents:
                 self._latch_tx(perm=ev["perm"], client_id=ev["client_id"], order_id=ev["order_id"],
                                filled=None if ev["filled"] is None else Decimal(ev["filled"]),
                                terminal=bool(ev["terminal"]), at=datetime.fromisoformat(ev["at"]), ref=ev.get("ref"),
-                               con_id=int(ev.get("con_id") or 0))
+                               con_id=int(ev.get("con_id") or 0), status=ev.get("status"),
+                               remaining=None if ev.get("remaining") is None else Decimal(ev["remaining"]),
+                               invalid=ev.get("invalid"))
             except Exception:  # noqa: BLE001 - stays pending (held)
                 break
             path.unlink()
         return self.pending_latches()
 
     def _latch_tx(self, *, perm: int, client_id: int, order_id: int, filled: Decimal | None, terminal: bool,
-                  at: datetime, ref: str | None = None, con_id: int = 0) -> dict[str, Any] | None:
+                  at: datetime, ref: str | None = None, con_id: int = 0, status: str | None = None,
+                  remaining: Decimal | None = None, invalid: str | None = None) -> dict[str, Any] | None:
         """W8: the durable cumulative record of an own SELL, updated from broker evidence
         attributed exactly to its orders row (client plus permId or orderId, no disagreeing
         id, the reservation's conId when known). Keeps the highest cumulative ever reported
@@ -394,9 +400,12 @@ class _EntryIntents:
         reservation (that conId is blocked for new SELLs again). Returns {"ref", "reblocked"}
         or None (no own SELL). W8b-2: refused (LatchDeferred) while the DB is rolled back:
         nothing is written and the sidecar header is never rewritten before the audited
-        clear. A write failure raises."""
+        clear. A write failure raises. W9a: evidence whose shape is invalid against the
+        reservation's requested quantity (a cumulative outside 0..qty, or Filled for anything
+        but exactly qty with nothing remaining) latches the sticky conflict (term_min -1,
+        kept by the sidecar merge) in this same transaction: never released automatically."""
         perm, client_id, order_id = int(perm or 0), int(client_id or 0), int(order_id or 0)
-        if not (perm or order_id) or filled is None or not filled.is_finite() or filled < 0:
+        if not (perm or order_id) or filled is None or not filled.is_finite():
             return None
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
@@ -419,6 +428,12 @@ class _EntryIntents:
                     return None
                 got, last = rows[0][0], rows[-1]
                 released = all(r[6] is not None for r in rows)
+                want = max(Decimal(str(r[5])) for r in rows)
+                unsafe = invalid or (f"cumulative {filled} outside 0..{want}" if not 0 <= filled <= want
+                          else f"Filled with {filled} of {want} (remaining {remaining})"
+                          if status == "Filled" and (filled != want or (remaining is not None and remaining != 0))
+                          else None)
+                filled = max(filled, Decimal(0))
                 old = db.execute("SELECT max_cum, term_min, term_max FROM sell_cum_latch WHERE client_order_id=?",
                                  (got,)).fetchone()
                 mx = filled if old is None else max(Decimal(old[0]), filled)
@@ -432,9 +447,12 @@ class _EntryIntents:
                 # a released SELL proven at cumulative c: any exact report other than c re-blocks
                 reblock = released and (filled != (Decimal(old[0]) if old is not None else Decimal(0))
                                         or (old is not None and not same))
+                if unsafe is not None:
+                    vals = (vals[0], "-1", vals[2] if vals[2] is not None else str(filled))
+                    same = old is not None and (str(Decimal(old[0])), old[1], old[2]) == vals
                 if same and not reblock:
                     db.execute("ROLLBACK")
-                    return {"ref": got, "reblocked": False}
+                    return {"ref": got, "reblocked": False, **({"unsafe": unsafe} if unsafe else {})}
                 db.execute("INSERT INTO sell_cum_latch (client_order_id, perm_id, client_id, order_id, con_id, max_cum,"
                            " term_min, term_max, at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(client_order_id) DO UPDATE"
                            " SET perm_id=MAX(perm_id, excluded.perm_id), order_id=MAX(order_id, excluded.order_id),"
@@ -451,12 +469,12 @@ class _EntryIntents:
                 self._log_send(db, "latch", got, at=at, client_id=client_id, side="sell",  # type: ignore[attr-defined]
                                symbol=str(last[4] or ""), con_id=int(last[3] or 0), qty=str(last[5] or ""),
                                extra={"latch": {"max": vals[0], "term_min": vals[1], "term_max": vals[2],
-                                                "reblocked": reblock}})
+                                                "reblocked": reblock, "unsafe": unsafe}})
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
-        return {"ref": got, "reblocked": reblock}
+        return {"ref": got, "reblocked": reblock, **({"unsafe": unsafe} if unsafe else {})}
 
     @staticmethod
     def _restore_latch(db: Any, ref: str, got: dict[str, Any], at: datetime) -> None:

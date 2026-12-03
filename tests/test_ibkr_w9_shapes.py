@@ -27,6 +27,12 @@ def _completed(t, status, n):
     return Trade(t.contract, o, OrderStatus(orderId=o.orderId, status=status, permId=o.permId), [], [])
 
 
+def _sticky(c, ref="sa-exit-29"):
+    """W9a: the durable sticky conflict in the sell evidence latch (term_min -1)."""
+    latch = c.orders.sell_cum_latch(ref)
+    return latch is not None and latch["term_min"] is not None and latch["term_min"] < 0
+
+
 def _held(alerts):
     return [a for a in alerts if a[0] == "critical" and "own SELL held" in a[1]]
 
@@ -50,7 +56,7 @@ def test_w9a_an_invalid_raw_terminal_shape_holds_and_stays_unsafe(status, filled
             assert len(ib.placed) == 1 and "sa-exit-29" in c.orders.open_sell_intents()
             [held] = _held(alerts)
             assert "invalid terminal record" in held[2]
-            assert "invalid terminal record" in c.orders.get_state("sell-unsafe:sa-exit-29")
+            assert _sticky(c)
             ib.status(t, "Cancelled", filled=0)            # a later clean-looking record: still held
             with pytest.raises(BrokerError):
                 await c.submit_order(_exit(29, "sa-exit-next2"))
@@ -68,7 +74,7 @@ def test_w9a_raw_filled_with_a_remaining_quantity_is_not_proof():
             ib.wrapper.orderStatus(t.order.orderId, "Filled", 29.0, 5.0, 40.0, t.order.permId, 0, 0.0,
                                    t.order.clientId, "", 0.0)
             assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is None
-            assert "remaining 5" in c.orders.get_state("sell-unsafe:sa-exit-29")
+            assert _sticky(c) and "remaining 5" in c._proof_note["sa-exit-29"]
         finally:
             await c.aclose()
     run(go())
@@ -86,7 +92,7 @@ def test_w9a_a_completed_filled_row_short_of_the_requested_quantity_is_not_proof
             c._raw.clear()
             assert await c._load_completed()
             assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is None
-            assert c.orders.get_state("sell-unsafe:sa-exit-29")
+            assert _sticky(c)
         finally:
             await c.aclose()
     run(go())
@@ -99,7 +105,7 @@ def test_w9a_the_exact_fill_still_releases():
             _sell_fill(ib, t, 29)
             ib.status(t, "Filled", filled=29)
             assert c._terminal_proof("sa-exit-29", SPYX_CON, set()) is not None
-            assert c.orders.get_state("sell-unsafe:sa-exit-29") is None
+            assert not _sticky(c)
         finally:
             await c.aclose()
     run(go())
@@ -119,9 +125,27 @@ def _stop(ib, c, *, status="Submitted", account=LIVE, raw=True, ref="sa-stop-000
     return t
 
 
+def _reserve(c, s, *, qty=29, perm=None, oid=None, symbol="SPYX"):
+    """The durable send record + sell reservation a bot stop has (ids as IBKR assigned)."""
+    ref = s.order.orderRef
+    c.orders.record_send(ref, client_id=c.settings.client_id, qty=float(qty),
+                         submitted_at=datetime(2026, 11, 24, 15, tzinfo=timezone.utc),
+                         sell=(symbol, D(qty), SPYX_CON), symbol=symbol, con_id=SPYX_CON)
+    c.orders.record_ids(ref, order_id=oid or s.order.orderId, perm_id=perm or s.order.permId)
+
+
+def _raw(ib, s, status="Submitted", filled=0.0, remaining=29.0):
+    ib.wrapper.orderStatus(s.order.orderId, status, filled, remaining, 0.0, s.order.permId, 0, 0.0,
+                           s.order.clientId, "", 0.0)
+
+
 @pytest.mark.parametrize("case", ["inactive", "pending_cancel", "blank_account", "no_raw", "not_own_ref",
-                                  "zero_stop_price", "local_cancel"])
+                                  "zero_stop_price", "local_cancel", "other_durable_ids", "raw_filled_missing",
+                                  "raw_remaining_missing", "raw_remaining_wrong", "reserved_qty_differs",
+                                  "reserved_symbol_differs", "no_send_record"])
 def test_w9b_only_a_positively_proven_own_working_stop_counts(case):
+    """Risk repro on 214a7be: a Submitted stop with the same ref/account/conId/client but other
+    orderId/permId than the durable record, raw filled and remaining None, counted as cover."""
     async def go():
         ib, c, _t = await _sell_29()
         try:
@@ -129,14 +153,33 @@ def test_w9b_only_a_positively_proven_own_working_stop_counts(case):
                   "blank_account": dict(account=""), "no_raw": dict(raw=False),
                   "zero_stop_price": dict(aux=0.0)}.get(case, {})
             s = _stop(ib, c, **kw)
+            if case == "other_durable_ids":
+                _reserve(c, s, perm=s.order.permId + 7, oid=s.order.orderId + 7)
+            elif case == "reserved_qty_differs":
+                _reserve(c, s, qty=30)
+            elif case == "reserved_symbol_differs":
+                _reserve(c, s, symbol="OTHR")
+            elif case not in ("not_own_ref", "no_send_record"):
+                _reserve(c, s)
+            if case == "no_send_record":
+                c.orders.record_send("sa-stop-0001", client_id=c.settings.client_id, qty=29.0,
+                                     submitted_at=datetime(2026, 11, 24, 15, tzinfo=timezone.utc),
+                                     sell=("SPYX", D(29), SPYX_CON), symbol="SPYX", con_id=SPYX_CON)
             if case == "local_cancel":               # ib_async's local overwrite after an error
                 s.orderStatus.status = "Cancelled"
-            own = {"sa-stop-0001"} if case != "not_own_ref" else set()
-            assert c._working_stop(s, SPYX_CON, own) is None
+            elif case == "raw_filled_missing":
+                _raw(ib, s, filled=None)
+            elif case == "raw_remaining_missing":
+                _raw(ib, s, remaining=None)
+            elif case == "raw_remaining_wrong":
+                _raw(ib, s, remaining=20.0)
+            assert c._working_stop(s, SPYX_CON, c.orders.open_sell_intents()) is None
             good = _stop(ib, c, ref="sa-stop-0002")
             good.order.permId = good.orderStatus.permId = s.order.permId + 50
+            good.order.orderId = good.orderStatus.orderId = 950
             ib.status(good, "Submitted", filled=0)
-            assert c._working_stop(good, SPYX_CON, {"sa-stop-0002"}) == 29
+            _reserve(c, good)
+            assert c._working_stop(good, SPYX_CON, c.orders.open_sell_intents()) == 29
         finally:
             await c.aclose()
     run(go())
@@ -149,9 +192,7 @@ def test_w9b_an_inactive_stop_makes_the_held_sell_alert_say_uncovered_or_unverif
         alerts = _alerts(c)
         try:
             s = _stop(ib, c, status="Inactive")
-            c.orders.record_send("sa-stop-0001", client_id=c.settings.client_id, qty=29.0,
-                                 submitted_at=datetime(2026, 11, 24, 15, tzinfo=timezone.utc),
-                                 sell=("SPYX", D(29), SPYX_CON), symbol="SPYX", con_id=SPYX_CON)
+            _reserve(c, s)
             c._hold_sell("SPYX", SPYX_CON, ["sa-exit-29"], ["test"], [s], 29.0)
             [held] = _held(alerts)
             assert "UNCOVERED OR UNVERIFIED EXPOSURE" in held[2] and "covers the 29" not in held[2]
@@ -193,4 +234,85 @@ def test_w9c_a_row_from_an_earlier_completed_response_is_never_proof(second):
             assert len(ib.placed) == 1
         finally:
             await c.aclose()
+    run(go())
+
+
+# ============================================== W9a at ingest: durable before any proof runs
+
+def test_w9a_raw_filled_0_then_cancelled_0_is_latched_at_ingest_and_no_replacement_sell_is_sent():
+    """Risk repro on f586c0c: an exact SELL's raw Filled/0 followed at once by Cancelled/0,
+    before any proof ran: the reservation was released and a replacement SELL was sent."""
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            ib.status(t, "Filled", filled=0)
+            assert _sticky(c)                           # latched in the callback itself
+            ib.status(t, "Cancelled", filled=0)
+            with pytest.raises(BrokerError):
+                await c.submit_order(_exit(29, "sa-exit-next"))
+            assert len(ib.placed) == 1 and "sa-exit-29" in c.orders.open_sell_intents()
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_w9a_a_completed_row_above_the_requested_quantity_is_latched_at_ingest():
+    async def go():
+        ib, c, t = await _sell_29()
+        try:
+            async def completed(api_only):
+                return [_completed(t, "Cancelled", 30)]
+            ib.reqCompletedOrdersAsync = completed
+            c._raw.clear()
+            assert await c._load_completed()
+            assert _sticky(c)
+        finally:
+            await c.aclose()
+    run(go())
+
+
+async def _durable_sell_29(tmp_path):
+    from tests.test_ibkr_entry_fence import _client
+    ib, c = await _client(tmp_path, stage=1, lot=29)
+    await c.submit_order(_exit(qty=29, cid="sa-exit-29"))
+    return ib, c, ib._trades[-1]
+
+
+def test_w9a_the_invalid_shape_survives_a_restart(tmp_path):
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    async def go():
+        ib, c, t = await _durable_sell_29(tmp_path)
+        ib.status(t, "Filled", filled=0)
+        await c.aclose()
+        s2 = SqliteOrderStore(tmp_path / "orders.sqlite3")
+        assert s2.sell_cum_latch("sa-exit-29")["term_min"] == -1
+        assert "sa-exit-29" in s2.open_sell_intents()
+    run(go())
+
+
+def test_w9a_a_failed_evidence_write_holds_and_is_replayed_after_a_restart(tmp_path):
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    async def go():
+        ib, c, t = await _durable_sell_29(tmp_path)
+        alerts = _alerts(c)
+        real = c.orders._latch_tx
+
+        def boom(**kw):
+            raise OSError("disk")
+        c.orders._latch_tx = boom
+        ib.status(t, "Filled", filled=0)
+        assert c._latch_held()
+        assert [a for a in alerts if a[0] == "critical" and "sell evidence not saved" in a[1]]
+        ib.status(t, "Cancelled", filled=0)
+        with pytest.raises(BrokerError):
+            await c.submit_order(_exit(29, "sa-exit-next"))
+        assert len(ib.placed) == 1
+        c.orders._latch_tx = real
+        await c.aclose()
+        s2 = SqliteOrderStore(tmp_path / "orders.sqlite3")
+        assert s2.pending_latches() >= 1            # the fsynced write-ahead record is still there
+        assert s2.replay_latches() == 0
+        assert s2.sell_cum_latch("sa-exit-29")["term_min"] == -1 and "sa-exit-29" in s2.open_sell_intents()
     run(go())

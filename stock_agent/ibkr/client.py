@@ -135,7 +135,9 @@ def _norm_regime(raw: str) -> str | None:
 
 
 def _dec(v: Any) -> Decimal | None:
-    """A finite, set number; None for absent, non-finite or ib_async's UNSET_DOUBLE/UNSET_INTEGER."""
+    """A finite, set number; None for absent, non-finite or ib_async's UNSET_DOUBLE.
+    UNSET_INTEGER (2**31 - 1) is a valid number here: no field read through _dec defaults
+    to it in ib_async 2.1.0 (ids default 0); prices go through _price, which bounds it."""
     try:
         d = Decimal(str(v))
     except (ArithmeticError, ValueError, TypeError):
@@ -521,8 +523,10 @@ class IbkrClient:
                     self._raw_epoch += 1          # W6: before the SDK applies it
                     self._inv_epoch += 1
                 # W8: durable before the SDK sees it (an own unresolved SELL only)
+                # W9a: the shape is validated against the reservation in the same durable write
                 self._latch(perm=rec["perm"], client_id=rec["client_id"], order_id=rec["order_id"],
-                            filled=_dec(filled), terminal=rec["status"] in _PROVEN_TERMINAL)
+                            filled=_dec(filled), terminal=rec["status"] in _PROVEN_TERMINAL, status=rec["status"],
+                            remaining=_dec(remaining))
                 if rec["perm"]:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
@@ -554,6 +558,11 @@ class IbkrClient:
                                   "sell-latch-failed")
             self._latch_failed = True
             return None
+        if got and got.get("unsafe"):
+            why = (f"IBKR reported {got['ref']} {got['unsafe']}: an invalid terminal record (sticky; never "
+                   "released automatically)")
+            self._unsafe_sells[got["ref"]] = why
+            self._proof_note[got["ref"]] = why
         if got and got.get("reblocked"):
             self.session._say("critical", f"IBKR: released SELL {got['ref']} reported different fills",
                               f"IBKR reported a different cumulative for {got['ref']} after it was released. New "
@@ -697,7 +706,8 @@ class IbkrClient:
                 row["gen"] = gen
                 if row["status"] in _PROVEN_TERMINAL and row["account"] == self.account and row["action"] == "SELL":
                     self._latch(perm=row["perm"], client_id=row["client_id"], order_id=row["order_id"],
-                                filled=row["filled"], terminal=True, ref=row["ref"], con_id=row["con"])
+                                filled=row["filled"], terminal=True, ref=row["ref"], con_id=row["con"],
+                                status=row["status"])
                 rows[row["perm"]] = row
         # W9c: proof candidates come only from this full response (conflict history lives in
         # the durable latch); a row from an earlier response never authorises a release
@@ -713,7 +723,7 @@ class IbkrClient:
         o = t.order
         perm = int(getattr(o, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
         fq, total = _dec(getattr(o, "filledQuantity", None)), _dec(o.totalQuantity)
-        if not perm or fq is None or total is None or fq < 0 or fq > total:
+        if not perm or fq is None or total is None:        # W9a: a bad cumulative is latched, not skipped
             return None
         return {"perm": perm, "status": str(t.orderStatus.status or ""), "filled": fq,
                 "con": int(getattr(t.contract, "conId", 0) or 0), "account": getattr(o, "account", "") or "",
@@ -1220,90 +1230,8 @@ class IbkrClient:
                     raise BrokerError("guard", f"IBKR stage {stage} action refused: working stock BUY {sorted(set(bad))}"
                                       f", unresolved entry intents {sorted(unresolved)} (cancel/confirm or "
                                       "clear after checking IBKR)", path="ibkr:stage_action")
-                if stage == 2 and not (isinstance(current, int) and current > 2):   # R3: promotion only
-                    await self._stage2_predicate(current)
                 return self._fence_action(by, action)
         return self._fence_action(by, action)
-
-    async def _stage2_predicate(self, current: Any) -> None:
-        """R3: stage 1 -> 2 only after the one-share probe proved the whole path, checked
-        here (the sole durable transition), under the write lock, before the write. Positive
-        CURRENT broker evidence only: today's fresh execution read must show the probe ref's
-        own BUY of exactly one share (both ids of its orders row, this account and conId,
-        price > 0, at/after the recorded consume, consumed today); fresh positions hold exactly
-        that share and nothing else; the only working order (all clients) is one own GTC STP
-        SELL for that share; a valid permit, write markers, no pause, no rollback. Restored
-        probe metadata alone is never proof. Anything unknown, torn or different refuses."""
-        def no(why: str) -> BrokerError:
-            return BrokerError("guard", f"IBKR stage 2 refused: {why}", path="ibkr:stage_action")
-        await self._renew_permit()            # a fresh account refresh (the probe fill voided the permit)
-        start = (self.session.connection_generation, self._inv_epoch)
-        try:
-            st = self.orders.fence_state()
-            rolled = self.orders.fence_rollback()
-            probe = self.orders.probe_record()
-            sells = self.orders.open_sell_intents()
-            rec = self.orders.lookup(str(probe["ref"])) if probe else None
-        except Exception as e:  # noqa: BLE001 - unknown = refused
-            raise no(f"durable state unreadable ({type(e).__name__})") from e
-        if current != 1 or st.get("stage") != 1 or rolled:
-            raise no(f"only from a clean stage 1 (stage {current}, rollback {'set' if rolled else 'none'})")
-        if not st.get("probe_used") or st.get("ticket") is not None or not probe or rec is None:
-            raise no("the stage 1 probe has not been sent from its ticket")
-        ref, con, sym = str(probe["ref"]), int(probe["con_id"]), str(probe["symbol"])
-        perm, oid = int(rec.perm_id or 0), int(rec.order_id or 0)
-        try:
-            at = datetime.fromisoformat(str(probe["at"]))
-        except ValueError as e:
-            raise no("the probe record time is unreadable") from e
-        now = self.now()
-        if at.tzinfo is None or at.astimezone(_NY).date() != now.astimezone(_NY).date() or at > now:
-            raise no("the probe was not consumed today")
-        if not perm or not oid or rec.client_id != self.settings.client_id:
-            raise no(f"the probe order {ref} has no exact broker identity")
-        why = self.session.account_proof_reason()
-        if why is not None or self.session.entry_blocks:
-            raise no(f"no valid account permit ({why or ', '.join(sorted(self.session.entry_blocks))})")
-        self.session.require_write("stage_action")
-        reason = self._admission() if self._admission is not None else None
-        if reason:
-            raise no(f"write admission: {reason}")
-        if self._latch_held():
-            raise no("sell evidence not saved")
-        listed = await self._refresh_open()
-        if not await self._load_completed():
-            raise no("completed orders unavailable")
-        execs = _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions")
-        for f in execs:
-            self._journal(f, strict=True)
-        positions = await self._positions()
-        mine = [f for f in execs if (getattr(f.execution, "orderRef", "") or "") == ref
-                or int(getattr(f.execution, "permId", 0) or 0) == perm]
-        if not mine or any(
-                f.execution.side != "BOT" or f.execution.acctNumber != self.account
-                or int(getattr(f.contract, "conId", 0) or 0) != con or int(f.execution.clientId or 0) != rec.client_id
-                or int(f.execution.permId or 0) != perm or int(f.execution.orderId or 0) != oid
-                or (f.execution.orderRef or "") != ref or not float(f.execution.price or 0) > 0
-                or f.execution.time is None or f.execution.time < at for f in mine) \
-                or any(_dec(f.execution.shares) is None for f in mine) \
-                or sum(_dec(f.execution.shares) for f in mine) != 1:
-            raise no(f"no current one-share fill of the probe {ref} in this account and contract")
-        held = [p for p in positions if p.account == self.account and float(p.position)]
-        if len(held) != 1 or int(getattr(held[0].contract, "conId", 0) or 0) != con or float(held[0].position) != 1:
-            raise no("the account must hold exactly the probe share and nothing else")
-        if await self.own_held_qty(sym, con) != 1:
-            raise no("the bot does not own exactly the probe share")
-        seen: dict[str, Any] = {}
-        for t in list(listed) + list(self.ib.trades()):
-            if self._in_account(t.order) and not self._broker_terminal(t):
-                seen[order_id_of(t.order, t.orderStatus) or str(id(t))] = t
-        stops = [t for t in seen.values() if self._working_stop(t, con, sells) == 1
-                 and _dec(t.order.totalQuantity) == 1]
-        if len(seen) != 1 or len(stops) != 1 or set(sells) != {stops[0].order.orderRef}:
-            raise no(f"exactly one own GTC protective stop for the one share must be the only working order "
-                     f"({len(seen)} working, {len(stops)} matching stop, {len(sells)} sell reservations)")
-        if (self.session.connection_generation, self._inv_epoch) != start:
-            raise no("broker state changed during the check; run it again")
 
     async def _rollback_action(self, by: str, action: dict[str, Any]) -> dict[str, Any]:
         """N4: clear_rollback needs, under the write lock, a fresh positive all-client open
@@ -2145,7 +2073,7 @@ class IbkrClient:
             status, remaining = row["status"], None
             ev = (row["perm"], row["client_id"], row["order_id"])
         if (bad := self._terminal_shape(status, cum, remaining, want, hits)) is not None:
-            self._mark_unsafe(ref, f"IBKR reported {ref} {bad}")
+            self._mark_unsafe(ref, bad, ev, cum, con_id)
             return None
         # W8: every exact cumulative this order ever reported is in the durable latch (this
         # evidence too, before deciding): all terminal ones agree and none was ever higher
@@ -2193,56 +2121,68 @@ class IbkrClient:
         return None
 
     def _sell_unsafe(self, ref: str) -> bool:
-        """W9a: a sticky unsafe observation (in this process and in the orders DB);
-        unreadable = unsafe. Cleared only by owner escalation (operator DB action)."""
+        """W9a: a sticky unsafe observation: in this process, or the durable latch's sticky
+        conflict (term_min -1, also restored from the sidecar); unreadable = unsafe. Cleared
+        only by owner escalation."""
         if ref in self._unsafe_sells:
             self._proof_note.setdefault(ref, self._unsafe_sells[ref])
             return True
         try:
-            why = self.orders.get_state(f"sell-unsafe:{ref}")
+            latch = self.orders.sell_cum_latch(ref)
         except Exception:  # noqa: BLE001 - unknown = unsafe
-            why = "sell evidence state unreadable"
-        if why:
-            self._unsafe_sells[ref] = str(why)
-            self._proof_note.setdefault(ref, str(why))
+            latch = {"term_min": Decimal(-1)}
+        if latch is not None and latch.get("term_min") is not None and Decimal(latch["term_min"]) < 0:
+            self._proof_note.setdefault(ref, f"IBKR evidence for {ref} is a sticky conflict or an invalid "
+                                             "terminal record (never released automatically)")
             return True
         return False
 
-    def _mark_unsafe(self, ref: str, why: str) -> None:
-        why = f"{why}: an invalid terminal record (sticky; never released automatically)"
+    def _mark_unsafe(self, ref: str, bad: str, ev: tuple[int, int, int], cum: Any, con_id: int) -> None:
+        """W9a: durable through the fsynced sell evidence (write-ahead file, DB, sidecar);
+        a failed write holds every automatic SELL release (W8g) and is replayed at start."""
+        why = f"IBKR reported {ref} {bad}: an invalid terminal record (sticky; never released automatically)"
         self._unsafe_sells[ref] = why
         self._proof_note[ref] = why
-        try:
-            self.orders.put_state(f"sell-unsafe:{ref}", why, at=datetime.now(timezone.utc))
-        except Exception as e:  # noqa: BLE001 - still sticky in this process; the alert says so
-            logger.exception("IBKR unsafe sell marker not saved: %s", e)
-            self._proof_note[ref] = why + f"; the marker was NOT saved to the orders DB ({type(e).__name__})"
+        got = self._latch(perm=ev[0], client_id=ev[1], order_id=ev[2], filled=cum if cum is not None else Decimal(0),
+                          terminal=True, ref=ref, con_id=con_id, invalid=bad)
+        if got is None:
+            self._proof_note[ref] = why + "; the evidence record was NOT saved (all automatic releases held)"
 
-    def _working_stop(self, t: Any, con: int, own: Any) -> Decimal | None:
+    def _working_stop(self, t: Any, con: int, own: dict[str, Any]) -> Decimal | None:
         """W9b: positive, fresh, exact-account proof that ``t`` is the bot's own working GTC
-        stop for ``con``: this connection's raw server status and the order's status both
-        PreSubmitted/Submitted (never a locally synthesised one), exact account, own
-        clientId, permId, orderId and reserved ref, a valid quantity, stop price and
-        remaining. Returns the remaining quantity it covers, else None."""
+        stop for ``con``. ``own`` is the durable reservation table (ref -> (symbol, qty,
+        conId)): the order's ref is reserved for this symbol, conId and quantity; its
+        permId, orderId and clientId equal the durable send record's; this connection's raw
+        server callback carries exactly those ids, a working status and present, finite
+        filled and remaining (never defaulted); the order's own status is working too; the
+        stop price is a bounded price. Returns the remaining quantity it covers, else None."""
         o = t.order
-        if (o.action != "SELL" or o.orderType != "STP" or o.tif != "GTC"
+        ref = o.orderRef or ""
+        res = own.get(ref) if ref else None
+        if (res is None or o.action != "SELL" or o.orderType != "STP" or o.tif != "GTC"
                 or (getattr(o, "account", "") or "") != self.account
-                or int(getattr(t.contract, "conId", 0) or 0) != int(con)
-                or o.clientId != self.settings.client_id or (o.orderRef or "") not in own):
+                or int(getattr(t.contract, "conId", 0) or 0) != int(con) or int(res[2] or 0) != int(con)
+                or bot_symbol(t.contract) != res[0] or o.clientId != self.settings.client_id):
             return None
-        perm, oid = int(o.permId or t.orderStatus.permId or 0), int(o.orderId or 0)
-        raw = self._raw_of(perm, o.clientId, oid) if perm and oid else None
-        if (raw is None or raw["status"] not in WORKING_AT_IBKR or server_status(t) not in WORKING_AT_IBKR
+        try:
+            rec = self.orders.lookup(ref)
+        except Exception:  # noqa: BLE001 - unknown = no proof
+            return None
+        perm, oid = int(o.permId or 0), int(o.orderId or 0)
+        if (rec is None or not perm or not oid or int(rec.perm_id or 0) != perm or int(rec.order_id or 0) != oid
+                or rec.client_id != o.clientId or int(t.orderStatus.permId or perm) != perm):
+            return None
+        raw = self._raw_of(perm, o.clientId, oid)
+        if (raw is None or (raw["perm"], raw["client_id"], raw["order_id"]) != (perm, o.clientId, oid)
+                or raw["status"] not in WORKING_AT_IBKR or server_status(t) not in WORKING_AT_IBKR
                 or str(t.orderStatus.status or "") not in WORKING_AT_IBKR):
             return None
-        total, aux, filled = _dec(o.totalQuantity), _price(o.auxPrice), _dec(raw["filled"] or 0)
-        if any(v is None for v in (total, aux, filled)) or total <= 0 \
-                or not 0 <= filled < total:
+        total, aux = _dec(o.totalQuantity), _price(o.auxPrice)
+        filled, left = _dec(raw.get("filled")), _dec(raw.get("remaining"))
+        if (any(v is None for v in (total, aux, filled, left)) or total <= 0 or total != _dec(res[1])
+                or not 0 <= filled < total or left != total - filled):
             return None
-        rem = total - filled
-        if raw.get("remaining") is not None and _dec(raw["remaining"]) != rem:
-            return None
-        return rem
+        return left
 
     async def _settle_sells(self, symbol: str, con: int) -> tuple[float, list[Any], tuple[int, int]]:
         """N1a: one coherent proof under the account write lock - fresh open orders, raw
@@ -2571,9 +2511,9 @@ class IbkrClient:
         new trades pause; one critical alert that says whether a broker-confirmed GTC stop
         covers the exact remaining long."""
         try:
-            own = set(self.orders.open_sell_intents())
+            own = dict(self.orders.open_sell_intents())
         except Exception:  # noqa: BLE001 - unknown = no stop proven
-            own = set()
+            own = {}
         cover, seen = Decimal(0), set()
         for t in snap:        # W9b: only positive, fresh, exact proof counts as coverage
             key = int(t.order.permId or t.orderStatus.permId or 0)

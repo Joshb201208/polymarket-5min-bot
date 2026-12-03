@@ -1,5 +1,5 @@
-"""P2 (the bot originates the stage 1 probe from the operator's ticket) and R3 (stage 1
--> 2 only on positive CURRENT broker evidence of that probe).
+"""P2 (the bot originates the stage 1 probe from the operator's ticket). Stage 2 (R3) is
+not in this release: the production cap is stage 1 (lead, 3 Dec 2026).
 
 Synthetic data only: account U0000001, round prices, 0000-padded ids.
 """
@@ -189,73 +189,43 @@ def test_p2_a_deadline_crossed_after_the_consume_is_not_sent_and_stays_spent(tmp
     run(go())
 
 
-# ================================================================== R3: stage 1 -> 2
+# ============================================ this release: stage 1 only (lead, 3 Dec 2026)
 
-async def _proven(tmp_path):
-    """Probe sent, filled (1 share, the only position), its GTC stop working."""
-    ib, c = await _armed(tmp_path)
-    got = await c.send_probe(quote=_quote(ib))
-    t = next(t for t in ib.trades() if t.order.orderRef == got["ref"])
-    f = ib.fill(t, 1, 30.0, "0000e1")
-    f.execution.time = ib.now
-    ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 1.0, 30.0)]
-    await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, limit_price=None,
-                             time_in_force="gtc", position_intent="sell_to_close", client_order_id="sa-stop-0001"))
-    return ib, c, got["ref"], t
+def _production_cap(monkeypatch):
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 1))
 
 
-def test_r3_stage_2_after_a_proven_probe_fill_and_stop(tmp_path):
+def test_production_cap_is_stage_1():
+    assert getattr(entry_fence.fresh_state, "production_cap", entry_fence.STAGE_CAP) == 1
+
+
+def test_stage_2_cannot_be_set_through_the_adapter_or_the_store_even_after_a_filled_probe(tmp_path, monkeypatch):
     async def go():
-        ib, c, ref, _t = await _proven(tmp_path)
-        st = await c.entry_stage_action(by="operator", set_stage=2)
-        assert st["stage"] == 2 and c.orders.fence_state()["stage"] == 2
+        ib, c = await _armed(tmp_path)
+        got = await c.send_probe(quote=_quote(ib))
+        t = next(t for t in ib.trades() if t.order.orderRef == got["ref"])
+        ib.fill(t, 1, 30.0, "0000e1").execution.time = ib.now
+        ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 1.0, 30.0)]
+        _production_cap(monkeypatch)
+        with pytest.raises(ValueError, match="not available in this release"):
+            await c.entry_stage_action(by="operator", set_stage=2)
+        with pytest.raises(ValueError, match="not available in this release"):
+            c.orders.fence_operator(by="operator", at=ib.now, set_stage=2)
+        assert c.orders.fence_state()["stage"] == 1 and c._stage() == 1
         await c.aclose()
     run(go())
 
 
-@pytest.mark.parametrize("case,why", [
-    ("unsent", "has not been sent"), ("no_fill", "working stock BUY"), ("other_account_fill", "one-share fill"),
-    ("extra_position", "exactly the probe share"), ("no_stop", "protective stop"),
-    ("foreign_order", "stage 2 refused"), ("day_stop", "protective stop"), ("rollback", "clean stage 1"), ("torn", "run it again"), ("yesterday", "consumed today"), ("paused", "permit")])
-def test_r3_stage_2_is_refused_without_current_proof(tmp_path, case, why):
+def test_a_restored_db_that_says_stage_2_acts_as_stage_1(tmp_path, monkeypatch):
     async def go():
-        if case == "unsent":
-            ib, c = await _armed(tmp_path)
-        elif case in ("no_fill", "other_account_fill"):
-            ib, c = await _armed(tmp_path)
-            got = await c.send_probe(quote=_quote(ib))
-            if case == "other_account_fill":
-                t = next(t for t in ib.trades() if t.order.orderRef == got["ref"])
-                f = ib.fill(t, 1, 30.0, "0000e1")
-                f.execution.time = ib.now
-                f.execution.acctNumber = "U0000002"
-        else:
-            ib, c, ref, t = await _proven(tmp_path)
-            if case == "extra_position":
-                ib.positions.append(Position(LIVE, stock("OTHR", 1999), 1.0, 10.0))
-            elif case == "no_stop":
-                stop = next(x for x in ib.trades() if x.order.orderRef == "sa-stop-0001")
-                ib.status(stop, "Cancelled")
-            elif case == "rollback":
-                c.orders.fence_rollback = lambda: "restored from an older copy"
-            elif case == "torn":            # an order/fill event lands during the reads
-                real = c._positions
-
-                async def positions():
-                    c._inv_epoch += 1
-                    return await real()
-                c._positions = positions
-            elif case == "day_stop":
-                next(x for x in ib.trades() if x.order.orderRef == "sa-stop-0001").order.tif = "DAY"
-            elif case == "foreign_order":
-                ib.add_foreign(symbol="OTHR", action="SELL", qty=1)
-            elif case == "yesterday":
-                ib.now = ib.now + timedelta(days=1)
-            elif case == "paused":
-                c.session.block_entries("pause", "pause marker", "paused", "test")
-        with pytest.raises(BrokerError, match=why):
-            await c.entry_stage_action(by="operator", set_stage=2)
-        assert c.orders.fence_state()["stage"] == 1
+        ib, c = await _client(tmp_path, stage=2, durable=2, lot=0)   # written by an older release
+        assert c.orders.fence_state()["stage"] == 2
+        _production_cap(monkeypatch)
+        assert c._stage() == 1
+        n = len(ib.placed)
+        with pytest.raises(BrokerError, match="stage 1"):
+            await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-buy-0001"))
+        assert len(ib.placed) == n
         await c.aclose()
     run(go())
 

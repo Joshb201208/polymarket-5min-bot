@@ -26,7 +26,7 @@ with no ticket, i.e. no entries.
   (resets only on a forward NY-day change of the gateway-checked clock); and the
   cumulative entry notional at most the cumulative cap, which never replenishes from
   fills, cancels, broker reads or dates: only an operator stage action resets or raises it.
-- Stage 3 is not reachable in this release (STAGE_CAP = 2, N3). When lifted: the policy
+- Stages 2 and 3 are not reachable in this release (STAGE_CAP = 1, N3 + lead ruling). When lifted: the policy
   caps (F1, enforced by the entry permit); every debit is still recorded (day and
   cumulative counters, log row).
 """
@@ -48,7 +48,9 @@ STAGES = (1, 2, 3)
 # config: effective stage = min(DB, config, STAGE_CAP); a stage action above it is refused,
 # and stock modify, option orders, exercise and do-not-exercise are refused while it is
 # below 3. Lifting it is a code change that is part of the Stage 3 review.
-STAGE_CAP = 2
+# Lead (3 Dec 2026): this release ships stage 1 only. Stage 2 (R3, the probe-proven
+# promotion) is its own release: no durable, restored or configured stage acts above 1.
+STAGE_CAP = 1
 # M10a/(e): the stage 1 ticket is sent only from this long after the calendar open to this
 # long before the calendar close (clear of the open/close and gateway-skew windows)
 TICKET_EDGE = timedelta(minutes=5)

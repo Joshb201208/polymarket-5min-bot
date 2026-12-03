@@ -196,7 +196,7 @@ def test_status_is_read_only_and_shows_stage_ticket_and_blockers_by_fingerprint(
     assert (env.alert_factories, len(env.clients)) == before    # no client, no alert service
     assert sorted(p.name for p in tmp_path.iterdir()) == files  # no fill journal or other file created
     r = body["result"]
-    assert r["effective_stage"] == 1 and r["stage_cap"] == 2 and r["rollback"] is None
+    assert r["effective_stage"] == 1 and r["stage_cap"] == 1 and r["rollback"] is None
     assert r["durable"]["ticket"]["account"] == FP and r["durable"]["ticket"]["con_id"] == str(SPYX_CON)
     assert r["open_entry_intents"] == [] and r["open_sell_intents"] == {}
 
@@ -380,9 +380,11 @@ def test_factory_failures_are_redacted_precondition_errors(tmp_path, where):
     assert code == 3 and "RuntimeError: init failed" in body["error"]
 
 
-def test_set_stage_1_is_an_audited_action(tmp_path):
+def test_set_stage_1_is_an_audited_action(tmp_path, monkeypatch):
     env = Env(tmp_path, stage=2)
-    env.store().fence_operator(by="operator", at=NOW, set_stage=2)
+    with monkeypatch.context() as m:                    # a DB an older release left at stage 2
+        m.setattr(entry_fence, "STAGE_CAP", 2)
+        env.store().fence_operator(by="operator", at=NOW, set_stage=2)
     code, body = env("--by", "operator", "set-stage", "1")
     assert code == 0 and env.store().fence_state()["stage"] == 1
     assert body["alert"] == "IBKR operator (operator): durable entry stage set to 1 (an unused probe ticket is revoked)"
@@ -427,8 +429,6 @@ def _inactive_sell(env, *, cancelled_at_ibkr=False):
         async def bot():
             assert await c.connect()
             await c.get_account()
-            # an earlier life already at stage 2 (R3's live 1 -> 2 proof is tested in test_ibkr_probe_send)
-            c.orders.fence_operator(by="operator", at=ib.now, set_stage=2)
             await c.submit_order(_exit(qty=2, cid="sa-0000005"))
             ib.cancelOrder = lambda order, manualCancelOrderTime="": None    # the bot's own cancel: no answer
             ib.status(ib._trades[-1], "Inactive")

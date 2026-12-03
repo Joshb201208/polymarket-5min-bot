@@ -376,13 +376,14 @@ def test_n6_a_late_correction_voids_sell_sizing_taken_before_it():
 
 # ======================================================== N3: the release stage cap (MF3)
 
-def test_n3_production_cap_is_2_and_stage_3_is_unavailable(monkeypatch):
+def test_n3_production_cap_is_1_and_stages_2_and_3_are_unavailable(monkeypatch):
+    """Lead (3 Dec 2026): this release ships stage 1 only; a DB left at 2 or 3 acts as 1."""
     monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
-    assert entry_fence.STAGE_CAP == 2
-    st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=2)
-    assert entry_fence.effective_stage(st, 3) == 2
-    with pytest.raises(ValueError, match="hard cap: stage 2"):
-        entry_fence.operator_action(st, set_stage=3)
+    assert entry_fence.STAGE_CAP == 1
+    for stage in (2, 3):
+        with pytest.raises(ValueError, match="hard cap: stage 1"):
+            entry_fence.operator_action(entry_fence.fresh_state(), set_stage=stage)
+        assert entry_fence.effective_stage({**entry_fence.fresh_state(), "stage": stage}, 3) == 1
 
 
 def test_n3_mf3_no_replace_option_or_stage_3_while_the_cap_is_2(monkeypatch):

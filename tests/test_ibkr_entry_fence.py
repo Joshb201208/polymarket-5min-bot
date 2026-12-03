@@ -998,7 +998,7 @@ async def _restore_and_restart(tmp_path, c):
     return ib2, c2, alerts
 
 
-def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_probe(tmp_path):
+def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_probe(tmp_path, monkeypatch):
     """test_harness test_m2_restoring[filled_and_gone]: the restored file had the ticket
     armed and no debit, so the same one-share probe was sent again (undetected)."""
     async def go():
@@ -1011,7 +1011,7 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         with pytest.raises(BrokerError, match="does not match its high-water"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
         assert ib2.placed == [] and c2.orders.probe_record() is None   # rolled back: no probe proof
-        with pytest.raises(BrokerError, match="stage 2 (action )?refused"):   # R3: never from a rollback
+        with pytest.raises((BrokerError, ValueError)):                # never stage 2 from a rollback
             await c2.entry_stage_action(by="operator", set_stage=2)
         assert [a[0] for a in alerts if "rolled back" in a[1]] == ["critical"]
         with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
@@ -1026,7 +1026,8 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         with pytest.raises(BrokerError):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
         assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]          # N4b: the used probe is kept
-        with pytest.raises(BrokerError, match="stage 2 (action )?refused"):   # R3: restored metadata
+        monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
+        with pytest.raises(ValueError, match="not available in this release"):   # stage 1 only
             await c2.entry_stage_action(by="operator", set_stage=2)
         await c2.submit_order(_exit(cid="sa-exit-r"))                  # exits go again after the clear
         assert len(ib2.placed) == 1
