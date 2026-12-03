@@ -722,7 +722,7 @@ __all__ = ["CLOSE_BIND_WAIT_S", "CLOSE_PLACED_MIN_WAIT_S", "CLOSE_RESEND_STATUSE
            "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
            "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]
-__all__ += ['ATTESTATION_KEYS', 'ATTESTED_FINDINGS', 'CLEAR_MAX_AGE_S', 'CLEAR_MIN_GAP_S', 'CLEAR_READ_SOURCES', 'CLOSE_RECORD_KEYS', 'CLOSE_STATUSES', 'EVIDENCE_SOURCES', 'HW_VIEW_KEYS', 'ClearProof', 'ClearRead', 'CloseClearProof', 'ManualClearProof', 'UnfreezeProof', 'clear_no_send_proof', 'clear_proof_problem', 'clear_read', 'close_clear_proof', 'close_clear_proof_problem', 'close_clear_read', 'cleared_close_record', 'close_filled_problem', 'close_unfilled_problem', 'manual_clear_problem', 'manual_clear_proof', 'manual_clear_read', 'unfreeze_proof', 'unfreeze_proof_problem', 'unfreeze_read']  # noqa: PLE0605  (the X3a / close-clear / U1 / manual surface, defined below)
+__all__ += ["ManualUnfreezeProof", "manual_unfreeze_problem", "manual_unfreeze_proof", "manual_unfreeze_read", 'ATTESTATION_KEYS', 'ATTESTED_FINDINGS', 'CLEAR_MAX_AGE_S', 'CLEAR_MIN_GAP_S', 'CLEAR_READ_SOURCES', 'CLOSE_RECORD_KEYS', 'CLOSE_STATUSES', 'EVIDENCE_SOURCES', 'HW_VIEW_KEYS', 'ClearProof', 'ClearRead', 'CloseClearProof', 'ManualClearProof', 'UnfreezeProof', 'clear_no_send_proof', 'clear_proof_problem', 'clear_read', 'close_clear_proof', 'close_clear_proof_problem', 'close_clear_read', 'cleared_close_record', 'close_filled_problem', 'close_unfilled_problem', 'manual_clear_problem', 'manual_clear_proof', 'manual_clear_read', 'unfreeze_proof', 'unfreeze_proof_problem', 'unfreeze_read']  # noqa: PLE0605  (the X3a / close-clear / U1 / manual surface, defined below)
 
 
 # ------------------------------------------------------------------ X3a audited clear of an OPEN-lane hold
@@ -1138,8 +1138,25 @@ _OPTION_SEC = frozenset({"OPT", "FOP", "BAG"})
 HW_VIEW_KEYS = frozenset({"ref", "order_id", "client_id", "long_con_id", "short_con_id"})
 
 
+def _u1_session(session: Any, after: Any) -> tuple[date, datetime | None] | None | str:
+    """S-R4-2: the store's PROVEN probe session (ISO weekday str, or None = unknown) and
+    the recorded UTC timestamp reads must follow (``after``, None = none known). Returns
+    None (unknown), (day, after) or an error string."""
+    if session is _UNSAID or after is _UNSAID:
+        return "the unfreeze must be given session= and after= (None = unknown)"
+    if after is not None and _utc(after) is None:
+        return "unfreeze 'after' is not a UTC ISO timestamp"
+    if session is None:
+        return None
+    d = _iso_day(session)
+    if d is None:
+        return "unfreeze session is not an ISO weekday"
+    return d, _utc(after)
+
+
 def _hw_view(hw_view: Any) -> tuple[str, int | None, int | None, tuple[int, ...]] | None:
-    """(ref, order_id, client_id, leg conIds) from the store's .hw view; None if malformed."""
+    """(ref, order_id, client_id, leg conIds) from the store's .hw view; None if malformed.
+    Every key must be present; any value may be None (a partial view from frozen clues)."""
     if hw_view is None:
         return "", None, None, ()
     if not isinstance(hw_view, Mapping) or set(hw_view) != HW_VIEW_KEYS:
@@ -1155,7 +1172,7 @@ def _hw_view(hw_view: Any) -> tuple[str, int | None, int | None, tuple[int, ...]
 
 def unfreeze_read(hw_view: Mapping[str, Any] | None, *, at: str, account: str, fresh_connection: bool,
                   complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
-                  fills: Iterable[Any], positions: Iterable[Any]) -> ClearRead:
+                  fills: Iterable[Any], positions: Iterable[Any], underlying_unexplained: Any = _UNSAID) -> ClearRead:
     """One U1 read (all-client, strict, fresh connection): nothing open / completed /
     executed with ANY option-probe orderRef; zero option positions of any kind in
     ``account``; and nothing anywhere for the .hw ref, its orderId under its clientId, or
@@ -1164,15 +1181,32 @@ def unfreeze_read(hw_view: Mapping[str, Any] | None, *, at: str, account: str, f
     rows: dict[str, Any] = dict(at=at, account=account, fresh_connection=fresh_connection,
                                 complete=dict(complete) if isinstance(complete, Mapping) else complete,
                                 open_trades=tuple(open_trades), completed_trades=tuple(completed_trades),
-                                fills=tuple(fills), positions=tuple(positions))
+                                fills=tuple(fills), positions=tuple(positions),
+                                underlying_unexplained=underlying_unexplained)
     return _mint(_unfreeze_read(hw_c, **rows), lambda: _unfreeze_read(hw_c, **rows))
+
+
+def manual_unfreeze_read(hw_view: Mapping[str, Any] | None, *, at: str, account: str, fresh_connection: bool,
+                         complete: Mapping[str, bool], open_trades: Iterable[Any], completed_trades: Iterable[Any],
+                         fills: Iterable[Any], positions: Iterable[Any], underlying_unexplained: Any) -> ClearRead:
+    """A NECESSARY (never sufficient) read for the owner-attested U1 unfreeze: the U1 read
+    plus the underlying STK journal-explained (== 0). When the .hw view does not name the
+    underlying, the store passes 0 only if EVERY op.UNDERLYINGS symbol is explained."""
+    return unfreeze_read(hw_view, at=at, account=account, fresh_connection=fresh_connection, complete=complete,
+                         open_trades=open_trades, completed_trades=completed_trades, fills=fills,
+                         positions=positions, underlying_unexplained=underlying_unexplained)
 
 
 def _unfreeze_read(hw_view: Any, *, at: str, account: str, fresh_connection: bool, complete: Any,
                    open_trades: Iterable[Any], completed_trades: Iterable[Any], fills: Iterable[Any],
-                   positions: Iterable[Any]) -> ClearRead:
+                   positions: Iterable[Any], underlying_unexplained: Any = _UNSAID) -> ClearRead:
     problems: list[str] = []
     counts: dict[str, int] = {}
+    kind = "unfreeze" if underlying_unexplained is _UNSAID else "unfreeze_manual"
+    if kind == "unfreeze_manual":
+        uu = underlying_unexplained
+        if not isinstance(uu, (int, Decimal)) or isinstance(uu, bool) or uu != 0:
+            problems.append("positions: the underlying STK position is not exactly the journal-explained quantity")
     v = _hw_view(hw_view)
     if v is None:
         problems.append(".hw view malformed")
@@ -1239,14 +1273,19 @@ def _unfreeze_read(hw_view: Any, *, at: str, account: str, fresh_connection: boo
     except Exception:  # noqa: BLE001
         problems.append("positions: unreadable")
     counts["positions"] = n
-    digest = hashlib.sha256(json.dumps({"kind": "unfreeze", "at": at, "account": account, "ref": ref,
+    digest = hashlib.sha256(json.dumps({"kind": kind, "at": at, "account": account, "ref": ref,
                                         "order_id": oid, "client_id": cid, "legs": list(legs), "counts": counts,
                                         "problems": problems}, sort_keys=True).encode()).hexdigest()
     return ClearRead(at=at if isinstance(at, str) else "", digest=digest, problem="; ".join(problems), ref=ref,
-                     order_id=oid, client_id=cid, kind="unfreeze")
+                     order_id=oid, client_id=cid, kind=kind)
 
 
-def unfreeze_proof_problem(hw_view: Mapping[str, Any] | None, proof: Any) -> str:
+def unfreeze_proof_problem(hw_view: Mapping[str, Any] | None, proof: Any, *, session: Any = _UNSAID,
+                           after: Any = _UNSAID) -> str:
+    """API-only U1 (S-R4-2): needs the store's PROVEN probe session; both reads on that NY
+    day and read 1 >= ``after``. Unknown or later session: only manual_unfreeze_proof."""
+    if type(proof) is ManualUnfreezeProof:
+        return manual_unfreeze_problem(hw_view, proof, session=session, after=after)
     if type(proof) is not UnfreezeProof or not _minted(proof):
         return "the unfreeze needs an UnfreezeProof from unfreeze_proof"
     v = _hw_view(hw_view)
@@ -1257,17 +1296,109 @@ def unfreeze_proof_problem(hw_view: Mapping[str, Any] | None, proof: Any) -> str
         return bad
     if v[2] is not None and proof.evicted_client_id != v[2]:
         return "Way 2: the tool must first connect on the .hw clientId (evicting any lingering socket)"
+    sess = _u1_session(session, after)
+    if isinstance(sess, str):
+        return sess
+    later = "a later or unknown session needs the owner-attested manual unfreeze"
+    if sess is None:
+        return later
+    t1, t2 = _utc(proof.reads[0].at), _utc(proof.reads[1].at)
+    if not (t1.astimezone(_NY).date() == t2.astimezone(_NY).date() == sess[0]):  # type: ignore[union-attr]
+        return later
+    if sess[1] is not None and t1 < sess[1]:                                    # type: ignore[operator]
+        return "both proof reads must be taken after the recorded timestamp"
     return ""
 
 
 def unfreeze_proof(hw_view: Mapping[str, Any] | None, reads: Iterable[ClearRead], *, by: str, at: str,
-                   gateway: str, runner_lock_free: bool, evicted_client_id: int | None) -> UnfreezeProof:
+                   gateway: str, runner_lock_free: bool, evicted_client_id: int | None,
+                   session: str | None, after: str | None) -> UnfreezeProof:
     rs = tuple(reads)
     p = _mint(UnfreezeProof(by=by if type(by) is str else "", at=at if type(at) is str else "",
                             gateway=gateway if type(gateway) is str else "",
                             reads=rs if len(rs) == 2 else (),  # type: ignore[arg-type]
                             runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id))
-    bad = unfreeze_proof_problem(hw_view, p)
+    bad = unfreeze_proof_problem(hw_view, p, session=session, after=after)
+    if bad:
+        raise ValueError(bad)
+    return p
+
+
+# ------------------------------------------------------------------ S-R4-2: owner-attested manual U1 unfreeze
+@dataclass(frozen=True)
+class ManualUnfreezeProof(UnfreezeProof):
+    """The owner checked the broker statement / confirmations for the probe session
+    himself (unknown or later session). finding 'trade' -> manual_reconcile (M9a kept);
+    'no_trade' -> M9a lifts, locked = 1 (store)."""
+    attestation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    def audit(self) -> dict[str, str]:
+        out = dict(super().audit(), clear_kind="u1_manual_attested")
+        out.update({f"attest_{k}": str(v) for k, v in self.attestation.items()})
+        return out
+
+    @property
+    def finding(self) -> str:
+        return str(self.attestation.get("finding", ""))
+
+
+def manual_unfreeze_problem(hw_view: Mapping[str, Any] | None, proof: Any, *, session: Any = _UNSAID,
+                            after: Any = _UNSAID) -> str:
+    if type(proof) is not ManualUnfreezeProof or not _minted(proof):
+        return "the manual unfreeze needs a ManualUnfreezeProof from manual_unfreeze_proof"
+    v = _hw_view(hw_view)
+    if v is None:
+        return ".hw view malformed"
+    bad = _proof_common(proof, "unfreeze_manual", v[:3])
+    if bad:
+        return bad
+    if v[2] is not None and proof.evicted_client_id != v[2]:
+        return "Way 2: the tool must first connect on the .hw clientId (evicting any lingering socket)"
+    a = proof.attestation
+    if not isinstance(a, Mapping) or set(a) != ATTESTATION_KEYS or not all(type(x) is str for x in a.values()):
+        return f"the attestation needs exactly {sorted(ATTESTATION_KEYS)}"
+    if not a["owner"].strip() or a["finding"] not in ATTESTED_FINDINGS:
+        return "the attestation needs the owner and a finding of 'no_trade' or 'trade'"
+    stmt = _iso_day(a["statement_date"])
+    att = _utc(a["attested_at"])
+    if stmt is None:
+        return "the attested statement date must be an ISO weekday"
+    if att is None or att > (_utc(proof.at) or att):
+        return "the attestation time must be UTC ISO and not after the unfreeze"
+    t1, t2 = _utc(proof.reads[0].at), _utc(proof.reads[1].at)
+    d1, d2 = t1.astimezone(_NY).date(), t2.astimezone(_NY).date()  # type: ignore[union-attr]
+    if d1 != d2:
+        return "the manual unfreeze's reads must both be on one NY day"
+    if stmt > d1:
+        return "the attested statement date cannot be after the reads"
+    sess = _u1_session(session, after)
+    if isinstance(sess, str):
+        return sess
+    if sess is not None:
+        if stmt != sess[0]:
+            return "the attested statement date must be the proven probe session"
+        if d1 < sess[0]:
+            return "the manual unfreeze's reads cannot be before the probe session"
+        if sess[1] is not None and t1 < sess[1]:                             # type: ignore[operator]
+            return "both proof reads must be taken after the recorded timestamp"
+    return ""
+
+
+def manual_unfreeze_proof(hw_view: Mapping[str, Any] | None, reads: Iterable[ClearRead], *, by: str, at: str,
+                          gateway: str, runner_lock_free: bool, evicted_client_id: int | None,
+                          attestation: Mapping[str, str], session: str | None,
+                          after: str | None) -> ManualUnfreezeProof:
+    rs = tuple(reads)
+    raw = dict(attestation) if isinstance(attestation, Mapping) else {}
+    kw: dict[str, Any] = dict(by=by if type(by) is str else "", at=at if type(at) is str else "",
+                              gateway=gateway if type(gateway) is str else "",
+                              reads=rs if len(rs) == 2 else (),
+                              runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id)
+
+    def rebuild() -> ManualUnfreezeProof:
+        return ManualUnfreezeProof(**kw, attestation=MappingProxyType(dict(raw)))
+    p = _mint(ManualUnfreezeProof(**kw, attestation=MappingProxyType(dict(raw))), rebuild)
+    bad = manual_unfreeze_problem(hw_view, p, session=session, after=after)
     if bad:
         raise ValueError(bad)
     return p

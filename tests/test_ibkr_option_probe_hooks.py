@@ -874,9 +874,12 @@ def uread(hw, at, *, open_trades=(), completed=(), fills=(), positions=(), compl
                            completed_trades=list(completed), fills=list(fills), positions=list(positions))
 
 
-def uproof(hw, r1=None, r2=None, at=T2):
+U_SESSION, U_AFTER = "2026-12-08", "2026-12-08T16:00:00+00:00"
+
+
+def uproof(hw, r1=None, r2=None, at=T2, session=U_SESSION, after=U_AFTER):
     return h.unfreeze_proof(hw, [r1 or uread(hw, T0), r2 or uread(hw, T1)], by="josh", at=at, gateway="up; m1",
-                            runner_lock_free=True, evicted_client_id=CID)
+                            runner_lock_free=True, evicted_client_id=CID, session=session, after=after)
 
 
 @pytest.mark.parametrize("hw", [HWV, None, dict(HWV, order_id=None, client_id=None)])
@@ -886,7 +889,7 @@ def test_unfreeze_clean(hw):
                                                      pos(888, 1.0, account="U9")])
     assert r.problem == "", r.problem
     p = uproof(hw, r)
-    assert h.unfreeze_proof_problem(hw, p) == "" and p.audit()["read2_digest"]
+    assert h.unfreeze_proof_problem(hw, p, session=U_SESSION, after=U_AFTER) == "" and p.audit()["read2_digest"]
 
 
 @pytest.mark.parametrize("kw", [
@@ -920,8 +923,8 @@ def test_unfreeze_proof_rules():
     with pytest.raises(ValueError, match="30 s"):
         uproof(HWV, uread(HWV, T1), uread(HWV, T0))
     p = uproof(HWV)
-    assert h.unfreeze_proof_problem(HWV, dataclasses.replace(p, gateway="x"))
-    assert h.unfreeze_proof_problem(HWV, xproof(_lane("hold")))
+    assert h.unfreeze_proof_problem(HWV, dataclasses.replace(p, gateway="x"), session=U_SESSION, after=U_AFTER)
+    assert h.unfreeze_proof_problem(HWV, xproof(_lane("hold")), session=U_SESSION, after=U_AFTER)
     assert "open (X3a) proof" in h.clear_proof_problem(_lane("hold"), p)
     lane = dict(op.fresh_state(), status="cleared_no_send", record=_lane("hold")["record"])
     assert op.load(op.dump(lane))["status"] == "cleared_no_send"          # restore without sent_ever / perm_id
@@ -1116,12 +1119,12 @@ def test_close_clear_only_in_the_close_session_and_way_2():
 def test_unfreeze_way_2():
     with pytest.raises(ValueError, match="runner lock"):
         h.unfreeze_proof(HWV, [uread(HWV, T0), uread(HWV, T1)], by="josh", at=T2, gateway="up",
-                         runner_lock_free=False, evicted_client_id=CID)
+                         runner_lock_free=False, evicted_client_id=CID, session=U_SESSION, after=U_AFTER)
     with pytest.raises(ValueError, match="Way 2"):
         h.unfreeze_proof(HWV, [uread(HWV, T0), uread(HWV, T1)], by="josh", at=T2, gateway="up",
-                         runner_lock_free=True, evicted_client_id=None)
+                         runner_lock_free=True, evicted_client_id=None, session=U_SESSION, after=U_AFTER)
     assert h.unfreeze_proof(None, [uread(None, T0), uread(None, T1)], by="josh", at=T2, gateway="up",
-                            runner_lock_free=True, evicted_client_id=None)
+                            runner_lock_free=True, evicted_client_id=None, session=U_SESSION, after=U_AFTER)
 
 
 # --- options risk round 4 (R4-1 .. R4-4 + tightenings) --------------------------------------
@@ -1293,3 +1296,83 @@ def test_placed_close_clear_is_same_session_only():
     a, b, c = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"
     with pytest.raises(ValueError, match="same-NY-session only"):
         ccproof(lane, ccread(lane, a), ccread(lane, b), at=c, placed_at="2026-12-08T17:00:00+00:00")
+
+
+# --- S-R4-2 (lead, binding): U1 is same-session API-only, else owner-attested -----------------
+
+D2A, D2B, D2C = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"
+U_ATTEST = {"owner": "josh", "attested_at": "2026-12-09T14:50:00+00:00", "statement_date": U_SESSION,
+            "finding": "no_trade"}
+
+
+def mu_read(hw, at, *, und=D(0), **kw):
+    args = dict(open_trades=(), completed=(), fills=(), positions=())
+    args.update(kw)
+    return h.manual_unfreeze_read(hw, at=at, account=ACCT, fresh_connection=True, complete=ALL_OK,
+                                  open_trades=list(args["open_trades"]), completed_trades=list(args["completed"]),
+                                  fills=list(args["fills"]), positions=list(args["positions"]),
+                                  underlying_unexplained=und)
+
+
+def mu_proof(hw, r1=None, r2=None, *, at=D2C, attestation=U_ATTEST, session=U_SESSION, after=U_AFTER, evicted=CID):
+    return h.manual_unfreeze_proof(hw, [r1 or mu_read(hw, D2A), r2 or mu_read(hw, D2B)], by="op", at=at,
+                                   gateway="up; m1", runner_lock_free=True, evicted_client_id=evicted,
+                                   attestation=attestation, session=session, after=after)
+
+
+def test_sr4_2_api_unfreeze_needs_a_proven_same_session():
+    p = uproof(HWV)
+    assert h.unfreeze_proof_problem(HWV, p, session=U_SESSION, after=U_AFTER) == ""
+    assert "must be given session" in h.unfreeze_proof_problem(HWV, p)
+    later = "a later or unknown session needs the owner-attested manual unfreeze"
+    assert h.unfreeze_proof_problem(HWV, p, session=None, after=None) == later      # unknown session
+    assert h.unfreeze_proof_problem(HWV, p, session="2026-12-07", after=None) == later   # later session
+    assert "after the recorded" in h.unfreeze_proof_problem(HWV, p, session=U_SESSION,
+                                                            after="2026-12-08T17:00:01+00:00")
+    for s_, a_ in (("2026-12-8", None), ("2026-12-05x", None), (U_SESSION, "16:00"), (U_SESSION, 5)):
+        assert h.unfreeze_proof_problem(HWV, p, session=s_, after=a_)
+    with pytest.raises(ValueError, match="manual unfreeze"):               # Day 2 after the midnight reset
+        uproof(HWV, uread(HWV, D2A), uread(HWV, D2B), at=D2C)
+    with pytest.raises(ValueError, match="manual unfreeze"):
+        uproof(None, uread(None, T0), uread(None, T1), session=None, after=None)
+
+
+@pytest.mark.parametrize("hw,session,after", [(HWV, U_SESSION, U_AFTER), (HWV, None, None), (None, None, None),
+                                              (dict(HWV, ref=None, order_id=None, client_id=None), None, None)])
+def test_sr4_2_manual_unfreeze_later_or_unknown_session(hw, session, after):
+    att = U_ATTEST if session else dict(U_ATTEST, statement_date="2026-12-07")    # any day if unknown
+    p = mu_proof(hw, attestation=att, session=session, after=after)
+    a = p.audit()
+    assert a["clear_kind"] == "u1_manual_attested" and a["attest_owner"] == "josh" and p.finding == "no_trade"
+    assert h.unfreeze_proof_problem(hw, p, session=session, after=after) == ""
+    t = mu_proof(hw, attestation=dict(att, finding="trade"), session=session, after=after)
+    assert t.finding == "trade"
+
+
+def test_sr4_2_manual_unfreeze_rules():
+    with pytest.raises(ValueError, match="proven probe session"):
+        mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-07"))
+    with pytest.raises(ValueError, match="after the reads"):
+        mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-10"), session=None, after=None)
+    with pytest.raises(ValueError, match="not clean"):
+        mu_proof(HWV, mu_read(HWV, D2A, und=D(-100)))
+    with pytest.raises(ValueError, match="not clean"):
+        mu_proof(HWV, mu_read(HWV, D2A, positions=[pos(555, 1.0, symbol="SMH1")]))
+    with pytest.raises(ValueError, match="unfreeze_manual read"):
+        mu_proof(HWV, uread(HWV, D2A), uread(HWV, D2B))                    # API reads lack the STK check
+    with pytest.raises(ValueError, match="one NY day"):
+        mu_proof(HWV, mu_read(HWV, "2026-12-09T04:59:40+00:00"), mu_read(HWV, "2026-12-09T05:00:20+00:00"),
+                 at="2026-12-09T05:01:00+00:00", attestation=dict(U_ATTEST, attested_at="2026-12-09T04:00:00+00:00"))
+    with pytest.raises(ValueError, match="Way 2"):
+        mu_proof(HWV, evicted=None)
+    with pytest.raises(ValueError, match="finding"):
+        mu_proof(HWV, attestation=dict(U_ATTEST, finding="maybe"))
+    with pytest.raises(ValueError, match="attestation time"):
+        mu_proof(HWV, attestation=dict(U_ATTEST, attested_at="2026-12-09T15:02:00+00:00"))
+    p = mu_proof(HWV, attestation=dict(U_ATTEST, finding="trade"))
+    with pytest.raises(TypeError):
+        p.attestation["finding"] = "no_trade"
+    object.__setattr__(p, "attestation", dict(U_ATTEST))                  # flip trade -> no_trade
+    assert h.unfreeze_proof_problem(HWV, p, session=U_SESSION, after=U_AFTER)
+    api = uproof(HWV)
+    assert "ManualUnfreezeProof" in h.manual_unfreeze_problem(HWV, api, session=U_SESSION, after=U_AFTER)
