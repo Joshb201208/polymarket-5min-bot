@@ -277,3 +277,55 @@ def test_r2_an_unknown_mark_or_a_proof_without_one_is_no_proof(world, tmp_path, 
 
 def test_r1_earlier_checks_older_than_the_window_never_clear(tmp_path, dress, monkeypatch):
     assert "older than the evidence window" in _refuses(tmp_path, dress, monkeypatch, stall=True)
+
+
+# ------------------------------------------------------------------ risk on d46d2b6: Stage 1's
+# reduced stop-proof contract is exact (broker +1, own +1, foreign zero, stop +1)
+
+def _foreign_exec(c, side, exec_id, perm=7000001):
+    from datetime import datetime as _dt
+    from types import SimpleNamespace as NS
+
+    from tests.test_ibkr_entry_fence import SPYX_CON
+    from tests.test_ibkr_equity import stock
+
+    ex = NS(execId=exec_id, side=side, shares=1.0, price=30.0, permId=perm, orderId=0, clientId=0,
+            orderRef="", acctNumber=LIVE, cumQty=1.0, liquidation=0, time=_dt.now(timezone.utc))
+    assert c.fills.record_execution(stock("SPYX", SPYX_CON), ex)
+
+
+@pytest.mark.parametrize("case", ["foreign_sell_flat", "foreign_buy_two", "foreign_round_trip"])
+def test_d1_a_foreign_fill_netted_against_the_probe_is_never_protection(tmp_path, case):
+    from tests.ibkr_mini_fake import Position
+    from tests.test_ibkr_entry_fence import SPYX_CON
+    from tests.test_ibkr_equity import stock
+    from tests.test_ibkr_r15_e5d_fixes import _probe_with_stop
+
+    async def go():
+        ib, c = await _probe_with_stop(tmp_path)            # control: +1 / +1 / 0 / stop +1 proven
+        n_cancel = len(ib.cancelled)
+        if case == "foreign_sell_flat":
+            _foreign_exec(c, "SLD", "0000f1.01")
+            ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 0.0, 30.0)]
+        elif case == "foreign_buy_two":
+            _foreign_exec(c, "BOT", "0000f2.01")
+            ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 2.0, 30.0)]
+        else:                                                 # foreign net zero: still not protection
+            _foreign_exec(c, "BOT", "0000f3.01")
+            _foreign_exec(c, "SLD", "0000f4.01", perm=7000002)
+        why = await c.verify_probe_stop("SPYX", 27)
+        assert why is not None and "foreign" in why, why
+        assert len(ib.cancelled) == n_cancel                  # no auto-cancel: page and stay frozen
+        assert "7000001" not in why and "7000002" not in why
+        await c.aclose()
+    run(go())
+
+
+def test_d1_control_the_exact_probe_is_still_proven(tmp_path):
+    from tests.test_ibkr_r15_e5d_fixes import _probe_with_stop
+
+    async def go():
+        ib, c = await _probe_with_stop(tmp_path)
+        assert await c.verify_probe_stop("SPYX", 27) is None
+        await c.aclose()
+    run(go())

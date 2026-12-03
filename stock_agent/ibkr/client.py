@@ -2878,8 +2878,16 @@ class IbkrClient:
                 return "the contract's orders, fills or positions changed during the proof"
             if mine != PROBE_SHARES:
                 return f"the bot's journal explains {mine} own shares, not exactly the one probe share"
-            if broker != mine + foreign:
-                return f"IBKR holds {broker} but the bot's journal explains {mine} own + {foreign} foreign"
+            # risk on d46d2b6: Stage 1's reduced contract is exact. Broker +1, own journal +1,
+            # foreign remainder zero, the stop covers +1. A foreign fill, however netted, is not
+            # protection: unproven (pages, entries stay frozen, nothing is cancelled).
+            n_foreign = sum(1 for a in self.fills.activities()
+                            if int(self._classify(a).get("con_id") or 0) == int(con) and self._classify(a)["foreign"])
+            if foreign != 0 or n_foreign:
+                return (f"the bot's journal holds {n_foreign} foreign execution(s) of {symbol} (net {foreign}); "
+                        "Stage 1 proves only the probe share with no foreign execution")
+            if broker != PROBE_SHARES or broker != mine:
+                return f"IBKR holds {broker} but the bot's journal explains {mine} own and no foreign"
             if rem != mine:
                 return f"the stop covers {rem} but the bot holds {mine}"
             if self._mark(con) != mark:      # pre-publication: no await since, re-checked anyway
