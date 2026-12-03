@@ -316,7 +316,7 @@ class _EntryIntents:
         d = self._latch_wal_dir()
         if d is None:
             return None
-        d.mkdir(exist_ok=True)
+        self._latch_wal_ensure(d)
         path = d / f"{time.time_ns():020d}-{os.getpid()}-{next(_WAL_IDS):06d}.json"
         tmp = path.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -331,20 +331,48 @@ class _EntryIntents:
             os.close(fd)
         return path
 
-    def pending_latches(self) -> int:
-        """W8g: evidence files not yet in the DB (unreadable directory = pending)."""
+    @staticmethod
+    def _latch_wal_ensure(d: Path) -> None:
+        """Create the write-ahead directory durably (the parent's entry fsynced too)."""
+        try:
+            d.mkdir()
+        except FileExistsError:
+            if not d.is_dir():
+                raise
+            return
+        fd = os.open(str(d.parent), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _latch_wal_files(self) -> list[Path]:
+        """Strict listing: only a missing directory is empty; unreadable / not a directory
+        raises (risk: pathlib.glob hides scandir errors)."""
         d = self._latch_wal_dir()
-        if d is None or not d.exists():
-            return 0
-        return len(list(d.glob("*.json")))
+        if d is None:
+            return []
+        try:
+            with os.scandir(d) as it:
+                names = [e.name for e in it]
+        except FileNotFoundError:
+            return []
+        bad = [n for n in names if not n.endswith(".json") and not n.endswith(".tmp")]
+        if bad:
+            raise OSError(f"unexpected entries in the sell evidence folder: {len(bad)}")
+        return sorted(d / n for n in names if n.endswith(".json") or (n.endswith(".tmp") and n != ".probe.tmp"))
+
+    def pending_latches(self) -> int:
+        """W8g: evidence files not yet in the DB (raises when the folder is unreadable). A
+        half-written ``.tmp`` (crash mid-write) counts and is never replayed: held."""
+        return len(self._latch_wal_files())
 
     def replay_latches(self) -> int:
         """W8g: write pending evidence into the DB in arrival order; returns how many are
         still pending (a LatchDeferred rollback or a failure stops the replay)."""
-        d = self._latch_wal_dir()
-        if d is None or not d.exists():
-            return 0
-        for path in sorted(d.glob("*.json")):
+        for path in self._latch_wal_files():
+            if path.suffix != ".json":
+                break            # an unreadable half-written record: stays pending (held)
             ev = json.loads(path.read_text())
             try:
                 self._latch_tx(perm=ev["perm"], client_id=ev["client_id"], order_id=ev["order_id"],
@@ -854,6 +882,18 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         finally:
             os.close(fd)
             probe.unlink(missing_ok=True)
+        d = self._latch_wal_dir()                 # W8g: the actual sell-evidence folder takes a file
+        if d is not None:
+            self._latch_wal_ensure(d)
+            self.pending_latches()
+            probe = d / ".probe.tmp"
+            fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, b"1")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+                probe.unlink(missing_ok=True)
 
     def write_probe(self) -> None:
         """T1: raises when the file cannot take a write now (locked / read-only); N4:

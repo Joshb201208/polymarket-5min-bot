@@ -305,6 +305,7 @@ class IbkrClient:
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
         self._latch_failed = False                              # W8: a latch write failed: hold all
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
+        self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
         self._raw_off = False
         self._completed_at: float | None = None                # monotonic: last positive answer
         self._last_capital_cb: float | None = None   # monotonic: last execution/commission callback
@@ -1872,30 +1873,17 @@ class IbkrClient:
         perm, oid = int(rec.perm_id or 0), int(rec.order_id or 0)
         cands = [t for t in list(self.ib.trades()) + list(self._completed)
                  if (t.order.orderRef or "") == ref and t.order.clientId == rec.client_id]
-        if not perm and not oid:      # a quarantined identity: one broker order under its ref
-            ids = {(int(t.order.permId or t.orderStatus.permId or 0), int(t.order.orderId or 0)) for t in cands}
-            if len(ids) != 1:
+        if not perm or not oid:       # step-back: no identity inference; both ids known or held
+            return None
+        hits = [t for t in cands if int(t.order.permId or t.orderStatus.permId or 0) == perm
+                and int(t.order.orderId or 0) == oid]     # W9: a row missing either id is held
+        for t in cands:       # W8f: any order sharing either id must agree on every present id
+            po, ps = int(t.order.permId or 0), int(t.orderStatus.permId or 0)
+            p, o = po or ps, int(t.order.orderId or 0)
+            if po and ps and po != ps:
                 return None
-            perm, oid = ids.pop()
-
-        def same(t: Any) -> bool:
-            p = int(t.order.permId or t.orderStatus.permId or 0)
-            return p == perm if perm and p else (bool(oid) and int(t.order.orderId or 0) == oid)
-        hits = [t for t in cands if same(t)]
-        for t in hits:        # W8f: a present orderId or permId that disagrees is never "missing"
-            p, o = int(t.order.permId or t.orderStatus.permId or 0), int(t.order.orderId or 0)
-            if (perm and p and p != perm) or (oid and o and o != oid):
+            if ((perm and p == perm) or (oid and o == oid)) and ((perm and p and p != perm) or (oid and o and o != oid)):
                 return None
-        if not oid:           # W6: no durable orderId: the candidates' one orderId, if unique
-            oids = {int(t.order.orderId or 0) for t in hits} - {0}
-            if len(oids) > 1:
-                return None
-            oid = oids.pop() if oids else 0
-        if not perm:          # the id map has the orderId only: the broker's permId of that order
-            perms = {int(t.order.permId or t.orderStatus.permId or 0) for t in hits} - {0}
-            if len(perms) > 1:
-                return None
-            perm = perms.pop() if perms else 0
         if not hits or any(t.order.action != "SELL" or int(getattr(t.contract, "conId", 0) or 0) != con_id
                            or (getattr(t.order, "account", "") or "") != self.account for t in hits):
             return None
@@ -1932,13 +1920,9 @@ class IbkrClient:
         if latch is None or latch["term_min"] is None or not (latch["max"] == latch["term_min"]
                                                               == latch["term_max"] == cum):
             if latch is not None and (latch["term_min"] != latch["term_max"] or latch["max"] != cum):
-                self.session._say("critical", f"IBKR: own SELL {ref} has conflicting fill counts",
-                                  f"IBKR reported {ref} with different cumulative fills (highest {latch['max']:g}, "
-                                  f"terminal {latch['term_min']}..{latch['term_max']}, now {cum:g}). The contract "
-                                  "stays blocked for new SELLs and the bot will not release it (resolve_sell "
-                                  "refuses it too). Check the order and the position at IBKR and escalate to the "
-                                  "owner; there is no automatic or operator release path in this release.",
-                                  f"sell-conflict:{ref}")
+                self._proof_note[ref] = (f"IBKR reported {ref} with conflicting cumulative fills (highest "
+                                         f"{latch['max']:g}, terminal {latch['term_min']}..{latch['term_max']}, "
+                                         f"now {cum:g})")
             return None
         journaled = Decimal(0)
         for a in self.fills.activities():
@@ -1964,21 +1948,21 @@ class IbkrClient:
                 raise BrokerError("guard", f"IBKR sell reservations unreadable ({type(e).__name__}); not sent",
                                   path="ibkr:submit") from e
             mine = {ref: c for ref, (sym, _q, c) in intents.items() if int(c or 0) == con or (not c and sym == symbol)}
-            journal_ok = True
+            refused: list[str] = []
             if mine:              # W8e: release only on a NEW strict execution read, never the cached journal
                 try:
                     await self._journal_executions(strict=True)
                 except Exception as e:  # noqa: BLE001 - refuse settlement: held + alert
-                    journal_ok = False
-                    self._settle_refused(symbol, con, f"the execution read or journal write failed ({type(e).__name__})")
+                    refused.append(f"the execution read or journal write failed ({type(e).__name__})")
             mark = self._mark(con)
             snap = await self._refresh_open()    # N2/N5: fresh, all clients, consumed below
             listed = {order_id_of(t.order, t.orderStatus) for t in snap}
             self._cancel_inactive(symbol, con, mine)
             if mine and any(not self._raw_proven(ref) for ref in mine):
                 await self._fresh_completed()     # N1: the search includes the completed collection
+            self._proof_note = {}
             proven = {ref: why for ref, c in mine.items()
-                      if journal_ok and (why := self._terminal_proof(ref, con, listed))}
+                      if not refused and (why := self._terminal_proof(ref, con, listed))}
             self._last_positions = None
             held = await self.own_held_qty(symbol, con)     # newly requested, after the proof
             broker = 0.0     # W8e: that same positions read
@@ -1986,23 +1970,32 @@ class IbkrClient:
                 if p.account == self.account and getattr(p.contract, "secType", "") in ("STK", "OPT") \
                         and int(getattr(p.contract, "conId", 0) or 0) == con:
                     broker += float(p.position)
-            if self._last_positions is None and proven:
-                self._settle_refused(symbol, con, "no fresh positions read")
-                proven = {}
+            if self._last_positions is None:
+                refused.append("no fresh positions read")
             if self._mark(con) != mark:
                 continue
             own, foreign = self._journal_net(symbol, foreign=False, con=con), self.foreign_net_qty(symbol, con)
-            if proven and own > broker - foreign + 1e-9:     # W8e: positions disagree with the journal
-                self._settle_refused(symbol, con, f"IBKR holds {broker:g} but the bot's journal says {own:g} own "
-                                     f"(+{foreign:g} foreign)")
+            if abs(own - (broker - foreign)) > 1e-9:     # W8e/W8i: two-sided, never a size clamp
+                refused.append(f"IBKR holds {broker:g} but the bot's journal explains {own:g} own + {foreign:g} "
+                               "foreign")
+            if getattr(self.orders, "fence_rollback", lambda: None)():
+                refused.append("the orders DB is rolled back")     # W8b-2
+            if refused:
                 proven = {}
-            if proven and getattr(self.orders, "fence_rollback", lambda: None)():
-                proven = {}     # W8b-2: no automatic release while the orders DB is rolled back
+            released = set()
             for ref, why in proven.items():
                 try:
                     self.orders.resolve_sell_intent(ref, why=why, at=datetime.now(timezone.utc))
+                    released.add(ref)
                 except Exception as e:  # noqa: BLE001 - stays reserved (fail closed)
                     logger.exception("IBKR sell reservation release failed: %s", e)
+                    refused.append(f"the release write failed ({type(e).__name__})")
+            stuck = [ref for ref in mine if ref not in released and self._terminal_evidence(ref)]
+            if stuck:
+                self._hold_sell(symbol, con, stuck, refused + [self._proof_note[r] for r in stuck
+                                                               if r in self._proof_note], snap, broker)
+            elif not set(mine) - released:
+                self.session.unblock_entries(f"sell-held:{con}")
             return held, snap, mark
         raise _ProofStale("guard", f"IBKR {symbol}: fills or orders of the contract kept changing during the "
                           "sell proof; not sent", path="ibkr:submit")
@@ -2058,7 +2051,12 @@ class IbkrClient:
     def _one_live_sell(self, symbol: str, con: int, op: str, snap: list[Any], *, exclude_ref: str = "") -> None:
         """M8/N1/N2: one live SELL per contract (conId). Any other unreleased own sell
         reservation, any SELL the fresh all-client read lists, any own SELL without a raw
-        terminal, or any foreign SELL without a server terminal refuses this one."""
+        terminal, or any foreign SELL without a server terminal refuses this one. W8h: so
+        does a failed or not-yet-durable sell evidence write (replayed first, so a re-block
+        it inserts is read below)."""
+        if self._latch_held():
+            raise BrokerError("guard", f"IBKR {symbol}: sell fill evidence is not saved in the orders DB (failed "
+                              "or pending write); no SELL is sent until it is", path=f"ibkr:{op}")
         try:
             live = [ref for ref, (sym, _q, c) in self.orders.open_sell_intents().items()
                     if (int(c or 0) == con or (not c and sym == symbol)) and ref != exclude_ref]
@@ -2243,11 +2241,45 @@ class IbkrClient:
         """Signed net from executions the id map does not own (TWS/mobile/other API)."""
         return self._journal_net(symbol, foreign=True, con=con)
 
-    def _settle_refused(self, symbol: str, con: int, why: str) -> None:
-        self.session._say("critical", f"IBKR {symbol}: own SELL reservation not released",
-                          f"The own SELL reservation of {symbol} (conId {con}) stays held: {why}. No new SELL of "
-                          "that contract is sent. Check the position and the executions at IBKR and escalate to "
-                          "the owner.", f"sell-settle-refused:{con}")
+    def _terminal_evidence(self, ref: str) -> bool:
+        """W9: IBKR has reported this own SELL done (raw terminal, a terminal completed row
+        under its ref, or a terminal cumulative in the latch). Unknown = True (held)."""
+        try:
+            rec = self.orders.lookup(ref)
+            latch = self.orders.sell_cum_latch(ref)
+        except Exception:  # noqa: BLE001 - unknown = held
+            return True
+        if latch is not None and latch.get("term_min") is not None:
+            return True
+        if rec is not None:
+            raw = self._raw_of(int(rec.perm_id or 0), rec.client_id, int(rec.order_id or 0))
+            if raw is not None and raw["status"] in _PROVEN_TERMINAL:
+                return True
+        return any(r.get("ref") == ref and r.get("status") in _PROVEN_TERMINAL for r in self._completed_rows.values())
+
+    def _hold_sell(self, symbol: str, con: int, refs: list[str], why: list[str], snap: list[Any],
+                   broker: float) -> None:
+        """W9: an own SELL IBKR reports done but that is not proven cleanly stays reserved;
+        new trades pause; one critical alert that says whether a broker-confirmed GTC stop
+        covers the exact remaining long."""
+        cover = 0.0
+        for t in snap:
+            if (self._in_account(t.order) and t.order.action == "SELL" and t.order.orderType == "STP"
+                    and t.order.tif == "GTC" and int(getattr(t.contract, "conId", 0) or 0) == con
+                    and server_status(t) not in _PROVEN_TERMINAL):
+                cover += float(t.order.totalQuantity) - float(t.orderStatus.filled or 0)
+        if broker > 0 and abs(cover - broker) <= 1e-9:
+            stop = f"A working GTC stop at IBKR covers the {broker:g} shares held."
+        else:
+            stop = (f"UNCOVERED EXPOSURE: IBKR holds {broker:g} and working GTC stops cover {cover:g}. Inspect, "
+                    "cancel or flatten at IBKR directly.")
+        self.session.block_entries(
+            f"sell-held:{con}", f"own SELL {', '.join(refs)} of {symbol} held", f"IBKR {symbol}: own SELL held",
+            f"Own SELL {', '.join(refs)} of {symbol} (conId {con}) is reported done by IBKR but could not be "
+            f"proven cleanly: {'; '.join(why) or 'no exact, consistent terminal record'}. It stays held: no new "
+            f"SELL of this contract and no new trades. {stop} The bot will not release it on its own. A "
+            "lost-send (quarantined) SELL is released only by the audited clean_boundary action; any other held "
+            "SELL needs owner escalation. Do not assume a restart clears it.")
 
     def _own_net_from(self, held: float, symbol: str, con: int | None) -> float:
         own = self._journal_net(symbol, foreign=False, con=con)

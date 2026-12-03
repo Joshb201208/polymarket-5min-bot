@@ -18,7 +18,18 @@ Every action takes an operator name (`by=`) and is written to the audit log (`en
 
 This action releases an own SELL that is blocked (for example an Inactive one). It succeeds only when the broker gives proof: a raw terminal status, or a completed-orders row whose cumulative reconciles with the executions. It never succeeds on the operator's word alone. Cancel the order at the broker first.
 
-`resolve_sell` cannot clear a fill-count conflict. Once IBKR has reported different cumulative fills for the same SELL (for example 29 filled, then 0 filled), that contract stays blocked for new SELLs and nothing in this release unblocks it. This also applies when the conflicting report arrives after the reservation was released: the contract is blocked again. The bot also holds every automatic SELL release in three more cases: the fill-count record could not be saved, a saved record is still waiting in the write-ahead folder next to the orders DB (`<db>.latch-wal`), or the orders DB is rolled back. Restarting does not make any of these safe. Check the order and the position at IBKR and escalate to the owner.
+The bot releases an own SELL reservation automatically only in the clean case. All of these must hold:
+
+- One exact terminal record, attributed by both orderId and permId, with identical repeats allowed.
+- No conflicting or late fill count.
+- A strict fresh execution read.
+- Positions agreeing both ways (IBKR's position equals own plus foreign journal).
+- A healthy sell-evidence store.
+- No rollback.
+
+In every other case the SELL stays held. New trades pause, and one critical alert says whether a working GTC stop at IBKR covers the shares held, or says UNCOVERED EXPOSURE. Examples include a completed-orders row without an orderId (possible after a restart; not yet verified on the real Gateway), a fill-count conflict, a failed or pending evidence write (the `<db>.latch-wal` folder next to the orders DB) and a rolled-back DB.
+
+`resolve_sell` only re-runs the same clean proof, so it helps after a transient mismatch. It never clears a conflict. A lost-send (quarantined) SELL is released only by the audited `clean_boundary` action. It runs on its own, after any rollback is cleared. It needs the declaration `resubmit_off`, `no_queued_orders` and `session_reconciled`, all true. It also needs fresh reads: zero working orders on the account (all clients), a completed-orders answer, executions journaled strictly and a positions read, with no change during the reads. Every other held SELL needs owner escalation; the bot has no other release route. Restarting does not make any of these safe.
 
 ## Intent clear: `clear_intents(by=..., client_order_id=...)`
 

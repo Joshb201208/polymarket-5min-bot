@@ -445,7 +445,12 @@ def test_n4_mf4_an_older_db_under_the_current_sidecar_sends_nothing_until_cleare
         with pytest.raises(BrokerError, match="quarantined"):
             await c2.submit_order(_exit(qty=29, cid="sa-exit-29c"))
         assert ib2.placed == []
-        assert await c2.resolve_sell("sa-exit-29", by="operator")      # N1 proof: raw Cancelled, 0 filled
+        # W9 (step-back): a lost-send identity is never auto-released from ref-only evidence;
+        # resolve_sell refuses, only the audited clean_boundary declaration releases it
+        assert not await c2.resolve_sell("sa-exit-29", by="operator")
+        assert [q["client_order_id"] for q in c2.orders.quarantined()] == ["sa-exit-29"]
+        assert ib2.placed == []
+        await c2.entry_stage_action(by="operator", clean_boundary=CLEAN)
         assert c2.orders.quarantined() == []
         await c2.submit_order(_exit(qty=29, cid="sa-exit-29d"))
         assert len(ib2.placed) == 1
