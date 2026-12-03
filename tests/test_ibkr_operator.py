@@ -20,9 +20,12 @@ import pytest
 
 from stock_agent import ibkr_operator as op
 from stock_agent.ibkr import entry_fence
+from stock_agent.ibkr.entry_fence import PROBE_LANE
 from stock_agent.ibkr.orders_store import SqliteOrderStore
 from stock_agent.ibkr.settings import fingerprint
 from tests.ibkr_mini_fake import NOW
+
+from tests.test_ibkr_probe_store import _order as _probe_order
 from tests.test_ibkr_entry_fence import DAY3, SPYX_CON, _exit, _production_defaults
 from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, own_lot, run  # noqa: F401
 
@@ -215,16 +218,23 @@ def test_status_reads_back_the_consumed_probe_record_by_fingerprint(tmp_path):
     assert env("--by", "operator", *_probe())[0] == 0
     store = env.store()
     st = store.fence_state()
-    rec = entry_fence.probe_record(st["ticket"], "sa-probe-00000000000a", datetime(2026, 12, 3, 14, 40, tzinfo=timezone.utc))
-    store._db.execute("UPDATE entry_fence SET state=? WHERE id=1",       # test fixture: as consume_probe leaves it
-                      (entry_fence.dump(dict(st, ticket=None, probe_used=True, probe=rec)),))
-    store._db.commit()
+    at = datetime(2026, 12, 3, 14, 40, tzinfo=timezone.utc)
+    order = _probe_order(ref="sa-probe-00000000000a", at=at, ny_day=DAY3)
+    store.consume_probe(order, lane=PROBE_LANE, client_id=7, submitted_at=at, qty=1.0, at=at,
+                        ticket_rev=st["ticket_rev"])                        # the store's one atomic consume
     store.close()
     code, body = env("--by", "operator", "status")
     d = body["result"]["durable"]
     assert code == 0 and d["ticket"] is None and d["probe_used"] is True
     assert d["probe"]["ref"] == "sa-probe-00000000000a" and d["probe"]["account"] == FP
     assert d["probe"]["primary_exchange"] == "ARCA" and d["probe"]["at"].startswith("2026-12-03T14:40:00")
+    assert body["result"]["rollback"] is None, body["result"]["rollback"]
+    assert body["result"]["probe_record"] == d["probe"]
+    code, again = env("--by", "operator", *_probe())               # a spent probe is never re-armed
+    assert code == 1 and "ValueError" in again["error"] and env.store().fence_state()["ticket"] is None
+    (tmp_path / (op.ORDER_DB + ".hw")).write_text("{bad")          # rolled back: no probe is proven
+    body = env("--by", "operator", "status")[1]["result"]
+    assert body["probe_record"] is None and body["durable"]["probe"]["ref"] == "sa-probe-00000000000a"
 
 
 def test_a_stored_record_of_another_account_reads_as_a_mismatch_without_the_raw_id(tmp_path):
@@ -271,6 +281,10 @@ def test_approve_probe_stores_the_p1_ticket_through_the_audited_action(tmp_path)
                      order_type="LMT", limit="30", max_cost="37.50", tif="DAY", outside_rth="false",
                      session=DAY3.isoformat(), not_after=NOT_AFTER)
     assert "ref" not in t and body["result"]["ticket"]["account"] == FP
+    rev = env("--by", "operator", "status")[1]["result"]["ticket_rev"]
+    assert isinstance(rev, int) and rev >= 1
+    env("--by", "operator", "revoke-probe")
+    assert env("--by", "operator", "status")[1]["result"]["ticket_rev"] == rev + 1
     log = env.store()._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
     assert ("operator operator",) in log
 
