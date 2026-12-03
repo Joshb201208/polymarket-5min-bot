@@ -355,6 +355,15 @@ class LadderStep:
     action: str                  # "hold" | "wait" | "send" | "cancel" | "exhausted"
     why: str = ""
     order_id: int | None = None  # cancel: the working close's orderId (our clientId)
+    critical: bool = False       # hold that must raise a critical alert (e.g. permId bind timeout)
+
+
+# A placed close (placeOrder returned) whose permId is not yet bound: wait at most this long
+# for the bind. IBKR normally reports openOrder/orderStatus with a permId within ~1 s of
+# placeOrder (UNVERIFIED as an SLA); 45 s covers Gateway lag plus one ladder tick and sits
+# inside the lead's 30-60 s ruling. Past it = HOLD + critical alert; exit only by the
+# close-clear proof or a fill proof. Across a restart the store's boot already holds.
+CLOSE_BIND_WAIT_S = 45
 
 
 _MINTED: dict[int, tuple[Any, tuple[Any, ...], Any]] = {}
@@ -598,7 +607,8 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
                       positions: Iterable[Any], *, account: str, session: str,
                       in_account: Callable[[Any], bool], terminal: Callable[[Any], bool],
                       want_close: bool, want_reprice: bool, journal_holds_pair: bool,
-                      evidence: CloseEvidence | None = None) -> LadderStep:
+                      evidence: CloseEvidence | None = None, placed_at: str | None = None,
+                      now: str | None = None) -> LadderStep:
     """X1/B1 close ladder decision (RTH, lmt <= 0). No order modify in this release
     (L2 amended): a reprice is "cancel" of our working close (by its orderId for our
     clientId), then - once the cancel is proven terminal-unfilled - a fresh close with a
@@ -620,6 +630,21 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
     tries = _tries(close, session)
     if tries is None:
         return LadderStep("hold", "close record try counter or session malformed")
+    if close is not None and close.get("status") == "pending_send":
+        # store ruling 3 Dec: placeOrder may return before the permId arrives; the record
+        # stays pending_send (perm None) with a durable close_placed_at. While the permId is
+        # unbound: no resend, no cancel-replace, no terminal - only wait for the bind.
+        if placed_at is None:
+            if own.close_trade is not None:
+                return LadderStep("hold", "a close recorded as not placed is visible at the broker", critical=True)
+        else:
+            t0, t1 = _utc(placed_at), _utc(now)
+            if t0 is None or t1 is None or t1 < t0:
+                return LadderStep("hold", "close_placed_at / now unreadable; permId bind unproven", critical=True)
+            if (t1 - t0).total_seconds() <= CLOSE_BIND_WAIT_S:
+                return LadderStep("wait", "close placed; waiting for the permId bind")
+            return LadderStep("hold", f"close placed but no permId bound within {CLOSE_BIND_WAIT_S} s; "
+                                      "exit only by the close-clear or a fill proof", critical=True)
     if own.close_trade is not None:
         if close is not None and close.get("status") in ("cleared", "terminal_unfilled"):
             return LadderStep("hold", "a close recorded as never sent / terminal-unfilled is visible at the broker")
@@ -693,7 +718,7 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
     return op.working_match(as_sent, [w], {})
 
 
-__all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
+__all__ = ["CLOSE_BIND_WAIT_S", "CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
            "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
            "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
            "working_from_trade"]
@@ -1040,6 +1065,9 @@ def clear_no_send_proof(lane: Mapping[str, Any], reads: Iterable[ClearRead], *, 
 
 class CloseClearProof(ClearProof):
     """Minted proof for the audited clear of a pending_send close record."""
+
+    def audit(self) -> dict[str, str]:
+        return dict(super().audit(), clear_kind="close_clear_api_proven")
 
 
 class UnfreezeProof(ClearProof):

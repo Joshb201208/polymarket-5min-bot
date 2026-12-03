@@ -1217,3 +1217,41 @@ def test_r4_all_exports_resolve():
 def test_unfreeze_audit_names_its_kind():
     assert uproof(HWV).audit()["clear_kind"] == "u1_unfreeze"
     assert xproof(_lane("hold")).audit()["clear_kind"] == "same_session_api_proven"
+
+
+# --- placed close awaiting its permId bind (store ruling 3 Dec) -----------------------------
+
+P0 = "2026-12-08T17:00:00+00:00"
+
+
+def pstep(trades, *, placed_at=P0, now="2026-12-08T17:00:20+00:00", want_reprice=False, evidence=None):
+    return h.close_ladder_step(_lane("open"), PCLOSE, trades, HELD, account=ACCT, session=SESSION, in_account=YES,
+                               terminal=NO, want_close=True, want_reprice=want_reprice, journal_holds_pair=True,
+                               evidence=evidence, placed_at=placed_at, now=now)
+
+
+def test_placed_close_without_perm_only_waits_for_the_bind():
+    rb = close_rb()
+    for trades in ([], [rb]):
+        for rp in (False, True):                                     # never cancel-replace, never resend
+            s = pstep(trades, want_reprice=rp)
+            assert (s.action, s.critical) == ("wait", False), s
+        s = pstep(trades, now="2026-12-08T17:00:45+00:00")
+        assert s.action == "wait"                                    # the bound is inclusive
+        s = pstep(trades, now="2026-12-08T17:00:46+00:00", evidence=completed_evidence())
+        assert (s.action, s.critical) == ("hold", True) and "45 s" in s.why
+    for bad in (dict(now=None), dict(now="17:00"), dict(placed_at="x"), dict(now="2026-12-08T16:59:00+00:00")):
+        s = pstep([], **bad)
+        assert (s.action, s.critical) == ("hold", True)
+    assert h.CLOSE_BIND_WAIT_S == 45 and 30 <= h.CLOSE_BIND_WAIT_S <= 60
+
+
+def test_unplaced_pending_send_close_holds_and_visible_is_critical():
+    assert pstep([], placed_at=None).action == "hold"
+    s = pstep([close_rb()], placed_at=None, want_reprice=True)
+    assert (s.action, s.critical) == ("hold", True)
+
+
+def test_close_clear_audit_kind():
+    lane = _lane("open")
+    assert ccproof(lane).audit()["clear_kind"] == "close_clear_api_proven"
