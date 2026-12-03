@@ -28,6 +28,7 @@ _QUOTE_AGES = {"order_sizing": 90, "stop_check": 300, "valuation": 900, "brief":
 _MAX_HISTORY = 504
 _BAR_CACHE_AGE = timedelta(hours=2)
 _REGULAR_OPEN = time(9, 30)
+PROBE_FEEDS = frozenset({"sip", "iex"})   # live feeds only; the probe uses exactly the configured one
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,28 @@ class PriceService:
             elif requested not in effective.setdefault(symbol, []):
                 effective[symbol].append(requested)
         return effective, missing
+
+    async def probe_book(self, symbol: str, *, max_age_s: int = 60) -> Quote | None:
+        """IBKR stage 1 probe quote (lead ruling): ONE live Alpaca snapshot on exactly the
+        configured feed ("sip" or "iex"; anything else, e.g. delayed_sip, = None). bid, ask
+        and as_of all come from the book (latestQuote bp/ap/t), never the trade time; no
+        fallback provider, no cache. None on any doubt; the broker re-checks the source."""
+        feed = str(getattr(self.config, "ALPACA_DATA_FEED", "iex"))
+        sym = _symbol(symbol)
+        if feed not in PROBE_FEEDS or not sym or max_age_s <= 0:
+            return None
+        try:
+            rows = await self._alpaca_get("/v2/stocks/snapshots", {"symbols": sym, "feed": feed})
+            rows = rows.get("snapshots", rows) if isinstance(rows, dict) else None
+            book = rows.get(sym, {}).get("latestQuote") if isinstance(rows, dict) else None
+        except Exception:  # noqa: BLE001 - no book = no probe
+            return None
+        if not isinstance(book, dict):
+            return None
+        bid, ask, as_of, now = _positive(book.get("bp")), _positive(book.get("ap")), _timestamp(book.get("t")), self.now()
+        if bid is None or ask is None or bid > ask or not _is_recent(as_of, now, max_age_s):
+            return None
+        return Quote(sym, ask, bid, ask, None, None, as_of, now, f"alpaca_{feed}_book", True)
 
     async def _market_open(self, now: datetime) -> bool:
         if self.calendar is not None and hasattr(self.calendar, "is_open"):

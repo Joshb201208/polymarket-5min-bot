@@ -660,6 +660,7 @@ def test_u3_resolve_sell_succeeds_only_with_broker_proof():
 def test_e_the_stage_1_ticket_is_good_only_from_open_plus_5_to_close_minus_5(tmp_path):
     s = _store(tmp_path, stage=1)
     s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
     opens, closes = entry_fence.session_hours(DAY3)
 
     def consume(at):     # P3: the probe sends only through consume_probe

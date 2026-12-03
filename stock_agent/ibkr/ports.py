@@ -231,6 +231,7 @@ class MemoryOrderStore:
         entry_fence.check_ticket_rev(st, ticket_rev)
         ticket = st["ticket"]
         new = entry_fence.apply(st, order)
+        entry_fence.check_resubmit_off(st)               # the audited preflight, same tx
         consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat(), ticket_rev=str(ticket_rev))
         new["probe"] = record = entry_fence.probe_record(ticket, ref, at)
         self.__dict__["fence"] = new

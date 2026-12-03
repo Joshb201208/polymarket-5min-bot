@@ -169,6 +169,7 @@ def test_m3_an_unreadable_stage_means_stage_1_and_no_sends(tmp_path):
 def test_m3_a_stage_change_revokes_an_unused_ticket_and_2_to_1_never_rearms(tmp_path):
     s = _store(tmp_path, stage=1)
     s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
     assert s.fence_state()["ticket"] is not None
     s.fence_operator(by="operator", at=AT, set_stage=2)
     s.fence_operator(by="operator", at=AT, set_stage=1)
@@ -207,16 +208,30 @@ def test_m3_stage_actions_are_logged_with_who_and_need_a_name(tmp_path):
 # ================================================================== M2: the stage 1 ticket
 
 def _pq(ib, ask=30.0):
-    """A fresh order_sizing quote for the probe (P2)."""
+    """A fresh live book on the configured feed for the probe (P2, lead ruling)."""
     async def get(sym):
-        return SimpleNamespace(symbol=sym, bid=ask - 0.1, ask=ask, as_of=ib.now)
+        return SimpleNamespace(symbol=sym, bid=ask - 0.1, ask=ask, as_of=ib.now, source="alpaca_iex_book")
     return get
+
+
+async def _send(c, quote):
+    """What ExecutionEngine.run_ibkr_probe does with the adapter: prepare, the one submit
+    through submit_order, then drop the lane."""
+    prep = await c.prepare_probe(quote=quote)
+    if prep["req"] is None:
+        return {"sent": False, "reason": prep["reason"], "ref": None}
+    try:
+        await c.submit_order(prep["req"])
+    finally:
+        c.drop_probe_lane(prep["ref"])
+    return {"sent": True, "reason": prep["reason"], "ref": prep["ref"]}
 
 
 def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=1)
         await c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+        await c.entry_stage_action(by="operator", resubmit_off=True)
         # P2: no caller-built order opens at stage 1, whatever its ref, symbol, limit or size
         for bad in (req(symbol="OTHER", qty=1, limit_price=30.0, client_order_id="sa-probe-a"),
                     req(qty=1, limit_price=30.0, client_order_id="sa-probe-0000000000a1"),
@@ -225,13 +240,13 @@ def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(t
             with pytest.raises(BrokerError, match="stage 1"):
                 await c.submit_order(bad)
         assert ib.placed == []
-        assert not (await c.send_probe(quote=_pq(ib, ask=30.01)))["sent"]      # above the ticket limit
+        assert not (await _send(c, _pq(ib, ask=30.01)))["sent"]      # above the ticket limit
         assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
-        got = await c.send_probe(quote=_pq(ib))
+        got = await _send(c, _pq(ib))
         assert got["sent"] and len(ib.placed) == 1 and c.orders.fence_state()["ticket"] is None
         await c.aclose()
         ib2, c2 = await _client(tmp_path, stage=1)                   # restart, same state DB
-        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]
+        assert not (await _send(c2, _pq(ib2)))["sent"]
         with pytest.raises(BrokerError, match="stage 1"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-2"))
         assert ib2.placed == []
@@ -965,11 +980,12 @@ def _restorable(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=1)
         await c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+        await c.entry_stage_action(by="operator", resubmit_off=True)
         src, dst = sqlite3.connect(str(tmp_path / "orders.sqlite3")), sqlite3.connect(str(tmp_path / "backup"))
         src.backup(dst)
         src.close()
         dst.close()
-        got = await c.send_probe(quote=_pq(ib))
+        got = await _send(c, _pq(ib))
         assert got["sent"] and len(ib.placed) == 1
         c.probe_ref = got["ref"]
         return ib, c
@@ -1007,7 +1023,7 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         st = c2.orders.fence_state()
         assert st["stage"] == 1 and st["ticket"] is None
         ref = c.probe_ref
-        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]         # no ticket, rolled back
+        assert not (await _send(c2, _pq(ib2)))["sent"]         # no ticket, rolled back
         with pytest.raises(BrokerError, match="does not match its high-water"):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
         assert ib2.placed == [] and c2.orders.probe_record() is None   # rolled back: no probe proof
@@ -1016,6 +1032,7 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         assert [a[0] for a in alerts if "rolled back" in a[1]] == ["critical"]
         with pytest.raises(ValueError, match="clear_rollback"):       # no re-arm while behind
             await c2.entry_stage_action(by="operator", approve_probe=_ticket(ib2))
+            await c2.entry_stage_action(by="operator", resubmit_off=True)
         with pytest.raises(BrokerError, match="clear_rollback"):      # N4: no order of any kind
             await c2.submit_order(_exit(cid="sa-exit-r"))
         assert ib2.placed == []
@@ -1025,7 +1042,7 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
         assert ref in {q["client_order_id"] for q in c2.orders.quarantined()}
         with pytest.raises(BrokerError):
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
-        assert not (await c2.send_probe(quote=_pq(ib2)))["sent"]          # N4b: the used probe is kept
+        assert not (await _send(c2, _pq(ib2)))["sent"]          # N4b: the used probe is kept
         monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
         with pytest.raises(ValueError, match="not available in this release"):   # stage 1 only
             await c2.entry_stage_action(by="operator", set_stage=2)

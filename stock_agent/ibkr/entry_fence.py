@@ -169,6 +169,13 @@ def _check_ticket(o: FenceOrder, t: dict[str, Any] | None, used: bool) -> None:
         raise FenceRefused(f"the order does not match the stage 1 probe ticket ({', '.join(bad)})")
 
 
+def check_resubmit_off(state: dict[str, Any]) -> None:
+    """The audited resubmit-OFF preflight must be for the current ticket revision."""
+    if state.get("resubmit_off") is None or state["resubmit_off"] != state["ticket_rev"]:
+        raise FenceRefused("the operator has not declared Gateway order resubmission OFF for this probe ticket "
+                           "(ibkr_operator declare-resubmit-off)")
+
+
 def check_ticket_rev(state: dict[str, Any], ticket_rev: Any) -> None:
     """Risk P1 (2): the intent must carry the revision of the ticket it was prepared and
     revalidated against (read from fence_state()["ticket_rev"]); field-match alone is no
@@ -227,7 +234,8 @@ _LEGACY_TICKET_KEYS = frozenset({"ref", "expires"})
 
 
 def fresh_state() -> dict[str, Any]:
-    return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "ticket_rev": 0, "day": None,
+    return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "ticket_rev": 0, "resubmit_off": None,
+            "day": None,
             "day_usd": Decimal(0), "cum_usd": Decimal(0), "per_order_cap": PER_ORDER_USD, "day_cap": DAY_USD, "cum_cap": CUMULATIVE_USD}
 
 
@@ -294,8 +302,22 @@ def _probe_record(r: Any) -> dict[str, str]:
 
 def operator_action(state: dict[str, Any], *, set_stage: int | None = None, approve_probe: dict[str, Any] | None = None,
                     revoke_probe: bool = False, reset_cumulative: bool = False, cumulative_cap: Any = None,
-                    day_cap: Any = None, per_order_cap: Any = None) -> dict[str, Any]:
+                    day_cap: Any = None, per_order_cap: Any = None, resubmit_off: bool = False) -> dict[str, Any]:
     new = dict(state)
+    if resubmit_off:
+        # risk / lead (Friday): the operator's audited declaration that the Gateway's order
+        # resubmission is OFF, for exactly the current ticket revision. Its own action; any
+        # later approve / revoke / stage change bumps the revision and so voids it.
+        others = [k for k, v in (("set_stage", set_stage), ("approve_probe", approve_probe),
+                                 ("revoke_probe", revoke_probe or None), ("reset_cumulative", reset_cumulative or None),
+                                 ("cumulative_cap", cumulative_cap), ("day_cap", day_cap),
+                                 ("per_order_cap", per_order_cap)) if v is not None]
+        if others:
+            raise ValueError(f"resubmit_off is its own operator action (not combined with {others})")
+        if state["ticket"] is None or state["probe_used"]:
+            raise ValueError("resubmit_off is declared for an approved, unused probe ticket (approve it first)")
+        new["resubmit_off"] = int(state["ticket_rev"])
+        return new
     if set_stage is not None:
         if set_stage not in STAGES or isinstance(set_stage, bool):
             raise ValueError("the stage must be 1, 2 or 3")
@@ -332,6 +354,7 @@ def load(text: str | None) -> dict[str, Any]:
     j = json.loads(text)
     j.setdefault("probe", None)                   # P1: state written before the probe record existed
     j.setdefault("ticket_rev", 0)
+    j.setdefault("resubmit_off", None)            # state written before the resubmit-OFF preflight
     if set(j) != set(fresh_state()):
         raise ValueError("entry fence state has unexpected keys")
     st = dict(j)
@@ -339,6 +362,8 @@ def load(text: str | None) -> dict[str, Any]:
         st[k] = _amount(j[k], k)
     if type(st["ticket_rev"]) is not int or st["ticket_rev"] < 0:
         raise ValueError("entry fence ticket revision is malformed")
+    if st["resubmit_off"] is not None and (type(st["resubmit_off"]) is not int or st["resubmit_off"] < 0):
+        raise ValueError("entry fence resubmit-off declaration is malformed")
     if type(st["probe_used"]) is not bool or not (st["day"] is None or isinstance(st["day"], str)) \
             or st["stage"] not in STAGES or type(st["stage"]) is not int:
         raise ValueError("entry fence state is malformed")
@@ -354,6 +379,6 @@ def load(text: str | None) -> dict[str, Any]:
 
 
 __all__ = ["CUMULATIVE_USD", "DAY_USD", "FenceOrder", "FenceRefused", "PER_ORDER_USD", "PROBE_ALL_IN_MAX",
-           "PROBE_LANE", "PROBE_RECORD_KEYS", "check_probe_clock", "check_ticket_rev", "PROBE_REF_PREFIX", "is_probe_ref", "probe_record",
+           "PROBE_LANE", "PROBE_RECORD_KEYS", "check_probe_clock", "check_resubmit_off", "check_ticket_rev", "PROBE_REF_PREFIX", "is_probe_ref", "probe_record",
            "US_PRIMARY_EXCHANGES", "apply", "dump", "effective_stage", "entry_stage", "fresh_state", "load",
            "operator_action", "session_hours"]

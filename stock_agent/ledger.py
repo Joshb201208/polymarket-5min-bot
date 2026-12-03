@@ -458,6 +458,7 @@ class NewIntent:
     status: IntentStatus = IntentStatus.QUEUED   # QUEUED or SKIPPED (record a refused opportunity)
     last_error: str | None = None                # reason when SKIPPED
     meta: Mapping[str, Any] = field(default_factory=dict)
+    client_order_id: str | None = None           # only the IBKR probe ("sa-probe-..."); else derived
 
 
 class JobStatus(StrEnum):
@@ -1055,6 +1056,9 @@ class Ledger:
                 raise LedgerError("new intents must be queued or skipped")
             if it.side not in ("buy", "sell"):
                 raise LedgerError(f"bad side {it.side!r}")
+            if it.client_order_id is not None and not (
+                    it.client_order_id.startswith("sa-probe-") and it.side == "buy" and it.origin == "ibkr_probe"):
+                raise LedgerError("an explicit client_order_id is only for the IBKR probe")
             existing = c.execute("SELECT intent_id FROM order_intents WHERE dedupe_key=?",
                                  (it.dedupe_key,)).fetchone()
             if existing:
@@ -1066,7 +1070,7 @@ class Ledger:
                 " symbol, side, kind, position_id, thesis_ids_json, reference_price, evidence_ids_json, origin,"
                 " sleeve, created_at, session_date, expires_at, next_attempt_at, status, attempts, last_error,"
                 " updated_at, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
-                (iid, client_order_id_for(iid), it.dedupe_key, it.decision_id, job, window_key, it.symbol,
+                (iid, it.client_order_id or client_order_id_for(iid), it.dedupe_key, it.decision_id, job, window_key, it.symbol,
                  it.side, it.kind, it.position_id, json.dumps(list(it.thesis_ids)),
                  None if it.reference_price is None else float(it.reference_price),
                  json.dumps(list(it.evidence_ids)), it.origin, it.sleeve, now, _iso(it.session_date),

@@ -770,7 +770,7 @@ class _EntryFence:
             hw = self._read_hw()
         except Exception:  # noqa: BLE001 - unreadable: dollars and identities unknown
             hw = {"unknown": True}
-        new = dict(st, stage=1, ticket=None)
+        new = dict(st, stage=1, ticket=None, resubmit_off=None)
         lost: list[dict[str, Any]] = []
         whole = False
         if hw is None or hw.get("unknown"):
@@ -1018,6 +1018,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                 entry_fence.check_ticket_rev(st, ticket_rev)
                 ticket = st["ticket"]
                 new = entry_fence.apply(st, order)           # compares; refuses a used / absent ticket
+                entry_fence.check_resubmit_off(st)               # the audited preflight, same tx
                 assert ticket is not None
                 consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat(), ticket_rev=str(ticket_rev))
                 new["probe"] = record = entry_fence.probe_record(ticket, ref, at)

@@ -8,7 +8,7 @@ runner adds no SQL, no new behaviour and no bypass:
 - status: a read-only open (sqlite mode=ro) of the orders DB and its high-water sidecar.
   No client, no fill journal, no Gateway connection and no alert service, so nothing
   queued by the bot is flushed and nothing is written.
-- approve-probe, revoke-probe, reset-cumulative: offline. They never connect, so no
+- approve-probe, declare-resubmit-off, revoke-probe, reset-cumulative: offline. They never connect, so no
   reconnect resync runs.
 - set-stage, resolve-sell, clear-rollback: these connect, because the client method
   needs a fresh reconciled read. The runner refuses every order write on that connection
@@ -71,7 +71,7 @@ LOCK_FILE = "agent.lock"
 # Every order write on ib_async.IB, and the socket-client calls below them.
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
-OFFLINE = ("approve-probe", "revoke-probe", "reset-cumulative")
+OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative")
 
 
 class WriteRefused(RuntimeError):
@@ -202,6 +202,8 @@ def _parser() -> argparse.ArgumentParser:
     a.add_argument("--session", required=True, help="NY trading day, YYYY-MM-DD")
     a.add_argument("--not-after", required=True,
                    help="ISO UTC time with zone: no probe send after it (open+5min < it <= close-5min)")
+    sub.add_parser("declare-resubmit-off", help="declare, for the current probe ticket, that the Gateway's order "
+                   "resubmission is OFF (checked by the operator in the Gateway; offline; required before the probe)")
     sub.add_parser("revoke-probe", help="revoke an unused probe ticket (offline)")
     sub.add_parser("reset-cumulative", help="reset the cumulative budget, after clear-rollback (offline)")
     s = sub.add_parser("set-stage", help="lower the durable entry stage to 1 (connects; reads only); 2 is refused")
@@ -271,6 +273,8 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
                say: Callable[..., None] = lambda *a, **k: None) -> tuple[int, Any]:
     if args.action == "approve-probe":
         return 0, await client.entry_stage_action(by=by, approve_probe=_ticket(args, account))
+    if args.action == "declare-resubmit-off":
+        return 0, await client.entry_stage_action(by=by, resubmit_off=True)
     if args.action == "revoke-probe":
         return 0, await client.entry_stage_action(by=by, revoke_probe=True)
     if args.action == "reset-cumulative":
@@ -299,6 +303,9 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
         return (f"stage 1 probe ticket stored: BUY 1 {t.get('symbol')} (conId {t.get('con_id')}, "
                 f"{t.get('primary_exchange')}) LMT <= {t.get('limit')}, all-in <= {t.get('max_cost')} USD, DAY, "
                 f"RTH only, session {t.get('session')}, not after {t.get('not_after')}; the running bot sends it")
+    if action == "declare-resubmit-off":
+        return (f"Gateway order resubmission declared OFF for probe ticket revision {st.get('resubmit_off')} "
+                "(a new or revoked ticket needs a new declaration)")
     if action == "revoke-probe":
         return "stage 1 probe ticket revoked"
     if action == "reset-cumulative":

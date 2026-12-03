@@ -216,6 +216,8 @@ def test_status_reads_back_the_consumed_probe_record_by_fingerprint(tmp_path):
 
     env = Env(tmp_path)
     assert env("--by", "operator", *_probe())[0] == 0
+    code, body = env("--by", "operator", "declare-resubmit-off")      # the audited preflight
+    assert code == 0 and body["result"]["resubmit_off"] == body["result"]["ticket_rev"]
     store = env.store()
     st = store.fence_state()
     at = datetime(2026, 12, 3, 14, 40, tzinfo=timezone.utc)

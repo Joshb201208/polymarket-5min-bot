@@ -470,6 +470,13 @@ class ExecutionEngine:
                 # A missing lookup is not a confirmed zero-fill terminal order.
                 # Keep the owner generation reserved until a broker order is reconciled.
                 return
+            if it.origin == self.PROBE_ORIGIN:
+                # risk: an unknown probe send stays unresolved (never re-queued) until seen
+                await self.alert("critical", "IBKR stage 1 probe outcome unknown",
+                                 f"Probe {it.client_order_id} is not visible at IBKR; it is not resent. "
+                                 "Check IBKR, then clear the entry intent with clear_intents.",
+                                 key=f"probe-missing:{it.intent_id}")
+                return
             if it.status == IntentStatus.AMBIGUOUS:
                 # The broker confirms no order exists under any of its ids: safe to retry later.
                 self.ledger.ack_intent(it.intent_id, IntentStatus.QUEUED, error="not found at broker after restart")
@@ -792,7 +799,102 @@ class ExecutionEngine:
     def normalised(self) -> bool:
         return (self._kv_get(self.NORMALISE_KEY, {}) or {}).get("state") == "done"
 
+    PROBE_ORIGIN = "ibkr_probe"
+
+    async def run_ibkr_probe(self, quote: Callable[[str], Awaitable[Any]]) -> ExecResult | None:
+        """P2 (lead, Friday item c): the IBKR stage 1 one-share probe through the ordinary
+        lifecycle, the only path that sends it. The broker prepares it (ticket, window,
+        clock, markers, live book price) and arms a single-use lane for exactly that ref;
+        here a ledger intent owns it (client_order_id = the probe ref, expiring at the
+        ticket's not_after), then submit -> fill wait -> cancel-confirm -> _finish (ledger
+        refresh, the immediate GTC stop, the entry journal). A known refusal is REJECTED,
+        an unknown outcome AMBIGUOUS (resolve_pending, never re-queued); both page. A fill
+        whose exact own GTC stop is not verified pages and freezes entries. None = not sent."""
+        prepare = getattr(self.broker, "prepare_probe", None)
+        if (prepare is None or self._draining or not self.normalised or not self._writable()
+                or self.ledger.trading_block() or not (await self._gate("entry")).allowed):
+            return None
+        async with self._workflow():
+            async with self._buy_capital(self._capital_lock) as acquired:
+                if not acquired:
+                    return None
+                prep = await prepare(quote=quote)
+                req = prep.get("req")
+                if req is None:
+                    return None
+                try:
+                    return await self._send_probe(req, prep)
+                finally:
+                    self.broker.drop_probe_lane(req.client_order_id)
+
+    async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]) -> ExecResult | None:
+        ref = req.client_order_id
+        try:
+            [iid] = self.ledger.enqueue_intents([NewIntent(
+                symbol=req.symbol, side="buy", dedupe_key=f"ibkr-probe:{ref}", client_order_id=ref,
+                origin=self.PROBE_ORIGIN, reference_price=Decimal(str(req.limit_price)),
+                session_date=self.session_date(), expires_at=prep.get("not_after"), meta={"ibkr_probe": True})])
+            intent = self.ledger.claim_intent(iid, check_thesis=False)
+            if intent.client_order_id != ref:
+                raise LedgerError("the probe intent does not carry the probe ref")
+        except Exception as e:  # noqa: BLE001 - not booked = not sent
+            await self.alert("critical", "IBKR stage 1 probe not sent",
+                             f"The ledger could not record probe {ref} ({type(e).__name__}: {e}); nothing was "
+                             "sent and the ticket is unchanged.", key=f"probe-ledger:{ref}")
+            return None
+        try:
+            order = await self._place_and_wait(req)
+        except Exception as e:  # noqa: BLE001 - every failure pages; an unknown one stays unresolved
+            return await self._probe_failed(intent, e)
+        res = await self._finish(intent, order)
+        if res.filled_qty > 0:
+            await self._verify_probe_stop(intent.symbol, ref)
+        return res
+
+    async def _probe_failed(self, intent: OrderIntent, e: Exception) -> ExecResult:
+        cur = self.ledger.get_intent(intent.intent_id)
+        if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED) \
+                and isinstance(e, BrokerError):
+            return await self._broker_failure(intent, e)    # accepted: resolve, protect, page
+        known = isinstance(e, BrokerError) and not e.uncertain
+        status = IntentStatus.REJECTED if known else IntentStatus.AMBIGUOUS
+        if cur is not None and cur.status == IntentStatus.SUBMITTING:
+            self.ledger.ack_intent(intent.intent_id, status, error=str(e),
+                                   meta=self._code_meta("broker_rejected", str(e)) if known else None)
+        await self.alert("critical", "IBKR stage 1 probe not sent" if known else "IBKR stage 1 probe outcome unknown",
+                         f"Probe {intent.client_order_id}: {type(e).__name__}: {e}. " + (
+                             "Nothing is at IBKR; a new probe needs a new operator approval." if known else
+                             "Not resent; it is resolved against IBKR every tick."),
+                         key=f"probe-failed:{intent.client_order_id}")
+        return ExecResult(intent.intent_id, intent.symbol, status, reason=str(e),
+                          code="broker_rejected" if known else "")
+
+    async def _verify_probe_stop(self, symbol: str, ref: str) -> None:
+        """Risk: the filled probe is protected only once exactly one own GTC sell stop
+        covers exactly the bot's own shares at the broker; otherwise page and freeze."""
+        why = None
+        try:
+            pos = await self.broker.get_position(symbol)
+            own = await self._own_qty(pos) if pos is not None and pos.is_long else 0.0
+            stops = [o for o in await self._open_orders(symbol) if o.is_sell_stop and _is_own(o)]
+            if own < 1:
+                why = "the probe's shares are not visible at IBKR"
+            elif len(stops) != 1 or stops[0].time_in_force != "gtc" or abs(_f(stops[0].remaining_qty) - own) > 1e-9:
+                why = f"{len(stops)} own stop(s) for {own:g} own share(s), not exactly one GTC stop covering them"
+        except Exception as e:  # noqa: BLE001 - unknown coverage = not protected
+            why = f"the stop could not be verified ({type(e).__name__})"
+        if why is None:
+            return
+        freeze = getattr(self.broker, "freeze_entries", None)
+        if freeze is not None:
+            freeze("probe_stop", f"probe {ref} filled without a verified stop: {why}")
+        await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified",
+                         f"Probe {ref} filled but {why}. New entries are paused; check IBKR now.",
+                         key=f"probe-stop:{ref}")
+
     async def buy(self, intent: OrderIntent) -> ExecResult:
+        if intent.origin == self.PROBE_ORIGIN:
+            return self._skip(intent, "an IBKR probe is sent only by its own lane", "probe_lane_only")
         if not self.normalised:
             return await self._hold(intent, "account clean-up has not finished; entries are held",
                                     code="cleanup_pending")

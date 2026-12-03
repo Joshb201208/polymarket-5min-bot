@@ -18,7 +18,7 @@ from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.client import _fee_minimum, probe_price
 from stock_agent.ibkr.entry_permit import stock_fee_reserve
 from tests.ibkr_mini_fake import Position
-from tests.test_ibkr_entry_fence import SPYX_CON, _alerts, _client, _ticket
+from tests.test_ibkr_entry_fence import SPYX_CON, _alerts, _client, _send, _ticket
 from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, req, run, stock  # noqa: F401
 
 D = Decimal
@@ -26,8 +26,8 @@ NOW = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 REF = re.compile(r"^sa-probe-[0-9a-f]{12}$")
 
 
-def _q(at=NOW, *, bid=29.9, ask=30.0, symbol="SPYX"):
-    return SimpleNamespace(symbol=symbol, bid=bid, ask=ask, as_of=at)
+def _q(at=NOW, *, bid=29.9, ask=30.0, symbol="SPYX", source="alpaca_iex_book"):
+    return SimpleNamespace(symbol=symbol, bid=bid, ask=ask, as_of=at, source=source)
 
 
 def _quote(ib, *, age=0.0, **kw):
@@ -49,6 +49,7 @@ def _tk(**kw):
 async def _armed(tmp_path, *, lot=0, **tk):
     ib, c = await _client(tmp_path, stage=1, lot=lot)
     await c.entry_stage_action(by="operator", approve_probe=_ticket(ib, **tk))
+    await c.entry_stage_action(by="operator", resubmit_off=True)
     return ib, c
 
 
@@ -57,7 +58,7 @@ async def _armed(tmp_path, *, lot=0, **tk):
 @pytest.mark.parametrize("ask,want", [(30.0, "30.00"), (29.991, "30.00"), (29.5, "29.50"), (1.0, "1.00"),
                                       (0.50001, "0.5001"), (0.5, "0.5000")])
 def test_p2_the_ask_is_rounded_up_to_a_valid_tick(ask, want):
-    price, why = probe_price(_q(bid=min(ask, 0.4), ask=ask), NOW, _tk())
+    price, why = probe_price(_q(bid=min(ask, 0.4), ask=ask), NOW, _tk(), feed="iex")
     assert why == "" and price == D(want)
 
 
@@ -68,17 +69,17 @@ def test_p2_the_ask_is_rounded_up_to_a_valid_tick(ask, want):
     (_q(NOW + timedelta(seconds=5)), "not fresh"), (_q(NOW.replace(tzinfo=None)), "no time"),
     (_q(ask=30.001), "above the ticket limit")])
 def test_p2_an_unusable_quote_or_a_price_above_the_limit_is_not_sent(q, why):
-    price, got = probe_price(q, NOW, _tk())
+    price, got = probe_price(q, NOW, _tk(), feed="iex")
     assert price is None and why in got
 
 
 def test_p2_the_all_in_cost_includes_the_fee_reserve():
     fee = stock_fee_reserve(D(1), D(30), _fee_minimum())
     assert fee > 0
-    assert probe_price(_q(), NOW, _tk(max_cost=str(D(30) + fee)))[0] == D(30)
-    price, why = probe_price(_q(), NOW, _tk(max_cost=str(D(30) + fee - D("0.01"))))
+    assert probe_price(_q(), NOW, _tk(max_cost=str(D(30) + fee)), feed="iex")[0] == D(30)
+    price, why = probe_price(_q(), NOW, _tk(max_cost=str(D(30) + fee - D("0.01"))), feed="iex")
     assert price is None and "all-in" in why
-    price, why = probe_price(_q(ask=37.0), NOW, _tk(limit="37", max_cost="40"))   # the $37.50 cap
+    price, why = probe_price(_q(ask=37.0), NOW, _tk(limit="37", max_cost="40"), feed="iex")   # the $37.50 cap
     assert price is None and "37.50" in why
 
 
@@ -87,7 +88,7 @@ def test_p2_the_all_in_cost_includes_the_fee_reserve():
 def test_p2_the_bot_sends_the_ticket_probe_once_with_the_fee_in_the_debit(tmp_path):
     async def go():
         ib, c = await _armed(tmp_path)
-        got = await c.send_probe(quote=_quote(ib, ask=29.991))
+        got = await _send(c, _quote(ib, ask=29.991))
         assert got["sent"] and REF.match(got["ref"])
         [(contract, o)] = ib.placed
         assert (o.action, float(o.totalQuantity), o.orderType, float(o.lmtPrice), o.tif, o.outsideRth,
@@ -99,7 +100,7 @@ def test_p2_the_bot_sends_the_ticket_probe_once_with_the_fee_in_the_debit(tmp_pa
         rec = c.orders.probe_record()
         assert rec["ref"] == got["ref"] and datetime.fromisoformat(rec["at"]) == ib.now
         assert c.orders.lookup(got["ref"]) is not None                 # consume_probe wrote the id-map row
-        again = await c.send_probe(quote=_quote(ib))
+        again = await _send(c, _quote(ib))
         assert not again["sent"] and "no active" in again["reason"] and len(ib.placed) == 1
         await c.aclose()
     run(go())
@@ -116,6 +117,7 @@ def test_p2_a_skip_sends_nothing_and_leaves_the_ticket(tmp_path, case):
         if case != "no_ticket":
             try:
                 await c.entry_stage_action(by="operator", approve_probe=_ticket(ib, **tk))
+                await c.entry_stage_action(by="operator", resubmit_off=True)
             except ValueError:
                 assert case == "account"                               # the store refuses it already
                 return await c.aclose()
@@ -133,7 +135,7 @@ def test_p2_a_skip_sends_nothing_and_leaves_the_ticket(tmp_path, case):
             ib.now = NOW.replace(hour=14, minute=34)                    # open 14:30 UTC + 4 min
         if case == "late":
             ib.now = datetime.fromisoformat(before["ticket"]["not_after"]) if before["ticket"] else NOW
-        got = await c.send_probe(quote=quote)
+        got = await _send(c, quote)
         assert not got["sent"] and got["ref"] is None and ib.placed == []
         assert c.orders.fence_state() == before and c.orders.probe_record() is None
         await c.aclose()
@@ -157,9 +159,10 @@ def test_p2_a_ticket_replaced_between_the_read_and_the_consume_is_refused(tmp_pa
 
         async def quote(sym):          # the operator re-approves while the quote is fetched
             c.orders.fence_operator(by="operator", at=ib.now, approve_probe=_ticket(ib, limit="29.99"))
+            c.orders.fence_operator(by="operator", at=ib.now, resubmit_off=True)
             return await inner(sym)
         with pytest.raises(BrokerError, match="not sent"):
-            await c.send_probe(quote=quote)
+            await _send(c, quote)
         st = c.orders.fence_state()
         assert ib.placed == [] and st["ticket"]["limit"] == "29.99" and not st["probe_used"]
         await c.aclose()
@@ -180,11 +183,11 @@ def test_p2_a_deadline_crossed_after_the_consume_is_not_sent_and_stays_spent(tmp
             return got
         c.orders.consume_probe = consume
         with pytest.raises(BrokerError, match="not sent \\(ticket spent\\)"):
-            await c.send_probe(quote=_quote(ib))
+            await _send(c, _quote(ib))
         st = c.orders.fence_state()
         assert ib.placed == [] and st["ticket"] is None and st["probe_used"]
         assert [a for a in alerts if a[0] == "critical" and "probe not sent" in a[1]]
-        assert not (await c.send_probe(quote=_quote(ib)))["sent"]
+        assert not (await _send(c, _quote(ib)))["sent"]
         await c.aclose()
     run(go())
 
@@ -202,7 +205,7 @@ def test_production_cap_is_stage_1():
 def test_stage_2_cannot_be_set_through_the_adapter_or_the_store_even_after_a_filled_probe(tmp_path, monkeypatch):
     async def go():
         ib, c = await _armed(tmp_path)
-        got = await c.send_probe(quote=_quote(ib))
+        got = await _send(c, _quote(ib))
         t = next(t for t in ib.trades() if t.order.orderRef == got["ref"])
         ib.fill(t, 1, 30.0, "0000e1").execution.time = ib.now
         ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 1.0, 30.0)]
@@ -232,49 +235,150 @@ def test_a_restored_db_that_says_stage_2_acts_as_stage_1(tmp_path, monkeypatch):
 
 # ================================================================== P2: the scheduler hook
 
-def _sched(broker, *, enabled=True, session=True):
+def _sched(broker, *, enabled=True, session=True, book=True, result=None, boom=None):
     from stock_agent.scheduler import StockAgentScheduler as Scheduler
 
-    alerts, asked = [], []
+    alerts, ran = [], []
 
     async def alert(sev, title, body, *, key=None):
         alerts.append((sev, title, key))
 
-    async def get_quotes(symbols, *, purpose, max_age_s=None):
-        asked.append((tuple(symbols), purpose, max_age_s))
-        return SimpleNamespace(quotes={"SPYX": _q()})
-    s = SimpleNamespace(broker=broker, prices=SimpleNamespace(get_quotes=get_quotes), _alert=alert,
-                        _session_broker=lambda: session, _entries_enabled=lambda: enabled)
-    return (lambda: Scheduler._maybe_send_probe(s)), alerts, asked
+    async def probe_book(symbol, *, max_age_s=60):
+        return _q()
+
+    async def run_ibkr_probe(quote):
+        ran.append(quote)
+        if boom:
+            raise boom
+        return result
+    prices = SimpleNamespace(probe_book=probe_book) if book else SimpleNamespace()
+    s = SimpleNamespace(broker=broker, prices=prices, _alert=alert, engine=SimpleNamespace(run_ibkr_probe=run_ibkr_probe),
+                        _session_broker=lambda: session, _entries_enabled=lambda: enabled,
+                        _broker_protection_key=(1, NOW.date()))
+    return (lambda: Scheduler._maybe_send_probe(s)), alerts, ran, s
 
 
-@pytest.mark.parametrize("enabled,session,calls", [(True, True, 1), (False, True, 0), (True, False, 0)])
-def test_p2_the_scheduler_sends_the_probe_with_an_order_sizing_quote_unless_paused(enabled, session, calls):
-    seen = []
+_IBKR = SimpleNamespace(prepare_probe=lambda **kw: None)
 
-    async def send_probe(*, quote):
-        seen.append(await quote("SPYX"))
-        return {"sent": True, "reason": "sent 1 SPYX at 30.00", "ref": "sa-probe-0000000000a1"}
-    go, alerts, asked = _sched(SimpleNamespace(send_probe=send_probe), enabled=enabled, session=session)
+
+@pytest.mark.parametrize("enabled,session,book,calls", [(True, True, True, 1), (False, True, True, 0),
+                                                         (True, False, True, 0), (True, True, False, 0)])
+def test_p2_the_scheduler_sends_only_through_the_engine_with_the_live_book(enabled, session, book, calls):
+    """Item (c): the scheduler never submits; the engine's lifecycle does, priced from
+    PriceService.probe_book (item d). No probe book = no probe."""
+    from stock_agent.execution import ExecResult
+    from stock_agent.ledger import IntentStatus
+    done = ExecResult("in-0001", "SPYX", IntentStatus.FILLED, 1.0, 30.0, order_id="0001")
+    go, alerts, ran, s = _sched(_IBKR, enabled=enabled, session=session, book=book, result=done)
     run(go())
-    assert len(seen) == calls
+    assert len(ran) == calls
     if calls:
-        assert asked == [(("SPYX",), "order_sizing", 60)] and seen[0].symbol == "SPYX"
-        assert alerts == [("info", "IBKR stage 1 probe sent", "ibkr-probe-sent:sa-probe-0000000000a1")]
+        assert ran[0].__name__ == "probe_book"
+        assert alerts == [("info", "IBKR stage 1 probe filled", "ibkr-probe-filled:in-0001")]
+        assert s._broker_protection_key is None          # the session's stop check runs again
 
 
-def test_p2_a_probe_refusal_alerts_and_a_skip_is_silent():
-    async def refused(*, quote):
-        raise BrokerError("guard", "IBKR stage 1 probe: ticket changed; not sent", path="ibkr:submit")
+def test_p2_a_probe_crash_alerts_and_a_skip_is_silent():
+    go, alerts, _, s = _sched(_IBKR, boom=RuntimeError("bug"))
+    run(go())
+    assert [a[0] for a in alerts] == ["critical"] and s._broker_protection_key is None
+    go, alerts, _, s = _sched(_IBKR, result=None)
+    run(go())
+    assert alerts == [] and s._broker_protection_key is not None
+    go, alerts, ran, _ = _sched(SimpleNamespace())                       # Alpaca: no probe lane
+    run(go())
+    assert alerts == [] and ran == []
 
-    async def skipped(*, quote):
-        return {"sent": False, "reason": "no active stage 1 probe ticket", "ref": None}
-    go, alerts, _ = _sched(SimpleNamespace(send_probe=refused))
+
+# ================================================================== P2: quote provenance (item d)
+
+@pytest.mark.parametrize("source,feed", [
+    ("alpaca_iex", "iex"),               # get_quotes' source: as_of may be the trade time
+    ("alpaca_sip_book", "iex"),          # another feed than the configured one
+    ("finnhub_quote", "iex"), ("fmp_quote", "iex"), (None, "iex"),
+    ("alpaca_delayed_sip_book", "delayed_sip"),     # delayed data is never approved
+    ("alpaca_otc_book", "otc")])
+def test_p2_a_quote_that_is_not_the_configured_live_book_vetoes_the_probe(source, feed):
+    price, why = probe_price(_q(source=source), NOW, _tk(), feed=feed)
+    assert price is None and "live" in why
+
+
+@pytest.mark.parametrize("feed", ["iex", "sip"])
+def test_p2_either_approved_live_feed_prices_the_probe_when_configured(feed):
+    assert probe_price(_q(source=f"alpaca_{feed}_book"), NOW, _tk(), feed=feed)[0] == D(30)
+
+
+def test_p2_the_adapter_reads_the_configured_feed(tmp_path, monkeypatch):
+    from stock_agent.config import Config
+    async def go():
+        ib, c = await _armed(tmp_path)
+        monkeypatch.setattr(Config, "ALPACA_DATA_FEED", "sip", raising=False)
+        c.config = None
+        got = await c.prepare_probe(quote=_quote(ib))                    # an iex book
+        assert got["req"] is None and "live sip book" in got["reason"] and c._probe_lane is None
+        assert (await c.prepare_probe(quote=_quote(ib, source="alpaca_sip_book")))["req"] is not None
+        await c.aclose()
     run(go())
-    assert [a[0] for a in alerts] == ["critical"]
-    go, alerts, _ = _sched(SimpleNamespace(send_probe=skipped))
+
+
+# ================================================================== P2: the lane is single use (item c)
+
+def test_p2_the_lane_is_bound_to_one_ref_and_one_attempt(tmp_path):
+    async def go():
+        ib, c = await _armed(tmp_path)
+        prep = await c.prepare_probe(quote=_quote(ib))
+        with pytest.raises(BrokerError, match="stage 1"):             # another ref is an ordinary buy
+            await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-0000000000a1"))
+        prep = await c.prepare_probe(quote=_quote(ib))
+        c.drop_probe_lane(prep["ref"])
+        with pytest.raises(BrokerError, match="stage 1"):             # dropped = gone
+            await c.submit_order(prep["req"])
+        prep = await c.prepare_probe(quote=_quote(ib))
+        real = c.orders.consume_probe
+
+        def refuse(*a, **kw):
+            raise entry_fence.FenceRefused("test refusal")
+        c.orders.consume_probe = refuse
+        with pytest.raises(BrokerError, match="test refusal"):
+            await c.submit_order(prep["req"])
+        c.orders.consume_probe = real
+        assert c._probe_lane is None                                   # a refusal never re-arms it
+        with pytest.raises(BrokerError, match="stage 1"):
+            await c.submit_order(prep["req"])
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
+        await c.aclose()
     run(go())
-    assert alerts == []
-    go, alerts, _ = _sched(SimpleNamespace())                          # Alpaca: no probe lane
+
+
+# ================================================================== resubmit-OFF preflight (lead, Friday)
+
+def test_no_probe_without_the_audited_resubmit_off_declaration(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=1, lot=0)
+        await c.entry_stage_action(by="operator", approve_probe=_ticket(ib))
+        got = await c.prepare_probe(quote=_quote(ib))
+        assert got["req"] is None and "resubmission OFF" in got["reason"] and c._probe_lane is None
+        assert ib.placed == []
+        await c.entry_stage_action(by="operator", resubmit_off=True)
+        assert (await c.prepare_probe(quote=_quote(ib)))["req"] is not None
+        await c.aclose()
     run(go())
-    assert alerts == []
+
+
+def test_a_new_or_revoked_ticket_voids_the_resubmit_off_declaration():
+    st = entry_fence.fresh_state()
+    with pytest.raises(ValueError, match="approve it first"):
+        entry_fence.operator_action(st, resubmit_off=True)
+    tk = dict(_ticket(SimpleNamespace(now=NOW)))
+    st = entry_fence.operator_action(st, approve_probe=tk)
+    with pytest.raises(ValueError, match="its own operator action"):
+        entry_fence.operator_action(st, resubmit_off=True, revoke_probe=True)
+    st = entry_fence.operator_action(st, resubmit_off=True)
+    entry_fence.check_resubmit_off(st)
+    for change in (dict(approve_probe=tk), dict(revoke_probe=True)):
+        with pytest.raises(entry_fence.FenceRefused, match="resubmission OFF"):
+            entry_fence.check_resubmit_off(entry_fence.operator_action(st, **change))
+    old = entry_fence.dump(st).replace(f', "resubmit_off": {st["resubmit_off"]}', "")
+    assert "resubmit_off" not in old and entry_fence.load(old)["resubmit_off"] is None   # older state: not declared
+    with pytest.raises(ValueError, match="resubmit-off"):
+        entry_fence.load(entry_fence.dump(dict(st, resubmit_off="yes")))

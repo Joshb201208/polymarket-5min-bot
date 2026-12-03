@@ -59,12 +59,14 @@ def _order(ref=REF, *, probe=True, at=AT, **kw):
 def _sqlite(tmp_path, name="orders.sqlite3"):
     s = SqliteOrderStore(tmp_path / name)
     s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
     return s
 
 
 def _memory():
     s = MemoryOrderStore()
     s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
     return s
 
 
@@ -161,6 +163,7 @@ def test_second_consume_is_refused_whatever_the_ref(tmp_path, mk):
         _consume(s)                                               # same ref
     with pytest.raises(ValueError, match="already sent"):                    # no re-approval after use
         s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+        s.fence_operator(by="operator", at=AT, resubmit_off=True)
     with pytest.raises(FenceRefused, match="already sent"):
         _consume(s, _order(REF2))
     assert s.lookup(REF2) is None and REF2 not in s.open_intents()
@@ -225,6 +228,24 @@ def test_no_ticket_refuses(tmp_path, kind):
     with pytest.raises(FenceRefused, match="needs an operator-approved probe ticket"):
         _consume(s)
     assert s.lookup(REF) is None
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "memory"])
+def test_without_the_resubmit_off_declaration_for_this_ticket_the_consume_is_refused(tmp_path, kind):
+    """Lead (Friday): resubmit OFF is an audited preflight, checked inside the consume tx."""
+    s = SqliteOrderStore(tmp_path / "x.sqlite3") if kind == "sqlite" else MemoryOrderStore()
+    s.fence_operator(by="operator", at=AT, approve_probe=_ticket())
+    before = s.fence_state()
+    with pytest.raises(FenceRefused, match="resubmission OFF"):
+        _consume(s)
+    assert s.fence_state() == before and s.lookup(REF) is None
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
+    s.fence_operator(by="operator", at=AT, approve_probe=_ticket())        # a re-approval voids it
+    with pytest.raises(FenceRefused, match="resubmission OFF"):
+        _consume(s)
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
+    _consume(s)
+    assert s.fence_state()["probe_used"] and s.lookup(REF) is not None
 
 
 def test_a_ref_already_in_the_id_map_is_refused_and_ticket_kept(tmp_path):
@@ -379,6 +400,7 @@ def test_an_intent_from_before_a_revoke_and_reapprove_cannot_consume_the_new_tic
     assert rev >= 1
     s.fence_operator(by="operator", at=AT, revoke_probe=True)
     s.fence_operator(by="operator", at=AT, approve_probe=_ticket())          # identical fields
+    s.fence_operator(by="operator", at=AT, resubmit_off=True)
     assert s.fence_state()["ticket_rev"] == rev + 2
     for stale in (rev, rev + 1, None, str(rev + 2), True):
         with pytest.raises(FenceRefused, match="revision changed"):

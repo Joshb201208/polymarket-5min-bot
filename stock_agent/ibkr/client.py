@@ -64,6 +64,7 @@ from stock_agent.ibkr.ports import FillJournal, LatchDeferred, MemoryOrderStore,
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
+from stock_agent.price_service import PROBE_FEEDS
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, stock_fee_reserve
 
@@ -77,12 +78,14 @@ PROBE_QUOTE_MAX_AGE_S = 60
 PROBE_ALL_IN_CAP = Decimal("37.50")
 
 
-def probe_price(q: Any, now: datetime, ticket: dict[str, Any]) -> tuple[Decimal | None, str]:
+def probe_price(q: Any, now: datetime, ticket: dict[str, Any], *, feed: Any) -> tuple[Decimal | None, str]:
     """P2 price rule: a fresh (<= 60 s, not future-dated), positive, non-crossed quote for
     the ticket's symbol; the ask rounded UP to a valid tick (0.01 at or above $1, else
     0.0001); <= the ticket limit; notional + fee reserve <= max_cost and $37.50."""
     if q is None:
         return None, "no quote"
+    if feed not in PROBE_FEEDS or getattr(q, "source", None) != f"alpaca_{feed}_book":
+        return None, f"the quote is not the live {feed} book (source {getattr(q, 'source', None)!r})"
     if str(getattr(q, "symbol", "") or "").upper() != str(ticket["symbol"]).upper():
         return None, "the quote is for another symbol"
     bid, ask, as_of = _dec(getattr(q, "bid", None)), _dec(getattr(q, "ask", None)), getattr(q, "as_of", None)
@@ -117,6 +120,12 @@ def _min_free_cash(config: Any) -> Decimal:
     """The risk manager's free-cash floor (MIN_FREE_CASH_PCT), kept at the final send too."""
     from stock_agent.config import Config
     return Decimal(str(getattr(config or Config, "MIN_FREE_CASH_PCT", 0.02)))
+
+
+def _data_feed(config: Any) -> Any:
+    """The configured Alpaca data feed (the only source a probe may be priced from)."""
+    from stock_agent.config import Config
+    return getattr(config or Config, "ALPACA_DATA_FEED", None)
 
 
 def _min_excess(config: Any) -> Decimal:
@@ -1737,61 +1746,72 @@ class IbkrClient:
             raise BrokerError("guard", f"IBKR stage 1 probe {ref}: {why}; not sent (ticket spent)",
                               path="ibkr:submit")
 
-    async def send_probe(self, *, quote: Callable[[str], Any]) -> dict[str, Any]:
-        """P2: the bot originates the stage 1 one-share probe from the operator's ticket.
-        Price: a fresh positive, non-crossed quote (``quote(symbol)`` = order_sizing with
-        max_age_s 60), the ask rounded UP to a valid tick; sent only if it is <= the ticket
-        limit and the all-in cost (notional + fee reserve) <= the ticket's max_cost and
-        $37.50; otherwise nothing is sent and the ticket stays. Pause markers, the permit,
-        the gateway clock check and every submit check apply; the store's consume_probe binds
-        the ticket (revision checked) before the socket. A skip returns {"sent": False};
-        a refusal at submit raises BrokerError (nothing sent)."""
-        def out(sent: bool, why: str, ref: str | None = None) -> dict[str, Any]:
-            if not sent:
-                logger.info("IBKR stage 1 probe not sent: %s", why)
-            return {"sent": sent, "reason": why, "ref": ref}
+    async def prepare_probe(self, *, quote: Callable[[str], Any]) -> dict[str, Any]:
+        """P2: the stage 1 one-share probe from the operator's ticket, prepared for the
+        ExecutionEngine (the ONLY sender: it owns the ledger intent, the fill, the immediate
+        stop and the alerts). Price: ``quote(symbol)`` must be the live Alpaca book on exactly
+        the configured feed (``PriceService.probe_book``; lead ruling, any other source =
+        veto), fresh, positive, non-crossed; the ask rounded UP to a valid tick; <= the ticket
+        limit and the all-in cost <= max_cost and $37.50. Returns {"req": OrderRequest,
+        "ref": ...} with a single-use lane armed for exactly that ref, or {"req": None,
+        "reason": ...} (nothing armed, ticket unchanged). Every submit check, the durable
+        consume_probe and the socket recheck still run inside submit_order."""
+        def out(why: str) -> dict[str, Any]:
+            logger.info("IBKR stage 1 probe not sent: %s", why)
+            return {"req": None, "reason": why, "ref": None}
+        self._probe_lane = None
         try:
             st = self.orders.fence_state()
             rolled = self.orders.fence_rollback()
         except Exception as e:  # noqa: BLE001 - unknown = no send
-            return out(False, f"durable state unreadable ({type(e).__name__})")
+            return out(f"durable state unreadable ({type(e).__name__})")
         tk = st.get("ticket")
         if rolled or st.get("stage") != 1 or tk is None or self._stage() != 1:
-            return out(False, "no active stage 1 probe ticket")
+            return out("no active stage 1 probe ticket")
+        try:
+            entry_fence.check_resubmit_off(st)       # the audited preflight (also checked at consume)
+        except entry_fence.FenceRefused as e:
+            return out(str(e))
         await self._started()
         self.session.require_read("probe")
         if self.session.entry_blocks:
-            return out(False, "new trades are paused: " + "; ".join(sorted(self.session.entry_blocks)))
+            return out("new trades are paused: " + "; ".join(sorted(self.session.entry_blocks)))
         await self._check_clock()
         if "clock_skew" in self.session.entry_blocks:
-            return out(False, "the gateway clock is not verified")
+            return out("the gateway clock is not verified")
         now = self.now()
         try:
             hours = entry_fence.session_hours(date.fromisoformat(tk["session"]))
             not_after = datetime.fromisoformat(tk["not_after"])
         except Exception:  # noqa: BLE001 - unknown window = no send
-            return out(False, "the ticket window is unreadable")
+            return out("the ticket window is unreadable")
         if hours is None or not (hours[0] + entry_fence.TICKET_EDGE <= now < not_after):
-            return out(False, "outside the probe window")
+            return out("outside the probe window")
         if tk["account"] != self.account:
-            return out(False, "the ticket is for another account")
+            return out("the ticket is for another account")
         try:
             q = await quote(tk["symbol"])
         except Exception as e:  # noqa: BLE001 - no quote = no send
-            return out(False, f"no quote ({type(e).__name__})")
-        price, why = probe_price(q, now, tk)
+            return out(f"no quote ({type(e).__name__})")
+        price, why = probe_price(q, now, tk, feed=_data_feed(self.config))
         if price is None:
-            return out(False, why)
+            return out(why)
         ref = entry_fence.PROBE_REF_PREFIX + uuid.uuid4().hex[:12]
         req = OrderRequest(symbol=tk["symbol"], side="buy", qty=1, type="limit", time_in_force="day",
                            limit_price=float(price), client_order_id=ref, position_intent="buy_to_open")
         self._probe_lane = {"ref": ref, "ticket_rev": st["ticket_rev"], "not_after": not_after,
                             "quote_at": q.as_of, "price": price}
-        try:
-            await self.submit_order(req)
-        finally:
+        return {"req": req, "ref": ref, "reason": f"1 {tk['symbol']} at {price}", "not_after": not_after}
+
+    def freeze_entries(self, key: str, reason: str) -> None:
+        """The engine's freeze (e.g. a filled probe without a verified stop): new trades
+        only; exits, stops and own cancels still go."""
+        self.session.block_entries(key, reason, "IBKR new trades paused", reason)
+
+    def drop_probe_lane(self, ref: str) -> None:
+        """The engine's finally: an armed lane never outlives its one attempt."""
+        if self._probe_lane is not None and self._probe_lane.get("ref") == ref:
             self._probe_lane = None
-        return out(True, f"sent 1 {tk['symbol']} at {price}", ref)
 
     def _stage(self) -> int:
         """M3: min(durable stage, process config); unreadable state = 1."""
@@ -1980,6 +2000,8 @@ class IbkrClient:
         self._order_gate("submit", sell_con=con if sell else None)
         lane = self._probe_lane if (not sell and self._probe_lane is not None
                                     and self._probe_lane.get("ref") == cid) else None
+        if lane is not None:
+            self._probe_lane = None          # single use: a refusal below never re-arms it
         self._final_admission(gen, "submit", risk_reducing=sell, cost=cost, order=order, symbol=req.symbol,
                               contract=contract, probe=lane)
         if lane is not None:      # P2: consume_probe wrote the id-map row and the entry intent
