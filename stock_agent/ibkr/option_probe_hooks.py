@@ -395,8 +395,10 @@ class CloseEvidence:
 def _evidence(trade: Any, executions_since_record: Any) -> CloseEvidence | None:
     o, st = trade.order, trade.orderStatus
     status = getattr(st, "status", None)
-    oq = getattr(o, "filledQuantity", None)
-    oq = _num(oq) if isinstance(oq, (int, float, Decimal)) and not isinstance(oq, bool) else None
+    raw_oq = getattr(o, "filledQuantity", None)
+    absent = raw_oq is None or (type(raw_oq) is float and raw_oq == _UNSET_DOUBLE)
+    oq = _num(raw_oq) if isinstance(raw_oq, (int, float, Decimal)) and not isinstance(raw_oq, bool) else None
+    junk = not absent and oq is None          # present but not a finite number (nan, inf, "0", True)
     if _pos_int(getattr(o, "orderId", None)) is None:
         # the reqCompletedOrders row signature (ib_async 2.1.0: no orderId on the wire,
         # synthetic orderStatus): fill = Order.filledQuantity only, no orderId / clientId
@@ -408,6 +410,8 @@ def _evidence(trade: Any, executions_since_record: Any) -> CloseEvidence | None:
         filled = _num(raw) if isinstance(raw, (int, float, Decimal)) and not isinstance(raw, bool) else None
     if oq is not None and oq != 0:
         filled = oq                     # a present nonzero order fill = filled, whatever the row
+    if junk:
+        filled = None                   # H1: present but unreadable = not a proven zero
     return CloseEvidence(source=source, ref=_str(getattr(o, "orderRef", "")), perm_id=perm, order_id=oid,
                          client_id=cid, status=status if isinstance(status, str) else "", filled=filled,
                          fresh=True, executions_since_record=executions_since_record, trade=trade)

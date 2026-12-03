@@ -730,3 +730,13 @@ def test_g4_unreadable_smart_combo_routing_params_is_hold(params):
     rb = close_rb()
     rb.order.smartComboRoutingParams = params
     assert step([rb]).action == "hold"
+
+
+@pytest.mark.parametrize("junk", [float("nan"), float("inf"), "0", True])
+def test_h1_live_row_present_but_invalid_filled_quantity_holds(junk):
+    live = close_rb()
+    live.orderStatus = NS(permId=0, status="Cancelled", filled=0.0)
+    live.order.filledQuantity = junk
+    assert step([], evidence=h.close_evidence_from_trade(live, fresh=True, executions_since_record=0)).action == "hold"
+    live.order.filledQuantity = 1.7976931348623157e308                   # UNSET on a live row: orderStatus decides
+    assert step([], evidence=h.close_evidence_from_trade(live, fresh=True, executions_since_record=0)).action == "send"
