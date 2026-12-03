@@ -97,6 +97,12 @@ def test_common_issuer_and_overlapping_cluster_classification():
     assert set(classify_symbol("NVDA").clusters) == {"Semiconductors", "MegaCapTech"}
 
 
+@pytest.mark.parametrize("symbol", ["SMH", "SOXX"])
+def test_semiconductor_etf_sector_is_technology_without_provider_metadata(symbol):
+    assert classify_symbol(symbol).sector == CanonicalSector.INFORMATION_TECHNOLOGY
+    assert classify_symbol(symbol, "Unknown").sector == CanonicalSector.INFORMATION_TECHNOLOGY
+
+
 @dataclass
 class Bar:
     high: int

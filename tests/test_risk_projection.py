@@ -297,6 +297,50 @@ def test_semiconductor_etf_buy_counts_against_nvda_and_amd_cluster(symbol):
     assert refused.reasons == ("cluster_cap",)
 
 
+@pytest.mark.parametrize("symbol", ["SMH", "SOXX"])
+def test_semiconductor_etf_cannot_buy_beyond_the_technology_sector_limit(risk, symbol):
+    held = (stock("NVDA", 130, "Technology"), stock("AMD", 130, "Technology"), stock("AVGO", 120, "Technology"))
+    book = snapshot(*held)
+    refused = risk.evaluate_trade(book, buy(symbol=symbol, qty="50", sector="Unknown"))
+    assert refused.reasons == ("sector_cap",)
+    allowed = risk.evaluate_trade(book, buy(symbol=symbol, qty="20", sector="Unknown"))
+    assert allowed.ok and allowed.after.sector_values[CanonicalSector.INFORMATION_TECHNOLOGY] == D(40000)
+    filled = snapshot(*held, stock(symbol, 20, "Unknown"))
+    assert risk.evaluate_trade(filled, buy(symbol="MU", qty="1", sector="Technology")).reasons == ("sector_cap",)
+
+
+@pytest.mark.parametrize("symbol", ["SMH", "SOXX"])
+def test_pending_semiconductor_etf_reserves_technology_not_financials(risk, symbol):
+    book = snapshot(stock("BANKA", 130, "Financials"), stock("BANKB", 130, "Financials"),
+                    stock("BANKC", 120, "Financials"), orders=(order(symbol, qty="50", done="0"),))
+    allowed = risk.evaluate_trade(book, buy(symbol="BANKD", qty="20", sector="Financials"))
+    assert allowed.ok
+    assert allowed.after.sector_values[CanonicalSector.INFORMATION_TECHNOLOGY] == D(5000)
+    assert allowed.after.sector_values[CanonicalSector.FINANCIALS] == D(40000)
+
+
+@pytest.mark.parametrize("symbol", ["TLT", "SPY"])
+def test_unclassified_etf_order_reserves_sector_headroom_until_filled(risk, symbol):
+    held = (stock("NVDA", 130, "Technology"), stock("AMD", 130, "Technology"),
+            stock("AVGO", 120, "Technology"),
+            stock("INDU", 120, "Industrials"), stock("INDV", 120, "Industrials"),
+            stock("INDW", 120, "Industrials"))
+    initial = risk.evaluate_trade(snapshot(*held), buy(symbol=symbol, qty="50", sector="Unknown"))
+    assert initial.ok and initial.after.sector_values[CanonicalSector.UNKNOWN] == D(5000)
+    unclassified = snapshot(stock("UNKA", 130, None), stock("UNKB", 130, None), stock("UNKC", 120, None))
+    assert risk.evaluate_trade(unclassified, buy(symbol=symbol, qty="20", sector="Unknown")).ok
+    assert risk.evaluate_trade(unclassified, buy(symbol=symbol, qty="21", sector="Unknown")).reasons == ("sector_cap",)
+    tech = buy(symbol="MU", qty="20", sector="Technology")
+    industrials = buy(symbol="INDX", qty="10", sector="Industrials")
+    pending = snapshot(*held, orders=(order(symbol, qty="50", done="0"),))
+    for new in (tech, industrials):
+        assert risk.evaluate_trade(pending, new).reasons == ("sector_cap",)
+        assert risk.evaluate_trade(replace(pending, open_orders=()), new).ok
+        allowed = risk.evaluate_trade(snapshot(*held, stock(symbol, 50, "Unknown")), new)
+        assert allowed.ok and allowed.after.sector_values[CanonicalSector.UNKNOWN] == D(5000)
+    assert risk.evaluate_trade(pending, buy(symbol="BANKA", qty="20", sector="Financials")).ok
+
+
 def test_the_same_pending_remainder_is_reserved_once_and_reduces_sector_and_cash(risk):
     pending = order("BANKD", qty="40", done="30")
     book = snapshot(stock("BANKA", 149, "Financials"), stock("BANKB", 149, "Financial Services"),

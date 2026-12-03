@@ -47,7 +47,7 @@ from stock_agent.performance import (
     realised_fifo,
     twr,
 )
-from stock_agent.risk_manager import DRAWDOWN_STATE_KEY, DrawdownState
+from stock_agent.risk_manager import DRAWDOWN_STATE_KEY, DrawdownState, classify_symbol
 from stock_agent.trial_metrics import (
     collect_trial_metrics,
     format_options_funnel_field,
@@ -935,7 +935,7 @@ class ReportBuilder:
                 upnl = (h.price - h.avg_cost) * h.qty if (h.price is not None and h.price_ok) else None
                 stop_txt, _ = _holding_stop_status(h, snap)
                 cap_flag = " ⚠️ >15% cap" if wt > 15.0 else ""
-                sec = (h.meta.sector if h.meta and h.meta.sector else "Unclassified")
+                sec = classify_symbol(h.symbol, h.meta.sector if h.meta else None).sector.value
                 sector_totals[sec] += h.market_value
                 px_txt = f"${float(h.price):,.2f}" if (h.price is not None and h.price_ok) else "mark unavailable"
                 pos_lines.append(

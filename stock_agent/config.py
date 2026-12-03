@@ -95,7 +95,7 @@ _DEFAULT_SECTOR_MAP: dict[str, str] = {
     "INTC": "Technology", "AMAT": "Technology", "LRCX": "Technology",
     "KLAC": "Technology", "MRVL": "Technology", "QCOM": "Technology",
     "TXN": "Technology", "ON": "Technology", "ARM": "Technology",
-    "ANET": "Technology",
+    "ANET": "Technology", "SMH": "Technology", "SOXX": "Technology",
     # Technology / Software & Platforms
     "AAPL": "Technology", "MSFT": "Technology", "GOOGL": "Technology",
     "GOOG": "Technology", "META": "Technology", "ORCL": "Technology",
