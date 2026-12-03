@@ -297,12 +297,18 @@ class _EntryFence:
         return new
 
 
+BUSY_TIMEOUT_S = 0.2
+
+
 class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents, _EntryFence):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        # S1: a locked DB refuses within BUSY_TIMEOUT_S instead of sqlite's default 5 s, so
+        # entry bookkeeping can never stall the event loop that exits and stops run on
+        self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None,
+                                   timeout=BUSY_TIMEOUT_S)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(_SCHEMA)

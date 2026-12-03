@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sqlite3
+import time
 import threading
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -526,3 +528,78 @@ def test_f6_parallel_debits_from_two_processes_never_exceed_the_day_cap(tmp_path
     for t in ts:
         t.join()
     assert len(ok) == 3 and SqliteOrderStore(path).fence_state()["day_usd"] == D(3000)
+
+
+# ================================================================== S1-S3: runtime review
+
+async def _loop_stall(coro):
+    """Run `coro` beside a 50 ms ticker; return (result or exception, longest gap)."""
+    ticks = []
+
+    async def ticker():
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.05)
+    t = asyncio.create_task(ticker())
+    await asyncio.sleep(0.1)
+    try:
+        out = await coro
+    except Exception as e:  # noqa: BLE001
+        out = e
+    ticks.append(time.monotonic())
+    t.cancel()
+    return out, max(b - a for a, b in zip(ticks, ticks[1:]))
+
+
+def test_s1_a_locked_db_refuses_without_stalling_the_event_loop(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2)
+        other = sqlite3.connect(str(tmp_path / "orders.sqlite3"), isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")                  # another process holds the write lock
+        out, gap = await _loop_stall(c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-locked")))
+        other.execute("ROLLBACK")
+        await c.aclose()
+        return ib, out, gap
+    ib, out, gap = run(go())
+    assert isinstance(out, BrokerError) and "not sent" in out.message
+    assert ib.placed == [] and gap < 1.0, gap
+
+
+def test_s2_a_locked_id_map_write_is_a_broker_refusal_not_a_raw_sqlite_error(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2)
+
+        def locked(*a, **k):
+            raise sqlite3.OperationalError("database is locked")
+        c.orders.record_intent = locked
+        with pytest.raises(BrokerError, match="id map not saved .*not sent"):
+            await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-locked2"))
+        await c.aclose()
+        return ib
+    assert run(go()).placed == []
+
+
+def test_s2_a_locked_id_write_after_the_send_reports_the_order_not_an_error(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2)
+
+        def locked(*a, **k):
+            raise sqlite3.OperationalError("database is locked")
+        c.orders.record_ids = locked
+        o = await c.submit_order(req(qty=1, limit_price=50.0, client_order_id="sa-sent"))
+        await c.aclose()
+        return ib, o
+    ib, o = run(go())
+    assert len(ib.placed) == 1 and o is not None
+
+
+def test_s3_a_fence_refused_order_is_not_left_looking_uncertain(tmp_path):
+    async def go():
+        ib, c = await _client(tmp_path, stage=2)
+        with pytest.raises(BrokerError, match="per-order cap"):
+            await c.submit_order(req(qty=40, limit_price=50.0, client_order_id="sa-over"))
+        found = await c.get_order_by_client_id("sa-over")
+        await c.aclose()
+        return ib, found
+    ib, found = run(go())
+    assert ib.placed == [] and found is None

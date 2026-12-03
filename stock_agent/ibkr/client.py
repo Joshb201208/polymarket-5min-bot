@@ -1365,7 +1365,6 @@ class IbkrClient:
             await self._no_option_positions("submit")
         order = Order(**fields)
         cid = req.client_order_id
-        self._record_intent(cid, float(order.totalQuantity))
         cost = self._order_cost(order)
         if sell:      # no await from here to the socket write
             self._final_reduction(req.symbol, float(order.totalQuantity), held, "submit")
@@ -1373,8 +1372,11 @@ class IbkrClient:
                               contract=contract)
         if sell:
             self._reserve_sell(cid, req.symbol, order.totalQuantity, "submit")
+        # S3: the id-map row only once every check has passed, so a refusal leaves no
+        # "outcome unknown" id behind; S2: a failed write is a refusal, never a raw error
+        self._record_intent(cid, float(order.totalQuantity), op="submit")
         trade = self.ib.placeOrder(contract, order)
-        self.orders.record_ids(cid, order_id=trade.order.orderId)
+        self._note_ids(cid, order_id=trade.order.orderId)
         return trade, cid
 
     async def _reduction_snapshot(self, symbol: str, qty: float, cid: str) -> float:
@@ -1477,7 +1479,7 @@ class IbkrClient:
                 raise BrokerError(error_kind(code), f"IBKR rejected {cid}: {code} {msg}", code=code,
                                   path="ibkr:placeOrder")
             if perm and (server_status(trade) in _ACK_STATES or trade.fills):
-                self.orders.record_ids(cid, perm_id=perm)
+                self._note_ids(cid, perm_id=perm)
                 return self._view(trade)
             await asyncio.sleep(self._poll_s)
             waited += self._poll_s
@@ -1599,14 +1601,27 @@ class IbkrClient:
                 return False
         return True
 
-    def _record_intent(self, cid: str, qty: float) -> None:
+    def _note_ids(self, cid: str, **ids: Any) -> None:
+        """After the send: the order is at IBKR, so a failed id write (e.g. a locked DB) must
+        not surface as an error; the orderRef still finds it. Alert and carry on."""
+        try:
+            self.orders.record_ids(cid, **ids)
+        except Exception as e:  # noqa: BLE001
+            self.session._say("warning", "IBKR order id write failed",
+                              f"{cid}: {type(e).__name__}; the order was sent", f"ids:{cid}")
+
+    def _record_intent(self, cid: str, qty: float, *, op: str = "submit") -> None:
         kw: dict[str, Any] = {"client_id": self.settings.client_id, "submitted_at": self.now()}
         try:
             if "qty" in inspect.signature(self.orders.record_intent).parameters:
                 kw["qty"] = qty
         except (TypeError, ValueError):
             pass
-        self.orders.record_intent(cid, **kw)
+        try:
+            self.orders.record_intent(cid, **kw)
+        except Exception as e:  # noqa: BLE001 - write failure (e.g. a locked DB) = no send
+            raise BrokerError("guard", f"IBKR order id map not saved ({type(e).__name__}); not sent",
+                              path=f"ibkr:{op}") from e
 
     def _own_trade(self, order_id: str, op: str) -> Any:
         trade = self._find(order_id)
