@@ -125,6 +125,19 @@ CREATE TABLE IF NOT EXISTS quarantine (
   resolved_by TEXT,
   resolved_at TEXT
 );
+CREATE TABLE IF NOT EXISTS option_probe (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  locked INTEGER NOT NULL DEFAULT 0,
+  at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS option_probe_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  label TEXT NOT NULL,
+  state TEXT NOT NULL,
+  at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS foreign_activity (
   key TEXT PRIMARY KEY,
   detail TEXT NOT NULL,
@@ -470,6 +483,10 @@ class SendRefused(Exception):
 
 
 HW_VERSION = 2
+# B6: option probe fields in the sidecar; a sidecar written before they existed reads as
+# the fresh lane (so an existing deployment does not read as rolled back)
+_LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state": "idle", "option_replaces_used": 0,
+                                     "option_ticket_rev": 0, "option_perm_id": 0, "option_locked": 0}
 HW_KEEP = 2000              # identities kept in the sidecar (older gaps: account-wide quarantine)
 BUDGET_RESET_KEY = "budget_reset_required"
 WHOLE_ACCOUNT = "*"         # quarantine row: identities unknown (no order of any kind)
@@ -507,6 +524,28 @@ class _EntryFence:
         r = db.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
         return entry_fence.load(None if r is None else r[0])
 
+    @staticmethod
+    def _lane_row(db: Any) -> tuple[dict[str, Any], int, int]:
+        """B6: (option probe lane, used 0/1, locked 0/1); raises when malformed."""
+        from stock_agent.ibkr import option_probe
+
+        r = db.execute("SELECT state, used, locked FROM option_probe WHERE id=1").fetchone()
+        if r is None:
+            return option_probe.fresh_state(), 0, 0
+        used, locked = int(r[1]), int(r[2])
+        if used not in (0, 1) or locked not in (0, 1):
+            raise ValueError("option probe flags are malformed")
+        return option_probe.load(r[0]), used, locked
+
+    @classmethod
+    def _lane_hw(cls, db: Any) -> dict[str, Any]:
+        """B6: the option probe fields mirrored into the sidecar (compared for equality, like
+        the fence dollars: any restore of an older DB or sidecar reads as rolled back)."""
+        lane, used, locked = cls._lane_row(db)
+        return {"option_probe_used": used, "option_probe_state": lane["status"],
+                "option_replaces_used": int(lane["replaces_used"]), "option_ticket_rev": int(lane["ticket_rev"]),
+                "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked}
+
     def _read_hw(self) -> dict[str, Any] | None:
         """None = no sidecar file; raises when unreadable or of another version."""
         assert self._hw is not None
@@ -541,6 +580,15 @@ class _EntryFence:
             return (f"the orders DB does not match its high-water (DB send {seq}, cum_usd {st['cum_usd']}, "
                     f"probe_used {st['probe_used']}; high-water send {hw['seq']}, cum_usd {hw['cum_usd']}, "
                     f"probe_used {hw.get('probe_used')}): restored or rolled back")
+        try:
+            lane = self._lane_hw(db)
+        except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
+            return f"the option probe state is unreadable ({type(e).__name__})"
+        theirs_lane = {k: hw.get(k, _LANE_HW_DEFAULTS[k]) for k in _LANE_HW_DEFAULTS}
+        if lane != theirs_lane:
+            diff = sorted(k for k in lane if lane[k] != theirs_lane[k])
+            return (f"the orders DB option probe does not match its high-water ({', '.join(diff)}: DB "
+                    f"{[lane[k] for k in diff]}, high-water {[theirs_lane[k] for k in diff]}): restored or rolled back")
         return None
 
     def fence_rollback(self) -> str | None:
@@ -583,7 +631,7 @@ class _EntryFence:
         st = self._fence_row(db)
         body = json.dumps({"v": HW_VERSION, "seq": seq, "cum_usd": str(st["cum_usd"]), "day": st["day"],
                            "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]),
-                           "sends": prev[-HW_KEEP:]}, sort_keys=True)
+                           **self._lane_hw(db), "sends": prev[-HW_KEEP:]}, sort_keys=True)
         tmp = self._hw.with_name(f"{self._hw.name}.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(body)
@@ -710,7 +758,19 @@ class _EntryFence:
         if reset_due and action.get("set_stage") == 2 and not action.get("reset_cumulative"):
             raise ValueError("after a rollback clear, stage 2 needs a separate operator budget reset "
                              "(reset_cumulative) first")
-        new = entry_fence.operator_action(self._fence_row(db), **action)
+        cur = self._fence_row(db)
+        new = entry_fence.operator_action(cur, **action)
+        if new["stage"] != cur["stage"]:
+            from stock_agent.ibkr import option_probe
+
+            lane, used, locked = self._lane_row(db)
+            if not option_probe.stage_change_allowed(lane):
+                raise ValueError(f"the option probe is {lane['status']}: no stage change while it is live "
+                                 "or unresolved")
+            moved = option_probe.on_stage_change(lane)
+            if moved != lane:
+                self._write_lane(db, moved, used, locked, f"operator {by} stage change revokes the option ticket",
+                                 at, log=False)
         if action.get("reset_cumulative"):
             db.execute("DELETE FROM adapter_state WHERE key=?", (BUDGET_RESET_KEY,))
         self._write_fence(db, new, f"operator {by}", at)
@@ -767,9 +827,10 @@ class _EntryFence:
                        " VALUES (?,?,?,?,?,?,?,?)", (int(x["seq"]), ref, int(x.get("client_id") or 0), side,
                                                      str(x.get("symbol") or ""), int(x.get("con_id") or 0),
                                                      str(x.get("qty") or ""), at.isoformat()))
-            db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty) VALUES (?,?,?,?)",
+            db.execute("INSERT OR IGNORE INTO orders (client_order_id, client_id, submitted_at, qty, route)"
+                       " VALUES (?,?,?,?,?)",
                        (ref, int(x.get("client_id") or 0), str(x.get("at") or at.isoformat()),
-                        float(x["qty"]) if x.get("qty") else None))
+                        float(x["qty"]) if x.get("qty") else None, x.get("route") or None))
             if side == "sell":
                 db.execute("INSERT INTO sell_intents (client_order_id, symbol, qty, con_id, at) VALUES (?,?,?,?,?)",
                            (ref, str(x.get("symbol") or ""), str(x.get("qty") or "0"), int(x.get("con_id") or 0),
@@ -779,6 +840,7 @@ class _EntryFence:
                        (WHOLE_ACCOUNT, "unknown", at.isoformat()))
         db.execute("INSERT INTO adapter_state (key, value, at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET"
                    " value=excluded.value, at=excluded.at", (BUDGET_RESET_KEY, f"operator {by}", at.isoformat()))
+        self._exhaust_option_probe(db, hw, by, at)
         from stock_agent.ibkr import entry_fence
 
         text = entry_fence.dump(new)
@@ -792,6 +854,215 @@ class _EntryFence:
             if db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='send_log'", (int(hw["seq"]),)).rowcount == 0:
                 db.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('send_log', ?)", (int(hw["seq"]),))
         self._log_send(db, "operator", f"operator {by} clear_rollback", at=at, reset_window=True)
+        return new
+
+    # ------------------------------------------------------------------ option probe lane (B6/O2/X3)
+    def _write_lane(self, db: Any, lane: dict[str, Any], used: int, locked: int, label: str, at: datetime, *,
+                    log: bool = True) -> None:
+        """The lane row, its audit row and (log=True) one send_log sequence with the sidecar
+        mirror, inside the caller's IMMEDIATE transaction. used / locked only ever rise."""
+        from stock_agent.ibkr import option_probe
+
+        old_used, old_locked = 0, 0
+        r = db.execute("SELECT used, locked FROM option_probe WHERE id=1").fetchone()
+        if r is not None:
+            old_used, old_locked = int(r[0]), int(r[1])
+        used, locked = max(int(used), old_used), max(int(locked), old_locked)
+        text = option_probe.dump(option_probe.load(option_probe.dump(lane)))     # validated
+        db.execute("INSERT INTO option_probe (id, state, used, locked, at) VALUES (1,?,?,?,?) ON CONFLICT(id) DO"
+                   " UPDATE SET state=excluded.state, used=excluded.used, locked=excluded.locked, at=excluded.at",
+                   (text, used, locked, at.isoformat()))
+        db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)", (label, text, at.isoformat()))
+        if log:
+            self._log_send(db, "option", label, at=at)
+
+    def _lane_gate(self, db: Any) -> None:
+        """No lane write while the DB does not match its sidecar (a write would re-seal it)."""
+        if why := self._rollback_reason(db):
+            raise SendRefused(f"{why}; no option probe change until an operator clear_rollback")
+
+    def _exhaust_option_probe(self, db: Any, hw: dict[str, Any] | None, by: str, at: datetime) -> None:
+        """B6 at clear_rollback: the option probe is exhausted (used, one replacement spent,
+        locked against any re-arm); a pending send becomes hold; the ticket revision moves
+        past both DB and sidecar. An unreadable lane is replaced by a locked fresh one (its
+        text kept in the audit log)."""
+        from stock_agent.ibkr import option_probe
+
+        try:
+            lane, _, _ = self._lane_row(db)
+        except Exception:  # noqa: BLE001 - unknown lane = exhausted
+            r = db.execute("SELECT state FROM option_probe WHERE id=1").fetchone()
+            db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)",
+                       (f"operator {by} clear_rollback: unreadable lane replaced", str(r[0] if r else ""),
+                        at.isoformat()))
+            lane = option_probe.fresh_state()
+        side = hw if hw and not hw.get("unknown") else {}
+        lane = option_probe.on_load(lane)
+        rev = max(int(lane["ticket_rev"]), int(side.get("option_ticket_rev") or 0)) + 1
+        lane = dict(lane, ticket=None, ticket_rev=rev, replaces_used=option_probe.MAX_REPLACEMENTS)
+        self._write_lane(db, lane, 1, 1, f"operator {by} clear_rollback exhausts the option probe", at, log=False)
+
+    def option_probe_state(self) -> dict[str, Any]:
+        """Read-only: the lane plus used / locked, the bound permId and the rollback reason."""
+        lane, used, locked = self._lane_row(self._db)  # type: ignore[attr-defined]
+        return dict(lane, used=used, locked=locked, rolled_back=self.fence_rollback())
+
+    def option_probe_boot(self, *, at: datetime) -> dict[str, Any]:
+        """Call once at process start, before any option send: a pending_send left by a
+        previous process is ambiguous (W9/O2b) and becomes hold, durably (DB + sidecar)."""
+        from stock_agent.ibkr import option_probe
+
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                lane, used, locked = self._lane_row(db)
+                held = option_probe.on_load(lane)
+                if held != lane:
+                    self._lane_gate(db)
+                    self._write_lane(db, held, used, locked, f"boot: {lane['record']['ref']} pending_send -> hold "
+                                     "(ambiguous)", at)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return held
+
+    def consume_option_probe(self, o: Any, *, client_id: int, submitted_at: datetime, at: datetime,
+                             ticket_rev: int) -> dict[str, Any]:
+        """O2/X3 + B6: the option probe in ONE BEGIN IMMEDIATE (every handle and process
+        waits, so a racing stock fence debit can never lose an update of the shared fence
+        row): send gate (N4), lock check, W3 never-twice, option_probe.apply (ticket_rev, all
+        19 keys, P1a clock, P1b all-in, stage 2, F6 day + cumulative debit on the SAME
+        entry_fence row), the lane -> pending_send with its record, the orders id-map row
+        (route = the BAG exchange: the M9a option marker) and the entry intent at the full
+        all-in cost; the sidecar (fence, lane mirror and send identity) is fsynced before
+        COMMIT. Any refusal rolls everything back (the ticket stays unconsumed)."""
+        from stock_agent.ibkr import entry_fence, option_probe
+
+        ref = getattr(o, "ref", "")
+        if not option_probe.is_probe_ref(ref):
+            raise entry_fence.FenceRefused(f"the option probe ref must be {option_probe.PROBE_REF_PREFIX}<12 hex>")
+        entry_fence.check_probe_clock(o, at=at, submitted_at=submitted_at)
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._send_gate(db)
+                lane, used, locked = self._lane_row(db)
+                if locked:
+                    raise entry_fence.FenceRefused("the option probe is exhausted (locked after a rollback clear)")
+                if db.execute("SELECT 1 FROM orders WHERE client_order_id=?", (ref,)).fetchone() or \
+                        db.execute("SELECT 1 FROM entry_intents WHERE client_order_id=?", (ref,)).fetchone():
+                    raise SendRefused(f"{ref} is already recorded as sent: never sent twice")
+                fence, new_lane = option_probe.apply(self._fence_row(db), lane, o, ticket_rev=ticket_rev)
+                text = entry_fence.dump(fence)
+                db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
+                           " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
+                db.execute("INSERT INTO entry_fence_log (client_order_id, stage, cost, state, at) VALUES (?,?,?,?,?)",
+                           (ref, o.stage, str(o.cost), text, at.isoformat()))
+                self._write_lane(db, new_lane, 1, locked, f"consume {ref}", at, log=False)
+                self._log_send(db, "fence", ref, at=at, side="buy", symbol=o.underlying,
+                               con_id=int(o.long_con_id or 0), qty=1, cost=o.cost)
+                fee = o.cost - o.limit * option_probe.MULTIPLIER
+                db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty, fee_cap, route)"
+                           " VALUES (?,?,?,?,?,?)", (ref, int(client_id), submitted_at.isoformat(), 1.0, float(fee),
+                                                     o.exchange))
+                db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?,?,?,?)",
+                           (ref, str(o.cost), str(o.cost), at.isoformat()))
+                seq = self._log_send(db, "send", ref, at=submitted_at, client_id=int(client_id), side="buy",
+                                     symbol=o.underlying, con_id=int(o.long_con_id or 0), qty=1,
+                                     extra={"route": o.exchange, "option_probe": True})
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return {"ref": ref, "record": dict(new_lane["record"]), "lane": new_lane, "seq": seq}
+
+    def mark_not_sent_recheck_failed(self, ref: str, *, at: datetime, why: str) -> dict[str, Any]:
+        """O2c: ONLY for a synchronous recheck that failed BEFORE placeOrder was called. The
+        lane (DB + sidecar) moves pending_send -> not_sent_recheck_failed and the entry intent
+        is resolved (reason not_sent_recheck_failed) in one transaction; the F6 debit stays
+        spent and the orders row stays (never sent twice)."""
+        from stock_agent.ibkr import option_probe
+
+        if not str(why or "").strip():
+            raise ValueError("a recheck failure needs its reason")
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lane_gate(db)
+                lane, used, locked = self._lane_row(db)
+                new = option_probe.transition(lane, "not_sent_recheck_failed", ref=ref)
+                db.execute("UPDATE entry_intents SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
+                           " AND resolved_at IS NULL", (f"not_sent_recheck_failed: {why}", at.isoformat(), ref))
+                self._write_lane(db, new, used, locked, f"{ref} not_sent_recheck_failed: {why}", at)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return new
+
+    def option_probe_transition(self, ref: str, to: str, *, at: datetime, perm_id: int | None = None) -> dict[str, Any]:
+        """A proven lane transition (sent / open / closed / hold) for the recorded ref, DB +
+        sidecar in one transaction; a permId is bound once (also on the orders row). Hold
+        keeps the entry intent unresolved (M9a) until broker proof or the audited clear."""
+        from stock_agent.ibkr import option_probe
+
+        if to not in ("sent", "open", "closed", "hold"):
+            raise ValueError("option_probe_transition is for sent / open / closed / hold "
+                             "(a pre-socket failure uses mark_not_sent_recheck_failed)")
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lane_gate(db)
+                lane, used, locked = self._lane_row(db)
+                new = option_probe.transition(lane, to, ref=ref, perm_id=perm_id)
+                if perm_id is not None:
+                    db.execute("UPDATE orders SET perm_id=? WHERE client_order_id=?", (int(perm_id), ref))
+                self._write_lane(db, new, used, locked, f"{ref} {lane['status']} -> {to}", at)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return new
+
+    def option_probe_operator(self, *, by: str, at: datetime, approve: dict[str, Any] | None = None,
+                              revoke: bool = False, clear_no_send: dict[str, Any] | None = None) -> dict[str, Any]:
+        """approve-option-probe / revoke-option-probe / the X3 audited clear, one BEGIN
+        IMMEDIATE each under the same lock as the stock fence, logged with who. Refused while
+        rolled back; approve refused once the lane is locked. The clear (from hold only)
+        resolves the probe's entry intent and its quarantine and never re-arms; the debit
+        stays spent."""
+        from stock_agent.ibkr import option_probe
+
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required for an option probe action")
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._lane_gate(db)
+                lane, used, locked = self._lane_row(db)
+                if approve is not None and locked:
+                    raise ValueError("the option probe is exhausted (locked after a rollback clear): no new ticket")
+                new = option_probe.operator_action(lane, approve=approve, revoke=revoke, clear_no_send=clear_no_send)
+                label = f"operator {by} option probe " + ("approve" if approve is not None else
+                                                          "revoke" if revoke else "clear_no_send")
+                if clear_no_send is not None:
+                    r = lane["record"]
+                    label += (f" {r['ref']} permId {lane['perm_id'] or 'none'} legs {r['long_con_id']}/"
+                              f"{r['short_con_id']}: no order, execution or position")
+                    for table in ("entry_intents", "quarantine"):
+                        db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
+                                   " AND resolved_at IS NULL", (label, at.isoformat(), r["ref"]))
+                self._write_lane(db, new, used, locked, label, at)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
         return new
 
     def _clean_boundary(self, db: Any, by: str, decl: dict[str, Any], action: dict[str, Any],
@@ -1012,3 +1283,20 @@ def make_order_store(config: object) -> SqliteOrderStore:
 
 
 __all__ = ["OrderRecord", "SendRefused", "SqliteOrderStore", "make_order_store"]
+
+
+def read_option_probe(path: str | Path) -> dict[str, Any]:
+    """Operator status read: the option lane with used / locked, opened read-only
+    (sqlite mode=ro, never creates or writes the file)."""
+    from stock_agent.ibkr import option_probe
+
+    db = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
+    try:
+        r = db.execute("SELECT state, used, locked FROM option_probe WHERE id=1").fetchone()
+    except sqlite3.OperationalError:      # a DB from before the option lane existed
+        r = None
+    finally:
+        db.close()
+    if r is None:
+        return dict(option_probe.fresh_state(), used=0, locked=0)
+    return dict(option_probe.load(r[0]), used=int(r[1]), locked=int(r[2]))
