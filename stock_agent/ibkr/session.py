@@ -15,6 +15,7 @@ with ready=False and a reason. Sources:
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import logging
 import os
@@ -40,6 +41,20 @@ ACCOUNT_PROOF_TTL_S = ACCOUNT_MAX_AGE.total_seconds()
 _REDUCING_OK = frozenset({"degraded", "unverified"})
 HEALTH_CLIENT_ID = 90  # reserved by gateway ops for the health probe
 _TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+_TRANSPORT_ERRNO = frozenset({errno.ECONNREFUSED, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH})
+
+
+def transport_kind(e: BaseException) -> str:
+    """Risk da1 (3): "transport" only for a known refusal or timeout of the connect itself
+    (ConnectionRefusedError, TimeoutError, OSError ECONNREFUSED/ETIMEDOUT/EHOSTUNREACH/
+    ENETUNREACH); anything else (an SDK, parse, identity or permission error) is "other"."""
+    if isinstance(e, (ConnectionRefusedError, TimeoutError)):
+        return "transport"
+    if type(e) is OSError and e.errno in _TRANSPORT_ERRNO:
+        return "transport"
+    return "other"
 
 
 @dataclass(frozen=True)
@@ -146,6 +161,7 @@ class IbkrSession:
         self.connection_generation = 0
         self.reconciled_generation = -1
         self.upstream_lost = False
+        self.connect_failure: str | None = None   # risk da1 (3): "transport" | "other" | None
         self.account: str | None = None
         self.is_paper_account: bool | None = None
         self.status_reason: str | None = "not connected yet"
@@ -530,6 +546,7 @@ class IbkrSession:
                 self._gate_reason = problem
                 return
             s = self.settings
+            self.connect_failure = None
             for cb in self.on_connecting:
                 cb()
             try:
@@ -540,13 +557,16 @@ class IbkrSession:
                 )
             except Exception as e:  # noqa: BLE001 - 502/326/timeouts: retry later, never crash
                 self._failures += 1
+                self.connect_failure = transport_kind(e)
                 self.status_reason = f"connect failed ({type(e).__name__}: {e})"[:300]
                 self._safe_disconnect()
                 return
             if not self.connected():
                 self._failures += 1
+                self.connect_failure = "other"         # unverified: not transport-only
                 self.status_reason = "connect returned without a live socket"
                 return
+            self.connect_failure = None
             self._failures = 0
             self.upstream_lost = False
             self._bump("connected; validating account")

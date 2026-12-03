@@ -300,6 +300,25 @@ def _strict_list(got: Any, what: str) -> list[Any]:
                       path=f"ibkr:{what}")
 
 
+
+# Every IB event the bootstrap / probe coherence window counts (risk (1), lead R4).
+INVENTORY_EVENTS = ("openOrderEvent", "orderStatusEvent", "execDetailsEvent", "commissionReportEvent",
+                    "positionEvent", "updatePortfolioEvent")
+
+
+def _attached(ev: Any, handler: Any) -> bool:
+    """True when ``handler`` (None: any handler) is attached to ``ev`` (eventkit's ``in``,
+    or a plain ``handlers`` list)."""
+    if handler is None:
+        try:
+            return len(ev) > 0
+        except TypeError:
+            return bool(getattr(ev, "handlers", None))
+    try:
+        return handler in ev
+    except TypeError:
+        return handler in (getattr(ev, "handlers", None) or [])
+
 class IbkrClient:
     """BROKER=ibkr. Construct with `ib=None` for a lazy real ib_async.IB."""
 
@@ -376,11 +395,17 @@ class IbkrClient:
         self._interlock_armed = False                           # this process wrote "running"
         self._interlock_nonce: str | None = None                # ... with this nonce (own_running)
         self._bootstrap_pending: dict[str, Any] | None = None   # a CLEARED/CLEAN record to re-prove
-        self._proof_dispatched = False            # T3: the first proof request of this admission went out
+        self._proof_dispatched = False            # T3: the first bootstrap proof request went out
+        self._proof_marked = False                # risk da1 (1): the proof-in-progress record is written
         self._armed_gen: int | None = None        # the connection generation the admission proved
         self._epoch_armed = False                 # armed by a full proof of a never-admitted epoch
         self._arm_gen_bound = False               # pre-probe: every write needs the armed generation
         self._armed_from: str | None = None       # the record state the first arm proved (CLEARED/CLEAN)
+        self._proof_rec: dict[str, Any] | None = None   # risk da1 (1): the proof-in-progress record
+        self._probe_sent = False
+        self._probe_gen: int | None = None                  # risk R1: the probe went out; any later generation holds
+        self._post_probe_hold: str | None = None
+        self._hooks_missing: str | None = None    # lead R4: a relied-on IB event missing / not attached
         self._sig = 0                             # coherence: every order/position/execution/portfolio event
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
         self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
@@ -405,11 +430,13 @@ class IbkrClient:
             ev = getattr(ib, name, None)
             if ev is not None:
                 ev += handler
-        for name in ("openOrderEvent", "orderStatusEvent", "execDetailsEvent", "commissionReportEvent",
-                     "positionEvent", "updatePortfolioEvent"):
+        for name in INVENTORY_EVENTS:
             ev = getattr(ib, name, None)
-            if ev is not None:
+            try:
                 ev += self._on_signal
+            except Exception:  # noqa: BLE001 - absent or not attachable: _hook_gaps reports it
+                pass
+        self._hooks_missing = self._hook_gaps()
         self.session.on_reconciled(self._on_reconciled_admission)
 
     # ------------------------------------------------------------ lifecycle (INTERFACES §5)
@@ -438,7 +465,12 @@ class IbkrClient:
                               f"{rolled}. New entries are at stage 1 with no ticket until an operator "
                               "clear_rollback stage action; exits still go.", "orders-rollback")
         self._arm_interlock()
-        ok = await self.session.connect()      # a reconciled connection runs the admission inline
+        try:
+            ok = await self.session.connect()  # a reconciled connection runs the admission inline
+        except asyncio.CancelledError:         # risk da1 (1): cancelled after the proof began = HELD
+            if self._bootstrap_pending is not None and self._proof_begun:
+                self._hold_after_dispatch("the start was cancelled after its proof began")
+            raise
         if self._bootstrap_pending is not None:
             await self._admission_transport_failure()
         return ok
@@ -456,15 +488,28 @@ class IbkrClient:
             return
         if self._interlock_hold == "the client is closing":     # a reconnect after a clean close
             self._interlock_hold = None
+        self._hooks_missing = self._hooks_missing or self._hook_gaps()   # lead R4: at connect, too
         rec, why = wil.read_record(path)
         if rec is None:
             try:
                 wil.provision_held(path, why=str(why))
             except Exception as e:  # noqa: BLE001 - still held in-process
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
+        elif rec["state"] in (wil.CLEAN, wil.CLEARED) and (rec.get("proof_started") is not None
+                                                            or self._hooks_missing):
+            why = (self._hooks_missing if rec.get("proof_started") is None else
+                   f"an earlier start proof began at {rec.get('proof_started')} and never finished "
+                   "(hard stop): not retryable")
+            try:
+                wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
+            except Exception as e:  # noqa: BLE001 - still held in-process; a changed record is never overwritten
+                why = f"{why}; the HELD record could not be written ({type(e).__name__})"
+            rec = None                              # page below
         elif rec["state"] in (wil.CLEAN, wil.CLEARED):
             self._bootstrap_pending = rec
             self._proof_dispatched = False
+            self._proof_marked = False
+            self._proof_rec = None
             why = "this process re-proves the account and the epoch before any write"
         else:
             why = wil.read_state(path)[1] or "the write interlock is held"
@@ -591,12 +636,17 @@ class IbkrClient:
         (lead/risk (4): the earlier arm is void; the original 45 min still bound it)."""
         if self._bootstrap_pending is not None:
             return self._admit()
+        if self._probe_sent and self._probe_gen != gen:
+            self._post_probe_lost()
+            return None
         if self._interlock_armed and self._arm_gen_bound and self._armed_gen != gen:
             path = wil.interlock_path(self.orders)
             rec = wil.read_record(path)[0] if path is not None else None
             if rec is not None and rec["state"] == wil.RUNNING and rec["nonce"] == self._interlock_nonce:
                 self._bootstrap_pending = rec
                 self._proof_dispatched = False
+                self._proof_marked = False
+                self._proof_rec = None
                 self._interlock_hold = "the connection changed; this process re-proves before any write"
                 return self._admit()
             self._release_held()
@@ -620,20 +670,73 @@ class IbkrClient:
             return "the epoch is not never-admitted: " + "; ".join(gaps[:4]), {}
         if not (self.settings.account and s.account == self.settings.account and s.is_paper_account is False):
             return "the connected account is not the pinned live account", {}
-        origin = self._armed_from if rec["state"] == wil.RUNNING else rec["state"]
-        if origin != wil.CLEARED:                # Gateway B: the write-mode guards must hold now
-            m = s.marker()
-            if not m.ok:
-                return f"the Gateway health marker is not write-ready ({m.reason or m.kind})", {}
+        if why := self._phase_mode_reason(rec):
+            return why, {}
+        if not self._proof_marked:
+            self._proof_tripwire()
         inv = await self.bootstrap_inventory()
         if not inv.get("ok"):
             return f"this process could not re-prove an empty account ({wil.inventory_text(inv)})", inv
         return None, inv
 
+    @property
+    def _proof_begun(self) -> bool:
+        """Risk da1 (1)/(3): the admission's proof began (its in-progress record was written
+        or a proof request went out): a cancel, close or failure from here is durable HELD."""
+        return self._proof_marked or self._proof_dispatched
+
+    def _proof_tripwire(self) -> None:
+        """Risk da1 (1): a durable proof-in-progress record (same state, new nonce, CAS on
+        the pending record) BEFORE the first broker evidence request of an admission. A
+        process that dies or is cancelled from here on leaves it, and the next start holds.
+        A failed write raises (the connect then holds: nothing was proven)."""
+        rec = self._bootstrap_pending
+        assert rec is not None
+        self._proof_marked = True                     # from here a failure is never transport-only
+        self._proof_rec = wil.cas(wil.interlock_path(self.orders), rec["nonce"], rec["state"],
+                                  expect=rec["state"], proof_started=datetime.now(timezone.utc).isoformat(),
+                                  **({"why": rec["why"]} if "why" in rec else {}))
+        if rec["state"] == wil.RUNNING:               # a pre-probe re-proof keeps owning its record
+            self._interlock_nonce = self._proof_rec["nonce"]
+
+    def _phase_mode_reason(self, rec: dict[str, Any]) -> str | None:
+        """Risk da1 (2), synchronous: the exact Gateway mode for this phase, read now. Bot
+        start A (from cleared_bootstrap, or its re-proof) needs the health marker exactly
+        read_only on a clean, ready session; start B (from clean) needs every write-mode
+        guard (write_mode_reason). Anything else holds."""
+        s = self.session
+        origin = self._armed_from if rec["state"] == wil.RUNNING else rec["state"]
+        if origin == wil.CLEARED:
+            m = s.marker()
+            if m.kind != "stop":
+                return f"bot start A needs the Gateway health marker read_only (it is {m.kind}: {m.reason})"
+            if s._gate_reason or s._blocks or not s.ready:
+                return f"bot start A: the session is not clean and ready ({s.write_reason or s.status_reason})"
+            return None
+        if origin == wil.CLEAN:
+            why = s.write_mode_reason(risk_reducing=False)
+            return f"bot start B needs write mode now ({why})" if why else None
+        return f"no admission phase for a {origin} record"
+
+    def _hold_after_dispatch(self, why: str) -> None:
+        """Risk da1 (1): a cancelled or closed admission after the proof began: durable HELD
+        now, synchronously, by CAS on the proof-in-progress record (never a foreign one)."""
+        rec = self._proof_rec or self._bootstrap_pending
+        self._bootstrap_pending = None
+        self._interlock_armed = False
+        self._interlock_hold = why
+        if rec is not None:
+            try:
+                wil.cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"],
+                        why=why[:300], prior=rec["state"])
+            except Exception:  # noqa: BLE001 - the proof_started record (or a foreign one) stays: held
+                logger.exception("IBKR write interlock: HELD not saved after an interrupted proof")
+        self._page_interlock(why)
+
     async def _admit(self) -> None:
         """Run the admission for the pending record; RUNNING by CAS on success, durable HELD
         (CAS, expected prior state + nonce) and a critical page on any failure once the
-        proof began. Never raises."""
+        proof began. Never raises, except that a cancellation propagates (after the hold)."""
         rec = self._bootstrap_pending
         if rec is None:
             return
@@ -642,21 +745,27 @@ class IbkrClient:
         inv: dict[str, Any] = {}
         try:
             why, inv = await self._admission_check(rec)
+        except asyncio.CancelledError:
+            if self._bootstrap_pending is rec and self._proof_begun:
+                self._hold_after_dispatch("the start proof was cancelled after it began")
+            raise
         except Exception as e:  # noqa: BLE001 - unknown = not proven
             why = f"the admission proof failed ({type(e).__name__})"
         if self._bootstrap_pending is not rec:     # closed or replaced meanwhile
             return
         self._bootstrap_pending = None
+        cur = self._proof_rec if self._proof_begun and self._proof_rec is not None else rec
         try:
             if why is None and inv:                 # no await from here to the CAS
                 why = self.bootstrap_coherent(inv)
                 why = why or wil.provenance_expired(rec, datetime.now(timezone.utc))
                 if why is None and (gaps := wil.never_admitted(self._orders_db_path(), rec)):
                     why = "the epoch changed during the proof: " + "; ".join(gaps[:4])
+                why = why or self._phase_mode_reason(rec)       # risk da1 (2): the mode, now
             elif why is None:
                 why = "the admission returned no proof"
             if why is None:
-                self._interlock_nonce = wil.cas(path, rec["nonce"], wil.RUNNING, expect=rec["state"])["nonce"]
+                self._interlock_nonce = wil.cas(path, cur["nonce"], wil.RUNNING, expect=cur["state"])["nonce"]
                 self._interlock_armed = True
                 self._interlock_hold = None
                 self._armed_gen = int(inv["generation"])
@@ -666,7 +775,7 @@ class IbkrClient:
                 logger.warning("IBKR write interlock: %s re-proved by this process; writes armed", rec["state"])
                 return
             self._interlock_armed = False
-            wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
+            wil.cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300], prior=rec["state"])
         except Exception as e:  # noqa: BLE001 - stays held
             why = f"{why or 'admission re-proved'}; the interlock write failed or changed ({type(e).__name__})"
             self._interlock_armed = False          # never overwrites a changed / foreign record
@@ -684,9 +793,12 @@ class IbkrClient:
             return
         s = self.session
         reason = str(s.status_reason or "")
-        transport = (not self._proof_dispatched and not s.connected() and s.account is None
+        # risk da1 (3): positive, typed and phase-tagged only: the session's connect phase
+        # raised a known refusal / timeout (connect_failure == "transport") before any
+        # evidence. Any other exception, or "returned without a live socket", is not.
+        transport = (not self._proof_begun and not s.connected() and s.account is None
+                     and getattr(s, "connect_failure", None) == "transport"
                      and self.settings.problem() is None
-                     and (reason.startswith("connect failed") or reason == "connect returned without a live socket")
                      and wil.provenance_expired(rec, datetime.now(timezone.utc)) is None)
         if transport:
             self._interlock_hold = f"the first start could not reach IBKR ({reason}); retrying, record unchanged"
@@ -697,8 +809,10 @@ class IbkrClient:
         self._bootstrap_pending = None
         why = (f"the start proof could not complete ({reason or 'not reconciled'}); not a retryable "
                "transport-only failure")
+        cur = self._proof_rec if self._proof_begun and self._proof_rec is not None else rec
+        self._interlock_armed = False
         try:
-            wil.cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300],
+            wil.cas(wil.interlock_path(self.orders), cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300],
                     prior=rec["state"])
         except Exception:  # noqa: BLE001 - stays held in-process; a changed record is never overwritten
             logger.exception("IBKR write interlock: HELD not saved (the record changed)")
@@ -742,6 +856,8 @@ class IbkrClient:
 
     async def aclose(self) -> None:
         self._raw_off = True           # a closed client records no more broker evidence
+        if self._bootstrap_pending is not None and self._proof_begun:     # risk da1 (1)
+            self._hold_after_dispatch("the client closed while its start proof was in flight")
         self._bootstrap_pending = None  # a pending admission never completes in a closing client
         # Risk (b): a graceful stop (SIGTERM from systemctl stop/restart or a deploy) is clean
         # when no sell-evidence write failed. Written BEFORE the session close, which the
@@ -918,6 +1034,71 @@ class IbkrClient:
                               "and escalate to the owner.", f"sell-reblocked:{got['ref']}")
         return got
 
+    @property
+    def post_probe_held(self) -> str | None:
+        """Risk R1: why every write is held after a post-probe connection loss (else None)."""
+        self._post_probe_lost()
+        return self._post_probe_hold
+
+    def coverage_epoch(self) -> str | None:
+        """Risk R1: the connection a strict stop proof is valid on (process + generation).
+        A proof stored on another epoch is no proof (a reconnect re-verifies, read-only)."""
+        return f"{id(self.session):x}:{self.session.connection_generation}"
+
+    def _hook_gaps(self) -> str | None:
+        """Lead R4: every IB event the proofs rely on, present on the CURRENT IB object with
+        this client's (or, for errorEvent / disconnectedEvent, the session's) handler
+        attached. Anything missing = no arm, held, critical page."""
+        missing = []
+        hooks = [(n, self._on_signal) for n in INVENTORY_EVENTS] + [
+            ("errorEvent", getattr(self.session, "_on_error", None)),
+            ("disconnectedEvent", getattr(self.session, "_on_disconnected", None))]
+        for name, handler in hooks:
+            try:
+                ev = getattr(self.ib, name, None)
+                if ev is None or handler is None or not _attached(ev, handler):
+                    missing.append(name)
+            except Exception:  # noqa: BLE001 - unknown = missing
+                missing.append(name)
+        return ("the IB API object lacks or did not attach the events the proofs rely on: " + ", ".join(missing)
+                if missing else None)
+
+    def _coverage_lost(self) -> str | None:
+        """Risk R1: strict stop coverage is void at once while the connection is down, the
+        upstream is lost or the current generation is not yet reconciled (no proof is read
+        on such a connection; a reconnect re-verifies read-only)."""
+        s = self.session
+        if not s.connected() or s.upstream_lost or s.reconciled_generation != s.connection_generation:
+            return ("stop coverage unverifiable: the IBKR connection is lost or not yet reconciled "
+                    f"(generation {s.connection_generation})")
+        return None
+
+    def _post_probe_lost(self) -> str | None:
+        """Risk R1, synchronous: once the probe went out, ANY change of the connection
+        generation it was sent on (socket loss, 1100/1101/1102, a reconnect) holds every new
+        write, including replaces and own cancels, for the staffed direct-broker route: a
+        durable HELD (CAS from this process's own RUNNING only) and a critical page. Never
+        cleared in-process; a restart is held too (no post-probe admission in this release)."""
+        if self._post_probe_hold is not None:
+            return self._post_probe_hold
+        s = self.session
+        if not self._probe_sent or (s.connection_generation == self._probe_gen and s.connected()
+                                    and not s.upstream_lost):
+            return None
+        why = (f"the connection changed after the probe (generation {self._probe_gen} -> "
+               f"{self.session.connection_generation}): every write held for the staffed broker route")
+        self._post_probe_hold = self._interlock_hold = why
+        path = wil.interlock_path(self.orders)
+        if path is not None and self._interlock_armed:
+            try:
+                wil.cas(path, str(self._interlock_nonce), wil.HELD, expect=wil.RUNNING, why=why[:300],
+                        prior=wil.RUNNING)
+            except Exception:  # noqa: BLE001 - a changed record is never overwritten; held in-process
+                logger.exception("IBKR write interlock: post-probe HELD not saved")
+        self._interlock_armed = False
+        self._page_interlock(why)
+        return why
+
     def _release_held(self) -> str | None:
         """Risk (9): no automatic or resolve SELL release (and no new write) unless this
         process holds its own RUNNING interlock record, re-read now. Any change holds."""
@@ -1012,6 +1193,16 @@ class IbkrClient:
     async def _resync(self) -> None:
         """After every (re)connect / restore: open orders, completed orders, executions,
         positions, account/portfolio subscription (IBKR restart procedure)."""
+        if self._bootstrap_pending is not None and not self._proof_marked:
+            self._proof_tripwire()      # risk da1 (1): before the first broker evidence request
+        try:
+            await self._resync_reads()
+        except asyncio.CancelledError:
+            if self._bootstrap_pending is not None and self._proof_begun:
+                self._hold_after_dispatch("the start proof was cancelled after it began")
+            raise
+
+    async def _resync_reads(self) -> None:
         await self._refresh_open()
         self._completed_known, self._completed_retry_at = False, None
         await self._load_completed()
@@ -2032,6 +2223,8 @@ class IbkrClient:
                          contract: Any = None, probe: dict[str, Any] | None = None) -> None:
         """No await between this check and the send. An opening write spends its all-in
         cost from the entry permit (refused when it does not fit)."""
+        if why := self._post_probe_lost():          # risk R1: cancels too (no unattended churn)
+            raise BrokerError("guard", f"IBKR {op}: {why}; not sent", path=f"ibkr:{op}")
         if self.session.connection_generation != gen:
             raise BrokerError("guard", f"IBKR connection changed before {op}; not sent", path=f"ibkr:{op}")
         self.session.require_write(op, risk_reducing=risk_reducing)
@@ -2291,6 +2484,8 @@ class IbkrClient:
         want = _price(stop_price)
         if want is None:
             return "the bot has no recorded stop price for the probe position"
+        if why := self._coverage_lost():
+            return why
         loop = asyncio.get_running_loop()
         end = loop.time() + self.PROBE_STOP_WAIT_S
         while True:
@@ -2507,7 +2702,8 @@ class IbkrClient:
             rolled, rows = f"rollback check failed ({type(e).__name__})", []
         why = None
         # risk (3): the durable record is re-read at every write boundary; its RESULT decides
-        held = self._release_held() if op != "cancel" else None
+        held = self._post_probe_lost()       # risk R1: post-probe, cancels are held too
+        held = held or (self._release_held() if op != "cancel" else None)
         if held is None and op != "cancel" and self._interlock_hold:
             held = self._interlock_hold
         if held:
@@ -2532,7 +2728,7 @@ class IbkrClient:
         admits it. A refusal keeps the durable reservation (outcome stays recoverable, never
         silently released). Own exact cancels are exempt (risk-reducing, never new
         exposure)."""
-        why = self._release_held()
+        why = self._post_probe_lost() or self._release_held()
         s = self.session
         cur = s.connection_generation
         if why is None and gen is not None and gen != cur:
@@ -2602,6 +2798,8 @@ class IbkrClient:
         trade = self.ib.placeOrder(contract, order)
         if lane is not None:
             self._arm_gen_bound = False      # the probe is out: no later write is pre-probe
+            self._probe_sent = True          # risk R1: from here any generation loss holds everything
+            self._probe_gen = self.session.connection_generation
         self._note_ids(cid, order_id=trade.order.orderId)
         return trade, cid
 
@@ -3583,6 +3781,10 @@ class IbkrClient:
         return await out if inspect.isawaitable(out) else out
 
     async def what_if(self, body: dict[str, Any]):
+        from stock_agent.ibkr.options_exec_ibkr import option_preview_off
+
+        if why := option_preview_off():           # lead R2: Stage 1 makes no option preview call
+            raise BrokerError("guard", f"{why}; not sent", method="what_if", path="ibkr")
         return await self._need_options("what_if")(body)
 
     async def get_option_contracts(self, underlying: str, **kw: Any) -> list[dict]:

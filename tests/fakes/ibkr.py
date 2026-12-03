@@ -95,6 +95,15 @@ class Event:
     __iadd__ = connect
     __isub__ = disconnect
 
+    def __contains__(self, fn) -> bool:       # eventkit: ``handler in event``
+        return fn in self._handlers
+
+    def __len__(self) -> int:                 # eventkit: number of attached handlers
+        return len(self._handlers)
+
+    def __bool__(self) -> bool:               # an Event object is always present (unlike len)
+        return True
+
     def emit(self, *args) -> None:
         for fn in list(self._handlers):
             out = fn(*args)
@@ -1303,6 +1312,9 @@ class FakeIbkr:
         self.connectedEvent = Event("connectedEvent")
         self.disconnectedEvent = Event("disconnectedEvent")
         self.orderStatusEvent = Event("orderStatusEvent")
+        self.openOrderEvent = Event("openOrderEvent")
+        self.positionEvent = Event("positionEvent")
+        self.updatePortfolioEvent = Event("updatePortfolioEvent")
         self.newOrderEvent = Event("newOrderEvent")
         self.execDetailsEvent = Event("execDetailsEvent")
         self.commissionReportEvent = Event("commissionReportEvent")

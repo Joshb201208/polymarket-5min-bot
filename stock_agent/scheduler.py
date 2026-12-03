@@ -306,6 +306,7 @@ class StockAgentScheduler:
         self._broker_epoch_generation: int | None = None
         self._stock_broker_generation: int | None = None
         self._recovered_orders_generation: int | None = None
+        self._probe_monitor_generation: int | None = None   # risk R1: last generation stop-rechecked
         self._broker_recovery_task: asyncio.Task | None = None
         self._broker_recovery_generation: int | None = None
         self._broker_session_notice: str | None = None
@@ -1491,6 +1492,7 @@ class StockAgentScheduler:
                     and snapshot is not None and snapshot.as_of >= session.closes_at
                     and (not session_broker or self._broker_session_block(require_app_sync=False) is None)):
                 await self._evaluate_margin_guard(snapshot, now_et, at_close=True)
+        await self._monitor_probe_stops()
         await self._drive_order_lane(now_et)
         try:
             self._schedule_entry_handoff(now_et)
@@ -1997,6 +1999,28 @@ class StockAgentScheduler:
                 if not task.cancelled() and task.exception() is not None:
                     await self._alert("critical", f"{name} could not persist its outcome",
                                       type(task.exception()).__name__, key=f"job-write:{name}")
+
+    async def _monitor_probe_stops(self) -> None:
+        """Risk R1: the READ-ONLY strict probe-stop monitor. On every new ready broker
+        generation (a reconnect, 1100 -> 1102), in or out of RTH and whether or not the
+        broker is writable, re-verify every filled probe's stop strictly
+        (``engine.recheck_probe_stops``: reads only; a missing, unverifiable or changed stop
+        freezes entries and pages critical). It never sends, cancels or replaces anything;
+        the writes stay held for the staffed broker route."""
+        if not self._session_broker() or self.engine is None or self._shutdown:
+            return
+        generation = self._broker_read_generation()
+        if generation is None or generation == self._probe_monitor_generation:
+            return
+        self._probe_monitor_generation = generation
+        try:
+            async with asyncio.timeout(30):
+                await self.engine.recheck_probe_stops()
+        except Exception as exc:  # noqa: BLE001 - unverified coverage pages; entries stay frozen
+            await self._alert("critical", "IBKR probe stop re-check failed",
+                              f"The read-only stop check after a reconnect failed ({type(exc).__name__}); the "
+                              "probe stop is unverified. New entries are paused; check IBKR now.",
+                              key="ibkr-probe-monitor")
 
     async def _drive_order_lane(self, now: datetime):
         if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:

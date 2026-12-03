@@ -20,6 +20,7 @@ from typing import Any
 
 from stock_agent.broker import BrokerError
 from stock_agent.broker_protocol import WhatIfResult
+from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr.combos import Quote, build_option_order, exercise_args, option_route
 from stock_agent.ibkr.contracts import ConIdCache, ContractError, occ_from_local_symbol, parse_occ
 from stock_agent.ibkr.fills import UNSET_DOUBLE, FillJournal
@@ -110,6 +111,15 @@ def _dec(v: Any) -> Decimal | None:
     except InvalidOperation:
         return None
 
+
+
+def option_preview_off() -> str | None:
+    """Lead R2 (Friday ships Stage 1 only): ZERO order-shaped option socket calls. While the
+    release cap is below stage 2, the what-if preview and the permission preview are hard
+    off (no whatIfOrderAsync, no contract build); the permission stays pending."""
+    if entry_fence.STAGE_CAP < 2:
+        return f"option previews are off at release cap stage {entry_fence.STAGE_CAP}"
+    return None
 
 class IbkrOptions:
     def __init__(self, ib: Any, *, account: str | Callable[[], str], client_id: int, store: SqliteOrderStore, journal: FillJournal,
@@ -420,6 +430,8 @@ class IbkrOptions:
         return PERMITTED
 
     async def _what_if_permission(self, body: dict[str, Any]) -> tuple[str, int, str]:
+        if why := option_preview_off():           # lead R2: no order-shaped socket call at Stage 1
+            return PENDING, 0, why
         try:
             contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
                                                        quotes=await self._quotes_for(body))
@@ -574,6 +586,8 @@ class IbkrOptions:
 
     async def what_if(self, body: dict[str, Any]) -> WhatIfResult:
         """Margin/commission preview. Never transmits: whatIf is asserted on the order."""
+        if why := option_preview_off():           # lead R2: refused before any build or socket call
+            raise BrokerError("guard", f"{why}; not sent", method="what_if", path="ibkr")
         contract, order = await build_option_order(self.ib, self.cache, body, account=self.account,
                                                    quotes=await self._quotes_for(body))
         self._refuse_dark_route(str(contract.exchange), "what_if")

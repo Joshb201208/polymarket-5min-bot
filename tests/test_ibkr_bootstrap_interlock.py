@@ -225,9 +225,35 @@ def dress(tmp_path, monkeypatch, capsys):
     return go
 
 
-def _boot(data, *, tweak=None):
-    """The bot's first production start on that data dir (same pin and endpoint)."""
+_PHASE: dict[str, tuple] = {}
+
+
+def _phase_marker(data) -> None:
+    """Risk da1 (2) / lead ruling 4 Dec: the phase-correct Gateway marker for a start. A start
+    from cleared_bootstrap (Gateway A) runs read_only; any other start (Gateway B) runs
+    write_enabled. Only a marker this harness owns is changed (the fixture default or its own
+    last write, unmodified since); a marker a test wrote itself stays as written."""
+    mp = Path(_MARKER["path"])
+    seen = (mp.read_text(), mp.stat().st_mtime_ns)
+    last = _PHASE.get(str(mp))
+    if not (seen == last if last is not None else seen[0] == "write_enabled\n"):
+        return
+    try:
+        state = json.loads((data / (DB + ".write-interlock")).read_text()).get("state")
+    except (OSError, ValueError, AttributeError):
+        state = None
+    mp.write_text("read_only\n" if state == wil.CLEARED else "write_enabled\n")
+    _PHASE[str(mp)] = (mp.read_text(), mp.stat().st_mtime_ns)
+
+
+def _boot(data, *, tweak=None, marker: str | None = None, must_connect: bool = True):
+    """The bot's first production start on that data dir (same pin and endpoint), on the
+    phase-correct Gateway marker (A read_only, B write_enabled) unless ``marker`` forces one."""
     async def go():
+        if marker is None:
+            _phase_marker(data)
+        else:
+            Path(_MARKER["path"]).write_text(marker)
         ib, c = make()
         ib.now = datetime.now(timezone.utc)
         c.clock = lambda: ib.now
@@ -236,7 +262,8 @@ def _boot(data, *, tweak=None):
             tweak(ib)
         c.orders = SqliteOrderStore(data / DB)
         seen = _alerts(c)
-        assert await c.connect()
+        ok = await c.connect()
+        assert ok or not must_connect
         return ib, c, seen
     return go()
 

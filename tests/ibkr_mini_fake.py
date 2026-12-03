@@ -27,6 +27,15 @@ class Event:
         self.handlers.remove(h)
         return self
 
+    def __contains__(self, h) -> bool:
+        return h in self.handlers
+
+    def __len__(self) -> int:
+        return len(self.handlers)
+
+    def __bool__(self) -> bool:
+        return True
+
     def emit(self, *a):
         for h in list(self.handlers):
             h(*a)

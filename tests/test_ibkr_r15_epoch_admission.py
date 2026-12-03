@@ -342,13 +342,24 @@ def test_order_gate_uses_the_release_held_result(tmp_path, dress):
 
 
 def test_a_hold_after_the_durable_save_stops_the_sell_before_placeorder(tmp_path, dress):
-    """Risk (3): the record is replaced with HELD after _record_intent's durable save."""
+    """Risk (3): the record is replaced with HELD after _record_intent's durable save (on
+    start B: start A runs read_only and closes CLEAN first, risk da1 (2))."""
+    from tests.test_ibkr_bootstrap_interlock import _phase_marker
+
     data = _epoch(tmp_path)
     assert dress(data)[0] == 0
+
+    async def a():
+        _ib, c, _s = await _boot(data)
+        assert c._interlock_armed
+        await c.aclose()
+        c.orders.close()
+    run(a())
 
     async def go():
         from tests.test_ibkr_equity import own_lot
 
+        _phase_marker(data)
         ib, c = make()
         ib.now = datetime.now(timezone.utc)
         ib.positions = []

@@ -870,11 +870,35 @@ class ExecutionEngine:
                     continue
                 if it.status == IntentStatus.QUEUED:
                     continue
-                if not self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id)):
+                proof = self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id))
+                if not proof or not self._probe_proof_current(proof):
                     out.append(it)
             return out
         except Exception:  # noqa: BLE001 - unknown = frozen
             return [None]  # type: ignore[list-item]
+
+    def _coverage_epoch(self) -> str | None:
+        """Risk R1: the broker connection a strict stop proof is valid on. The IBKR client's
+        ``coverage_epoch()`` (process + generation), else its ``connection_generation``;
+        None for a broker with neither (its proofs never expire by connection)."""
+        fn = getattr(self.broker, "coverage_epoch", None)
+        try:
+            if callable(fn):
+                v = fn()
+                return None if v is None else str(v)
+        except Exception:  # noqa: BLE001 - unknown = a new epoch (re-verify)
+            return "unknown"
+        gen = getattr(self.broker, "connection_generation", None)
+        return str(gen) if type(gen) is int else None
+
+    def _probe_proof_current(self, proof: Any) -> bool:
+        """Risk R1: the durable proof KV never short-circuits verification after the
+        connection changed: a proof recorded on another epoch (or without one, when the
+        broker has epochs) is no proof; the next cycle re-verifies strictly, read-only."""
+        epoch = self._coverage_epoch()
+        if epoch is None:
+            return True
+        return isinstance(proof, dict) and proof.get("epoch") == epoch
 
     async def recheck_probe_stops(self) -> None:
         """Every cycle (and so on every boot): an unproven probe with a fill is re-verified
@@ -948,6 +972,7 @@ class ExecutionEngine:
         recorded durably; anything else freezes entries and pages (repeated every cycle and
         every boot until proven). A broker without the strict proof never proves it."""
         verify = getattr(self.broker, "verify_probe_stop", None)
+        epoch = self._coverage_epoch()          # taken BEFORE the read: a change during it re-verifies
         try:
             meta = self.ledger.open_position_meta(symbol)
             stop = None if meta is None else meta.stop_price
@@ -956,7 +981,8 @@ class ExecutionEngine:
             why = f"the stop could not be verified ({type(e).__name__})"
         if why is None:
             try:
-                self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol})
+                self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
+                                                          "epoch": epoch})
                 return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"
