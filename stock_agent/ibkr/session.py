@@ -31,6 +31,17 @@ from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE, MarkerState, mark
 from stock_agent.ibkr.errors import CONNECTIVITY_LOST, CONNECTIVITY_RESTORED
 from stock_agent.margin_capacity import ACCOUNT_MAX_AGE
 
+
+def exc_name(e: BaseException) -> str:
+    """Security S-E2: an exception for status / pages / disk: the class name (plus the errno
+    name of an OSError), never its text (which can carry account ids, balances, orders)."""
+    name = type(e).__name__
+    if isinstance(e, BrokerError):               # our own typed tags, not free text
+        return " ".join(x for x in (name, str(getattr(e, "kind", "") or ""), str(getattr(e, "path", "") or "")) if x)
+    if isinstance(e, OSError) and e.errno is not None:
+        name += f" {errno.errorcode.get(e.errno, e.errno)}"
+    return name
+
 logger = logging.getLogger(__name__)
 
 LOCALHOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -153,6 +164,7 @@ class IbkrSession:
         # stream proof): each returns why entries are not proven, or None.
         self.entry_evidence: list[Callable[[], str | None]] = []
         self.on_connecting: list[Callable[[], None]] = []   # before each connectAsync
+        self.on_bump: list[Callable[[], None]] = []   # risk R1 (a): synchronously at every generation change
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         self.settings = settings
         self._sleep = sleep
@@ -277,6 +289,11 @@ class IbkrSession:
         self.status_reason = reason
         if self._wake is not None:
             self._wake.set()
+        for cb in list(self.on_bump):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001 - a hook never breaks the event handler
+                logger.exception("IBKR generation hook failed")
 
     # ------------------------------------------------------------ guards
 
@@ -402,6 +419,11 @@ class IbkrSession:
         if key in self._marker_alerted:
             return
         self._marker_alerted.add(key)
+        from stock_agent.logging_setup import redact_text      # security S-E2: scrub before log + alert
+
+        acct = (self.settings.account,) if getattr(self.settings, "account", None) else ()
+        title = redact_text(str(title), secrets=acct, include_config_secrets=True)
+        body = redact_text(str(body), secrets=acct, include_config_secrets=True)
         logger.critical("%s: %s", title, body)
         if self.alert is not None:
             try:
@@ -558,7 +580,7 @@ class IbkrSession:
             except Exception as e:  # noqa: BLE001 - 502/326/timeouts: retry later, never crash
                 self._failures += 1
                 self.connect_failure = transport_kind(e)
-                self.status_reason = f"connect failed ({type(e).__name__}: {e})"[:300]
+                self.status_reason = f"connect failed ({exc_name(e)})"[:300]
                 self._safe_disconnect()
                 return
             if not self.connected():
@@ -614,7 +636,7 @@ class IbkrSession:
             for cb in list(self._resync_cbs):
                 await asyncio.wait_for(cb(), timeout=self.settings.request_timeout * 2)
         except Exception as e:  # noqa: BLE001
-            self.status_reason = f"resync failed ({type(e).__name__}: {e})"[:300]
+            self.status_reason = f"resync failed ({exc_name(e)})"[:300]
             return
         if gen == self.connection_generation and self.connected() and not self.upstream_lost:
             self.reconciled_generation = gen

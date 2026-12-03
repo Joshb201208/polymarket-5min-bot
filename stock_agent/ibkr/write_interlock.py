@@ -143,6 +143,9 @@ def read_state(path: Path) -> tuple[str | None, str | None]:
     if rec is None:
         return None, why
     state = rec["state"]
+    if rec.get("proof_started") is not None:     # security S-E1: an interrupted start proof
+        return state, (f"an earlier start proof began at {rec.get('proof_started')} and never finished "
+                       "(hard stop): not retryable")
     if state == CLEAN:
         return CLEAN, None
     if state == FAULT:
@@ -202,6 +205,11 @@ def cas(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **
     if rec is None or rec["nonce"] != nonce or rec["state"] not in want:
         raise RuntimeError(f"the write interlock changed ({why or 'another record or state'})")
     carried = {k: rec[k] for k in CARRY if k in rec}
+    if rec.get("proof_started") is not None:     # security S-E1: never laundered back to a clear
+        if state in (CLEAN, CLEARED):
+            raise RuntimeError("a record with a start proof in progress never returns to clean or cleared")
+        if state in (HELD, FAULT):
+            carried["proof_started"] = rec["proof_started"]      # kept for audit
     for k in IMMUTABLE:
         if k in extra and k in carried and extra[k] != carried[k]:
             raise RuntimeError(f"the interlock {k} is immutable within an epoch")

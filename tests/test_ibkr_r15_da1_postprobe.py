@@ -310,29 +310,42 @@ def test_r1_same_generation_is_not_re_read(world, tmp_path, monkeypatch):
     assert calls["verify"] == ["SPYX"] and writes == []
 
 
-def test_r1_the_scheduler_monitor_runs_once_per_generation_whatever_rth_or_writable():
+def test_r1_the_scheduler_monitor_runs_per_generation_event_and_60s_whatever_rth_or_writable(monkeypatch):
+    """Risk (c) on e5d4bce: no memoised pass for the whole generation. Re-check on each new
+    ready generation, when the broker's event mark moved, and at least every 60 s."""
+    import time as systime
+
     from stock_agent.scheduler import StockAgentScheduler
 
     seen, alerts = [], []
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(systime, "monotonic", lambda: clock["t"])
 
-    async def recheck():
-        seen.append(fake.gen)
+    async def recheck(refresh=False):
+        seen.append((fake.gen, refresh))
 
     async def alert(*a, **k):
         alerts.append(a)
 
-    fake = SimpleNamespace(gen=7, _shutdown=False, _probe_monitor_generation=None,
+    fake = SimpleNamespace(gen=7, _shutdown=False, _probe_monitor_generation=None, _probe_monitor_at=None,
+                           _probe_monitor_mark=None, PROBE_MONITOR_REFRESH_S=60.0, mark=0,
                            engine=SimpleNamespace(recheck_probe_stops=recheck), _alert=alert)
+    fake.broker = SimpleNamespace(post_probe_hold_reason=None, probe_event_mark=lambda: fake.mark)
     fake._session_broker = lambda: True
     fake._broker_read_generation = lambda: fake.gen               # ready; writable is NOT consulted
     mon = StockAgentScheduler._monitor_probe_stops
     run(mon(fake))
-    run(mon(fake))
+    run(mon(fake))                                                # same gen, no event, < 60 s: no read
+    assert seen == [(7, True)]
+    clock["t"] += 61
+    run(mon(fake))                                                # same gen, 61 s later: re-read
+    fake.mark = 1
+    run(mon(fake))                                                # an order/fill/position event: early
     fake.gen = 8
     run(mon(fake))
-    assert seen == [7, 8] and alerts == []
+    assert seen == [(7, True)] * 3 + [(8, True)] and alerts == []
 
-    async def boom():
+    async def boom(refresh=False):
         raise TimeoutError("no answer (test)")
     fake.engine.recheck_probe_stops, fake.gen = boom, 9
     run(mon(fake))

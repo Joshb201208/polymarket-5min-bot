@@ -3,6 +3,7 @@ import inspect
 import logging
 import math
 import sqlite3
+import time as _systime
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -307,6 +308,8 @@ class StockAgentScheduler:
         self._stock_broker_generation: int | None = None
         self._recovered_orders_generation: int | None = None
         self._probe_monitor_generation: int | None = None   # risk R1: last generation stop-rechecked
+        self._probe_monitor_at: float | None = None          # risk (c): monotonic time of the last re-check
+        self._probe_monitor_mark: object = None              # risk (c): broker event mark at that re-check
         self._broker_recovery_task: asyncio.Task | None = None
         self._broker_recovery_generation: int | None = None
         self._broker_session_notice: str | None = None
@@ -2000,27 +2003,60 @@ class StockAgentScheduler:
                     await self._alert("critical", f"{name} could not persist its outcome",
                                       type(task.exception()).__name__, key=f"job-write:{name}")
 
+    PROBE_MONITOR_REFRESH_S = 60.0     # risk (c): hard max between read-only re-checks
+
     async def _monitor_probe_stops(self) -> None:
-        """Risk R1: the READ-ONLY strict probe-stop monitor. On every new ready broker
-        generation (a reconnect, 1100 -> 1102), in or out of RTH and whether or not the
-        broker is writable, re-verify every filled probe's stop strictly
-        (``engine.recheck_probe_stops``: reads only; a missing, unverifiable or changed stop
-        freezes entries and pages critical). It never sends, cancels or replaces anything;
-        the writes stay held for the staffed broker route."""
+        """Risk R1 / (a) / (c): the READ-ONLY strict probe-stop monitor, every tick, in or
+        out of RTH, writable or not. A post-probe hold pages critical every tick (alert
+        dedupe/rate limit applies). While the broker is down every filled probe's proof is
+        invalidated (entries frozen) and pages: coverage is unverified, never skipped.
+        When up, every filled probe is re-verified strictly (``engine.recheck_probe_stops
+        (refresh=True)``: reads only) on each new ready generation, when the broker's
+        order/fill/position event mark moved, and at least every PROBE_MONITOR_REFRESH_S
+        (``time.monotonic``). It never sends, cancels or replaces anything."""
         if not self._session_broker() or self.engine is None or self._shutdown:
             return
+        held = getattr(self.broker, "post_probe_hold_reason", None)
+        if isinstance(held, str) and held:
+            await self._alert("critical", "IBKR probe: connection changed, all writes held", held,
+                              key="ibkr-post-probe-held")
         generation = self._broker_read_generation()
-        if generation is None or generation == self._probe_monitor_generation:
+        if generation is None:
+            self._probe_monitor_generation = None
+            invalidate = getattr(self.engine, "invalidate_probe_proofs", None)
+            try:
+                n = invalidate("IBKR is down; the stop cannot be verified") if callable(invalidate) else 0
+            except Exception:  # noqa: BLE001 - unknown = page
+                n = 1
+            if n:
+                await self._alert("critical", "IBKR probe stop unverified: broker down",
+                                  "IBKR is disconnected, so the filled probe's stop cannot be verified. New "
+                                  "entries are paused; no write is queued for the reconnect. Check IBKR now.",
+                                  key="ibkr-probe-monitor-down")
             return
-        self._probe_monitor_generation = generation
+        mark_fn = getattr(self.broker, "probe_event_mark", None)
+        try:
+            mark = mark_fn() if callable(mark_fn) else None
+        except Exception:  # noqa: BLE001 - unknown = re-check
+            mark = object()
+        now = _systime.monotonic()
+        due = (generation != self._probe_monitor_generation or mark != self._probe_monitor_mark
+               or self._probe_monitor_at is None or now - self._probe_monitor_at >= self.PROBE_MONITOR_REFRESH_S)
+        if not due:
+            return
+        self._probe_monitor_generation, self._probe_monitor_at = generation, now
         try:
             async with asyncio.timeout(30):
-                await self.engine.recheck_probe_stops()
+                await self.engine.recheck_probe_stops(refresh=True)
         except Exception as exc:  # noqa: BLE001 - unverified coverage pages; entries stay frozen
             await self._alert("critical", "IBKR probe stop re-check failed",
-                              f"The read-only stop check after a reconnect failed ({type(exc).__name__}); the "
-                              "probe stop is unverified. New entries are paused; check IBKR now.",
+                              f"The read-only stop check failed ({type(exc).__name__}); the probe stop is "
+                              "unverified. New entries are paused; check IBKR now.",
                               key="ibkr-probe-monitor")
+        try:                                    # our own reads' events do not re-trigger
+            self._probe_monitor_mark = mark_fn() if callable(mark_fn) else None
+        except Exception:  # noqa: BLE001
+            self._probe_monitor_mark = object()
 
     async def _drive_order_lane(self, now: datetime):
         if self._session_broker() and self._broker_session_block(require_app_sync=False) is not None:

@@ -1207,6 +1207,9 @@ class _FakeClient:
         self._ib = ib
         self._next_req = 9000
         self.active_summaries: set[int] = set()
+        from tests.ibkr_mini_fake import Conn
+
+        self.conn = Conn()                   # ib_async Client.conn: every API byte goes through sendMsg
 
     @property
     def clientId(self) -> int:              # ib_async: Client.clientId of this socket
@@ -1432,6 +1435,11 @@ class FakeIbkr:
             self.errors.append((-1, 502, "Couldn't connect to TWS."))
             self.errorEvent.emit(-1, 502, "Couldn't connect to TWS. Confirm that API is enabled.", None)
             raise ConnectionRefusedError(f"Connect call failed ('{host}', {port})")
+        conn = self.client.conn              # TCP up; ib_async sends the API handshake first
+        conn.open = True
+        conn.sendMsg(b"API\0v100..176")
+        if not conn.open:
+            raise TimeoutError("apiStart not received (synthetic)")
         if any(c.client_id == clientId for c in gw.clients):
             self.errors.append((-1, 326, "client id in use"))
             self.errorEvent.emit(-1, 326, "Unable to connect as the client id is already in use. "
@@ -1468,6 +1476,7 @@ class FakeIbkr:
         return asyncio.run(self.connectAsync(*args, **kw))
 
     def disconnect(self) -> None:
+        self.client.conn.open = False
         self._drop()
 
     def isConnected(self) -> bool:

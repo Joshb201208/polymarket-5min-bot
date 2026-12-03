@@ -132,7 +132,7 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
         assert "holder" not in dir() or "ib" not in holder  # never built an IB, never connected
     elif mode != "fresh" and mode != "existing" and mode != "allow_live_env":
         bad = {"timeout_refusal": '"check": "refusal.buy"', "fault_refusal": "not a guard refusal",
-               "holding": '"check": "positions"', "executions_none": "reqExecutions gave no list answer",
+               "holding": '"check": "positions"', "executions_none": "BrokerError timeout ibkr:reqExecutions",
                "unproven_account": '"check": "account.download"'}[mode]
         fails = [ln for ln in out.splitlines() if '"ok": false' in ln]
         assert "RESULT FAIL" in out and rc == 1 and any(bad in ln for ln in fails), fails

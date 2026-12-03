@@ -296,15 +296,32 @@ def _interlock_status(store: Any) -> dict[str, Any]:
     return {"state": state, "held": why, "entry_freezes": frozen}
 
 
+def _offline_refusal(client: Any, action: str) -> None:
+    """Security S-E1 (lead: every offline verb): refuse while the write interlock reports a
+    hold reason or carries an interrupted start proof (proof_started)."""
+    from stock_agent.ibkr import write_interlock as wil
+
+    path = wil.interlock_path(client.orders)
+    if path is None:
+        raise Precondition(f"{action} refused: no persistent orders DB")
+    state, why = wil.read_state(path)
+    rec = wil.read_record(path)[0]
+    if why is not None or rec is None or rec.get("proof_started") is not None:
+        raise Precondition(f"{action} refused: the write interlock is {state or 'held'} "
+                           f"({why or 'a start proof is in progress'}); nothing changed")
+
+
 async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
                say: Callable[..., None] = lambda *a, **k: None) -> tuple[int, Any]:
+    if args.action in OFFLINE and args.action != "clear-entry-freeze":   # that one always refuses
+        _offline_refusal(client, args.action)
     if args.action == "approve-probe":
         from stock_agent.ibkr import write_interlock as wil
 
         path = wil.interlock_path(client.orders)
         state, why = wil.read_state(path) if path is not None else (None, "no persistent orders DB")
         rec = wil.read_record(path)[0] if path is not None else None
-        if state != wil.CLEAN or rec is None:
+        if state != wil.CLEAN or why is not None or rec is None or rec.get("proof_started") is not None:
             raise Precondition(f"approve-probe refused: the write interlock is {state or 'held'} ({why}); the "
                                "bootstrap must be cleared and re-proved by a first start first")
         from datetime import datetime, timezone
@@ -388,7 +405,7 @@ def _build_client(config: Any) -> Any:  # pragma: no cover - production wiring (
 
 
 def _build_settings(config: Any) -> Any:  # pragma: no cover - production wiring
-    from stock_agent.ibkr.settings import IbkrSettings
+    from stock_agent.ibkr.session import IbkrSettings      # security S-E3: the class _status reads
 
     return IbkrSettings.from_config(config)
 

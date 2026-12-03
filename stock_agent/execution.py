@@ -871,6 +871,8 @@ class ExecutionEngine:
                 if it.status == IntentStatus.QUEUED:
                     continue
                 proof = self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id))
+                if isinstance(proof, dict) and proof.get("settled"):
+                    continue                    # proven flat + terminal + no stray SELL: no share left
                 if not proof or not self._probe_proof_current(proof):
                     out.append(it)
             return out
@@ -895,15 +897,55 @@ class ExecutionEngine:
         """Risk R1: the durable proof KV never short-circuits verification after the
         connection changed: a proof recorded on another epoch (or without one, when the
         broker has epochs) is no proof; the next cycle re-verifies strictly, read-only."""
+        if isinstance(proof, dict) and proof.get("failed"):
+            return False                        # risk (c): invalidated by a loss / adverse re-check
         epoch = self._coverage_epoch()
         if epoch is None:
             return True
         return isinstance(proof, dict) and proof.get("epoch") == epoch
 
-    async def recheck_probe_stops(self) -> None:
+    def filled_probes(self) -> list[OrderIntent]:
+        """Risk (c): every probe intent that may still hold a share (any fill, not proven
+        settled), proven or not. Unreadable = one synthetic None entry."""
+        try:
+            out = []
+            for it in self.ledger.list_intents(origin=self.PROBE_ORIGIN):
+                if it.status == IntentStatus.QUEUED:
+                    continue
+                if it.status in self._PROBE_DONE_NO_FILL and _f((it.meta or {}).get("filled_qty")) <= 0:
+                    continue
+                proof = self._kv_get(self.PROBE_PROOF_KEY + str(it.client_order_id))
+                if isinstance(proof, dict) and proof.get("settled"):
+                    continue
+                out.append(it)
+            return out
+        except Exception:  # noqa: BLE001 - unknown = frozen
+            return [None]  # type: ignore[list-item]
+
+    def invalidate_probe_proofs(self, why: str) -> int:
+        """Risk (c): a connection loss or adverse event makes every stored stop proof stale
+        IMMEDIATELY (entries freeze until a fresh strict re-verify). Returns how many
+        probes may hold an unverified share."""
+        n = 0
+        for it in self.filled_probes():
+            n += 1
+            ref = "state" if it is None else str(it.client_order_id)
+            if it is not None:
+                try:
+                    self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": it.symbol,
+                                                              "epoch": None, "failed": why})
+                except Exception:  # noqa: BLE001 - the freeze below still holds entries
+                    logger.exception("probe proof invalidation not saved")
+            self._freeze_probe(ref, f"probe {ref} stop unverified: {why}")
+        return n
+
+    async def recheck_probe_stops(self, refresh: bool = False) -> None:
         """Every cycle (and so on every boot): an unproven probe with a fill is re-verified
-        strictly; until proven, entries stay frozen and the page repeats."""
-        pending = self.unproven_probes()
+        strictly; until proven, entries stay frozen and the page repeats. ``refresh``
+        (risk (c): the monitor, at most every 60 s, on order/fill/position events and on each
+        new ready generation) re-verifies PROVEN probes too: a stop that went bad on the
+        same connection invalidates the proof, freezes entries and pages. Read-only."""
+        pending = self.filled_probes() if refresh else self.unproven_probes()
         if not pending:
             return
         for it in pending:
@@ -914,9 +956,30 @@ class ExecutionEngine:
                                  key="probe-stop:state")
             elif _f((it.meta or {}).get("filled_qty")) > 0 or it.status in (IntentStatus.FILLED,
                                                                              IntentStatus.PARTIALLY_FILLED):
-                await self._verify_probe_stop(it.symbol, it.client_order_id)
+                if not await self._probe_settled(it):
+                    await self._verify_probe_stop(it.symbol, it.client_order_id)
             else:
                 self._freeze_probe(it.client_order_id, f"probe {it.client_order_id} outcome unresolved")
+
+    async def _probe_settled(self, it: OrderIntent) -> bool:
+        """Risk (c): a probe stops being monitored ONLY on an exact fresh attributable proof
+        that its share is gone: the intent is terminal, the bot's books show the position
+        closed, and the broker's ``verify_probe_flat`` (fresh all-client orders + fresh
+        positions: no working order of the conId, own long 0) passes. Empty or ambiguous
+        reads are not flat: the stop re-verify (and its page) runs instead."""
+        flat = getattr(self.broker, "verify_probe_flat", None)
+        if flat is None or it.status not in (IntentStatus.FILLED, IntentStatus.CANCELLED, IntentStatus.EXPIRED):
+            return False
+        try:
+            if self.ledger.open_position_meta(it.symbol) is not None:
+                return False
+            if await flat(it.symbol) is not None:
+                return False
+            self._kv_set(self.PROBE_PROOF_KEY + str(it.client_order_id),
+                         {"at": self.now().isoformat(), "symbol": it.symbol, "settled": True})
+            return True
+        except Exception:  # noqa: BLE001 - unknown = not settled
+            return False
 
     async def _send_probe(self, req: OrderRequest, prep: dict[str, Any]
                           ) -> tuple[OrderIntent, BrokerOrder] | ExecResult | None:
@@ -986,6 +1049,11 @@ class ExecutionEngine:
                 return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"
+        try:                                   # risk (c): an adverse re-check kills a stored proof
+            self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
+                                                      "epoch": None, "failed": why})
+        except Exception:  # noqa: BLE001 - the freeze below holds entries
+            logger.exception("probe proof invalidation not saved")
         self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified",
                          f"Probe {ref} filled but {why}. New entries are paused; check IBKR now.",

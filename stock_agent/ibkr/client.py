@@ -63,7 +63,7 @@ from stock_agent.ibkr.mapping import (
     whole_shares,
 )
 from stock_agent.ibkr.ports import FillJournal, LatchDeferred, LatchWalFailed, MemoryOrderStore, OrderStore
-from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, fingerprint
+from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, exc_name, fingerprint
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
@@ -371,6 +371,10 @@ class IbkrClient:
             self._rows.install(ib.wrapper)
             self._install_raw_status(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
+        # risk R1 (a): the post-probe hold fires from the raw loss / generation bump itself
+        self.session.on_bump.append(self._on_generation_bump)
+        # risk (b) on e5d4bce: the proof tripwire at the transport -> SDK-evidence boundary
+        self._boundary_hooked = self._hook_evidence_boundary(ib)
         self.stream.on_recover = lambda: self._reconnect_for_proof("AccountReady true after a loss")
         if getattr(ib, "errorEvent", None) is not None:
             ib.errorEvent += self._on_upstream
@@ -402,6 +406,7 @@ class IbkrClient:
         self._arm_gen_bound = False               # pre-probe: every write needs the armed generation
         self._armed_from: str | None = None       # the record state the first arm proved (CLEARED/CLEAN)
         self._proof_rec: dict[str, Any] | None = None   # risk da1 (1): the proof-in-progress record
+        self._boundary_blocked = False                  # RULING B: the boundary write failed; no API bytes
         self._probe_sent = False
         self._probe_gen: int | None = None                  # risk R1: the probe went out; any later generation holds
         self._post_probe_hold: str | None = None
@@ -465,6 +470,8 @@ class IbkrClient:
                               f"{rolled}. New entries are at stage 1 with no ticket until an operator "
                               "clear_rollback stage action; exits still go.", "orders-rollback")
         self._arm_interlock()
+        if self._bootstrap_pending is not None and not self._proof_marked and not self._boundary_hooked:
+            self._proof_tripwire()             # no SDK boundary hook: conservatively before the connect
         try:
             ok = await self.session.connect()  # a reconciled connection runs the admission inline
         except asyncio.CancelledError:         # risk da1 (1): cancelled after the proof began = HELD
@@ -528,10 +535,60 @@ class IbkrClient:
                                        "clear-entry-freeze --proof after reconciling.")
 
     def _page_interlock(self, why: str) -> None:
+        cancels = ("own cancels are held too" if getattr(self, "_post_probe_hold", None) is not None
+                   else "own cancels still go")
         self.session._say("critical", "IBKR order writes held: write interlock",
-                          f"{why}. No new orders, stops or replaces are sent (own cancels still go; resting "
+                          f"{why}. No new orders, stops or replaces are sent ({cancels}; resting "
                           "stops at IBKR stay). No tool clears this in this release except the bootstrap of a new "
                           "empty epoch (docs/ibkr_operator_actions.md); act at IBKR directly.", "write-interlock")
+
+    def _hook_evidence_boundary(self, ib: Any) -> bool:
+        """Risk RULING B on e5d4bce: THE one place that decides where the start-proof
+        tripwire fires: at a successful TCP connect, BEFORE the first API handshake bytes.
+        It guards the SDK socket's ``sendMsg`` (ib_async ``Client.conn``; the handshake
+        ``API\\0v..`` is its first message on a new socket): with a pending admission, the
+        proof-in-progress record is CAS-written synchronously before any byte goes out; if
+        that write fails, nothing is sent, the socket is dropped and the start holds. True
+        when the seam is verified and hooked; False = the caller writes the tripwire before
+        the whole connect (then no failure is retryable)."""
+        try:
+            conn = getattr(getattr(ib, "client", None), "conn", None)
+            send = getattr(conn, "sendMsg", None)
+            if not callable(send):
+                return False
+
+            def guarded_send(msg: Any, _send: Any = send) -> Any:
+                if not self._boundary_blocked and self._bootstrap_pending is not None and self._proof_rec is None:
+                    self._at_evidence_boundary()
+                if self._boundary_blocked:
+                    self.session._safe_disconnect()     # no API byte without the durable mark
+                    return None
+                return _send(msg)
+            conn.sendMsg = guarded_send
+            return getattr(conn, "sendMsg", None) is guarded_send
+        except Exception:  # noqa: BLE001 - unverifiable seam = tripwire before the connect
+            return False
+
+    def _at_evidence_boundary(self) -> bool:
+        """Synchronous, at the boundary: a pending admission writes its proof-in-progress
+        record; from here any failure, cancel or kill is HELD (never transport-only).
+        False when the record could not be written (the caller sends nothing)."""
+        self._proof_marked = True
+        try:
+            self._proof_tripwire()
+        except Exception:  # noqa: BLE001 - not written: no bytes, durable HELD, no retry
+            logger.exception("IBKR write interlock: proof-in-progress record not written; nothing sent")
+            self._boundary_blocked = True           # this process sends no API byte again
+            self._hold_after_dispatch("the start proof's in-progress record could not be written at the TCP "
+                                      "connect; no API byte was sent and this process will not connect")
+            return False
+        return True
+
+    def _on_generation_bump(self) -> None:
+        """Risk R1 (a): every generation change (1100/1101/1102, socket close, reconnect) runs
+        the post-probe check synchronously in the raw event handler: durable HELD + page now."""
+        if self._probe_sent:
+            self._post_probe_lost()
 
     def _on_signal(self, *_a: Any) -> None:
         self._sig += 1
@@ -587,7 +644,7 @@ class IbkrClient:
                               "probe": st.get("probe") is not None or bool(st.get("probe_used")),
                               "fills": len(self.fills.exec_ids()) if self.fills is not None else 0}
         except Exception as e:  # noqa: BLE001 - unknown = not proven
-            out["error"] = f"{type(e).__name__}: {e}"[:200]
+            out["error"] = exc_name(e)[:200]
             out["ok"] = False
             return out
         out["generation_after"] = self.session.connection_generation
@@ -674,6 +731,8 @@ class IbkrClient:
             return why, {}
         if not self._proof_marked:
             self._proof_tripwire()
+        if self._proof_rec is None:
+            return "the proof-in-progress record could not be written", {}
         inv = await self.bootstrap_inventory()
         if not inv.get("ok"):
             return f"this process could not re-prove an empty account ({wil.inventory_text(inv)})", inv
@@ -1040,6 +1099,16 @@ class IbkrClient:
         self._post_probe_lost()
         return self._post_probe_hold
 
+    @property
+    def post_probe_hold_reason(self) -> str | None:
+        """The post-probe hold, read without side effects (the scheduler's monitor)."""
+        return self._post_probe_hold
+
+    def probe_event_mark(self) -> int:
+        """Risk (c): moves on every order / fill / position / portfolio event; the monitor
+        re-verifies early when it moved."""
+        return int(self._sig)
+
     def coverage_epoch(self) -> str | None:
         """Risk R1: the connection a strict stop proof is valid on (process + generation).
         A proof stored on another epoch is no proof (a reconnect re-verifies, read-only)."""
@@ -1073,7 +1142,13 @@ class IbkrClient:
                     f"(generation {s.connection_generation})")
         return None
 
-    def _post_probe_lost(self) -> str | None:
+    POST_PROBE_HANDOFF = (
+        "Staffed broker route now (no bot write will follow): at IBKR directly, read the probe "
+        "symbol's position, today's fills and ALL open orders; if the one probe share has no "
+        "working SELL STP GTC, place the privately pre-approved SELL STP GTC instruction ONCE; "
+        "never duplicate an existing stop.")
+
+    def _post_probe_lost(self, force: str | None = None) -> str | None:
         """Risk R1, synchronous: once the probe went out, ANY change of the connection
         generation it was sent on (socket loss, 1100/1101/1102, a reconnect) holds every new
         write, including replaces and own cancels, for the staffed direct-broker route: a
@@ -1082,11 +1157,12 @@ class IbkrClient:
         if self._post_probe_hold is not None:
             return self._post_probe_hold
         s = self.session
-        if not self._probe_sent or (s.connection_generation == self._probe_gen and s.connected()
-                                    and not s.upstream_lost):
+        if force is None and (not self._probe_sent or (s.connection_generation == self._probe_gen
+                                                       and s.connected() and not s.upstream_lost)):
             return None
-        why = (f"the connection changed after the probe (generation {self._probe_gen} -> "
-               f"{self.session.connection_generation}): every write held for the staffed broker route")
+        why = force or (f"the connection changed after the probe (generation {self._probe_gen} -> "
+                        f"{self.session.connection_generation})")
+        why = f"{why}: every write held for the staffed broker route"
         self._post_probe_hold = self._interlock_hold = why
         path = wil.interlock_path(self.orders)
         if path is not None and self._interlock_armed:
@@ -1096,6 +1172,8 @@ class IbkrClient:
             except Exception:  # noqa: BLE001 - a changed record is never overwritten; held in-process
                 logger.exception("IBKR write interlock: post-probe HELD not saved")
         self._interlock_armed = False
+        self.session._say("critical", "IBKR probe: connection changed, all writes held",
+                          f"{why}. {self.POST_PROBE_HANDOFF}", "post-probe-held")
         self._page_interlock(why)
         return why
 
@@ -2492,7 +2570,7 @@ class IbkrClient:
             try:
                 why = await self._probe_stop_proof(symbol, want)
             except Exception as e:  # noqa: BLE001 - unknown = not protected
-                why = f"the stop could not be verified ({type(e).__name__}: {e})"
+                why = f"the stop could not be verified ({exc_name(e)})"
             if why is None or loop.time() >= end:
                 return why
             await asyncio.sleep(self.PROBE_STOP_POLL_S)
@@ -2534,6 +2612,46 @@ class IbkrClient:
             if _dec(mine) != rem:
                 return f"the stop covers {rem:g} but the bot holds {mine:g}"
         return None
+
+    async def verify_probe_flat(self, symbol: str) -> str | None:
+        """Risk (c): None ONLY on an exact fresh proof that the probe's share is gone: on one
+        unchanged connection/contract mark, a fresh all-client open-orders read shows no
+        working order of the conId at all (no stray SELL), a NEWLY requested positions read
+        arrived, the bot's journal explains 0 own shares and the broker's position equals
+        the foreign-only remainder. Anything else (including an empty/absent read) is the
+        reason it is not proven flat."""
+        if why := self._coverage_lost():
+            return why
+        try:
+            await self._started()
+            self.session.require_read("probe flat")
+            contract = await self._stock_contract(symbol)
+            con = int(getattr(contract, "conId", 0) or 0)
+            if not con:
+                return "the contract is not qualified"
+            async with self._write_lock:
+                mark = self._mark(con)
+                snap = await self._refresh_open()
+                live = [t for t in snap if int(getattr(t.contract, "conId", 0) or 0) == con]
+                if live:
+                    return f"{len(live)} order(s) of conId {con} still listed"
+                self._last_positions = None
+                await self.own_held_qty(symbol, con)
+                if self._last_positions is None:
+                    return "no fresh positions read"
+                broker = sum(float(p.position) for p in self._last_positions
+                             if p.account == self.account and getattr(p.contract, "secType", "") == "STK"
+                             and int(getattr(p.contract, "conId", 0) or 0) == con)
+                mine, foreign = self._journal_net(symbol, foreign=False, con=con), self.foreign_net_qty(symbol, con)
+                if self._mark(con) != mark:
+                    return "the contract's orders or fills changed during the proof"
+                if abs(mine) > 1e-9 or abs(broker - foreign) > 1e-9:
+                    return f"IBKR holds {broker:g}; the bot's journal explains {mine:g} own + {foreign:g} foreign"
+            if why := self._coverage_lost():
+                return why
+            return None
+        except Exception as e:  # noqa: BLE001 - unknown = not flat
+            return f"flat not verified ({exc_name(e)})"
 
     def freeze_entries(self, key: str, reason: str) -> None:
         """The engine's freeze (e.g. a filled probe without a verified stop): new trades
@@ -2795,11 +2913,16 @@ class IbkrClient:
             self._record_intent(cid, float(order.totalQuantity), op="submit", sell=sell_res, symbol=req.symbol,
                                 con_id=con)
         self._socket_gate(gen, "submit", risk_reducing=sell)
-        trade = self.ib.placeOrder(contract, order)
-        if lane is not None:
-            self._arm_gen_bound = False      # the probe is out: no later write is pre-probe
-            self._probe_sent = True          # risk R1: from here any generation loss holds everything
-            self._probe_gen = self.session.connection_generation
+        if lane is not None:                 # risk R1 (d): possible admission BEFORE the socket call
+            self._arm_gen_bound = False      # the probe may be out: no later write is pre-probe
+            self._probe_sent = True          # from here any generation loss holds everything
+            self._probe_gen = gen            # the generation the gates passed on, not a later one
+        try:
+            trade = self.ib.placeOrder(contract, order)
+        except BaseException as e:
+            if lane is not None:             # an uncertain probe send: held for the staffed route now
+                self._post_probe_lost(force=f"the probe send raised {type(e).__name__}; its outcome is unknown")
+            raise
         self._note_ids(cid, order_id=trade.order.orderId)
         return trade, cid
 

@@ -158,7 +158,8 @@ class BrokerError(Exception):
         if self.code is not None:
             bits.append(str(self.code))
         tail = " (outcome unknown)" if self.uncertain else ""
-        return f"Alpaca {where}: {'/'.join(bits)}: {self.message}{tail}"
+        who = "IBKR" if str(self.path).startswith("ibkr") else "Alpaca"
+        return f"{who} {where}: {'/'.join(bits)}: {self.message}{tail}"
 
     @property
     def retryable(self) -> bool:
