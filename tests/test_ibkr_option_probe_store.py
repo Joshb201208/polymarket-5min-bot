@@ -1139,24 +1139,57 @@ def test_s2_an_unknown_sidecar_over_an_idle_lane_freezes_until_the_audited_accou
     st = s.option_probe_state()
     assert (st["frozen"], st["status"]) == (1, "hold") and hw(tmp_path)["option_frozen"] == 1
     assert op.m9_lane_freeze_reason(st) and s.fence_rollback() is None
-    v = s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None))
+    uv = s.option_probe_unfreeze_view()                                      # nothing known: no session
+    assert uv == {"hw_view": None, "session": None, "after": None, "evict_client_id": None}
+    with pytest.raises(ValueError, match="owner-attested manual unfreeze"):   # S-R4-2: API-only refused
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None, session=None, after=None))
+    assert s.option_probe_state()["frozen"] == 1
+    v = s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(None, session=None, after=None))
     assert (v["frozen"], v["status"], v["locked"], v["ticket"], v["record"]) == (0, "idle", 1, None, None)
     assert hw(tmp_path)["option_frozen"] == 0 and op.stage_change_allowed(v) and s.fence_rollback() is None
+    assert hw(tmp_path)["option_frozen_clues"] is None
+    assert any("manual unfreeze (U1)" in x and "u1_manual_attested" in x
+               for (x,) in s._db.execute("SELECT label FROM option_probe_log"))
     with pytest.raises(ValueError, match="exhausted"):                      # debit spent: no new ticket
         s.option_probe_operator(by="operator", at=AT, approve=ticket())
 
 
-def uproof(view, *, positions=(), open_trades=(), at=T2):
-    """U1: an UnfreezeProof minted by the hooks from two all-client reads >= 30 s apart."""
-    reads = [hooks.unfreeze_read(view, at=t, account="U0000001", fresh_connection=True,
-                                 complete=dict.fromkeys(hooks.CLEAR_READ_SOURCES, True),
-                                 open_trades=list(open_trades), completed_trades=[], fills=[],
-                                 positions=list(positions)) for t in (T0, T1)]
+_SAY = object()
+
+
+def _reads(view, mint, *, positions, open_trades, t, **extra):
+    return [mint(view, at=x, account="U0000001", fresh_connection=True,
+                 complete=dict.fromkeys(hooks.CLEAR_READ_SOURCES, True), open_trades=list(open_trades),
+                 completed_trades=[], fills=[], positions=list(positions), **extra) for x in t]
+
+
+def uproof(view, *, session, after, positions=(), open_trades=(), at=T2, t=(T0, T1), evict=_SAY):
+    """U1: an API-only UnfreezeProof minted by the hooks from two all-client reads >= 30 s apart."""
+    reads = _reads(view, hooks.unfreeze_read, positions=positions, open_trades=open_trades, t=t)
     return hooks.unfreeze_proof(view, reads, by="operator", at=at, gateway="gateway up; marker run-1",
-                                runner_lock_free=True, evicted_client_id=None if view is None else view["client_id"])
+                                runner_lock_free=True, session=session, after=after,
+                                evicted_client_id=(None if view is None else view["client_id"]) if evict is _SAY
+                                else evict)
+
+
+def muproof(view, *, session, after, finding="no_trade", t=None, at=None):
+    """U1 manual (S-R4-2): the owner-attested unfreeze for a later / unknown session (Day-2 reads)."""
+    t = t or (LA, LB)
+    reads = _reads(view, hooks.manual_unfreeze_read, positions=(), open_trades=(), t=t, underlying_unexplained=0)
+    return hooks.manual_unfreeze_proof(view, reads, by="operator", at=at or LC, gateway="gateway up; marker run-1",
+                                       runner_lock_free=True, session=session, after=after,
+                                       evicted_client_id=None if view is None else view["client_id"],
+                                       attestation=dict(ATTEST, finding=finding))
+
+
+def u1(s, **kw):
+    """The proof built from exactly what the store will check (option_probe_unfreeze_view)."""
+    uv = s.option_probe_unfreeze_view()
+    return uproof(uv["hw_view"], session=uv["session"], after=uv["after"], **kw)
 
 
 def _frozen(tmp_path):
+    """Frozen with NOTHING known (the .hw unlinked): session unknown, manual unfreeze only."""
     s = store(tmp_path)
     for t in ("entry_intents", "quarantine"):                                # an orphan probe M9a trace
         cols = "client_order_id, cost, margin, at" if t == "entry_intents" else "seq, client_order_id, at"
@@ -1170,43 +1203,129 @@ def _frozen(tmp_path):
     return s
 
 
+def _frozen_known(tmp_path, *, sent=False, orphan=False):
+    """S-R4-1 scenario (reviewer 1b): consumed, the DB restored from before the consume and the
+    .hw record lost, then clear_rollback -> frozen, but the .hw send row / ids / conId and the
+    NY session survive as durable frozen clues (mirrored in the .hw)."""
+    s = store(tmp_path)
+    backup(tmp_path)
+    consume(s)
+    if sent:
+        s.option_probe_transition(REF, "sent", at=AT, perm_id=9001)
+    r = restore(tmp_path, s)
+    _tamper(tmp_path, option_record=None)
+    r._db.execute("INSERT INTO entry_intents (client_order_id, cost, margin, at) VALUES (?, ?, ?, ?)",
+                  ("sa-stk-9", "100", "0", AT.isoformat()))                 # a stock intent: never touched
+    if orphan:                                                               # a second probe ref: conflict
+        r._db.execute("INSERT INTO quarantine (seq, client_order_id, at) VALUES (?, ?, ?)",
+                      (1, REF2, AT.isoformat()))
+    r.fence_operator(by="operator", at=AT, clear_rollback=True)
+    assert r.option_probe_state()["frozen"] == 1
+    return r
+
+
+def test_s_r4_1_the_rollback_clear_keeps_durable_frozen_clues_in_the_db_and_the_hw(tmp_path):
+    s = _frozen_known(tmp_path)
+    c = s.option_probe_state()["frozen_clues"]
+    assert c == hw(tmp_path)["option_frozen_clues"]
+    assert (c["had_send"], c["refs"], c["ids"], c["client_ids"], c["session"], c["last_at"]) == \
+        (False, [REF], [[41, 7]], [7], "2026-12-08", AT.isoformat())
+    assert LONG in c["con_ids"]
+    assert any("froze the option probe: clues" in x for (x,) in s._db.execute("SELECT label FROM option_probe_log"))
+    s.fence_operator(by="operator", at=AT, reset_cumulative=True)            # another operator write keeps them
+    assert s.option_probe_state()["frozen_clues"] == c == hw(tmp_path)["option_frozen_clues"]
+    uv = s.option_probe_unfreeze_view()
+    assert uv == {"hw_view": {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": c["con_ids"][0],
+                              "short_con_id": c["con_ids"][1] if len(c["con_ids"]) > 1 else None},
+                  "session": "2026-12-08", "after": AT.isoformat(), "evict_client_id": 7}
+    assert read_option_probe(tmp_path / "orders.sqlite3")["frozen_clues"] == c
+
+
 def test_u1_unfreeze_resolves_every_probe_trace_keeps_the_lock_and_logs_the_proof(tmp_path):
-    s = _frozen(tmp_path)
-    assert REF2 in s.open_intents() and any(q["client_order_id"] == REF2 for q in s.quarantined())
-    proof = uproof(None, positions=[NS(account="U0000001", contract=NS(secType="STK", conId=999, symbol="XYZ"),
-                                       position=100.0)])                   # a stock position is fine
+    s = _frozen_known(tmp_path)
+    assert REF in s.open_intents()
+    proof = u1(s, positions=[NS(account="U0000001", contract=NS(secType="STK", conId=999, symbol="XYZ"),
+                                position=100.0)])                           # a stock position is fine
     v = s.option_probe_operator(by="operator", at=AT, unfreeze=proof)
     assert (v["frozen"], v["status"], v["locked"], v["ticket"]) == (0, "idle", 1, None)
-    assert REF2 not in s.open_intents() and "sa-stk-9" in s.open_intents()  # M9a lifts; stock intents stay
-    assert not any(q["client_order_id"] == REF2 for q in s.quarantined())
-    (label,) = [x for (x,) in s._db.execute("SELECT resolved_by FROM entry_intents WHERE client_order_id=?", (REF2,))]
-    assert "unfreeze (U1)" in label and proof.audit()["read2_digest"] in label
-    assert any("unfreeze (U1)" in x and REF2 in x for (x,) in s._db.execute("SELECT label FROM option_probe_log"))
+    assert REF not in s.open_intents() and "sa-stk-9" in s.open_intents()   # M9a lifts; stock intents stay
+    assert not any(q["client_order_id"] == REF for q in s.quarantined())
+    (label,) = [x for (x,) in s._db.execute("SELECT resolved_by FROM entry_intents WHERE client_order_id=?", (REF,))]
+    assert "unfreeze (U1)" in label and proof.audit()["read2_digest"] in label and "session 2026-12-08" in label
+    assert '"refs": ["%s"]' % REF in label and "-> cleared_no_send" in label   # the clues are audited
+    assert hw(tmp_path)["option_frozen_clues"] is None and v["frozen_clues"] is None
     with pytest.raises(ValueError, match="not frozen"):
         s.option_probe_operator(by="operator", at=AT, unfreeze=proof)
 
 
-def test_u1_unfreeze_refuses_option_positions_a_probe_ref_a_wrong_view_or_a_sidecar_trace(tmp_path, monkeypatch):
-    s = _frozen(tmp_path)
+def test_u1_unfreeze_refuses_a_wrong_view_session_eviction_or_sidecar_trace(tmp_path, monkeypatch):
+    s = _frozen_known(tmp_path)
+    uv = s.option_probe_unfreeze_view()
+    view, kw = uv["hw_view"], {"session": uv["session"], "after": uv["after"]}
     with pytest.raises(ValueError):                                          # any option position: no proof
-        uproof(None, positions=[opt_pos(888, 1.0)])
-    hv = {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": LONG, "short_con_id": SHORT}
-    with pytest.raises(ValueError, match="different ref"):                  # minted for a view the sidecar lacks
-        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(hv))
+        uproof(view, positions=[opt_pos(888, 1.0)], **kw)
+    with pytest.raises(ValueError):                                          # S-R4-1: the clue view is required
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None, **kw))
+    with pytest.raises(ValueError, match="owner-attested manual unfreeze"):   # S-R4-2: a later session
+        s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=uproof(view, t=(LA, LB), at=LC, **kw))
+    with pytest.raises(ValueError, match="owner-attested manual unfreeze"):   # minted for a session it lacks
+        s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=uproof(view, t=(LA, LB), at=LC,
+                                                                      session="2026-12-09", after=None))
+    early = ("2026-12-08T15:58:00+00:00", "2026-12-08T15:58:31+00:00")
+    with pytest.raises(ValueError):                                          # read 1 before the probe's timestamp
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(view, t=early, at=T0, **kw))
+    with pytest.raises(ValueError):                                          # Way 2: clientId 7 not evicted
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(view, evict=8, **kw))
     with pytest.raises(ValueError, match="UnfreezeProof"):
         s.option_probe_operator(by="operator", at=AT, unfreeze=xproof_like())
     monkeypatch.setattr(s, "_lane_gate", lambda db: None)                    # past the mirror check: the
-    for kw in ({"option_perm_id": 5}, {"option_sent_ever": True}):          # unfreeze's own sidecar predicate
+    for k in ({"option_perm_id": 5}, {"option_sent_ever": True}):           # unfreeze's own sidecar predicate
         good = hw(tmp_path)
-        _tamper(tmp_path, **kw)
+        _tamper(tmp_path, **k)
         with pytest.raises(ValueError, match="permId or a send"):
-            s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None))
+            s.option_probe_operator(by="operator", at=AT, unfreeze=u1(s))
         (tmp_path / "orders.sqlite3.hw").write_text(json.dumps(good))
     (tmp_path / "orders.sqlite3.hw").write_text("{not json")
     with pytest.raises(ValueError, match="unreadable"):
-        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None))
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(view, **kw))
     st = s.option_probe_state()
-    assert st["frozen"] == 1 and REF2 in s.open_intents()
+    assert st["frozen"] == 1 and REF in s.open_intents() and st["frozen_clues"]["refs"] == [REF]
+
+
+def test_u1_conflicting_clues_refuse_the_api_unfreeze(tmp_path):
+    s = _frozen_known(tmp_path, orphan=True)
+    assert s.option_probe_state()["frozen_clues"]["refs"] == sorted([REF, REF2])
+    with pytest.raises(ValueError, match="conflict"):
+        s.option_probe_unfreeze_view()
+    view = {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": LONG, "short_con_id": None}
+    with pytest.raises(ValueError, match="conflict"):
+        s.option_probe_operator(by="operator", at=AT,
+                                unfreeze=uproof(view, session="2026-12-08", after=AT.isoformat()))
+    assert s.option_probe_state()["frozen"] == 1
+
+
+def test_u1_had_send_clues_refuse_every_unfreeze_and_the_hw_keeps_them(tmp_path):
+    s = _frozen_known(tmp_path, sent=True)
+    c = s.option_probe_state()["frozen_clues"]
+    assert c["had_send"] is True and c["why"] and hw(tmp_path)["option_frozen_clues"] == c
+    view = {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": LONG, "short_con_id": None}
+    for proof in (uproof(view, session="2026-12-08", after=AT.isoformat()),
+                  muproof(view, session="2026-12-08", after=AT.isoformat())):
+        with pytest.raises(ValueError, match="IBKR"):
+            s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=proof)
+    assert s.option_probe_state()["frozen"] == 1 and hw(tmp_path)["option_frozen_clues"] == c
+
+
+def test_u1_manual_unfreeze_later_session_no_trade_lifts_and_trade_without_record_stays_frozen(tmp_path):
+    s = _frozen_known(tmp_path)
+    uv = s.option_probe_unfreeze_view()
+    kw = {"session": uv["session"], "after": uv["after"]}
+    with pytest.raises(ValueError, match="no option record"):
+        s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(uv["hw_view"], finding="trade", **kw))
+    assert s.option_probe_state()["frozen"] == 1 and REF in s.open_intents()
+    v = s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(uv["hw_view"], **kw))
+    assert (v["frozen"], v["status"], v["locked"]) == (0, "idle", 1) and REF not in s.open_intents()
+    assert hw(tmp_path)["option_frozen_clues"] is None
 
 
 def xproof_like():
@@ -1384,18 +1503,37 @@ def test_u1_a_record_the_sidecar_names_ends_terminal_cleared_no_send_with_its_id
     s.fence_operator(by="operator", at=AT, clear_rollback=True)              # restored from the sidecar, still frozen
     st = s.option_probe_state()
     assert (st["frozen"], st["record"]["ref"], st["order_id"], st["client_id"]) == (1, REF, 41, 7)
+    uv = s.option_probe_unfreeze_view()                                      # the record names the session
+    kw = {"session": uv["session"], "after": uv["after"]}
+    assert kw == {"session": "2026-12-08", "after": AT.isoformat()}
     with pytest.raises(ValueError, match="different ref"):                  # a no-record proof does not cover it
-        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None))
+        s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(None, **kw))
     view = {"ref": REF, "order_id": 41, "client_id": 7, "long_con_id": LONG, "short_con_id": SHORT}
+    assert uv["hw_view"] == view
     with pytest.raises(ValueError):                                          # the .hw ref seen at the broker
         trade = NS(contract=NS(secType="BAG", conId=0, comboLegs=[]), order=NS(orderRef=REF, orderId=1, clientId=0))
-        uproof(view, open_trades=[trade])
-    v = s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(view))
+        uproof(view, open_trades=[trade], **kw)
+    v = s.option_probe_operator(by="operator", at=AT, unfreeze=uproof(view, **kw))
     assert (v["frozen"], v["status"], v["order_id"], v["client_id"], v["perm_id"], v["sent_ever"], v["locked"]) == \
         (0, "cleared_no_send", 41, 7, None, False, 1)
     assert v["history"][-1]["outcome"] == "cleared_no_send" and v["history"][-1]["clear_kind"]
     assert hw(tmp_path)["option_probe_state"] == "cleared_no_send" and REF2 not in s.open_intents()
     assert op.stage_change_allowed(v) and s.fence_rollback() is None
+
+
+def test_u1_manual_attested_trade_over_a_record_ends_manual_reconcile_and_keeps_m9a(tmp_path):
+    other = store(tmp_path / "other")
+    consume(other)
+    rec_ = hw(tmp_path / "other")["option_record"]
+    s = _frozen(tmp_path)
+    _tamper(tmp_path, option_record=rec_, option_probe_state="pending_send", option_order_id=41, option_client_id=7)
+    s.fence_operator(by="operator", at=AT, clear_rollback=True)
+    uv = s.option_probe_unfreeze_view()
+    v = s.option_probe_operator(by="operator", at=datetime.fromisoformat(LC), unfreeze=muproof(uv["hw_view"], finding="trade",
+                                                                       session=uv["session"], after=uv["after"]))
+    assert (v["frozen"], v["status"], v["perm_id"], v["locked"]) == (0, "manual_reconcile", None, 1)
+    assert v["history"][-1]["clear_kind"] == "u1_manual_attested" and v["history"][-1]["attest_finding"] == "trade"
+    assert REF2 in s.open_intents() and op.m9_lane_freeze_reason(v) and not op.stage_change_allowed(v)
 
 
 LA, LB, LC = "2026-12-09T15:00:00+00:00", "2026-12-09T15:00:40+00:00", "2026-12-09T15:01:00+00:00"

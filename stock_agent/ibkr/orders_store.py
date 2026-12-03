@@ -133,7 +133,8 @@ CREATE TABLE IF NOT EXISTS option_probe (
   at TEXT NOT NULL,
   close TEXT,
   frozen INTEGER NOT NULL DEFAULT 0,
-  close_placed_at TEXT
+  close_placed_at TEXT,
+  frozen_clues TEXT
 );
 CREATE TABLE IF NOT EXISTS option_probe_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -506,7 +507,8 @@ _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state
                                      "option_ticket_rev": 0, "option_perm_id": 0, "option_locked": 0,
                                      "option_order_id": 0, "option_client_id": None, "option_sent_ever": False,
                                      "option_close": None, "option_record": None, "option_frozen": 0,
-                                     "option_close_placed_at": None}
+                                     "option_close_placed_at": None, "option_frozen_clues": None}
+FROZEN_CLUE_KEYS = ("had_send", "why", "refs", "ids", "client_ids", "con_ids", "last_at", "session")
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
@@ -649,7 +651,21 @@ class _EntryFence:
         plus "close"."""
         lane, used, locked = cls._lane_row(db)
         return dict(lane, close=cls._lane_close(db), used=used, locked=locked, frozen=cls._lane_frozen(db),
-                    close_placed_at=cls._close_placed_at(db))
+                    close_placed_at=cls._close_placed_at(db), frozen_clues=cls._frozen_clues(db))
+
+    @staticmethod
+    def _frozen_clues(db: Any) -> dict[str, Any] | None:
+        """S-R4-1: what a rollback clear could still prove about a lane it FROZE (the .hw is
+        rewritten by that clear, so its evidence is kept here, mirrored in the .hw): had_send
+        (+ why), the probe refs / (orderId, clientId) pairs / clientIds / leg conIds seen,
+        the latest probe timestamp and its NY session (None = unknown). None = not frozen."""
+        r = db.execute("SELECT frozen_clues FROM option_probe WHERE id=1").fetchone()
+        if r is None or r[0] is None:
+            return None
+        c = json.loads(r[0])
+        if not isinstance(c, dict) or set(c) != set(FROZEN_CLUE_KEYS):
+            raise ValueError("the option probe frozen clues are malformed")
+        return c
 
     @staticmethod
     def _close_placed_at(db: Any) -> str | None:
@@ -676,7 +692,8 @@ class _EntryFence:
                 "option_perm_id": int(lane["perm_id"] or 0), "option_locked": locked,
                 "option_order_id": int(lane["order_id"] or 0), "option_client_id": lane["client_id"],
                 "option_sent_ever": lane["sent_ever"], "option_close": close, "option_record": lane["record"],
-                "option_frozen": cls._lane_frozen(db), "option_close_placed_at": cls._close_placed_at(db)}
+                "option_frozen": cls._lane_frozen(db), "option_close_placed_at": cls._close_placed_at(db),
+                "option_frozen_clues": cls._frozen_clues(db)}
 
     def _read_hw(self) -> dict[str, Any] | None:
         """None = no sidecar file; raises when unreadable or of another version."""
@@ -1069,8 +1086,10 @@ class _EntryFence:
                     frozen = 1
             elif not side or unreadable or side.get("option_frozen"):
                 frozen = 1
+        clues = None
         if frozen:
             note += " (no provable option record: FROZEN until the audited account-wide clear)"
+            clues = self._collect_frozen_clues(db, hw, lane)
         lane, conflict = self._merge_lane_ids(lane, side)
         close, c2 = self._merge_close(db, side, by, at)
         conflict |= c2
@@ -1079,9 +1098,124 @@ class _EntryFence:
             note += " (orderId / close identity conflict -> hold)"
         self._write_lane(db, lane, 1, 1, f"operator {by} clear_rollback exhausts the option probe{note}", at,
                          log=False)
-        db.execute("UPDATE option_probe SET close=?, frozen=?, close_placed_at=? WHERE id=1",
+        db.execute("UPDATE option_probe SET close=?, frozen=?, close_placed_at=?, frozen_clues=? WHERE id=1",
                    (None if close is None else json.dumps(close, sort_keys=True), frozen,
-                    self._merge_placed(db, side, close)))
+                    self._merge_placed(db, side, close), None if clues is None else json.dumps(clues, sort_keys=True)))
+        if clues is not None:
+            db.execute("INSERT INTO option_probe_log (label, state, at) VALUES (?,?,?)",
+                       (f"operator {by} clear_rollback froze the option probe: clues", json.dumps(clues, sort_keys=True),
+                        at.isoformat()))
+
+    def _collect_frozen_clues(self, db: Any, hw: dict[str, Any] | None, lane: dict[str, Any]) -> dict[str, Any]:
+        """S-R4-1 (lead ruling, 3 Dec), read BEFORE the clear rewrites the .hw: the facts the
+        old .hw and the DB still hold, unioned with any earlier clues (only ever gained).
+        had_send = .hw permId > 0 / sent_ever / state sent-open-closed (lane or close), an
+        orders row with a permId for a probe ref, or a log row '-> sent' / '-> open'. A
+        consume-time "send" identity (hw sends, quarantine) is a CLUE: its ref / clientId /
+        conId must be searched and its timestamp fixes the probe's NY session. An unknown
+        .hw makes the session unknown (owner-attested unfreeze only)."""
+        from stock_agent.ibkr.option_probe import is_probe_ref
+
+        why: set[str] = set()
+        refs: set[str] = set()
+        ids: set[tuple[int, int]] = set()
+        cids: set[int] = set()
+        cons: set[int] = set()
+        stamps: list[datetime] = []
+        session: str | None = None
+        known = bool(hw) and not hw.get("unknown")  # type: ignore[union-attr]
+        side = hw if known else {}
+        priors: list[Any] = [side.get("option_frozen_clues")]
+        try:
+            priors.append(self._frozen_clues(db))
+        except Exception:  # noqa: BLE001 - malformed earlier clues = unknown session
+            known = False
+        for prior in priors:
+            if not isinstance(prior, dict):
+                continue
+            if prior.get("had_send"):
+                why.add("earlier clues: had_send")
+            why |= {str(x) for x in prior.get("why") or []}
+            refs |= {x for x in prior.get("refs") or [] if is_probe_ref(x)}
+            ids |= {(x[0], x[1]) for x in prior.get("ids") or [] if isinstance(x, list) and len(x) == 2}
+            cids |= {x for x in prior.get("client_ids") or [] if type(x) is int}
+            cons |= {x for x in prior.get("con_ids") or [] if _pos_id(x)}
+            t = _utc_or_none(prior.get("last_at"))
+            if t is not None:
+                stamps.append(t)
+            if type(prior.get("session")) is str:
+                session = prior["session"]
+            elif prior.get("refs"):
+                known = False            # an earlier unknown session stays unknown
+        if _pos_id(side.get("option_perm_id")):
+            why.add(f".hw permId {side['option_perm_id']}")
+        if side.get("option_sent_ever") is True:
+            why.add(".hw sent_ever")
+        if side.get("option_probe_state") in ("sent", "open", "closed"):
+            why.add(f".hw state {side['option_probe_state']}")
+        if _pos_id(lane.get("perm_id")) or lane.get("sent_ever") is True:
+            why.add("the lane shows a permId or a send")
+        hc = side.get("option_close")
+        if isinstance(hc, dict) and _pos_id(hc.get("perm_id")):
+            why.add(f".hw close permId {hc['perm_id']}")
+        if _pos_id(side.get("option_order_id")) and type(side.get("option_client_id")) is int:
+            ids.add((side["option_order_id"], side["option_client_id"]))
+        if type(side.get("option_client_id")) is int:
+            cids.add(side["option_client_id"])
+        rec = side.get("option_record")
+        if isinstance(rec, dict):
+            if is_probe_ref(rec.get("ref")):
+                refs.add(rec["ref"])
+            for k in ("long_con_id", "short_con_id"):
+                try:
+                    if int(rec.get(k)) > 0:
+                        cons.add(int(rec.get(k)))
+                except (TypeError, ValueError):
+                    pass
+            if type(rec.get("session")) is str:
+                session = rec["session"]
+            if _utc_or_none(rec.get("at")):
+                stamps.append(_utc_or_none(rec["at"]))  # type: ignore[arg-type]
+        for x in side.get("sends") or []:
+            if not isinstance(x, dict) or not is_probe_ref(x.get("ref")):
+                continue
+            refs.add(x["ref"])
+            if type(x.get("client_id")) is int and x.get("kind") == "send":
+                cids.add(x["client_id"])
+            if _pos_id(x.get("con_id")):
+                cons.add(x["con_id"])
+            t = _utc_or_none(x.get("at"))
+            if t is None:
+                known = False            # an unparseable send timestamp = unknown session
+            else:
+                stamps.append(t)
+        for t in ("quarantine", "entry_intents"):
+            q = "client_order_id, client_id, con_id" if t == "quarantine" else "client_order_id, 0, 0"
+            for ref, cid, con in db.execute(f"SELECT {q} FROM {t} WHERE resolved_at IS NULL"):
+                if is_probe_ref(ref):
+                    refs.add(ref)
+                    if t == "quarantine" and cid:
+                        cids.add(int(cid))
+                    if _pos_id(con):
+                        cons.add(int(con))
+        for ref, cid, perm in db.execute("SELECT client_order_id, client_id, perm_id FROM orders"):
+            if is_probe_ref(ref):
+                refs.add(ref)
+                if _pos_id(perm):
+                    why.add(f"orders permId for {ref}")
+        for (label,) in db.execute("SELECT label FROM option_probe_log WHERE label LIKE '% -> sent%' "
+                                   "OR label LIKE '% -> open%'"):
+            head = str(label).split(" ", 1)[0]
+            if is_probe_ref(head):
+                why.add(f"log: {head} sent / open")
+        last = max(stamps) if stamps else None
+        if last is not None and session is None:
+            session = _ny_session(last)
+        if not known or last is None:
+            session = None
+        return {"had_send": bool(why), "why": sorted(why), "refs": sorted(refs),
+                "ids": sorted([list(x) for x in ids]), "client_ids": sorted(cids), "con_ids": sorted(cons),
+                "last_at": None if last is None else last.isoformat(), "session": session}
 
     @staticmethod
     def _merge_lane_ids(lane: dict[str, Any], side: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -1502,6 +1636,8 @@ class _EntryFence:
             if hw_close != c:
                 raise ValueError("the high-water close record differs from the DB (a bound permId, another "
                                  "status or another ref): close clear refused")
+            if side.get("option_close_placed_at") != self._close_placed_at(db):
+                raise ValueError("the high-water close placed-at stamp differs from the DB: close clear refused")
             # Q1: the STORED stamp (never the proof's own); a placed close needs read 1 >= 120 s
             # after it and is audited close_clear_placed_api_proven (hooks.cleared_close_record)
             new = hooks.cleared_close_record(lane, c, proof, placed_at=self._close_placed_at(db))
@@ -1581,13 +1717,65 @@ class _EntryFence:
                 raise
         return new
 
+    @classmethod
+    def _unfreeze_view(cls, db: Any, lane: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None,
+                                                                    int | None]:
+        """S-R4-1: (hooks hw_view, NY session, latest timestamp, clientId to evict) for the U1
+        unfreeze from the lane record or, without one, the durable frozen clues. Raises on
+        had_send or conflicting clues (two refs, two clientIds / id pairs, > 2 conIds)."""
+        clues = cls._frozen_clues(db)
+        if clues is not None and clues["had_send"]:
+            raise ValueError(f"the frozen clues show the probe reached IBKR ({'; '.join(clues['why'])}): the "
+                             "unfreeze is refused (resolve it by its lifecycle or the manual route)")
+        rec = lane["record"]
+        if rec is not None:
+            def con(k: str) -> int | None:
+                try:
+                    v = int(rec[k])
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("the option record legs are malformed: the unfreeze is refused") from None
+                return v if v > 0 else None
+            oid = lane["order_id"] if _pos_id(lane["order_id"]) else None
+            cid = lane["client_id"] if oid is not None and type(lane["client_id"]) is int else None
+            view = {"ref": rec.get("ref"), "order_id": oid, "client_id": cid,
+                    "long_con_id": con("long_con_id"), "short_con_id": con("short_con_id")}
+            return view, rec.get("session") if type(rec.get("session")) is str else None, \
+                rec.get("at") if _utc_or_none(rec.get("at")) else None, cid
+        if clues is None:
+            return None, None, None, None            # frozen before clues existed = unknown session
+        refs, ids, cids, cons = clues["refs"], clues["ids"], clues["client_ids"], clues["con_ids"]
+        cids_all = set(cids) | {x[1] for x in ids}
+        if len(refs) > 1 or len(ids) > 1 or len(cids_all) > 1 or len(cons) > 2:
+            raise ValueError(f"the frozen clues conflict (refs {refs}, ids {ids}, clientIds {sorted(cids_all)}, "
+                             f"conIds {cons}): the API unfreeze is refused")
+        oid, cid = (ids[0][0], ids[0][1]) if ids else (None, None)
+        legs = list(cons) + [None] * (2 - len(cons))
+        view = {"ref": refs[0] if refs else None, "order_id": oid, "client_id": cid,
+                "long_con_id": legs[0], "short_con_id": legs[1]}
+        if all(v is None for v in view.values()):
+            view = None
+        return view, clues["session"], clues["last_at"], next(iter(cids_all)) if cids_all else None
+
+    def option_probe_unfreeze_view(self) -> dict[str, Any]:
+        """For the operator tool, before minting the U1 reads: {"hw_view", "session",
+        "after", "evict_client_id"} exactly as _unfreeze will check them (raises on had_send
+        or conflicting clues)."""
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            lane, _, _ = self._lane_row(db)
+            view, session, after, cid = self._unfreeze_view(db, lane)
+        return {"hw_view": view, "session": session, "after": after, "evict_client_id": cid}
+
     def _unfreeze(self, db: Any, lane: dict[str, Any], used: int, by: str, proof: Any, at: datetime) -> dict[str, Any]:
         """U1 (lead, 3 Dec): ``proof`` is a minted hooks.UnfreezeProof (two all-client reads
         >= 30 s apart on a fresh connection: no option-probe orderRef open / completed /
         executed, zero option positions account-wide, nothing for what the sidecar names).
         The sidecar is read inside this transaction (missing / unreadable = refused) and
-        must not show a permId or a send; its ref / ids / leg conIds are the proof's view
-        (hooks.unfreeze_proof_problem). Outcome, one transaction: every unresolved
+        must not show a permId or a send. The proof's view is the lane record or, without
+        one, the durable frozen clues kept by the rollback clear (S-R4-1: had_send or
+        conflicting clues refuse; a known clientId must be the evicted one). S-R4-2: both
+        reads in the probe's proven NY session after its latest timestamp, else refused
+        (the owner-attested manual unfreeze is the later / unknown-session route). Outcome, one transaction: every unresolved
         option-probe ref in entry_intents and quarantine resolved (M9a lifts); a record the
         sidecar (or the lane) names becomes terminal cleared_no_send, else the lane stays
         idle; locked = 1, no ticket (debit spent, no replacement); frozen = 0."""
@@ -1595,48 +1783,49 @@ class _EntryFence:
         from stock_agent.ibkr import option_probe_hooks as hooks
         from stock_agent.ibkr.option_probe import is_probe_ref
 
-        if type(proof) is not hooks.UnfreezeProof:
-            raise ValueError("the unfreeze needs a minted UnfreezeProof (unfreeze_proof), never a dict")
+        if type(proof) not in (hooks.UnfreezeProof, hooks.ManualUnfreezeProof):
+            raise ValueError("the unfreeze needs a minted UnfreezeProof (unfreeze_proof) or ManualUnfreezeProof "
+                             "(manual_unfreeze_proof), never a dict")
+        manual = type(proof) is hooks.ManualUnfreezeProof
         side = self._hw_for_clear("the unfreeze")
         if side.get("option_perm_id", 0) not in (0, None) or side.get("option_sent_ever", False) is not False \
                 or lane["perm_id"] is not None or lane["sent_ever"]:
             raise ValueError("the high-water mirror or the lane shows a broker permId or a send: the probe reached "
                              "IBKR; the unfreeze is refused (resolve it by its lifecycle)")
-        rec = lane["record"] if lane["record"] is not None else side.get("option_record")
-        oid = lane["order_id"] if lane["record"] is not None else side.get("option_order_id")
-        cid = lane["client_id"] if lane["record"] is not None else side.get("option_client_id")
-        oid = oid if _pos_id(oid) else None
-        cid = cid if oid is not None and type(cid) is int and cid >= 0 else None
-        if rec is not None and not isinstance(rec, dict):
-            raise ValueError("the high-water option record is malformed: the unfreeze is refused")
-
-        def con(k: str) -> int | None:
-            try:
-                v = int(rec[k]) if rec is not None else None
-            except (KeyError, TypeError, ValueError):
-                raise ValueError("the high-water option record legs are malformed: the unfreeze is refused") from None
-            return v if v and v > 0 else None
-
-        view = None if rec is None else {"ref": rec.get("ref"), "order_id": oid, "client_id": cid,
-                                          "long_con_id": con("long_con_id"), "short_con_id": con("short_con_id")}
-        bad = hooks.unfreeze_proof_problem(view, proof)
+        view, session, last_at, cid_known = self._unfreeze_view(db, lane)
+        rec = lane["record"]
+        oid = None if view is None else view["order_id"]
+        cid = None if view is None else view["client_id"]
+        # S-R4-2 (hooks bb99af5): API-only = both reads in the probe's proven NY session,
+        # read 1 >= its latest recorded timestamp; unknown / later session = manual only
+        bad = hooks.unfreeze_proof_problem(view, proof, session=session, after=last_at)
         if bad:
             raise ValueError(f"the unfreeze is refused: {bad}")
+        if cid_known is not None and proof.evicted_client_id != cid_known:
+            raise ValueError(f"Way 2: the tool must first connect on clientId {cid_known} (evicting any lingering "
+                             "socket) before read 1")
+        trade = manual and proof.finding == "trade"
+        if trade and rec is None:
+            raise ValueError("the owner attests a trade but no option record is provable: the lane stays frozen "
+                             "(reconcile the position by hand; there is no tool exit)")
+        outcome = "manual_reconcile" if trade else "cleared_no_send"
         audit = " ".join(f"{k}={v}" for k, v in proof.audit().items())
-        label = f"operator {by} option probe unfreeze (U1) {view['ref'] if view else 'no record'}: {audit}"
+        label = (f"operator {by} option probe {'manual ' if manual else ''}unfreeze (U1) "
+                 f"{view['ref'] if view else 'no record'} session {session} -> {outcome}"
+                 f": {audit}; clues {json.dumps(self._frozen_clues(db), sort_keys=True)}")
         new = dict(lane, ticket=None)
         if rec is not None:
             new = option_probe.load(option_probe.dump(dict(
-                new, record=rec, status="cleared_no_send", order_id=oid, client_id=cid, perm_id=None,
-                sent_ever=False, history=[*lane["history"], dict(rec, outcome="cleared_no_send", **proof.audit())])))
-        refs = {r[0] for t in ("entry_intents", "quarantine")
-                for r in db.execute(f"SELECT client_order_id FROM {t} WHERE resolved_at IS NULL")
-                if is_probe_ref(r[0])}
+                new, record=rec, status=outcome, order_id=oid, client_id=cid, perm_id=None,
+                sent_ever=False, history=[*lane["history"], dict(rec, outcome=outcome, **proof.audit())])))
+        refs = set() if trade else {      # an attested trade keeps M9a (manual_reconcile)
+            r[0] for t in ("entry_intents", "quarantine")
+            for r in db.execute(f"SELECT client_order_id FROM {t} WHERE resolved_at IS NULL") if is_probe_ref(r[0])}
         for ref in sorted(refs):
             for table in ("entry_intents", "quarantine"):
                 db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
                            " AND resolved_at IS NULL", (label, at.isoformat(), ref))
-        db.execute("UPDATE option_probe SET frozen=0 WHERE id=1")
+        db.execute("UPDATE option_probe SET frozen=0, frozen_clues=NULL WHERE id=1")
         self._write_lane(db, new, used, 1, f"{label}; released {sorted(refs)}", at)
         return self._lane_view(db)
 
@@ -1711,7 +1900,8 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
             if col not in cols:  # forward migration of an existing id map
                 self._db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(option_probe)")}
-        for col, typ in (("close", "TEXT"), ("frozen", "INTEGER NOT NULL DEFAULT 0"), ("close_placed_at", "TEXT")):
+        for col, typ in (("close", "TEXT"), ("frozen", "INTEGER NOT NULL DEFAULT 0"), ("close_placed_at", "TEXT"),
+                         ("frozen_clues", "TEXT")):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE option_probe ADD COLUMN {col} {typ}")
         self._lock = threading.Lock()
@@ -1906,7 +2096,8 @@ def _clamped(db: Any, rolled_back: str | None) -> dict[str, Any]:
     try:
         view = _EntryFence._lane_view(db)
     except Exception as e:  # noqa: BLE001 - unreadable = hold
-        view = dict(option_probe.fresh_state(), close=None, used=1, locked=1, frozen=1)
+        view = dict(option_probe.fresh_state(), close=None, used=1, locked=1, frozen=1, close_placed_at=None,
+                    frozen_clues=None)
         rolled_back = rolled_back or f"the option probe state is unreadable ({type(e).__name__})"
     if rolled_back or view["frozen"]:
         view = dict(view, status="hold", ticket=None)
@@ -1932,14 +2123,15 @@ def read_option_probe(path: str | Path) -> dict[str, Any]:
         if not cols:                     # no table = a DB from before the option lane
             if not hw.exists():
                 return dict(option_probe.fresh_state(), close=None, used=0, locked=0, frozen=0,
-                            rolled_back=None)
+                            close_placed_at=None, frozen_clues=None, rolled_back=None)
             return _clamped(_NoLaneDb(), "the orders DB has no option probe lane but has a high-water file")
-        if not {"close", "frozen"} <= cols:
+        if not {"close", "frozen", "close_placed_at", "frozen_clues"} <= cols:
             return _clamped(_NoLaneDb(), "the orders DB option probe lane predates its close columns "
                             "(open it once read-write to migrate)") if hw.exists() else \
                 dict(option_probe.load((db.execute("SELECT state FROM option_probe WHERE id=1").fetchone()
                                         or (None,))[0]),
-                     close=None, used=0, locked=0, frozen=0, rolled_back=None)
+                     close=None, used=0, locked=0, frozen=0, close_placed_at=None, frozen_clues=None,
+                     rolled_back=None)
         try:
             why = _ReadOnlyFence(hw)._rollback_reason(db)
         except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
