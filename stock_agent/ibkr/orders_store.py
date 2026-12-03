@@ -509,6 +509,7 @@ CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tri
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "cleared")
 CLOSE_DONE = ("terminal", "cleared")
 # S2: the account-wide unfreeze of a frozen lane (no record to mint an X3a ClearProof for)
+UNFREEZE_ENABLED = False     # U1: off until the minted account-wide proof (hooks) is wired
 UNFREEZE_PROOF_KEYS = ("by", "at", "open_orders", "completed_orders", "executions", "positions")      # finished: a new close record may follow
 _TICK = Decimal("0.01")
 
@@ -1453,6 +1454,11 @@ class _EntryFence:
                     if unfreeze is None or revoke or approve is not None or clear_no_send is not None:
                         raise ValueError("the option probe lane is frozen after a rollback clear: only the audited "
                                          "account-wide unfreeze is accepted")
+                    # U1 (lead, 3 Dec): until the hooks-minted account-wide proof lands, the
+                    # unfreeze is unreachable; a frozen lane stays fail-closed
+                    if not UNFREEZE_ENABLED:
+                        raise ValueError("the option probe unfreeze is disabled until the U1 minted account-wide "
+                                         "proof lands: the lane stays frozen")
                     seen = self._unfreeze_proof(by, unfreeze)
                     db.execute("UPDATE option_probe SET frozen=0 WHERE id=1")
                     self._write_lane(db, lane, used, locked, f"operator {by} option probe unfreeze: account-wide no "

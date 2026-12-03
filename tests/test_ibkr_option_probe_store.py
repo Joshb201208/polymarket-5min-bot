@@ -1016,16 +1016,11 @@ def test_s2_an_unknown_sidecar_over_an_idle_lane_freezes_until_the_audited_accou
         s.option_probe_operator(by="operator", at=AT, revoke=True)
     with pytest.raises(ValueError, match="frozen"):
         s.option_probe_operator(by="operator", at=AT, clear_no_send=PROOF)    # only the account-wide unfreeze
-    for bad in ({**PROOF, "positions": "1"}, {**PROOF, "by": "x"}, {**PROOF, "at": "2026-12-08T15:59:00"},
-                {k: v for k, v in PROOF.items() if k != "positions"}):
-        with pytest.raises(ValueError):
-            s.option_probe_operator(by="operator", at=AT, unfreeze=bad)
-    s.option_probe_operator(by="operator", at=AT, unfreeze=PROOF)
+    with pytest.raises(ValueError, match="disabled until the U1"):          # U1: unreachable for now
+        s.option_probe_operator(by="operator", at=AT, unfreeze=PROOF)
     st = s.option_probe_state()
-    assert (st["frozen"], st["status"], st["locked"]) == (0, "idle", 1) and hw(tmp_path)["option_frozen"] == 0
-    assert op.m9_lane_freeze_reason(st) is None and s.fence_rollback() is None
-    with pytest.raises(ValueError, match="exhausted"):
-        s.option_probe_operator(by="operator", at=AT, approve=ticket())
+    assert (st["frozen"], st["status"]) == (1, "hold") and hw(tmp_path)["option_frozen"] == 1
+    assert op.m9_lane_freeze_reason(st) and s.fence_rollback() is None
 
 
 def test_s2_an_idle_replacement_ticket_in_the_sidecar_is_not_frozen(tmp_path):
