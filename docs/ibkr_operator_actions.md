@@ -115,6 +115,12 @@ An existing production epoch with a missing interlock is held and cannot be clea
 
 `PAUSED`, `pause-trading`, `OPTIONS_PAUSED`, `options-paused` and `options-deploy-freeze` fail closed: anything at the path except a clean "no such file" pauses new openings, including any symlink (even dangling), a directory, a FIFO or an unreadable parent. Exits and protection never read them.
 
+### A's bootstrap clear inputs (lead A1/A2/A3 on 3179d2b)
+
+- The read_only clear (`--clear-bootstrap`) needs this connection's last account summary to be coherent (`IbkrClient.clear_account_reason`): every required USD summary tag present for the pinned account as exactly one finite number, no contradictory duplicate row, NetLiquidation strictly positive and TotalCashValue not negative. Other currencies and tags outside the proof's required list are not read. A refusal never clears BOOTSTRAP; the reason names the tag, never an amount.
+- The bootstrap position reads use the one strict position intake: two rows for one account and contract, even both exactly zero, refuse.
+- The probe price refuses a quote with no displayed offer size, including a quote object with no ask size at all.
+
 ## Restore rules (summary)
 
 - Restore state files only with the bot stopped, the market closed and zero working orders.

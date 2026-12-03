@@ -110,10 +110,9 @@ def probe_price(q: Any, now: datetime, ticket: dict[str, Any], *, feed: Any) -> 
         why = "has no time" if not isinstance(as_of, datetime) or as_of.tzinfo is None else \
             f"is not fresh (must be 0..{PROBE_QUOTE_MAX_AGE_S}s old: {(now - as_of).total_seconds():.1f}s)"
         return None, f"the quote {why}"
-    if hasattr(q, "ask_size"):      # risk (d): the live book carries it (Quote.ask_size); zero/None refuses
-        size = _dec(q.ask_size)
-        if size is None or size <= 0:
-            return None, "no displayed offer size"
+    size = _dec(getattr(q, "ask_size", None))   # risk (d); lead A3 on 3179d2b: a quote object
+    if size is None or size <= 0:               # without the field has no offer size (gates, never skips)
+        return None, "no displayed offer size"
     tick = Decimal("0.01") if ask >= 1 else Decimal("0.0001")
     price = (ask / tick).to_integral_value(rounding=ROUND_CEILING) * tick
     limit, cap = Decimal(ticket["limit"]), Decimal(ticket["max_cost"])
@@ -787,6 +786,8 @@ class IbkrClient:
                 raise BrokerError("guard", "not connected and ready")
             self._proof_dispatched = True          # T3: from here a failure is account evidence
             pos = _strict_list(await self._req(self.ib.reqPositionsAsync, "reqPositions"), "reqPositions")
+            if why := _positions_unsound(pos):   # lead A2 on 3179d2b: the one strict intake, zero rows too
+                raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
             mine = [p for p in pos if getattr(p, "account", None) == self.account]
             out["positions"] = sum(1 for p in mine if not (math.isfinite(float(p.position))
                                                           and float(p.position) == 0))
@@ -800,6 +801,8 @@ class IbkrClient:
             again = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
                                  "reqAllOpenOrders")
             pos2 = _strict_list(await self._req(self.ib.reqPositionsAsync, "reqPositions"), "reqPositions")
+            if why := _positions_unsound(pos2):
+                raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
             out["open_orders"] = max(out["open_orders"], len(again))
             out["positions"] = max(out["positions"], sum(
                 1 for p in pos2 if getattr(p, "account", None) == self.account
@@ -828,6 +831,31 @@ class IbkrClient:
         return out
 
     BOOTSTRAP_READ_S = BOOTSTRAP_READ_S
+
+    def clear_account_reason(self) -> str | None:
+        """Lead A1 on 3179d2b: the bootstrap clear (read_only, so no entry permit) needs this
+        connection's last account summary to be coherent: no contradictory duplicate row, every
+        required USD tag present for the pinned account (the capture keeps only its rows) as
+        exactly one finite number, NetLiquidation strictly positive and TotalCashValue not
+        negative. None = coherent; else why, with no amount in it."""
+        from stock_agent.ibkr.account_proof import REQUIRED_USD
+
+        sm = getattr(self, "_clear_summary", None)
+        if sm is None or getattr(sm, "generation", None) != self.session.connection_generation:
+            return "no account summary on this connection"
+        if sm.conflict:
+            return "the account summary has contradictory duplicate rows"
+        for tag in REQUIRED_USD:
+            row = sm.rows.get((tag, "USD"))
+            if row is None or getattr(row, "account", None) != self.account:
+                return f"the account summary has no {tag} row for the pinned account"
+            if _dec(row.value) is None:
+                return f"the account summary {tag} is not a finite number"
+        if (_dec(sm.rows[("NetLiquidation", "USD")].value) or Decimal(0)) <= 0:
+            return "the account summary NetLiquidation is not positive"
+        if (_dec(sm.rows[("TotalCashValue", "USD")].value) or Decimal(0)) < 0:
+            return "the account summary TotalCashValue is negative"
+        return None
 
     def bootstrap_coherent(self, inv: dict[str, Any]) -> str | None:
         """Synchronous: None while nothing moved since ``inv``'s first read (same generation,
@@ -1660,6 +1688,7 @@ class IbkrClient:
                 if r.tag in STREAM_ONLY or (r.tag, r.currency) not in merged:
                     merged[(r.tag, r.currency)] = r
             self._account_rows = list(merged.values())
+            self._clear_summary = summary         # lead A1 on 3179d2b: what clear_account_reason judges
             return self._account_rows, summary, sent_at
 
     def _hold_book(self) -> ExecBook:

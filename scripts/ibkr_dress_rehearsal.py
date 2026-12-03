@@ -313,9 +313,13 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
             # entry permit by design: there the account download only has to answer
             ro = bool(args.clear_bootstrap) and _mode_read_only(settings)
             has_equity = getattr(acct, "equity", None) is not None
-            rep.line("account.download", (why is None and s.permit is not None) or (ro and has_equity),
+            # lead A1 on 3179d2b: read_only also needs one coherent summary (one finite row per
+            # required tag for the pinned account, equity > 0, cash >= 0); no amount is printed
+            clear_why = c.clear_account_reason() if ro else None
+            rep.line("account.download", (why is None and s.permit is not None)
+                     or (ro and has_equity and clear_why is None),
                      has_equity=has_equity, permit=s.permit is not None, account_proof_reason=why,
-                     read_only_mode=ro)
+                     read_only_mode=ro, clear_account_reason=clear_why)
         except Exception as e:  # noqa: BLE001
             rep.line("account.download", False, error=f"{type(e).__name__}: {e}"[:300])
         await inventories(rep, args, c, ib, settings.account)
