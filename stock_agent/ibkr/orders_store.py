@@ -506,11 +506,8 @@ _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state
                                      "option_order_id": 0, "option_client_id": None, "option_sent_ever": False,
                                      "option_close": None, "option_record": None, "option_frozen": 0}
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
-CLOSE_STATUSES = ("pending_send", "working", "terminal", "cleared")
-CLOSE_DONE = ("terminal", "cleared")
-# S2: the account-wide unfreeze of a frozen lane (no record to mint an X3a ClearProof for)
-UNFREEZE_ENABLED = False     # U1: off until the minted account-wide proof (hooks) is wired
-UNFREEZE_PROOF_KEYS = ("by", "at", "open_orders", "completed_orders", "executions", "positions")      # finished: a new close record may follow
+CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
+CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
 _TICK = Decimal("0.01")
 
 
@@ -558,6 +555,12 @@ def load_close(text: Any) -> dict[str, Any] | None:
             or date.fromisoformat(c["session"]).isoformat() != c["session"] \
             or type(c["limit"]) is not str or _close_limit(c["limit"]) != c["limit"]:
         raise ValueError("the close record is malformed")
+    if (c["status"] in ("pending_send", "cleared") and c["perm_id"] is not None) \
+            or (c["status"] in ("terminal", "terminal_unfilled") and c["perm_id"] is None):
+        # round 4: a never-confirmed close has no permId; a terminal one is reached only with
+        # the broker permId bound (S5). "working" may still await its permId (bind before
+        # the openOrder callback) - pending the lead's ruling on the literal rule
+        raise ValueError(f"the close record is malformed (status {c['status']} with permId {c['perm_id']})")
     return dict(c)
 
 
@@ -1375,11 +1378,16 @@ class _EntryFence:
             self._write_close(db, new, f"close bind {ref} orderId {new['order_id']} permId {new['perm_id']}", at)
         return self._close_tx(fn)
 
-    def option_probe_close_terminal(self, ref: str, *, at: datetime, filled: bool) -> dict[str, Any]:
-        """The recorded close is broker-terminal (caller-proven): status terminal (the
-        record stays, so its identity is still recognised); filled=True also moves the lane
-        to closed in the same transaction."""
+    def option_probe_close_terminal(self, ref: str, *, at: datetime, filled: bool, evidence: Any) -> dict[str, Any]:
+        """The recorded close is broker-terminal, proven by minted ``evidence``
+        (option_probe_hooks.close_evidence_from_trade, passed through, never built here):
+        filled=False needs hooks.close_unfilled_problem == '' and persists
+        "terminal_unfilled" (C3-1: durable on day 1, so a later session may send a fresh
+        close after the Gateway's midnight reset); filled=True needs
+        hooks.close_filled_problem == '' and persists "terminal" with the lane -> closed in
+        the same transaction. The record stays, so its identity is still recognised."""
         from stock_agent.ibkr import option_probe
+        from stock_agent.ibkr import option_probe_hooks as hooks
 
         if type(filled) is not bool:
             raise ValueError("filled is a bool")
@@ -1394,35 +1402,32 @@ class _EntryFence:
                 # unseen; only the audited close_clear resolves it, never a terminal
                 raise ValueError(f"close {ref} is {c['status']} with permId {c['perm_id'] or 'none'}: terminal "
                                  "needs a working close with its broker permId bound (else close_clear)")
-            label = f"close terminal {ref} " + ("filled" if filled else "unfilled")
+            bad = (hooks.close_filled_problem if filled else hooks.close_unfilled_problem)(lane, c, evidence)
+            if bad:
+                raise ValueError(f"close {ref} terminal refused: {bad}")
+            label = f"close terminal {ref} permId {c['perm_id']} " + ("filled" if filled else "unfilled")
             if filled:
                 new_lane = option_probe.transition(lane, "closed", ref=lane["record"]["ref"])
                 self._resolve_probe_intent(db, lane["record"]["ref"], f"option probe closed by {ref}", at)
                 self._write_close(db, dict(c, status="terminal"), label, at, log=False)
                 self._write_lane(db, new_lane, used, locked, f"{label}: {lane['status']} -> closed", at)
             else:
-                self._write_close(db, dict(c, status="terminal"), label, at)
+                self._write_close(db, dict(c, status="terminal_unfilled"), label, at)
         return self._close_tx(fn)
 
-    def option_probe_close_clear(self, ref: str, *, by: str, at: datetime, proof: dict[str, Any]) -> dict[str, Any]:
-        """The audited operator route for an ambiguous close (pending_send at boot, lane in
-        hold, no permId ever bound): recorded fresh broker reads show no open order,
-        completed order or execution for the close (it was never sent). The record goes
-        "cleared" with its orderId / clientId kept (its try stays counted); the lane stays
-        hold until its own proven transition. The ladder still runs every fresh check
-        before a next close, and a cleared close seen at the broker is a hold."""
-        need = ("by", "at", "open_orders", "completed_orders", "executions")
-        if not str(by or "").strip():
-            raise ValueError("an operator name is required")
-        if not isinstance(proof, dict) or set(proof) != set(need) or proof["by"] != by \
-                or any(proof[k] != "none" for k in need[2:]) or type(proof["at"]) is not str:
-            raise ValueError(f"a close clear proof is exactly {list(need)} (reads = 'none', by = the operator)")
-        try:
-            seen = datetime.fromisoformat(proof["at"])
-        except ValueError as e:
-            raise ValueError("the proof time is a UTC ISO timestamp") from e
-        if seen.utcoffset() != timedelta(0) or seen > at:
-            raise ValueError("the proof time is a UTC ISO timestamp at or before the clear")
+    def option_probe_close_clear(self, ref: str, *, proof: Any, at: datetime) -> dict[str, Any]:
+        """The audited route for an ambiguous close (pending_send at boot, lane in hold, no
+        permId): ``proof`` is a minted hooks.CloseClearProof (two same-NY-session reads >= 30
+        s apart: nothing open / completed / executed for the close ref, ids or legs, and the
+        positions EXACTLY the journal's +1/-1; passed through, never built here). The store
+        also requires the sidecar mirror's close to be the same pending_send record with no
+        permId (C3-5: a DB rollback cannot hide a bound permId). The record goes "cleared"
+        (hooks.cleared_close_record re-verifies; ids kept, the try stays counted); the lane
+        stays hold until its own proven transition. Audit row = proof.audit()."""
+        from stock_agent.ibkr import option_probe_hooks as hooks
+
+        if type(proof) is not hooks.CloseClearProof:
+            raise ValueError("the close clear needs a minted CloseClearProof (close_clear_proof), never a dict")
 
         def fn(db: Any) -> None:
             lane, _, _ = self._lane_row(db)
@@ -1431,27 +1436,49 @@ class _EntryFence:
                 raise ValueError("only a pending_send close with the lane on hold is cleared this way")
             if c["perm_id"] is not None:
                 raise ValueError("the close has a permId: it was sent (use its broker status)")
-            self._write_close(db, dict(c, status="cleared"), f"operator {by} close clear {ref}: no open order, "
-                              f"completed order or execution at {proof['at']}", at)
+            side = self._hw_for_clear("the close clear")
+            try:
+                hw_close = load_close(side.get("option_close"))
+            except Exception as e:  # noqa: BLE001
+                raise ValueError("the high-water close record is unreadable: close clear refused") from e
+            if hw_close != c:
+                raise ValueError("the high-water close record differs from the DB (a bound permId, another "
+                                 "status or another ref): close clear refused")
+            new = hooks.cleared_close_record(lane, c, proof)
+            audit = " ".join(f"{k}={v}" for k, v in proof.audit().items())
+            self._write_close(db, new, f"close clear {ref} orderId {c['order_id']} clientId {c['client_id']}: "
+                              f"{audit}", at)
         return self._close_tx(fn)
 
+    def _hw_for_clear(self, what: str) -> dict[str, Any]:
+        """The sidecar as read inside the caller's IMMEDIATE transaction; missing, unknown or
+        unreadable = the clear is refused."""
+        try:
+            side = self._read_hw()
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"the high-water mirror is unreadable ({type(e).__name__}): {what} refused") from e
+        if side is None or side.get("unknown"):
+            raise ValueError(f"no readable high-water mirror: {what} refused")
+        return side
+
     def option_probe_operator(self, *, by: str, at: datetime, approve: dict[str, Any] | None = None,
-                              revoke: bool = False, clear_no_send: Any = None,
-                              unfreeze: dict[str, Any] | None = None) -> dict[str, Any]:
-        """approve-option-probe / revoke-option-probe / the X3a audited clear / the S2
+                              revoke: bool = False, clear_no_send: Any = None, unfreeze: Any = None) -> dict[str, Any]:
+        """approve-option-probe / revoke-option-probe / the X3a audited clear / the U1
         unfreeze, one BEGIN IMMEDIATE each under the same lock as the stock fence, logged with
         who. Refused while rolled back; approve refused once the lane is locked.
 
-        clear_no_send = a minted option_probe_hooks.ClearProof (X3a), passed to
+        clear_no_send = a minted hooks.ClearProof (same-NY-session, API-proven) or
+        hooks.ManualClearProof (later session, owner-attested), passed to
         option_probe.operator_action (the pure layer checks it and that the lane is hold).
         Before that the store requires perm_id None and sent_ever False in BOTH the DB lane
-        and the sidecar mirror (unreadable / missing sidecar = refused). A pre-allocated
-        orderId / clientId stays on the lane. cleared_no_send is terminal: the probe's entry
-        intent and quarantine resolve (M9a lifts), the debit stays spent, never re-armed.
+        and the sidecar mirror (missing / unreadable / mismatched = refused). The outcome:
+        cleared_no_send (terminal: the probe's entry intent and quarantine resolve, M9a
+        lifts, the debit stays spent, never re-armed) or, for an attested trade,
+        manual_reconcile (LIVE: M9a kept, stage change refused, no tool exit). The audit row
+        carries proof.audit() including clear_kind.
 
-        unfreeze = the S2 account-wide proof dict (UNFREEZE_PROOF_KEYS, every read 'none'),
-        the only action a frozen lane accepts (a frozen lane has no record to mint a
-        ClearProof for)."""
+        unfreeze = a minted hooks.UnfreezeProof (U1), the only action a frozen lane accepts:
+        see _unfreeze."""
         from stock_agent.ibkr import option_probe
 
         if not str(by or "").strip():
@@ -1468,16 +1495,7 @@ class _EntryFence:
                     if unfreeze is None or revoke or approve is not None or clear_no_send is not None:
                         raise ValueError("the option probe lane is frozen after a rollback clear: only the audited "
                                          "account-wide unfreeze is accepted")
-                    # U1 (lead, 3 Dec): until the hooks-minted account-wide proof lands, the
-                    # unfreeze is unreachable; a frozen lane stays fail-closed
-                    if not UNFREEZE_ENABLED:
-                        raise ValueError("the option probe unfreeze is disabled until the U1 minted account-wide "
-                                         "proof lands: the lane stays frozen")
-                    seen = self._unfreeze_proof(by, unfreeze)
-                    db.execute("UPDATE option_probe SET frozen=0 WHERE id=1")
-                    self._write_lane(db, lane, used, locked, f"operator {by} option probe unfreeze: account-wide no "
-                                     f"option open order, completed order, execution or position at {seen}", at)
-                    view = self._lane_view(db)
+                    view = self._unfreeze(db, lane, used, by, unfreeze, at)
                     db.execute("COMMIT")
                     return view
                 if unfreeze is not None:
@@ -1486,15 +1504,16 @@ class _EntryFence:
                     self._never_sent(db, lane)          # X3a: DB lane AND sidecar mirror, before the pure check
                 new = option_probe.operator_action(lane, approve=approve, revoke=revoke, clear_no_send=clear_no_send)
                 label = f"operator {by} option probe " + ("approve" if approve is not None else
-                                                          "revoke" if revoke else "clear_no_send")
+                                                          "revoke" if revoke else new["status"])
                 if clear_no_send is not None:
                     r = lane["record"]
                     audit = " ".join(f"{k}={v}" for k, v in clear_no_send.audit().items())
                     label += (f" {r['ref']} orderId {lane['order_id']} clientId {lane['client_id']} legs "
-                              f"{r['long_con_id']}/{r['short_con_id']}: X3a two clean reads ({audit})")
-                    for table in ("entry_intents", "quarantine"):
-                        db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
-                                   " AND resolved_at IS NULL", (label, at.isoformat(), r["ref"]))
+                              f"{r['long_con_id']}/{r['short_con_id']}: {audit}")
+                    if new["status"] == "cleared_no_send":       # manual_reconcile keeps M9a
+                        for table in ("entry_intents", "quarantine"):
+                            db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
+                                       " AND resolved_at IS NULL", (label, at.isoformat(), r["ref"]))
                 self._write_lane(db, new, used, locked, label, at)
                 db.execute("COMMIT")
             except BaseException:
@@ -1502,19 +1521,64 @@ class _EntryFence:
                 raise
         return new
 
-    @staticmethod
-    def _unfreeze_proof(by: str, proof: Any) -> str:
-        if not isinstance(proof, dict) or set(proof) != set(UNFREEZE_PROOF_KEYS) or proof.get("by") != by \
-                or any(proof[k] != "none" for k in UNFREEZE_PROOF_KEYS[2:]) or type(proof.get("at")) is not str:
-            raise ValueError(f"the unfreeze proof is exactly {list(UNFREEZE_PROOF_KEYS)} (every broker read = "
-                             "'none' account-wide for options, by = the operator)")
-        try:
-            seen = datetime.fromisoformat(proof["at"])
-        except ValueError as e:
-            raise ValueError("the proof time is a UTC ISO timestamp") from e
-        if seen.utcoffset() != timedelta(0):
-            raise ValueError("the proof time is a UTC ISO timestamp")
-        return proof["at"]
+    def _unfreeze(self, db: Any, lane: dict[str, Any], used: int, by: str, proof: Any, at: datetime) -> dict[str, Any]:
+        """U1 (lead, 3 Dec): ``proof`` is a minted hooks.UnfreezeProof (two all-client reads
+        >= 30 s apart on a fresh connection: no option-probe orderRef open / completed /
+        executed, zero option positions account-wide, nothing for what the sidecar names).
+        The sidecar is read inside this transaction (missing / unreadable = refused) and
+        must not show a permId or a send; its ref / ids / leg conIds are the proof's view
+        (hooks.unfreeze_proof_problem). Outcome, one transaction: every unresolved
+        option-probe ref in entry_intents and quarantine resolved (M9a lifts); a record the
+        sidecar (or the lane) names becomes terminal cleared_no_send, else the lane stays
+        idle; locked = 1, no ticket (debit spent, no replacement); frozen = 0."""
+        from stock_agent.ibkr import option_probe
+        from stock_agent.ibkr import option_probe_hooks as hooks
+        from stock_agent.ibkr.option_probe import is_probe_ref
+
+        if type(proof) is not hooks.UnfreezeProof:
+            raise ValueError("the unfreeze needs a minted UnfreezeProof (unfreeze_proof), never a dict")
+        side = self._hw_for_clear("the unfreeze")
+        if side.get("option_perm_id", 0) not in (0, None) or side.get("option_sent_ever", False) is not False \
+                or lane["perm_id"] is not None or lane["sent_ever"]:
+            raise ValueError("the high-water mirror or the lane shows a broker permId or a send: the probe reached "
+                             "IBKR; the unfreeze is refused (resolve it by its lifecycle)")
+        rec = lane["record"] if lane["record"] is not None else side.get("option_record")
+        oid = lane["order_id"] if lane["record"] is not None else side.get("option_order_id")
+        cid = lane["client_id"] if lane["record"] is not None else side.get("option_client_id")
+        oid = oid if _pos_id(oid) else None
+        cid = cid if oid is not None and type(cid) is int and cid >= 0 else None
+        if rec is not None and not isinstance(rec, dict):
+            raise ValueError("the high-water option record is malformed: the unfreeze is refused")
+
+        def con(k: str) -> int | None:
+            try:
+                v = int(rec[k]) if rec is not None else None
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("the high-water option record legs are malformed: the unfreeze is refused") from None
+            return v if v and v > 0 else None
+
+        view = None if rec is None else {"ref": rec.get("ref"), "order_id": oid, "client_id": cid,
+                                          "long_con_id": con("long_con_id"), "short_con_id": con("short_con_id")}
+        bad = hooks.unfreeze_proof_problem(view, proof)
+        if bad:
+            raise ValueError(f"the unfreeze is refused: {bad}")
+        audit = " ".join(f"{k}={v}" for k, v in proof.audit().items())
+        label = f"operator {by} option probe unfreeze (U1) {view['ref'] if view else 'no record'}: {audit}"
+        new = dict(lane, ticket=None)
+        if rec is not None:
+            new = option_probe.load(option_probe.dump(dict(
+                new, record=rec, status="cleared_no_send", order_id=oid, client_id=cid, perm_id=None,
+                sent_ever=False, history=[*lane["history"], dict(rec, outcome="cleared_no_send", **proof.audit())])))
+        refs = {r[0] for t in ("entry_intents", "quarantine")
+                for r in db.execute(f"SELECT client_order_id FROM {t} WHERE resolved_at IS NULL")
+                if is_probe_ref(r[0])}
+        for ref in sorted(refs):
+            for table in ("entry_intents", "quarantine"):
+                db.execute(f"UPDATE {table} SET resolved_by=?, resolved_at=? WHERE client_order_id=?"
+                           " AND resolved_at IS NULL", (label, at.isoformat(), ref))
+        db.execute("UPDATE option_probe SET frozen=0 WHERE id=1")
+        self._write_lane(db, new, used, 1, f"{label}; released {sorted(refs)}", at)
+        return self._lane_view(db)
 
     def _never_sent(self, db: Any, lane: dict[str, Any]) -> None:
         """X3a store precondition: perm_id None and sent_ever False in BOTH the DB lane and
