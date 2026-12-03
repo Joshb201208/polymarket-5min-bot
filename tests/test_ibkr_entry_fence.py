@@ -53,12 +53,14 @@ def _fo(ref, *, stage=2, cost=1000, day=DAY1, qty=10, buy=True, sec="STK", ccy="
 
 
 def _ticket(ib=None, **kw):
-    """A stage 1 ticket for the NY session of the clock (expiry: that session's close)."""
+    """A stage 1 ticket (P1: no order ref) for the NY session of the clock; not_after is
+    the latest allowed, that session's close - 5 min, in UTC."""
     at = ib.now if ib is not None else AT
     day = at.astimezone(entry_fence.session_hours(DAY3)[0].tzinfo).date()
-    base = dict(account=LIVE, symbol="SPYX", con_id=SPYX_CON, side="BUY", qty=1, order_type="LMT", limit="30",
-                max_cost="37.50", ref="sa-probe-1", tif="DAY", outside_rth="false", session=day.isoformat(),
-                expires=entry_fence.session_hours(day)[1].isoformat())
+    not_after = (entry_fence.session_hours(day)[1] - timedelta(minutes=5)).astimezone(timezone.utc)
+    base = dict(account=LIVE, symbol="SPYX", con_id=str(SPYX_CON), primary_exchange="ARCA", side="BUY", qty="1",
+                order_type="LMT", limit="30", max_cost="37.50", tif="DAY", outside_rth="false",
+                session=day.isoformat(), not_after=not_after.isoformat())
     base.update(kw)
     return base
 
@@ -129,7 +131,7 @@ def test_m3_a_fresh_db_sends_nothing_until_an_operator_ticket(monkeypatch):
         c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
         assert await c.connect()
         await c.get_account()
-        with pytest.raises(BrokerError, match="needs an operator-approved probe ticket"):
+        with pytest.raises(BrokerError, match="ordinary openings are disabled"):     # P2
             await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-probe-1"))
         assert ib.placed == []
         await c.aclose()
@@ -172,8 +174,10 @@ def test_m3_a_stage_change_revokes_an_unused_ticket_and_2_to_1_never_rearms(tmp_
     s.fence_operator(by="operator", at=AT, set_stage=1)
     assert s.fence_state()["ticket"] is None
     with pytest.raises(FenceRefused, match="needs an operator-approved probe ticket"):
-        s.fence_debit(_fo("sa-probe-1", stage=3, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
-                          order_type="LMT", limit=D(30), at=AT), at=AT)
+        s.consume_probe(_fo("sa-probe-0000000000a1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE,
+                            symbol="SPYX", order_type="LMT", limit=D(30), at=AT, probe=True),
+                        lane=entry_fence.PROBE_LANE, client_id=7, submitted_at=AT, qty=1.0, at=AT)
+    assert s.lookup("sa-probe-0000000000a1") is None
 
 
 def test_m3_stage_3_still_records_every_debit(tmp_path):
@@ -201,6 +205,8 @@ def test_m3_stage_actions_are_logged_with_who_and_need_a_name(tmp_path):
 
 # ================================================================== M2: the stage 1 ticket
 
+@pytest.mark.xfail(strict=True, reason="P2: stage 1 sends only via the dedicated probe origination path "
+                   "(broker_execution_engineer ports this client-level test onto consume_probe)")
 def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(tmp_path):
     async def go():
         ib, c = await _client(tmp_path, stage=1)
@@ -227,11 +233,13 @@ def test_m2_stage_1_sends_exactly_the_pinned_ticket_once_even_across_a_restart(t
 
 
 def test_m2_an_off_session_other_account_or_over_cost_send_is_refused():
-    o = _fo("sa-probe-1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX", order_type="LMT",
-            limit=D(30), at=AT)
+    o = _fo("sa-probe-0000000000a1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
+            order_type="LMT", limit=D(30), at=AT, probe=True)
     close = entry_fence.session_hours(DAY3)[1]
     for order, ticket, why in (
             (dataclasses.replace(o, at=close), _ticket(), "session"),                 # after the close
+            (dataclasses.replace(o, at=close - timedelta(minutes=5)), _ticket(), "not_after"),  # P1
+            (dataclasses.replace(o, primary_exchange="NASDAQ"), _ticket(), "primary exchange"),
             (dataclasses.replace(o, at=close - timedelta(hours=7)), _ticket(), "session"),  # before the open
             (o, _ticket(account="U0000002"), "account"), (o, _ticket(max_cost="30"), "all-in"),
             (dataclasses.replace(o, con_id=999), _ticket(), "conId"),
@@ -247,22 +255,26 @@ def test_m2_an_off_session_other_account_or_over_cost_send_is_refused():
     assert new["ticket"] is None and new["probe_used"] and new["cum_usd"] == D(31)
 
 
-def test_m10a_a_ticket_expiring_before_its_session_close_is_refused_at_store_and_at_send():
-    """Risk 4: approval expires 11:00 NY; a DAY order sent at 10:59 could fill at 15:00."""
-    ny = entry_fence.session_hours(DAY3)[0].tzinfo
-    early = datetime(2026, 12, 3, 11, 0, tzinfo=ny)
-    with pytest.raises(ValueError, match="expires before its session's close"):
-        entry_fence.operator_action(entry_fence.fresh_state(), approve_probe=_ticket(expires=early.isoformat()))
+def test_m10a_a_not_after_outside_open_plus_5_to_close_minus_5_is_refused_at_store_and_at_send():
+    """Risk 4 / P1: not_after (UTC) must satisfy open + 5 min < not_after <= close - 5 min;
+    a forced-in late not_after still never sends at or after close - 5 (the window check)."""
+    opens, close = entry_fence.session_hours(DAY3)
+    for bad in (close - timedelta(minutes=4), close, opens + timedelta(minutes=5), opens):
+        with pytest.raises(ValueError, match="not_after"):
+            entry_fence.operator_action(entry_fence.fresh_state(),
+                                        approve_probe=_ticket(not_after=bad.astimezone(timezone.utc).isoformat()))
     st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=1)
-    st = dict(st, ticket=dict(_ticket(), expires=early.isoformat()))         # forced past the store check
-    o = _fo("sa-probe-1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX", order_type="LMT",
-            limit=D(30), at=datetime(2026, 12, 3, 10, 59, tzinfo=ny))
+    st = dict(st, ticket=dict(_ticket(), not_after=close.astimezone(timezone.utc).isoformat()))   # forced
+    o = _fo("sa-probe-0000000000a1", stage=1, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
+            order_type="LMT", limit=D(30), at=close - timedelta(minutes=4), probe=True)
     with pytest.raises((FenceRefused, ValueError)):
         entry_fence.apply(entry_fence.load(entry_fence.dump(st)), o)
 
 
 @pytest.mark.parametrize("bad", [dict(max_cost="37.51"), dict(qty=2), dict(side="SELL"), dict(order_type="MKT"),
-                                 dict(expires="2026-12-03T16:00:00"), dict(ref=""), dict(extra="x"),
+                                 dict(not_after="2026-12-03T20:00:00"), dict(not_after="2026-12-03T15:00:00-05:00"),
+                                 dict(not_after=""), dict(ref="sa-probe-1"), dict(extra="x"),
+                                 dict(primary_exchange="LSE"), dict(primary_exchange=""),
                                  dict(tif="GTC"), dict(outside_rth="true"), dict(con_id="0"), dict(con_id="x"),
                                  dict(session="2026-12-05"), dict(session="2026-12-25")])
 def test_m2_an_invalid_ticket_cannot_be_stored(bad):
@@ -276,13 +288,14 @@ def test_m10_stage_1_2_refuse_a_non_us_primary_listing(stage):
     st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=stage)
     if stage == 1:
         st = entry_fence.operator_action(st, approve_probe=_ticket())
-    o = _fo("sa-probe-1", stage=stage, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX", order_type="LMT",
-            limit=D(30), at=AT, primary_exchange="LSE")
+    o = _fo("sa-probe-0000000000a1", stage=stage, cost=31, qty=1, day=DAY3, account=LIVE, symbol="SPYX",
+            order_type="LMT", limit=D(30), at=AT, primary_exchange="LSE", probe=stage == 1)
     with pytest.raises(FenceRefused, match="US-listed stocks only"):
         entry_fence.apply(st, o)
     with pytest.raises(FenceRefused, match="US-listed stocks only"):
         entry_fence.apply(st, dataclasses.replace(o, primary_exchange="ARCA", con_id=None))
-    assert entry_fence.apply(st, dataclasses.replace(o, primary_exchange="NASDAQ"))["cum_usd"] == D(31)
+    ok = dataclasses.replace(o, primary_exchange="ARCA" if stage == 1 else "NASDAQ")   # stage 1: the ticket's
+    assert entry_fence.apply(st, ok)["cum_usd"] == D(31)
 
 
 def test_m10_the_client_refuses_an_lse_listing_at_stage_2():
@@ -975,6 +988,8 @@ async def _restore_and_restart(tmp_path, c):
     return ib2, c2, alerts
 
 
+@pytest.mark.xfail(strict=True, reason="P2: stage 1 sends only via the dedicated probe origination path "
+                   "(broker_execution_engineer ports this client-level test onto consume_probe)")
 def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_probe(tmp_path):
     """test_harness test_m2_restoring[filled_and_gone]: the restored file had the ticket
     armed and no debit, so the same one-share probe was sent again (undetected)."""

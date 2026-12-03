@@ -10,13 +10,16 @@ stage action (logged with who and when). IBKR_ENTRY_STAGE (1, 2 or 3; missing or
 else = 1) can only LOWER it: effective = min(config, durable). A missing DB row is stage 1
 with no ticket, i.e. no entries.
 
-- Stage 1: exactly one pinned probe ticket, stored by an operator action (account,
-  symbol, conId, BUY, quantity 1, order type, limit ceiling, all-in ceiling <=
-  PROBE_ALL_IN_MAX, order ref, TIF DAY, outsideRth false, one NY regular session, expiry
-  at or after that session's calendar close). It is sent only from 5 minutes after that
-  session's calendar open to 5 minutes before its close, so IBKR's own DAY expiry is the
-  execution deadline (M10a). No ticket = no send; the ticket is consumed by its one send; any stage change revokes an unused
-  ticket (2 -> 1 never re-arms a probe).
+- Stage 1 (P1-P3): ordinary openings are disabled. Exactly one pinned probe ticket,
+  stored by an operator action (account, symbol, conId, primary exchange, BUY, quantity
+  1, LMT, limit ceiling, all-in ceiling <= PROBE_ALL_IN_MAX, TIF DAY, outsideRth false,
+  one NY regular session, an operator-set UTC ``not_after`` with open + 5 min <
+  not_after <= close - 5 min). The ticket carries no order ref: the client's dedicated
+  probe path mints its own ``sa-probe-`` ref, and the store binds the ticket to that one
+  actual send ref in the same transaction that consumes it (orders_store.consume_probe).
+  Sent only from open + 5 min to before not_after, so IBKR's own DAY expiry is the
+  execution deadline (M10a). No ticket = no send; one probe per DB (probe_used); any
+  stage change revokes an unused ticket (2 -> 1 never re-arms a probe).
 - Stages 1-2 (M10): qualified STK, USD, primary exchange in US_PRIMARY_EXCHANGES only.
 - Stage 2: US stock opening longs only (no shorts, options or non-USD); each order at
   most the per-order cap all-in; new-entry notional at most the day cap per New York day
@@ -32,7 +35,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -51,8 +54,17 @@ STAGE_CAP = 2
 TICKET_EDGE = timedelta(minutes=5)
 # M10: the code-pinned US primary listing venues for stages 1-2 (anything else refused)
 US_PRIMARY_EXCHANGES = frozenset({"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS", "IEX"})
-_TICKET_KEYS = ("account", "symbol", "con_id", "side", "qty", "order_type", "limit", "max_cost", "ref", "tif",
-                "outside_rth", "session", "expires")
+_TICKET_KEYS = ("account", "symbol", "con_id", "primary_exchange", "side", "qty", "order_type", "limit", "max_cost",
+                "tif", "outside_rth", "session", "not_after")
+# P1-P3: the dedicated stage 1 probe lane and the ref shape its client path mints
+PROBE_LANE = "stage1-probe"
+PROBE_REF_PREFIX = "sa-probe-"
+
+
+def is_probe_ref(ref: Any) -> bool:
+    tail = str(ref or "")[len(PROBE_REF_PREFIX):]
+    return (str(ref or "").startswith(PROBE_REF_PREFIX) and len(tail) == 12
+            and all(ch in "0123456789abcdef" for ch in tail))
 
 
 def session_hours(day: date) -> tuple[datetime, datetime] | None:
@@ -97,6 +109,7 @@ class FenceOrder:
     primary_exchange: str = ""
     tif: str = ""
     outside_rth: bool | None = None
+    probe: bool = False        # P1: set True only by the client's dedicated probe path
 
 
 def effective_stage(state: dict[str, Any], config_stage: Any) -> int:
@@ -137,11 +150,12 @@ def _check_ticket(o: FenceOrder, t: dict[str, Any] | None, used: bool) -> None:
         ("conId", o.con_id is not None and str(o.con_id) == t["con_id"]),
         ("tif", o.tif == "DAY" == t["tif"]), ("outsideRth", o.outside_rth is False and t["outside_rth"] == "false"),
         ("session", hours is not None and hours[0] + TICKET_EDGE <= o.at < hours[1] - TICKET_EDGE),
+        ("primary exchange", o.primary_exchange == t["primary_exchange"]),
         ("side", o.buy and t["side"] == "BUY"), ("quantity", o.qty == 1 == Decimal(t["qty"])),
         ("order type", o.order_type == t["order_type"]),
         ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["limit"])),
         ("all-in", o.cost is not None and o.cost <= Decimal(t["max_cost"])),
-        ("order ref", o.ref == t["ref"]), ("expiry", o.at < datetime.fromisoformat(t["expires"])))
+        ("not_after", o.at < datetime.fromisoformat(t["not_after"])))
     bad = [name for name, ok in checks if not ok]
     if bad:
         raise FenceRefused(f"the order does not match the stage 1 probe ticket ({', '.join(bad)})")
@@ -159,7 +173,15 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
         raise FenceRefused(f"the New York day went backwards ({o.ny_day} after {day})")
     day_usd = state["day_usd"] if day == o.ny_day.isoformat() else Decimal(0)
     new = dict(state)
+    if o.probe and stage != 1:
+        raise FenceRefused(f"the probe path sends only at stage 1 (effective stage {stage})")
     if stage == 1:
+        if not o.probe:
+            raise FenceRefused("stage 1: ordinary openings are disabled; only the dedicated probe path sends")
+        if not is_probe_ref(o.ref):
+            raise FenceRefused(f"stage 1 probe ref must be {PROBE_REF_PREFIX}<12 hex>")
+        if state["probe_used"]:
+            raise FenceRefused("the stage 1 one-share probe was already sent")
         _check_ticket(o, state["ticket"], state["probe_used"])
         new.update(ticket=None, probe_used=True)
     if stage in (1, 2):
@@ -174,8 +196,8 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
 
 
 def fresh_state() -> dict[str, Any]:
-    return {"stage": 1, "ticket": None, "probe_used": False, "day": None, "day_usd": Decimal(0),
-            "cum_usd": Decimal(0), "per_order_cap": PER_ORDER_USD, "day_cap": DAY_USD, "cum_cap": CUMULATIVE_USD}
+    return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "day": None,
+            "day_usd": Decimal(0), "cum_usd": Decimal(0), "per_order_cap": PER_ORDER_USD, "day_cap": DAY_USD, "cum_cap": CUMULATIVE_USD}
 
 
 def _amount(v: Any, what: str) -> Decimal:
@@ -198,20 +220,45 @@ def _ticket(t: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"the probe ticket needs a positive limit and an all-in ceiling <= {PROBE_ALL_IN_MAX} USD")
     if not out["con_id"].isdigit() or int(out["con_id"]) <= 0:
         raise ValueError("the probe ticket pins a qualified conId")
+    if out["primary_exchange"] not in US_PRIMARY_EXCHANGES:
+        raise ValueError(f"the probe ticket primary exchange must be one of {sorted(US_PRIMARY_EXCHANGES)}")
     if out["tif"] != "DAY" or out["outside_rth"].lower() != "false":
         raise ValueError("the probe ticket is DAY with outsideRth false")
     out["outside_rth"] = "false"
-    exp = datetime.fromisoformat(out["expires"])
-    if exp.tzinfo is None:
-        raise ValueError("the probe ticket expiry needs a time zone")
+    na = datetime.fromisoformat(out["not_after"])
+    if na.tzinfo is None or na.utcoffset() != timedelta(0):
+        raise ValueError("the probe ticket not_after must be UTC with a time zone (e.g. +00:00)")
     hours = session_hours(date.fromisoformat(out["session"]))
     if hours is None:
         raise ValueError(f"the probe ticket session {out['session']} is not a NY trading day")
-    if exp < hours[1]:
-        raise ValueError(f"the probe ticket expires before its session's close ({hours[1].isoformat()}): "
-                         "a DAY order could fill after the ticket lapsed")
-    out["expires"] = exp.isoformat()
+    if not hours[0] + TICKET_EDGE < na <= hours[1] - TICKET_EDGE:
+        raise ValueError(f"the probe ticket not_after must be after open + 5 min and at or before close - 5 min "
+                         f"({(hours[0] + TICKET_EDGE).isoformat()} < not_after <= "
+                         f"{(hours[1] - TICKET_EDGE).isoformat()})")
+    out["not_after"] = na.isoformat()
     return out
+
+
+PROBE_RECORD_KEYS = ("ref", "at", "account", "symbol", "con_id", "primary_exchange", "session", "limit", "max_cost")
+
+
+def probe_record(ticket: dict[str, Any], ref: str, at: datetime) -> dict[str, str]:
+    """The durable audit record of the consumed probe: the ticket's pinned fields plus the
+    one actual send ref and the consume time (ISO UTC). Kept across stage changes."""
+    if not is_probe_ref(ref):
+        raise ValueError(f"the probe ref must be {PROBE_REF_PREFIX}<12 hex>")
+    when = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    return _probe_record(dict({k: ticket[k] for k in PROBE_RECORD_KEYS[2:]}, ref=ref, at=when.isoformat()))
+
+
+def _probe_record(r: Any) -> dict[str, str]:
+    if not isinstance(r, dict) or set(r) != set(PROBE_RECORD_KEYS) or \
+            not all(isinstance(v, str) and v for v in r.values()) or not is_probe_ref(r["ref"]):
+        raise ValueError(f"the probe record needs exactly {list(PROBE_RECORD_KEYS)} (non-empty strings)")
+    at = datetime.fromisoformat(r["at"])
+    if at.tzinfo is None or at.utcoffset() != timedelta(0):
+        raise ValueError("the probe record time must be UTC")
+    return {k: r[k] for k in PROBE_RECORD_KEYS}
 
 
 def operator_action(state: dict[str, Any], *, set_stage: int | None = None, approve_probe: dict[str, Any] | None = None,
@@ -246,6 +293,7 @@ def load(text: str | None) -> dict[str, Any]:
     if text is None:
         return fresh_state()
     j = json.loads(text)
+    j.setdefault("probe", None)                   # P1: state written before the probe record existed
     if set(j) != set(fresh_state()):
         raise ValueError("entry fence state has unexpected keys")
     st = dict(j)
@@ -256,9 +304,14 @@ def load(text: str | None) -> dict[str, Any]:
         raise ValueError("entry fence state is malformed")
     if st["ticket"] is not None:
         st["ticket"] = _ticket(st["ticket"])
+    if st["probe"] is not None:
+        st["probe"] = _probe_record(st["probe"])
+        if not st["probe_used"]:            # (a re-approved ticket after it stays unusable)
+            raise ValueError("entry fence probe record without a used probe")
     return st
 
 
 __all__ = ["CUMULATIVE_USD", "DAY_USD", "FenceOrder", "FenceRefused", "PER_ORDER_USD", "PROBE_ALL_IN_MAX",
+           "PROBE_LANE", "PROBE_RECORD_KEYS", "PROBE_REF_PREFIX", "is_probe_ref", "probe_record",
            "US_PRIMARY_EXCHANGES", "apply", "dump", "effective_stage", "entry_stage", "fresh_state", "load",
            "operator_action", "session_hours"]

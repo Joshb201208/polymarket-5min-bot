@@ -134,12 +134,47 @@ class MemoryOrderStore:
     def fence_debit(self, order: Any, *, at: datetime) -> None:
         from stock_agent.ibkr import entry_fence
 
+        if getattr(order, "probe", False):
+            raise entry_fence.FenceRefused("the stage 1 probe is sent only through consume_probe")
         self.__dict__["fence"] = entry_fence.apply(self.fence_state(), order)
 
     def fence_state(self) -> dict[str, Any]:
         from stock_agent.ibkr import entry_fence
 
         return dict(self.__dict__.get("fence") or entry_fence.fresh_state())
+
+    def probe_record(self) -> dict[str, str] | None:
+        rec = self.fence_state()["probe"]
+        return None if rec is None else dict(rec)
+
+    def consume_probe(self, order: Any, *, lane: str, client_id: int, submitted_at: datetime, qty: float,
+                      at: datetime) -> dict[str, Any]:
+        """P1-P3 in process memory: same checks and effects as SqliteOrderStore.consume_probe,
+        all-or-nothing (nothing is written unless every check passes)."""
+        from stock_agent.ibkr import entry_fence
+        from stock_agent.ibkr.orders_store import SendRefused
+
+        if lane != entry_fence.PROBE_LANE:
+            raise entry_fence.FenceRefused(f"the probe is consumed only on the {entry_fence.PROBE_LANE} lane")
+        if getattr(order, "probe", False) is not True:
+            raise entry_fence.FenceRefused("consume_probe takes only a probe-path order (probe=True)")
+        ref = getattr(order, "ref", "")
+        if not entry_fence.is_probe_ref(ref):
+            raise entry_fence.FenceRefused(f"the probe ref must be {entry_fence.PROBE_REF_PREFIX}<12 hex>")
+        if float(qty) != 1.0:
+            raise entry_fence.FenceRefused("the probe is one share")
+        if ref in self.rows or ref in self.open_intents():
+            raise SendRefused(f"{ref} is already recorded as sent: never sent twice")
+        st = self.fence_state()
+        ticket = st["ticket"]
+        new = entry_fence.apply(st, order)
+        consumed = dict(ticket, consumed_ref=ref, consumed_at=at.isoformat())
+        new["probe"] = record = entry_fence.probe_record(ticket, ref, at)
+        self.__dict__["fence"] = new
+        self.record_intent(ref, client_id=client_id, submitted_at=submitted_at, qty=qty)
+        self.reserve_intent(ref, order.cost, order.cost, at=at)
+        seq = self.__dict__["probe_seq"] = int(self.__dict__.get("probe_seq", 0)) + 1
+        return {"ref": ref, "ticket": consumed, "probe": record, "seq": seq}
 
     def fence_operator(self, *, by: str, at: datetime, clear_rollback: bool = False,
                        clean_boundary: dict[str, Any] | None = None, **action: Any) -> dict[str, Any]:
