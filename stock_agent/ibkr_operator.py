@@ -303,10 +303,27 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
 
         path = wil.interlock_path(client.orders)
         state, why = wil.read_state(path) if path is not None else (None, "no persistent orders DB")
-        if state != wil.CLEAN:
+        rec = wil.read_record(path)[0] if path is not None else None
+        if state != wil.CLEAN or rec is None:
             raise Precondition(f"approve-probe refused: the write interlock is {state or 'held'} ({why}); the "
                                "bootstrap must be cleared and re-proved by a first start first")
-        return 0, await client.entry_stage_action(by=by, approve_probe=_ticket(args, account))
+        from datetime import datetime, timezone
+
+        # lead/risk (d): the ticket is bound to this bootstrap epoch; a CLEAN record without
+        # an intact, unexpired clear provenance of a complete init epoch takes no ticket
+        bad = wil.provenance_expired(rec, datetime.now(timezone.utc))
+        if not (isinstance(rec.get("epoch_id"), str) and rec.get("init_complete") is True):
+            bad = "the record carries no complete init-orders-db epoch"
+        if bad:
+            raise Precondition(f"approve-probe refused: {bad}; the probe ticket binds to an unexpired bootstrap epoch")
+        got = await client.entry_stage_action(by=by, approve_probe=_ticket(args, account))
+        st = client.orders.fence_state()
+        # bound only by CAS on the same CLEAN record; if this fails the ticket is unbound and
+        # every later start HOLDs (never-admitted check), nothing is sent
+        wil.cas(path, rec["nonce"], wil.CLEAN, expect=wil.CLEAN,
+                bound_ticket={"rev": st.get("ticket_rev"), "sha256": wil.ticket_sha256(st.get("ticket")),
+                              "epoch_id": rec["epoch_id"]})
+        return 0, got
     if args.action == "declare-resubmit-off":
         return 0, await client.entry_stage_action(by=by, resubmit_off=True)
     if args.action == "revoke-probe":
@@ -445,13 +462,21 @@ def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any]
                                               f"{', '.join(found)}"), out, red)
         try:
             alerts = alert_factory(config)
-            # held FIRST: a crash before the DB exists leaves BOOTSTRAP; after it, BOOTSTRAP too
-            wil.write_state(data / (ORDER_DB + ".write-interlock"), wil.BOOTSTRAP, by=by)
+            # held FIRST: a crash before the DB exists leaves BOOTSTRAP; after it, BOOTSTRAP too.
+            # Risk (2): the epoch identity goes into the record and the new DB, and init is
+            # complete only when the last CAS lands; an incomplete init is never clearable.
+            import secrets as _secrets
+
+            ipath = data / (ORDER_DB + ".write-interlock")
+            epoch = _secrets.token_hex(8)
+            rec0 = wil.write_state(ipath, wil.BOOTSTRAP, by=by, epoch_id=epoch, init_complete=False)
             store = SqliteOrderStore(data / ORDER_DB)
             try:
+                store.put_state(wil.EPOCH_KEY, epoch, at=datetime.now(timezone.utc))
                 state = store.fence_state()
             finally:
                 store.close()
+            wil.cas(ipath, rec0["nonce"], wil.BOOTSTRAP, expect=wil.BOOTSTRAP, by=by, init_complete=True)
         except Exception as e:  # noqa: BLE001 - reported, exit 1
             print(json.dumps({"ok": False, "action": "init-orders-db", "error": red.text(f"{type(e).__name__}: {e}")}),
                   file=out)

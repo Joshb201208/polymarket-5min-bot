@@ -57,6 +57,23 @@ class Alerts:
         return n
 
 
+def synthetic_epoch(db):
+    """Lead/risk 4 Dec: approve-probe binds the ticket to an unexpired bootstrap epoch. A
+    synthetic CLEAN record of a complete epoch with a dress-clear provenance (as after the
+    paused A start), and the epoch identity row in the DB, for the offline verbs."""
+    from datetime import datetime, timedelta, timezone
+
+    from stock_agent.ibkr import write_interlock as wil
+
+    now = datetime.now(timezone.utc)
+    s = SqliteOrderStore(db)
+    s.put_state(wil.EPOCH_KEY, "0" * 15 + "1", at=now)
+    s.close()
+    wil.write_state(db.with_name(db.name + ".write-interlock"), wil.CLEAN, epoch_id="0" * 15 + "1", init_complete=True, run_id="0" * 16,
+                    binding={}, cleared_at=now.isoformat(), expires_at=(now + timedelta(seconds=wil.CLEAR_TTL_S)).isoformat(),
+                    first_read_at=now.isoformat())
+
+
 class Env:
     """A stopped-bot DATA_DIR with its orders DB, and a factory for the fake client."""
 
@@ -90,6 +107,13 @@ class Env:
         return self.alerts
 
     def main(self, argv, factory=None, out=None):
+        from stock_agent.ibkr import write_interlock as wil
+
+        p = self.dir / (op.ORDER_DB + ".write-interlock")
+        rec = wil.read_record(p)[0]
+        if "approve-probe" in argv and rec is not None and rec["state"] == wil.CLEAN \
+                and "epoch_id" not in rec:
+            synthetic_epoch(self.dir / op.ORDER_DB)           # the A-start provenance the ticket binds to
         return op.main(list(argv), config=self.config, client_factory=factory or self.factory,
                        alert_factory=self._alerts, settings_factory=self.settings,
                        out=out if out is not None else io.StringIO())

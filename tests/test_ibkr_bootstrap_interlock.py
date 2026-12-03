@@ -162,10 +162,25 @@ PROOF = "account flat at IBKR, no orders (test)"
 
 
 def _epoch(tmp_path):
+    """A new epoch made by the real init-orders-db (risk (2): epoch identity + init done)."""
+    from types import SimpleNamespace
+
+    from stock_agent import ibkr_operator as op
+
     data = tmp_path / "data"
     data.mkdir()
-    wil.write_state(data / (DB + ".write-interlock"), wil.BOOTSTRAP, by="operator")    # as init-orders-db
-    SqliteOrderStore(data / DB).close()
+    out: list = []
+
+    class Out:
+        def write(self, s):
+            out.append(s)
+
+        def flush(self):
+            pass
+    alerts = SimpleNamespace(alert=lambda *a, **k: None, flush=None)
+    assert op._init_locked(data, "operator", SimpleNamespace(DATA_DIR=data), lambda _c: alerts, Out()) == 0, out
+    rec = _rec(data / (DB + ".write-interlock"))
+    assert rec["state"] == wil.BOOTSTRAP and rec["init_complete"] is True
     return data
 
 

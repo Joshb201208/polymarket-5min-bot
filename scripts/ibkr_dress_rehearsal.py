@@ -34,11 +34,14 @@ The checks, in order:
    passed; ``IbkrClient.bootstrap_inventory`` reads zero positions (pinned account, and no
    other account), zero open orders (all clients) and zero executions, with empty durable
    history (no intent, sell reservation, quarantine, pending latch, ticket, probe or fill),
-   on one unchanged connection generation within 60 s; the real interlock file is byte-
+   on one unchanged connection generation within 60 s (monotonic); the real interlock file is byte-
    identical to the one read at start. Then it compare-and-swaps the real interlock to
    ``cleared_bootstrap`` bound to the data dir, account fingerprint, endpoint, producer and
-   adapter build, with a 60 min expiry. That record is NOT clean: the bot's first start
-   re-proves all of it on its own connection before it arms writes. A bootstrap clear
+   adapter build, with ``cleared_at`` and a non-renewable 45 min expiry. The epoch must be
+   complete and never admitted (``write_interlock.never_admitted``, original files, before
+   the proof and again at the CAS) and nothing may move from the first read to the CAS
+   (``bootstrap_coherent``). That record is NOT clean: each bot start re-proves all of it
+   on its own connection before it arms writes. A bootstrap clear
    proves account emptiness and freshness, not Gateway continuity: it is never a way out
    of a FAULT, a crash (RUNNING) or a missing record (all stay held in this release).
 
@@ -374,6 +377,9 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
     if rec0 is None or rec0.get("state") != wil.BOOTSTRAP:
         return fail("only a bootstrap_unproven interlock (a new epoch from init-orders-db) can be cleared in this "
                     f"release; this one is {None if rec0 is None else rec0.get('state')}")
+    db = real / "ibkr_orders.sqlite3"
+    if gaps := wil.never_admitted(db, rec0):     # risk (2): the REAL dir's original artefacts
+        return fail("the epoch is not a complete, never-admitted init-orders-db epoch: " + "; ".join(gaps[:4]))
     if not rep.ok:
         return fail("an earlier check failed")
     if not _mode_read_only(settings):
@@ -392,12 +398,17 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
     now = datetime.now(timezone.utc)
     if not same:
         return fail("the real interlock changed during the run")
+    # no await from here to the CAS: risk (1) coherence (nothing moved since the first read,
+    # same generation, 0..60 s monotonic), the real epoch re-read, the read_only mode
     if not _mode_read_only(settings) or c.session.connection_generation != inv["generation"] \
-            or (now - first).total_seconds() > c.BOOTSTRAP_READ_S:
-        return fail("the connection, the read_only mode or the 60 s bound did not hold up to the write")
+            or (now - first).total_seconds() > c.BOOTSTRAP_READ_S or (why := c.bootstrap_coherent(inv)) \
+            or (why := "; ".join(wil.never_admitted(db, rec0)[:4])):
+        return fail("the connection, the inventory, the epoch, the read_only mode or the 60 s bound did not hold "
+                    "up to the write")
     try:
-        rec = wil.cas(path, rec0["nonce"], wil.CLEARED, by=args.by, proof=args.proof, prior_nonce=rec0["nonce"],
-                      run_id=_secrets.token_hex(8), binding=bind, first_read_at=inv["first_read_at"],
+        rec = wil.cas(path, rec0["nonce"], wil.CLEARED, expect=wil.BOOTSTRAP, by=args.by, proof=args.proof,
+                      prior_nonce=rec0["nonce"], run_id=_secrets.token_hex(8), binding=bind,
+                      first_read_at=inv["first_read_at"], cleared_at=now.isoformat(),
                       inventory={k: inv[k] for k in ("positions", "open_orders", "executions", "generation")},
                       expires_at=(now + timedelta(seconds=wil.CLEAR_TTL_S)).isoformat())
     except Exception as e:  # noqa: BLE001

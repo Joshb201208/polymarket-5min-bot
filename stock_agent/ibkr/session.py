@@ -393,6 +393,21 @@ class IbkrSession:
             except Exception:  # noqa: BLE001 - reporting never blocks trading
                 logger.exception("IBKR alert hook failed")
 
+    def write_mode_reason(self, *, risk_reducing: bool) -> str | None:
+        """Risk (3), the final socket gate's mode part, side-effect free: the gate and
+        session blocks, the health/settings marker (a risk-reducing write may use one that
+        was valid on this generation, as require_write) and readiness. Entry blocks and the
+        account permit are NOT re-read here: the durable save itself spends the permit."""
+        if self._gate_reason or self._blocks:
+            return f"IBKR read-only: {self.write_reason}"
+        m = self.marker()
+        if not m.ok and not (risk_reducing and m.kind in _REDUCING_OK
+                             and self.marker_latched_generation == self.connection_generation):
+            return f"IBKR read-only: {m.reason}"
+        if not self.ready:
+            return f"IBKR not ready: {self.status_reason or 'unreconciled'}"
+        return None
+
     def require_write(self, op: str, *, risk_reducing: bool = False) -> int:
         """Lead ruling (marker split): opening writes need every marker fresh and good.
         A risk-reducing write (close/reduce a bot-owned position, a protective stop no larger

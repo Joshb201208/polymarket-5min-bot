@@ -153,3 +153,18 @@ def world(request, monkeypatch, tmp_path):
     w.install(monkeypatch, data_dir=tmp_path)
     yield w
     w.assert_no_unexpected_hosts()
+
+
+@pytest.fixture(autouse=True)
+def _ibkr_synthetic_admission(request, monkeypatch):
+    """Lead/risk 4 Dec (d): production arms NO record directly; every start runs the full
+    admission proof of a never-admitted bootstrap epoch, and the probe a current flat proof.
+    A pre-epoch synthetic test record (CLEAN without an epoch_id: the fixture above, its
+    clean-close successors and older tests) and in-memory stores keep the earlier direct arm here, in tests
+    only. Any record with an epoch gets the real proof; @pytest.mark.real_admission turns
+    this shim off entirely."""
+    if request.node.get_closest_marker("real_admission"):
+        return
+    from tests.ibkr_admission_shim import install
+
+    install(monkeypatch.setattr)

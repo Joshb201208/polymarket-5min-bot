@@ -198,6 +198,8 @@ from pathlib import Path
 eq._MARKER["path"] = write_marker(Path(sys.argv[3]))
 
 async def main():
+    from tests.ibkr_admission_shim import install
+    install(setattr)                                          # as the conftest shim (no conftest here)
     ib, c = make()
     from stock_agent.ibkr import write_interlock as wil
     wil.write_state(Path(sys.argv[1] + ".write-interlock"), wil.CLEAN, by="test-fixture")   # synthetic

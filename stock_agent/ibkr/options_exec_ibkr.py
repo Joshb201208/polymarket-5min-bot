@@ -514,6 +514,8 @@ class IbkrOptions:
             except Exception as e:  # noqa: BLE001 - write failure = no send
                 raise BrokerError("guard", f"IBKR option intent not saved ({type(e).__name__}); not sent",
                                   method="submit_raw_order", path="ibkr") from e
+        if self.write_gate is not None:  # risk (3): the final socket gate after the durable save
+            self.write_gate("submit_raw_order", risk_reducing=risk_reducing)
         try:
             trade = self.ib.placeOrder(contract, order)
         except Exception as e:
@@ -560,8 +562,8 @@ class IbkrOptions:
         contract, action, n, account, override = exercise_args(symbol, qty, account=self.account, exercise=exercise)
         con = await self.cache.resolve(self.ib, [symbol])
         contract.conId = con[symbol]
-        if self.write_gate is not None:  # M5, no await before the instruction
-            self.write_gate("exercise")
+        if self.write_gate is not None:  # M5 / risk (3): the final gate, no await before the instruction
+            self.write_gate("exercise", risk_reducing=False)
         self.ib.exerciseOptions(contract, action, n, account, override)
 
     async def exercise(self, symbol: str) -> None:

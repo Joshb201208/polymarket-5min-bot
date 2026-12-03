@@ -5,8 +5,10 @@ outside the orders DB. Every record is versioned (``v`` 2) with a state, a tz-aw
 and a fresh random ``nonce``; anything else (missing, unreadable, an unknown state, a
 missing field) is HELD. Clean exists only as an explicitly written record.
 
-- connect arms it: a CLEAN record is replaced by this process's own RUNNING record (new
-  nonce) BEFORE the process gets any order write permission. Any other record holds every
+- connect never arms a record directly (lead/risk 4 Dec (d)): a CLEARED or CLEAN record is
+  re-proved in full on this process's own connection (the epoch, the 45-min provenance, a
+  coherent flat inventory) and only then replaced by its own RUNNING record (CAS: expected
+  prior state + nonce). Any other record holds every
   new order, stop and replace from boot (own exact cancels still go), with a critical page
   on every boot; a missing or corrupt record is first replaced by an explicit HELD record
   with a fresh nonce (the old bytes are kept beside it as ``.prior-<nonce>``).
@@ -14,19 +16,22 @@ missing field) is HELD. Clean exists only as an explicitly written record.
   this process's own RUNNING record (same nonce); any change holds (``own_running``).
 - a sell-evidence (write-ahead file) write failure writes FAULT when it can; if that write
   also fails the file still says RUNNING, so the next process holds as well.
-- a clean close of a process that still owns its RUNNING record writes CLEAN.
+- a clean close of a process that still owns its RUNNING record writes CLEAN (CAS from its
+  own RUNNING only; provenance and expiry kept).
 
 ``init-orders-db`` writes BOOTSTRAP (held) before it creates the DB. The ONLY clear in this
 release is the bootstrap of a new empty epoch, in one process on one connection: the dress
 rehearsal ``--clear-bootstrap`` (Gateway health mode ``read_only``, zero socket order calls)
 reads positions, all open orders, executions and history on one connection generation within
 ``BOOTSTRAP_READ_S`` and CAS-writes CLEARED (bound to the build, producer, canonical data dir,
-account fingerprint and endpoint; expires after ``CLEAR_TTL_S``). The bot's first start
-re-proves the same on its own connection (empty history, no quarantine, no ticket) and only
-then CAS-writes its RUNNING record; any failure CAS-writes HELD. This proves emptiness and
+account fingerprint and endpoint; non-renewable, 45 min from the clear, ``CLEAR_TTL_S``).
+Each of the two bot starts (A read-only, B write mode) re-proves the same on its own
+connection (``never_admitted`` epoch, coherent flat inventory) and only then CAS-writes its
+RUNNING record; any failure CAS-writes HELD (docs/ibkr_operator_actions.md). This proves emptiness and
 freshness, not Gateway continuity, and is never reused for FAULT, RUNNING or HELD: those have
 no tool recovery in this release (Stage 2 item "FAULT clear"), writes stay held and the
-operator acts at IBKR directly. approve-probe refuses unless the record is CLEAN.
+operator acts at IBKR directly. approve-probe refuses unless the record is CLEAN with an
+unexpired provenance, and binds its ticket to the epoch.
 
 Entry freezes (risk ruling (c)): ``<orders db>.entry-freeze`` keeps the engine's freezes
 (e.g. a filled probe without a proven stop) across restarts. No verb clears one in this
@@ -42,7 +47,7 @@ import json
 import os
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +57,14 @@ BOOTSTRAP = "bootstrap_unproven"     # init-orders-db: an empty directory is not
 HELD = "held_unproven"               # missing / corrupt at connect, a failed re-proof: NOT clearable here
 CLEARED = "cleared_bootstrap"        # the dress bootstrap clear; the bot re-proves it before RUNNING
 KNOWN = (CLEAN, RUNNING, FAULT, BOOTSTRAP, HELD, CLEARED)
-CLEAR_TTL_S = 60 * 60                # a cleared_bootstrap record expires (the first start re-proves it)
+CLEAR_TTL_S = 45 * 60                # risk: non-renewable, from the dress clear to the final paused arm
+EPOCH_KEY = "ibkr_bootstrap_epoch"   # adapter_state row init-orders-db writes: the epoch identity
+# the epoch identity and the dress clear's provenance: carried unchanged into every later
+# record of the epoch (cas), never authorisation by themselves; bound_ticket: approve-probe
+PROVENANCE = ("run_id", "binding", "cleared_at", "expires_at", "first_read_at")
+IMMUTABLE = ("epoch_id", *PROVENANCE)
+CARRY = ("epoch_id", "init_complete", *PROVENANCE, "bound_ticket")
+PROBE_TTL_S: float | None = None     # risk: a probe-time TTL is parameterised, off in this release
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _HOLD = {RUNNING: "the previous process did not close cleanly (crash or lost write)",
          BOOTSTRAP: "a new orders DB has no broker proof yet (init-orders-db)",
@@ -179,13 +191,164 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def cas(path: Path, nonce: str, state: str, **extra: Any) -> dict[str, Any]:
-    """Compare-and-swap: write ``state`` only if the file still holds the complete record
-    with ``nonce`` (callers hold agent.lock, so no other process writes in between)."""
+def cas(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **extra: Any) -> dict[str, Any]:
+    """Compare-and-swap (risk T2): write ``state`` only if the file still holds a complete
+    record in the expected prior state(s) AND with ``nonce`` (callers hold agent.lock, the
+    shared owner lock, so no other process writes in between). The epoch identity and the
+    bootstrap provenance are carried unchanged into every later record and can never be
+    rewritten; bound_ticket is carried unless explicitly replaced."""
     rec, why = read_record(path)
-    if rec is None or rec["nonce"] != nonce:
-        raise RuntimeError(f"the write interlock changed ({why or 'another record'})")
-    return write_state(path, state, **extra)
+    want = (expect,) if isinstance(expect, str) else tuple(expect)
+    if rec is None or rec["nonce"] != nonce or rec["state"] not in want:
+        raise RuntimeError(f"the write interlock changed ({why or 'another record or state'})")
+    carried = {k: rec[k] for k in CARRY if k in rec}
+    for k in IMMUTABLE:
+        if k in extra and k in carried and extra[k] != carried[k]:
+            raise RuntimeError(f"the interlock {k} is immutable within an epoch")
+    if carried.get("init_complete") is True and extra.get("init_complete", True) is not True:
+        raise RuntimeError("init completion cannot be undone")
+    return write_state(path, state, **{**carried, **extra})
+
+
+def ticket_sha256(ticket: Any) -> str:
+    return hashlib.sha256(json.dumps(ticket, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def provenance_expired(rec: dict[str, Any], now: datetime) -> str | None:
+    """None while the record carries an intact dress-clear provenance whose non-renewable
+    45 min (from the clear) have not run out; else why not."""
+    if not isinstance(rec.get("binding"), dict) or not isinstance(rec.get("run_id"), str):
+        return "the record carries no bootstrap provenance"
+    cleared, exp = _parse_at(rec.get("cleared_at")), _parse_at(rec.get("expires_at"))
+    if cleared is None or exp is None or exp - cleared != timedelta(seconds=CLEAR_TTL_S) or now < cleared:
+        return "the bootstrap provenance is malformed"
+    if now > exp:
+        return f"the bootstrap clear expired at {exp.isoformat()} (45 min from the clear, not renewable)"
+    return None
+
+
+_OPERATOR_LABEL = "operator "
+_HOLD_BOOK_KEY = "ibkr_hold_book"
+
+
+def _ro(path: Path) -> Any:
+    import sqlite3
+
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def never_admitted(db: Path, rec: dict[str, Any], *, allow_ref: str | None = None) -> list[str]:
+    """Risk (2): the epoch's ORIGINAL artefacts, read from disk (read-only), are exactly as
+    init-orders-db left them plus offline operator actions: the epoch identity row matches
+    the record's (init complete), and no id map, send, intent, reservation, latch,
+    quarantine, foreign activity, option state, fill, high-water send or sell-evidence file
+    exists, with no deleted rows either (sqlite_sequence). A probe ticket is allowed only
+    when it is exactly the one bound to this epoch (approve-probe) and unused.
+    ``allow_ref`` (the final probe socket check only) also admits that one consumed probe's
+    own id-map row, entry intent, send row and debit. Returns the gaps (empty = proven)."""
+    from stock_agent.ibkr import entry_fence
+
+    epoch = rec.get("epoch_id")
+    if not (isinstance(epoch, str) and _NONCE.fullmatch(epoch)) or rec.get("init_complete") is not True:
+        return ["the record has no complete init-orders-db epoch"]
+    if not db.is_file():
+        return ["the orders DB is missing"]
+    gaps: list[str] = []
+    bound = rec.get("bound_ticket")
+    may_have_rows = {"entry_fence", "entry_fence_log", "send_log", "adapter_state", "sqlite_sequence"}
+    if allow_ref:
+        may_have_rows |= {"orders", "entry_intents"}
+
+    def ours(ref: Any) -> bool:
+        return str(ref).startswith(_OPERATOR_LABEL) or (allow_ref is not None and ref == allow_ref)
+    try:
+        con = _ro(db)
+    except Exception as e:  # noqa: BLE001
+        return [f"the orders DB is unreadable ({type(e).__name__})"]
+    try:
+        tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        counts = {t: con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in tables}
+        gaps += [f"{t} has {n} rows" for t, n in counts.items() if n and t not in may_have_rows]
+        state = dict(con.execute("SELECT key, value FROM adapter_state").fetchall())
+        if state.get(EPOCH_KEY) != epoch:
+            gaps.append("the orders DB is not this epoch's (identity row missing or different)")
+        if set(state) - {EPOCH_KEY, _HOLD_BOOK_KEY}:
+            gaps.append("adapter state has rows init-orders-db did not write")
+        if _HOLD_BOOK_KEY in state:
+            hb = json.loads(state[_HOLD_BOOK_KEY])
+            if any(hb.get(k) for k in ("execs", "cancel_holds", "covered", "order_shares", "fixes")):
+                gaps.append("the hold book holds executions or orders")
+        for kind, ref in con.execute("SELECT kind, client_order_id FROM send_log"):
+            if not ((kind == "operator" and str(ref).startswith(_OPERATOR_LABEL)) or (allow_ref and ref == allow_ref)):
+                gaps.append("the send log has a send row")
+                break
+        if any(not ours(r[0]) for r in con.execute("SELECT client_order_id FROM entry_fence_log")):
+            gaps.append("the entry fence log has a send row")
+        if allow_ref:
+            for t in ("orders", "entry_intents"):
+                if any(r[0] != allow_ref for r in con.execute(f"SELECT client_order_id FROM {t}")):
+                    gaps.append(f"{t} has a row of another order")
+        if "sqlite_sequence" in tables:
+            for name, seq in con.execute("SELECT name, seq FROM sqlite_sequence").fetchall():
+                if int(seq) != counts.get(name, 0):
+                    gaps.append(f"{name} had rows deleted")
+        row = con.execute("SELECT state FROM entry_fence WHERE id=1").fetchone()
+        st = entry_fence.load(None if row is None else row[0])
+    except Exception as e:  # noqa: BLE001 - unknown = admitted
+        return gaps + [f"the orders DB could not be checked ({type(e).__name__})"]
+    finally:
+        con.close()
+    probe = st.get("probe")
+    spent = allow_ref is not None and isinstance(probe, dict) and probe.get("ref") == allow_ref
+    if (st.get("probe_used") or probe is not None) and not spent:
+        gaps.append("the probe ticket of this epoch is spent")
+    if not spent and (st.get("day_usd") or st.get("cum_usd")):
+        gaps.append("the entry budget was debited")
+    tk = st.get("ticket")
+    if tk is not None:
+        if not isinstance(bound, dict) or bound.get("sha256") != ticket_sha256(tk) \
+                or bound.get("rev") != st.get("ticket_rev") or bound.get("epoch_id") != epoch:
+            gaps.append("the probe ticket is not the one bound to this epoch")
+    if st.get("resubmit_off") not in (None, st.get("ticket_rev")):
+        gaps.append("the resubmit declaration is for another ticket")
+    return gaps + _side_files(db, allow_ref)
+
+
+def _side_files(db: Path, allow_ref: str | None) -> list[str]:
+    gaps: list[str] = []
+    hw = db.with_name(db.name + ".hw")
+    try:
+        if hw.exists():
+            h = json.loads(hw.read_text(encoding="utf-8"))
+            if any(s.get("kind") != "operator" and not (allow_ref and s.get("ref") == allow_ref)
+                   for s in h.get("sends", [])):
+                gaps.append("the high-water sidecar records a send")
+            if not allow_ref and (str(h.get("cum_usd")) != "0" or str(h.get("day_usd")) != "0" or h.get("probe_used")):
+                gaps.append("the high-water sidecar records a debit")
+    except Exception as e:  # noqa: BLE001
+        gaps.append(f"the high-water sidecar is unreadable ({type(e).__name__})")
+    wal = db.with_name(db.name + ".latch-wal")
+    try:
+        with os.scandir(wal) as it:
+            if [e.name for e in it if e.name != ".probe.tmp"]:
+                gaps.append("sell evidence is pending (.latch-wal)")
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        gaps.append(f"the sell-evidence folder is unreadable ({type(e).__name__})")
+    fills = db.with_name("ibkr_fills.sqlite3")
+    if fills.exists():
+        try:
+            con = _ro(fills)
+            try:
+                for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                    if t != "write_probe" and con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]:
+                        gaps.append(f"the fill journal has {t} rows")
+            finally:
+                con.close()
+        except Exception as e:  # noqa: BLE001
+            gaps.append(f"the fill journal is unreadable ({type(e).__name__})")
+    return gaps
 
 
 def build_ids() -> dict[str, str | None]:
