@@ -257,7 +257,10 @@ def _status(path: Path, settings: Any) -> dict[str, Any]:
             st.update(stage=1, ticket=None)      # as fence_state: a rolled-back DB is stage 1, no ticket
         return {"durable": st, "config_stage": settings.entry_stage, "stage_cap": entry_fence.STAGE_CAP,
                 "effective_stage": entry_fence.effective_stage(st, settings.entry_stage),
-                "rollback": rolled, "open_entry_intents": sorted(orders.open_intents()),
+                "rollback": rolled, "ticket_rev": st.get("ticket_rev"),
+                # as store.probe_record(): a rolled-back DB proves no probe (durable.probe stays for audit)
+                "probe_record": None if rolled else st.get("probe"),
+                "open_entry_intents": sorted(orders.open_intents()),
                 "open_sell_intents": {ref: {"symbol": sym, "qty": q, "con_id": con}
                                       for ref, (sym, q, con) in orders.open_sell_intents().items()}}
     finally:
