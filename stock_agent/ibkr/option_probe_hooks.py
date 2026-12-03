@@ -1138,16 +1138,17 @@ _OPTION_SEC = frozenset({"OPT", "FOP", "BAG"})
 HW_VIEW_KEYS = frozenset({"ref", "order_id", "client_id", "long_con_id", "short_con_id"})
 
 
-def _u1_session(session: Any, after: Any) -> tuple[date, datetime | None] | None | str:
+def _u1_session(session: Any, after: Any) -> tuple[date | None, datetime | None] | str:
     """S-R4-2: the store's PROVEN probe session (ISO weekday str, or None = unknown) and
-    the recorded UTC timestamp reads must follow (``after``, None = none known). Returns
-    None (unknown), (day, after) or an error string."""
+    ``after`` = the EARLIEST timestamp recorded in the frozen evidence for the hold (UTC
+    ISO, None = none). Returns (day | None, after | None) or an error string; ``after`` is
+    enforced whenever known, with or without a session (review H1)."""
     if session is _UNSAID or after is _UNSAID:
         return "the unfreeze must be given session= and after= (None = unknown)"
     if after is not None and _utc(after) is None:
         return "unfreeze 'after' is not a UTC ISO timestamp"
     if session is None:
-        return None
+        return None, _utc(after)
     d = _iso_day(session)
     if d is None:
         return "unfreeze session is not an ISO weekday"
@@ -1241,6 +1242,9 @@ def _unfreeze_read(hw_view: Any, *, at: str, account: str, fresh_connection: boo
                 o = t.order
                 check(name, getattr(o, "orderRef", ""), getattr(o, "orderId", None) if name == "open_orders" else None,
                       getattr(o, "clientId", None), t.contract)
+                if name == "open_orders" and _str(getattr(t.contract, "secType", "")) != "STK":
+                    # review H2: any working non-STK (or unreadable) order, all clients, any ref
+                    problems.append("open_orders: a non-STK order is working (all clients)")
         except Exception:  # noqa: BLE001
             problems.append(f"{name}: unreadable")
         counts[name] = n
@@ -1300,7 +1304,7 @@ def unfreeze_proof_problem(hw_view: Mapping[str, Any] | None, proof: Any, *, ses
     if isinstance(sess, str):
         return sess
     later = "a later or unknown session needs the owner-attested manual unfreeze"
-    if sess is None:
+    if sess[0] is None:
         return later
     t1, t2 = _utc(proof.reads[0].at), _utc(proof.reads[1].at)
     if not (t1.astimezone(_NY).date() == t2.astimezone(_NY).date() == sess[0]):  # type: ignore[union-attr]
@@ -1331,9 +1335,14 @@ class ManualUnfreezeProof(UnfreezeProof):
     himself (unknown or later session). finding 'trade' -> manual_reconcile (M9a kept);
     'no_trade' -> M9a lifts, locked = 1 (store)."""
     attestation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    session: str | None = None      # the store's proven session it was built for (None = unknown)
+    after: str | None = None        # the earliest frozen-evidence timestamp it was built for
 
     def audit(self) -> dict[str, str]:
-        out = dict(super().audit(), clear_kind="u1_manual_attested")
+        bound = "session" if self.session is not None else (
+            "after_lower_bound" if self.after is not None else "session_unknown_no_lower_bound")
+        out = dict(super().audit(), clear_kind="u1_manual_attested", u1_bound=bound,
+                   u1_session=str(self.session), u1_after=str(self.after))
         out.update({f"attest_{k}": str(v) for k, v in self.attestation.items()})
         return out
 
@@ -1365,22 +1374,27 @@ def manual_unfreeze_problem(hw_view: Mapping[str, Any] | None, proof: Any, *, se
         return "the attested statement date must be an ISO weekday"
     if att is None or att > (_utc(proof.at) or att):
         return "the attestation time must be UTC ISO and not after the unfreeze"
+    sess = _u1_session(session, after)
+    if isinstance(sess, str):
+        return sess
+    if proof.session != session or proof.after != after:
+        return "the manual unfreeze proof was built for a different session / after"
     t1, t2 = _utc(proof.reads[0].at), _utc(proof.reads[1].at)
     d1, d2 = t1.astimezone(_NY).date(), t2.astimezone(_NY).date()  # type: ignore[union-attr]
     if d1 != d2:
         return "the manual unfreeze's reads must both be on one NY day"
-    if stmt > d1:
-        return "the attested statement date cannot be after the reads"
-    sess = _u1_session(session, after)
-    if isinstance(sess, str):
-        return sess
-    if sess is not None:
-        if stmt != sess[0]:
+    if not d1 > stmt:
+        # review H1: a daily statement is complete only on a LATER NY day (same day = API U1)
+        return "the reads must be on a NY day strictly after the attested statement date"
+    day, low = sess
+    if low is not None and t1 < low:                                         # type: ignore[operator]
+        return "both proof reads must be taken after the recorded timestamp"
+    if day is not None:
+        if stmt != day:
             return "the attested statement date must be the proven probe session"
-        if d1 < sess[0]:
-            return "the manual unfreeze's reads cannot be before the probe session"
-        if sess[1] is not None and t1 < sess[1]:                             # type: ignore[operator]
-            return "both proof reads must be taken after the recorded timestamp"
+    elif low is not None and stmt < low.astimezone(_NY).date():
+        # lead 14:50 UTC: a statement dated before the hold existed cannot show the trade
+        return "the attested statement date is earlier than the frozen evidence's first timestamp"
     return ""
 
 
@@ -1394,6 +1408,8 @@ def manual_unfreeze_proof(hw_view: Mapping[str, Any] | None, reads: Iterable[Cle
                               gateway=gateway if type(gateway) is str else "",
                               reads=rs if len(rs) == 2 else (),
                               runner_lock_free=runner_lock_free, evicted_client_id=evicted_client_id)
+
+    kw.update(session=session, after=after)
 
     def rebuild() -> ManualUnfreezeProof:
         return ManualUnfreezeProof(**kw, attestation=MappingProxyType(dict(raw)))

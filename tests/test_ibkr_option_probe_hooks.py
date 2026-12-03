@@ -1352,7 +1352,7 @@ def test_sr4_2_manual_unfreeze_later_or_unknown_session(hw, session, after):
 def test_sr4_2_manual_unfreeze_rules():
     with pytest.raises(ValueError, match="proven probe session"):
         mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-07"))
-    with pytest.raises(ValueError, match="after the reads"):
+    with pytest.raises(ValueError, match="strictly after"):
         mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-10"), session=None, after=None)
     with pytest.raises(ValueError, match="not clean"):
         mu_proof(HWV, mu_read(HWV, D2A, und=D(-100)))
@@ -1376,3 +1376,47 @@ def test_sr4_2_manual_unfreeze_rules():
     assert h.unfreeze_proof_problem(HWV, p, session=U_SESSION, after=U_AFTER)
     api = uproof(HWV)
     assert "ManualUnfreezeProof" in h.manual_unfreeze_problem(HWV, api, session=U_SESSION, after=U_AFTER)
+
+
+# --- S-R4-2 follow-up: lead 14:50 UTC lower bound + review H1/H2 --------------------------
+
+def test_sr4_2b_unknown_session_lower_bound_from_the_frozen_evidence():
+    ev_at = "2026-12-08T16:00:00+00:00"                                   # earliest frozen-evidence timestamp
+    for early in ("2026-12-07", "2026-12-04"):                            # before the hold existed
+        with pytest.raises(ValueError, match="earlier than"):
+            mu_proof(HWV, attestation=dict(U_ATTEST, statement_date=early), session=None, after=ev_at)
+    p = mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-08"), session=None, after=ev_at)
+    assert p.audit()["u1_bound"] == "after_lower_bound" and p.audit()["u1_after"] == ev_at
+    q = mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-07"), session=None, after=None)
+    assert q.audit()["u1_bound"] == "session_unknown_no_lower_bound"
+    assert mu_proof(HWV).audit()["u1_bound"] == "session"
+    # the proof is bound to the session / after it was built for
+    assert h.unfreeze_proof_problem(HWV, q, session=None, after=ev_at)
+    assert h.unfreeze_proof_problem(HWV, p, session=None, after=None)
+
+
+def test_sr4_2b_after_is_enforced_without_a_session():
+    late = "2026-12-09T15:00:20+00:00"                                     # after read 1 (15:00:00)
+    with pytest.raises(ValueError, match="after the recorded"):
+        mu_proof(HWV, attestation=dict(U_ATTEST, statement_date="2026-12-08"), session=None, after=late)
+
+
+def test_sr4_2b_statement_must_be_strictly_before_the_read_day():
+    same = ("2026-12-08T15:00:00+00:00", "2026-12-08T15:00:40+00:00", "2026-12-08T15:01:00+00:00")
+    att = dict(U_ATTEST, attested_at="2026-12-08T14:50:00+00:00")
+    with pytest.raises(ValueError, match="strictly after"):                # same day: unknown session
+        mu_proof(HWV, mu_read(HWV, same[0]), mu_read(HWV, same[1]), at=same[2], attestation=att,
+                 session=None, after=None)
+    with pytest.raises(ValueError, match="strictly after"):                # same day: known session (use API U1)
+        mu_proof(HWV, mu_read(HWV, same[0]), mu_read(HWV, same[1]), at=same[2], attestation=att,
+                 after="2026-12-08T14:00:00+00:00")
+
+
+@pytest.mark.parametrize("sec", ["BAG", "OPT", "FOP", "", None])
+def test_sr4_2b_unfreeze_reads_refuse_any_working_non_stk_order(sec):
+    c = NS(secType=sec, conId=777, comboLegs=[]) if sec is not None else NS(conId=777, comboLegs=[])
+    row = trade(c, Order(orderRef="", orderId=0, clientId=0, action="BUY", totalQuantity=1.0))
+    assert uread(None, T0, open_trades=[row]).problem
+    assert mu_read(None, D2A, open_trades=[row]).problem
+    stk = trade(Contract(secType="STK", conId=999), Order(orderRef="", orderId=0, clientId=0))
+    assert uread(None, T0, open_trades=[stk]).problem == ""
