@@ -5,6 +5,7 @@ STOP row exits 2."""
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date, timedelta
 
 import pytest
@@ -68,6 +69,15 @@ def _run(world, wrap=None, sink=None, **kw):
     raw = wrap(ib) if wrap else ib
     rep = asyncio.run(fc.run_checks(raw, _settings(**kw), now=clock.now, sink=sink))
     return rep, ib, gw
+
+
+# The only wall-clock text in a report: S1's connect duration and S3's per-sample round trip
+# (real time.monotonic). Two runs compared row for row differ there under CPU load.
+_TIMINGS = re.compile(r"(?<=connected read-only \()\d+\.\d+ s(?=\))|(?<=round trip )\d+\.\d+ s")
+
+
+def _without_timings(lines):
+    return [_TIMINGS.sub("<t> s", line) for line in lines]
 
 
 def _status(rep, step, refs=None):
@@ -464,7 +474,8 @@ def test_resubscribe_is_unreachable_without_the_flag(world):
     rep, *_ = _run(world, wrap=lambda ib: holder.setdefault("w", _Resub(ib)))
     assert holder["w"].sent == [] and not [r for r in rep.rows if r.step == "S5R"]
     plain, *_ = _run(world, wrap=lambda ib: _Wrap(ib))
-    assert rep.lines() == plain.lines()                  # flag off: same rows as without the client hook
+    # flag off: same rows as without the client hook (measured durations aside)
+    assert _without_timings(rep.lines()) == _without_timings(plain.lines())
     ro = fc.ReadOnlyIb(holder["w"])
     for bad in (lambda: ro.account_updates_unsubscribe(ACCT), lambda: ro.account_value_event, lambda: ro.client):
         with pytest.raises(fc.WriteRefused):
