@@ -47,6 +47,7 @@ QUOTE_AGE_MAX_S = 30.0                        # X5: admission and pre-socket rec
 LEG_SPREAD_MAX = Decimal("0.15")              # of the leg mid
 SPOT_MOVE_MAX = Decimal("0.01")               # between pricing and the socket
 TICK = Decimal("0.01")
+WIDTH_MIN, WIDTH_MAX = Decimal("1.00"), Decimal("5.00")   # O1 operator-pinned narrow spread
 OPEN_EDGE = timedelta(minutes=15)             # option quotes settle after the open
 CLOSE_EDGE = timedelta(minutes=10)            # B8: not_after <= min(15:00 ET, close - 10 min)
 LATEST_NOT_AFTER_ET = (15, 0)
@@ -68,6 +69,8 @@ def is_probe_ref(ref: Any) -> bool:
 
 
 def _dec(v: Any, what: str) -> Decimal:
+    if isinstance(v, bool):
+        raise ValueError(f"{what} is not a number")
     try:
         d = Decimal(str(v).strip())
     except Exception as e:  # noqa: BLE001
@@ -113,6 +116,8 @@ def validate_ticket(t: Mapping[str, Any]) -> dict[str, str]:
     lo, hi = _dec(out["long_strike"], "long_strike"), _dec(out["short_strike"], "short_strike")
     if not lo < hi:
         raise ValueError("a bull call spread buys the lower strike (long_strike < short_strike)")
+    if not WIDTH_MIN <= hi - lo <= WIDTH_MAX or any((k * 2) != (k * 2).to_integral_value() for k in (lo, hi)):
+        raise ValueError(f"the probe width must be {WIDTH_MIN}-{WIDTH_MAX} on 0.50 strikes (O1 narrow spread)")
     ceiling = _dec(out["debit_ceiling"], "debit_ceiling")
     if ceiling > DEBIT_CEILING_MAX or ceiling > (hi - lo) / 2:
         raise ValueError(f"debit_ceiling must be <= {DEBIT_CEILING_MAX} and <= half the width ({(hi - lo) / 2})")
@@ -159,7 +164,7 @@ def validate_ticket(t: Mapping[str, Any]) -> dict[str, str]:
 def _age_faults(bid_age: float | None, ask_age: float | None) -> list[str]:
     out = []
     for side, age in (("bid", bid_age), ("ask", ask_age)):
-        if age is None or not math.isfinite(age) or not 0 <= age <= QUOTE_AGE_MAX_S:
+        if type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= QUOTE_AGE_MAX_S:
             out.append(f"{side} age {age} s (max {QUOTE_AGE_MAX_S:g})")
     return out
 
@@ -184,7 +189,7 @@ class LegQuote:
 def check_leg_quote(q: LegQuote | None, con_id: str, *, epoch: str) -> None:
     """X6: per leg, raises FenceRefused unless the leg has a fresh, live, two-sided, liquid
     quote from THIS connection (``epoch``) with a one-cent tick."""
-    if q is None or str(q.con_id) != con_id:
+    if q is None or type(q.con_id) is not int or str(q.con_id) != con_id:
         raise FenceRefused(f"no quote for leg conId {con_id}")
     why = []
     if not epoch or q.epoch != epoch:
@@ -193,7 +198,7 @@ def check_leg_quote(q: LegQuote | None, con_id: str, *, epoch: str) -> None:
         why.append(f"min tick {q.min_tick} (only {TICK} is supported)")
     if q.error_codes & BLOCK_CODES:
         why.append(f"market data error {sorted(q.error_codes & BLOCK_CODES)}")
-    if q.market_data_type != 1:
+    if type(q.market_data_type) is not int or q.market_data_type != 1:
         why.append(f"market data type {q.market_data_type} (live 1 required)")
     if q.initial_cache_cleared is not True:
         why.append("initial cache not cleared")
@@ -246,12 +251,12 @@ class SpotQuote:
 def check_spot_quote(q: SpotQuote | None, con_id: str, *, epoch: str) -> Decimal:
     """Raises FenceRefused unless the underlying quote is live, two-sided with sizes, from
     this connection and <= QUOTE_AGE_MAX_S old on EACH side; returns the mid."""
-    if q is None or str(q.con_id) != con_id:
+    if q is None or type(q.con_id) is not int or str(q.con_id) != con_id:
         raise FenceRefused(f"no IBKR quote for the underlying conId {con_id}")
     why = []
     if not epoch or q.epoch != epoch:
         why.append("quote from another connection")
-    if q.market_data_type != 1:
+    if type(q.market_data_type) is not int or q.market_data_type != 1:
         why.append(f"market data type {q.market_data_type} (live 1 required)")
     if q.initial_cache_cleared is not True:
         why.append("initial cache not cleared")
@@ -329,11 +334,13 @@ def check_ticket(o: OptionProbeOrder, t: Mapping[str, str]) -> None:
         ("quantity", o.qty is not None and o.qty == 1 == Decimal(t["qty"])),
         ("order type", o.order_type == t["order_type"] == "LMT"), ("guaranteed", o.guaranteed is True),
         ("tif", o.tif == "DAY" == t["tif"]), ("outsideRth", o.outside_rth is False and t["outside_rth"] == "false"),
-        ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["debit_ceiling"])),
+        ("limit", o.limit is not None and o.limit.is_finite() and 0 < o.limit <= Decimal(t["debit_ceiling"])
+         and o.limit == o.limit.quantize(TICK)),
         # P1b + O1: the debit is the all-in cost: notional plus the round-trip fee reserve
         ("all-in", o.cost is not None and o.cost.is_finite() and o.limit is not None and o.limit.is_finite()
          and o.limit * MULTIPLIER + ROUND_TRIP_FEE_RESERVE <= o.cost <= Decimal(t["max_cost"])),
-        ("session", hours is not None and hours[0] + OPEN_EDGE <= o.at < hours[1] - CLOSE_EDGE),
+        ("session", hours is not None and hours[0] + OPEN_EDGE <= o.at < min(
+            hours[1] - CLOSE_EDGE, hours[0].replace(hour=LATEST_NOT_AFTER_ET[0], minute=LATEST_NOT_AFTER_ET[1]))),
         ("session day", hours is not None and o.ny_day is not None
          and o.ny_day.isoformat() == t["session"] == o.at.astimezone(hours[0].tzinfo).date().isoformat()),
         ("not_after", o.at < datetime.fromisoformat(t["not_after"])))
@@ -473,14 +480,20 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
     if clear_no_send is not None:
         # Only from hold: a pending_send may still be in flight in the live runner; on_load
         # turns it into hold at restart (operator process never clears a live send).
-        if lane["status"] != "hold":
+        if lane["status"] != "hold" or lane["record"] is None:
             raise ValueError("only a held option probe can be cleared")
         proof = {k: str(clear_no_send.get(k) or "").strip() for k in CLEAR_PROOF_KEYS}
+        try:
+            at = datetime.fromisoformat(proof["at"])
+        except ValueError:
+            at = None
+        if at is None or at.tzinfo is None or at.utcoffset() != timedelta(0):
+            raise ValueError("the clear 'at' must be a UTC ISO timestamp with a time zone")
         if set(clear_no_send) != set(CLEAR_PROOF_KEYS) or not all(proof.values()) \
                 or any(proof[k] != "none" for k in CLEAR_PROOF_KEYS[2:]):
             raise ValueError(f"the clear needs {list(CLEAR_PROOF_KEYS)} with every broker read = 'none'")
         new.update(status="cleared_no_send",
-                   history=[*lane["history"], dict(lane["record"] or {}, outcome="cleared_no_send", **proof)])
+                   history=[*lane["history"], dict(lane["record"], outcome="cleared_no_send", **proof)])
     return new
 
 
@@ -563,39 +576,67 @@ def _close_legs(long_c: int, short_c: int) -> list[tuple[int, str, Decimal, int]
     return sorted([(long_c, "SELL", Decimal(1), 2), (short_c, "BUY", Decimal(1), 2)])
 
 
+def _held(positions: Mapping[Any, Any]) -> dict[int, Decimal] | None:
+    """Non-zero positions by conId; None if anything is malformed (bool, NaN, junk)."""
+    try:
+        out = {}
+        for c, q in positions.items():
+            if isinstance(c, bool) or isinstance(q, bool):
+                return None
+            d = Decimal(q) if isinstance(q, Decimal) else Decimal(str(q))
+            if not d.is_finite():
+                return None
+            if d != 0:
+                out[int(c)] = d
+        return out
+    except Exception:  # noqa: BLE001 - malformed = no exemption
+        return None
+
+
+def m9_lane_freeze_reason(lane: Mapping[str, Any]) -> str | None:
+    """D1: pending_send and hold ALWAYS freeze M9 (send unproven / unresolved)."""
+    st = lane.get("status")
+    if st in ("pending_send", "hold"):
+        return f"option probe {st}: M9 frozen"
+    return None
+
+
 def positions_match(lane: Mapping[str, Any], positions: Mapping[int, Decimal], *, days_left: int | None,
                     underlying_unexplained: Decimal | None) -> bool:
-    """B2: broker positions carry no ref. Non-STK positions in the account are exempt
-    only if they are empty or EXACTLY {long: +1, short: -1} for a live probe; the caller
-    must ALSO prove +1/-1 from the fill journal (own_net_qty) under the probe ref/permId
-    with zero foreign quantity. +1/0, 0/-1 (a broken or assigned leg) are never exempt.
-    X1: a held spread is no longer exempt at days_left <= 1 (or unknown): M9 freezes.
-    ``underlying_unexplained`` = broker STK qty of the underlying minus the bot's journaled
-    own STK qty; anything but exactly 0 (e.g. -100 after an assignment) freezes.
-    hold is never exempt (X3: M9a stays active until the audited clear)."""
+    """B2/D1: broker positions carry no ref. Exempt only:
+    - status sent: non-STK positions empty (the BAG is working, nothing filled);
+    - status open: EXACTLY {long: +1, short: -1} with days_left > 1 (X1 freeze at <= 1).
+    The caller must ALSO prove +1/-1 from the fill journal (own_net_qty) under the probe
+    ref/permId with zero foreign quantity. +1/0 and 0/-1 are never exempt; open with {} is
+    a book/broker mismatch. ``underlying_unexplained`` = broker STK qty of the underlying
+    minus the bot's journaled own STK qty; anything but exactly 0 (e.g. -100 after an
+    assignment) freezes. pending_send and hold never exempt (m9_lane_freeze_reason)."""
     pins = _pins(lane)
-    if pins is None or lane.get("status") not in ("pending_send", "sent", "open"):
+    st = lane.get("status")
+    if pins is None or st not in ("sent", "open"):
         return False
-    if not isinstance(underlying_unexplained, Decimal) or underlying_unexplained != 0:
+    if type(underlying_unexplained) is not Decimal or not underlying_unexplained.is_finite() \
+            or underlying_unexplained != 0:
         return False
-    try:
-        held = {int(c): Decimal(q) for c, q in positions.items() if Decimal(q) != 0}
-    except Exception:  # noqa: BLE001
+    held = _held(positions)
+    if held is None:
         return False
-    if not held:
-        return True
-    return (lane.get("status") in ("sent", "open") and held == {pins[0]: Decimal(1), pins[1]: Decimal(-1)}
-            and type(days_left) is int and days_left > 1)
+    if st == "sent":
+        return not held
+    return held == {pins[0]: Decimal(1), pins[1]: Decimal(-1)} and type(days_left) is int and days_left > 1
 
 
 def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], positions: Mapping[int, Decimal], *,
                   probe_perm_id: int = 0, close_refs: frozenset[str] = frozenset()) -> bool:
-    """B2: working non-STK orders are exempt only as (i) the one open BAG under the probe
-    ref (and its permId once known) while option positions are empty, or (ii) at most one
-    recorded bot-owned close BAG (close_refs) shaped as is_probe_close_order while the
-    positions are exactly +1/-1. Anything else keeps M9 closed."""
+    """B2/D1/D2: working non-STK orders are exempt only as (i) in status sent, the one open
+    BAG under the probe ref (and its permId once known) with option positions empty and
+    every field as recorded (BUY, qty 1, LMT <= the recorded limit in whole cents, DAY,
+    outsideRth False, SMART BAG and legs, no smartComboRoutingParams, openClose 0/1); or
+    (ii) in status open, at most one recorded bot-owned close BAG (close_refs) shaped as
+    is_probe_close_order while positions are exactly +1/-1. Anything else keeps M9 closed."""
     pins = _pins(lane)
-    if pins is None or lane.get("status") not in ("pending_send", "sent", "open"):
+    st = lane.get("status")
+    if pins is None or st not in ("sent", "open"):
         return False
     rows = list(orders)
     if not rows:
@@ -603,15 +644,25 @@ def working_match(lane: Mapping[str, Any], orders: Iterable[WorkingOption], posi
     if len(rows) != 1:
         return False
     o = rows[0]
-    held = {int(c): Decimal(q) for c, q in positions.items() if Decimal(q) != 0}
+    held = _held(positions)
+    if held is None:
+        return False
     r = lane["record"]
     if o.ref == r["ref"] and (not probe_perm_id or o.perm_id == probe_perm_id):
-        return (lane.get("status") in ("pending_send", "sent") and not held and o.bag_action == "BUY"
-                and sorted((c, a, q) for c, a, q, _ in o.legs) == _open_legs(*pins) and o.qty == 1
+        try:
+            legs = sorted((int(c), str(a), Decimal(q)) for c, a, q, _ in o.legs)
+            oc_ok = all(type(oc) is int and oc in (0, 1) for *_, oc in o.legs)
+            lim_ok = (isinstance(o.limit, Decimal) and o.limit.is_finite() and 0 < o.limit <= Decimal(r["limit"])
+                      and o.limit == o.limit.quantize(TICK))
+        except Exception:  # noqa: BLE001
+            return False
+        return (st == "sent" and not held and o.bag_action == "BUY" and legs == _open_legs(*pins) and oc_ok
+                and o.qty == 1 and lim_ok and o.tif == "DAY" and o.outside_rth is False
+                and isinstance(o.smart_routing, (list, tuple)) and len(o.smart_routing) == 0
                 and o.sec_type == "BAG" and o.symbol == r["underlying"] and o.exchange == "SMART"
-                and o.order_type == "LMT" and o.leg_exchanges == ("SMART", "SMART"))
+                and o.order_type == "LMT" and tuple(o.leg_exchanges) == ("SMART", "SMART"))
     if o.ref in close_refs:
-        return (lane.get("status") == "open" and held == {pins[0]: Decimal(1), pins[1]: Decimal(-1)}
+        return (st == "open" and held == {pins[0]: Decimal(1), pins[1]: Decimal(-1)}
                 and is_probe_close_order(lane, bag_action=o.bag_action, legs=o.legs, limit=o.limit, qty=o.qty,
                                          tif=o.tif, outside_rth=o.outside_rth, smart_routing=o.smart_routing,
                                          symbol=o.symbol, sec_type=o.sec_type, exchange=o.exchange,
@@ -636,8 +687,10 @@ def is_probe_close_order(lane: Mapping[str, Any], *, bag_action: str,
         return False
     try:
         got = sorted((int(c), str(a), Decimal(q), int(oc)) for c, a, q, oc in legs)
-        h = {int(c): Decimal(q) for c, q in held.items() if Decimal(q) != 0}
     except Exception:  # noqa: BLE001
+        return False
+    h = _held(held)
+    if h is None or not isinstance(limit, Decimal):
         return False
     return (bag_action == "BUY" and got == _close_legs(*pins) and limit is not None and limit.is_finite()
             and limit <= 0 and qty == 1 and tif == "DAY" and outside_rth is False
@@ -665,6 +718,6 @@ def probe_exits(entry_debit: Decimal, width: Decimal) -> ProbeExits:
 __all__ = ["BLOCK_CODES", "DEBIT_CEILING_MAX", "LegQuote", "OPTION_PROBE_ALL_IN_MAX", "FEE_ROW_LAST_EXPIRY",
            "OptionProbeOrder", "PROBE_REF_PREFIX", "ProbeExits", "SpotQuote", "WorkingOption", "RECORD_KEYS", "ROUND_TRIP_FEE_RESERVE", "STATUSES",
            "TICKET_KEYS", "UNDERLYINGS", "apply", "check_leg_quote", "check_spot_move", "check_spot_quote", "check_ticket", "dump",
-           "fresh_state", "is_probe_close_order", "is_probe_ref", "load", "on_load",
+           "fresh_state", "is_probe_close_order", "is_probe_ref", "load", "m9_lane_freeze_reason", "on_load",
            "on_stage_change", "operator_action", "positions_match", "probe_exits", "probe_limit", "record", "stage_change_allowed", "transition",
            "validate_ticket", "working_match"]

@@ -80,6 +80,10 @@ def test_valid_ticket_normalises():
     ({"outside_rth": "true"}, "outsideRth"),
     ({"long_con_id": str(UND)}, "three different"),
     ({"long_con_id": "0"}, "qualified conId"),
+    ({"short_strike": "580"}, "width"),                                   # D4: O1 narrow only
+    ({"long_strike": "484.5", "short_strike": "485", "debit_ceiling": "0.25"}, "width"),
+    ({"long_strike": "480.25", "short_strike": "484.25"}, "0.50 strikes"),
+    ({"max_cost": True}, "number"),
 ])
 def test_ticket_rejects(kw, why):
     with pytest.raises(ValueError, match=why):
@@ -136,6 +140,8 @@ def test_probe_limit_rounds_down_and_caps():
     ({"open_interest": 99.0}, "open interest"),
     ({"open_interest": True}, "open interest"),
     ({"error_codes": frozenset({354})}, "market data error"),
+    ({"market_data_type": True}, "live 1"),                               # D3: bool is not 1
+    ({"bid_age_s": False}, "bid age"), ({"ask_age_s": True}, "ask age"),
 ])
 def test_leg_quote_refusals(kw, why):
     with pytest.raises(FenceRefused, match=why):
@@ -164,7 +170,8 @@ def test_one_sided_short_leg_blocks_the_limit():
 def test_spot_quote_and_move():
     s = op.SpotQuote(UND, D("479.90"), D("480.10"), D(5), D(5), 1.0, 2.0, 1, True, EPOCH)
     assert op.check_spot_quote(s, str(UND), epoch=EPOCH) == D("480.00")
-    for bad in (replace(s, ask_size=D(0)), replace(s, market_data_type=2), replace(s, ask_age_s=31.0),
+    for bad in (replace(s, market_data_type=True), replace(s, bid_age_s=False), replace(s, con_id=True),
+                replace(s, ask_size=D(0)), replace(s, market_data_type=2), replace(s, ask_age_s=31.0),
                 replace(s, epoch="old"), replace(s, initial_cache_cleared=False)):
         with pytest.raises(FenceRefused):
             op.check_spot_quote(bad, str(UND), epoch=EPOCH)
@@ -185,6 +192,8 @@ def test_apply_debits_f6_and_goes_pending_send():
 @pytest.mark.parametrize(("kw", "why"), [
     ({"limit": D("1.86")}, "limit"),
     ({"limit": D("NaN")}, "limit"),
+    ({"limit": D("1.795"), "cost": D("194.3852")}, "limit"),            # D4: whole cents only
+    ({"at": datetime(2026, 12, 8, 20, 0, tzinfo=timezone.utc)}, "session"),   # 15:00 ET
     ({"cost": D("194.38")}, "all-in"),                 # below limit x 100 + reserve
     ({"cost": D("200.01"), "limit": D("1.85")}, "all-in"),
     ({"guaranteed": False}, "guaranteed"),
@@ -255,6 +264,9 @@ def test_audited_clear_needs_every_read_none_and_never_rearms():
              "executions": "none", "positions": "none"}
     with pytest.raises(ValueError, match="'none'"):
         op.operator_action(held, clear_no_send=dict(proof, executions="1 fill"))
+    for at in ("yesterday", "2026-12-08T17:00:00", "2026-12-08T12:00:00-05:00"):
+        with pytest.raises(ValueError, match="UTC ISO"):
+            op.operator_action(held, clear_no_send=dict(proof, at=at))
     with pytest.raises(ValueError, match="'none'"):
         op.operator_action(held, clear_no_send={k: v for k, v in proof.items() if k != "positions"})
     cleared = op.operator_action(held, clear_no_send=proof)
@@ -318,7 +330,17 @@ def opened():
 def test_positions_match_exact_only():
     lane = opened()
     assert op.positions_match(lane, HELD, days_left=5, underlying_unexplained=D(0))
-    assert op.positions_match(lane, {}, days_left=5, underlying_unexplained=D(0))
+    assert not op.positions_match(lane, {}, days_left=5, underlying_unexplained=D(0))      # D1: open + {} mismatch
+    sent = op.transition(consumed()[1], "sent", ref=REF)
+    assert op.positions_match(sent, {}, days_left=5, underlying_unexplained=D(0))
+    assert not op.positions_match(sent, HELD, days_left=5, underlying_unexplained=D(0))
+    pending = consumed()[1]
+    assert not op.positions_match(pending, {}, days_left=5, underlying_unexplained=D(0))   # D1
+    assert op.m9_lane_freeze_reason(pending) and op.m9_lane_freeze_reason(op.on_load(pending))
+    assert op.m9_lane_freeze_reason(sent) is None
+    for junk in ({LONG: D("NaN")}, {LONG: True}, {LONG: "x"}):
+        assert not op.positions_match(sent, junk, days_left=5, underlying_unexplained=D(0))
+    assert not op.positions_match(sent, {}, days_left=5, underlying_unexplained=D("NaN"))
     assert not op.positions_match(lane, {LONG: D(1)}, days_left=5, underlying_unexplained=D(0))              # broken leg
     assert not op.positions_match(lane, {SHORT: D(-1)}, days_left=5, underlying_unexplained=D(0))            # assigned long?
     assert not op.positions_match(lane, {LONG: D(2), SHORT: D(-1)}, days_left=5, underlying_unexplained=D(0))
@@ -378,6 +400,13 @@ def test_working_match_b2():
     assert not op.working_match(sent, [replace(open_bag, qty=D(2))], {})
     assert not op.working_match(sent, [replace(open_bag, exchange="CBOE")], {}, probe_perm_id=42)
     assert not op.working_match(op.on_load(consumed()[1]), [], {})            # hold never exempt
+    assert not op.working_match(consumed()[1], [open_bag], {})               # D1: pending_send freezes
+    for kw in ({"limit": D("4.95")}, {"limit": D("1.815")}, {"limit": D("NaN")}, {"limit": None}, {"tif": "GTC"},
+               {"outside_rth": True}, {"smart_routing": (("NonGuaranteed", "1"),)}, {"leg_exchanges": ("SMART",)},
+               {"legs": ((LONG, "BUY", D(1), 2), (SHORT, "SELL", D(1), 0))},
+               {"legs": ((LONG, "BUY", D(1), True), (SHORT, "SELL", D(1), 0))}):
+        assert not op.working_match(sent, [replace(open_bag, **kw)], {}, probe_perm_id=42), kw   # D2
+    assert not op.working_match(sent, [open_bag], {LONG: "junk"}, probe_perm_id=42)        # D3
 
 
 def test_exits_b4():
