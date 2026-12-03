@@ -254,6 +254,23 @@ def test_audited_clear_needs_every_read_none_and_never_rearms():
         op.operator_action(cleared, approve=ticket())
     with pytest.raises(ValueError, match="only a held"):
         op.operator_action(op.transition(lane, "sent", ref=REF), clear_no_send=proof)
+    with pytest.raises(ValueError, match="only a held"):
+        op.operator_action(lane, clear_no_send=proof)            # pending_send may be in flight
+
+
+def test_perm_id_binds_once():
+    _, lane = consumed()
+    sent = op.transition(lane, "sent", ref=REF, perm_id=42)
+    assert sent["perm_id"] == 42 and op.load(op.dump(sent)) == sent
+    assert op.transition(sent, "open", ref=REF, perm_id=42)["perm_id"] == 42
+    with pytest.raises(ValueError, match="different"):
+        op.transition(sent, "open", ref=REF, perm_id=43)
+    with pytest.raises(ValueError, match="positive int"):
+        op.transition(lane, "not_sent_recheck_failed", ref=REF, perm_id=42)
+    with pytest.raises(ValueError, match="positive int"):
+        op.transition(lane, "sent", ref=REF, perm_id=True)
+    with pytest.raises(ValueError, match="inconsistent"):
+        op.load(op.dump(dict(lane, perm_id=42)))                  # pending_send never has one
 
 
 def test_transitions_and_stage_change():

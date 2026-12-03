@@ -368,8 +368,8 @@ CLEAR_PROOF_KEYS = ("by", "at", "open_orders", "completed_orders", "executions",
 
 
 def fresh_state() -> dict[str, Any]:
-    return {"ticket": None, "ticket_rev": 0, "status": "idle", "record": None, "replaces_used": 0,
-            "history": []}
+    return {"ticket": None, "ticket_rev": 0, "status": "idle", "record": None, "perm_id": None,
+            "replaces_used": 0, "history": []}
 
 
 def record(ticket: Mapping[str, str], o: OptionProbeOrder, at: datetime) -> dict[str, str]:
@@ -426,16 +426,23 @@ def apply(fence: dict[str, Any], lane: dict[str, Any], o: OptionProbeOrder, *,
     return new_fence, new_lane
 
 
-def transition(lane: dict[str, Any], to: str, *, ref: str) -> dict[str, Any]:
+def transition(lane: dict[str, Any], to: str, *, ref: str, perm_id: int | None = None) -> dict[str, Any]:
     """A proven lane transition for the recorded ref (raises ValueError otherwise).
     not_sent_recheck_failed is only for a failure BEFORE placeOrder (O2c); a crash or an
-    exception inside or after placeOrder goes to hold."""
+    exception inside or after placeOrder goes to hold. The broker permId is bound once,
+    when first known (sent, or later on a hold/open lookup) and can never change."""
     r = lane["record"]
     if r is None or r["ref"] != ref:
         raise ValueError("no option probe record for that ref")
     if lane["status"] not in _TRANSITIONS.get(to, ()):
         raise ValueError(f"option probe {lane['status']} -> {to} is not allowed")
     new = dict(lane, status=to)
+    if perm_id is not None:
+        if type(perm_id) is not int or perm_id <= 0 or to == "not_sent_recheck_failed":
+            raise ValueError("a permId is a positive int and only exists once placeOrder ran")
+        if lane.get("perm_id") not in (None, perm_id):
+            raise ValueError("the option probe permId is already bound to a different value")
+        new["perm_id"] = perm_id
     if to == "not_sent_recheck_failed":
         new["history"] = [*lane["history"], dict(r, outcome="not_sent_recheck_failed")]
     return new
@@ -454,7 +461,7 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
         if st == "not_sent_recheck_failed":
             if lane["replaces_used"] >= MAX_REPLACEMENTS:
                 raise ValueError("the one replacement option probe ticket was already used")
-            new.update(status="idle", record=None, replaces_used=lane["replaces_used"] + 1)
+            new.update(status="idle", record=None, perm_id=None, replaces_used=lane["replaces_used"] + 1)
         elif st != "idle" or lane["record"] is not None:
             raise ValueError(f"the option probe lane is {st}: a new ticket could never be used")
         new["ticket"] = validate_ticket(approve)
@@ -463,8 +470,10 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
     if approve is not None or revoke:
         new["ticket_rev"] = int(lane["ticket_rev"]) + 1
     if clear_no_send is not None:
-        if lane["status"] not in ("hold", "pending_send"):
-            raise ValueError("only a held or pending option probe can be cleared")
+        # Only from hold: a pending_send may still be in flight in the live runner; on_load
+        # turns it into hold at restart (operator process never clears a live send).
+        if lane["status"] != "hold":
+            raise ValueError("only a held option probe can be cleared")
         proof = {k: str(clear_no_send.get(k) or "").strip() for k in CLEAR_PROOF_KEYS}
         if set(clear_no_send) != set(CLEAR_PROOF_KEYS) or not all(proof.values()) \
                 or any(proof[k] != "none" for k in CLEAR_PROOF_KEYS[2:]):
@@ -504,13 +513,15 @@ def load(text: str | None) -> dict[str, Any]:
         raise ValueError("option probe state has unexpected keys")
     if type(j["ticket_rev"]) is not int or j["ticket_rev"] < 0 or j["status"] not in STATUSES \
             or type(j["replaces_used"]) is not int or not 0 <= j["replaces_used"] <= MAX_REPLACEMENTS \
-            or not isinstance(j["history"], list):
+            or not isinstance(j["history"], list) \
+            or not (j["perm_id"] is None or (type(j["perm_id"]) is int and j["perm_id"] > 0)):
         raise ValueError("option probe state is malformed")
     st = dict(j)
     st["ticket"] = None if j["ticket"] is None else validate_ticket(j["ticket"])
     st["record"] = None if j["record"] is None else _record(j["record"])
     idle = st["status"] == "idle"
-    if idle != (st["record"] is None) or (st["ticket"] is not None and not idle):
+    if idle != (st["record"] is None) or (st["ticket"] is not None and not idle) \
+            or (st["perm_id"] is not None and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed")):
         raise ValueError("option probe state is inconsistent")
     return st
 
