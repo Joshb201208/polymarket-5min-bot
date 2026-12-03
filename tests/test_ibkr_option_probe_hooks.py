@@ -29,6 +29,7 @@ def _lane(status):
         guaranteed=True, limit=D("1.80"), cost=D("194.3852"), tif="DAY", outside_rth=False,
         ny_day=date(2026, 12, 8), at=datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc))
     _, lane = op.apply(dict(entry_fence.fresh_state(), stage=2), lane, o, ticket_rev=1)
+    lane = op.bind_order_id(lane, ref=REF, order_id=12, client_id=7)          # P2a: before placeOrder
     if status in ("sent", "open"):
         lane = op.transition(lane, "sent", ref=REF, perm_id=42)
     if status == "open":
@@ -216,18 +217,26 @@ def test_open_permitted_is_the_m9_shape_at_send_time():
     assert not h.open_permitted(lane, bag(OPEN_LEGS), order(perm=0), account="U9")
 
 
-# --- lifecycle identity and the close ladder (lead ruling 3 Dec 21:33 (3)) ----------------
+# --- lifecycle identity and the close ladder (rulings 21:33 (3), L1-L4, P1-P4 at 21:47) ----
 
-CLOSE_REC = {"ref": "sa-oprobe-close-1", "order_id": 31, "perm_id": 55, "limit": "-0.40", "prev_limit": None,
+CID = 7
+CLOSE_REC = {"ref": "sa-oprobe-close-1", "client_id": CID, "order_id": 31, "perm_id": 55, "limit": "-0.40",
              "status": "working", "tries": 1, "session": "2026-12-08"}
 YES, NO = (lambda o: True), (lambda o: False)
+SESSION = "2026-12-08"
+
+try:
+    import ib_async as _real_ib  # noqa: F401
+    REAL_SDK = Order.__module__.startswith("ib_async")
+except ImportError:
+    REAL_SDK = False
 
 
-def readback(legs, *, ref, oid, perm, lmt):
+def readback(legs, *, ref, oid, perm, lmt, cid=CID, status_perm=None):
     """A working BAG as ib_async rebuilds it after a restart / reqAllOpenOrders: the
     semantic fields as sent plus broker-filled fields that a default-diff would reject."""
     c, o = bag(legs), order(ref=ref, perm=perm, lmt=lmt)
-    o.orderId = oid
+    o.orderId, o.clientId = oid, cid
     for k, v in {"auxPrice": 0.0, "openClose": "", "clearingIntent": "IB", "filledQuantity": 0.0,
                  "deltaNeutralOrderType": "None", "dontUseAutoPriceForHedge": True}.items():
         setattr(o, k, v)
@@ -235,7 +244,9 @@ def readback(legs, *, ref, oid, perm, lmt):
     for cl in c.comboLegs:
         cl.openClose = 0
     assert h.shape_violations(c, o)          # the strict send-time shape would NOT match it
-    return trade(c, o)
+    t = trade(c, o)
+    t.orderStatus = NS(permId=status_perm or 0, status="Submitted", filled=0.0)
+    return t
 
 
 def close_rb(**kw):
@@ -244,9 +255,35 @@ def close_rb(**kw):
     return readback(CLOSE_LEGS, **args)
 
 
-SESSION = "2026-12-08"
-CANCELLED = h.CloseEvidence(order_id=31, perm_id=55, status="Cancelled", filled=0.0, fresh=True,
-                            executions_since_record=0)
+def status_evidence(st="Cancelled", filled=0.0, **kw):
+    t = close_rb(**kw)
+    t.orderStatus = NS(permId=0, status=st, filled=filled)
+    return h.close_evidence_from_trade(t, source="status", fresh=True, executions_since_record=0)
+
+
+def completed_trade(*, status="Cancelled", filled=0.0, perm=55, ref=None, lmt=-0.40, legs=CLOSE_LEGS):
+    """reqCompletedOrders row. On the real SDK it goes through ib_async's own
+    Wrapper.completedOrder (orderId never on the wire, synthetic orderStatus)."""
+    c, o = bag(legs), order(ref=ref or CLOSE_REC["ref"], perm=perm, lmt=lmt)
+    o.orderId, o.clientId = 0, 0
+    if filled is not None:
+        o.filledQuantity = filled
+    if REAL_SDK:
+        from ib_async import IB, OrderState
+        ib = IB()
+        ib.wrapper._results["completedOrders"] = []
+        ib.wrapper.completedOrder(Contract.recreate(c), o, OrderState(status=status))
+        (t,) = ib.wrapper._results["completedOrders"]
+        assert t.orderStatus.filled == 0.0 and t.orderStatus.permId == 0    # synthetic, never read
+        return t
+    t = trade(c, o)
+    t.orderStatus = NS(permId=0, status=status, filled=0.0)
+    return t
+
+
+def completed_evidence(**kw):
+    return h.close_evidence_from_trade(completed_trade(**kw), source="completed", fresh=True,
+                                       executions_since_record=0)
 
 
 def step(trades, *, tries=None, want_close=True, want_reprice=False, lane=None, close=CLOSE_REC, terminal=NO,
@@ -266,69 +303,81 @@ def test_restart_working_close_with_broker_fields_recognised_no_second_close():
     assert step([rb]).action == "wait"                                   # never a second close
 
 
-def test_restart_close_reprice_within_six_try_cap_counts_records():
+def test_reprice_is_cancel_never_modify():
     rb = close_rb()
-    for tries in range(h.CLOSE_TRIES_PER_SESSION):
-        s = step([rb], tries=tries, want_reprice=True)
-        assert (s.action, s.order_id) == ("replace", 31)
-    assert step([rb], tries=6, want_reprice=True).action == "exhausted"
-    assert step([], tries=6, evidence=CANCELLED).action == "exhausted"
-    assert step([], tries=6, evidence=CANCELLED, session="2026-12-09").action == "send"   # new session
-    assert step([], evidence=CANCELLED).action == "send"
+    s = step([rb], want_reprice=True)
+    assert (s.action, s.order_id) == ("cancel", 31)
+    assert step([rb], tries=6, want_reprice=True).action == "exhausted"   # no cancel without a resend left
+    assert step([close_rb(oid=0)], want_reprice=True).action == "hold"   # restart row without our orderId
+    assert step([close_rb(cid=3)], want_reprice=True).action == "hold"   # another client's row
+
+
+def test_cap_counts_records_and_resets_on_an_earlier_session():
+    ev = completed_evidence()
+    assert step([], evidence=ev).action == "send"
+    assert step([], tries=5, evidence=ev).action == "send"
+    assert step([], tries=6, evidence=ev).action == "exhausted"
+    assert step([], tries=6, evidence=ev, session="2026-12-09").action == "send"
     assert step([], close=None).action == "send"
-    assert step([], tries=True).action == "hold"
 
 
 def test_sent_but_not_yet_visible_close_is_hold():
-    assert step([]).action == "hold"                                     # L1: absence proves nothing
+    assert step([]).action == "hold"                                     # absence proves nothing
     assert step([], close=dict(CLOSE_REC, status="pending_send", perm_id=None)).action == "hold"
+    assert step([], close=dict(CLOSE_REC, perm_id=None), evidence=completed_evidence()).action == "hold"
 
 
-@pytest.mark.parametrize("ev", [
-    None,
-    h.CloseEvidence(31, 55, "Filled", 1.0, True, 2),                     # Filled, lane not yet closed
-    h.CloseEvidence(31, 55, "Cancelled", 0.0, False, 0),                 # not fresh
-    h.CloseEvidence(31, 56, "Cancelled", 0.0, True, 0),                  # another permId
-    h.CloseEvidence(32, 55, "Cancelled", 0.0, True, 0),                  # another orderId
-    h.CloseEvidence(31, 55, "PendingCancel", 0.0, True, 0),
-    h.CloseEvidence(31, 55, "", 0.0, True, 0),
-    h.CloseEvidence(31, 55, "Cancelled", 1.0, True, 0),                  # partial fill then cancel
-    h.CloseEvidence(31, 55, "Cancelled", None, True, 0),                 # missing fill
-    h.CloseEvidence(31, 55, "Cancelled", float("nan"), True, 0),
-    h.CloseEvidence(31, 55, "Cancelled", 1.7976931348623157e308, True, 0),
-    h.CloseEvidence(31, 55, "Cancelled", "0", True, 0),
-    h.CloseEvidence(31, 55, "Cancelled", False, True, 0),
-    h.CloseEvidence(31, 55, "Cancelled", 0.0, True, 1),                  # a leg execution since the record
-    h.CloseEvidence(31, 55, "Cancelled", 0.0, True, None),
-    h.CloseEvidence(31, 55, "Cancelled", 0.0, 1, 0),
-])
-def test_recorded_close_not_proven_unfilled_is_hold(ev):
-    assert step([], evidence=ev).action == "hold"
+def test_completed_order_evidence_through_the_sdk_path():
+    assert completed_evidence().order_id is None                         # never carried by completedOrder
+    for st in ("Cancelled", "ApiCancelled", "Inactive"):
+        assert step([], evidence=completed_evidence(status=st)).action == "send"
+    # fill only from Order.filledQuantity: UNSET (SDK default) / missing / nonzero = hold
+    for f in (None, 1.7976931348623157e308, 1.0, float("nan")):
+        assert step([], evidence=completed_evidence(filled=f)).action == "hold"
+    assert step([], evidence=completed_evidence(status="Filled", filled=1.0)).action == "hold"
+    assert step([], evidence=completed_evidence(perm=56)).action == "hold"
+    assert step([], evidence=completed_evidence(ref="sa-other")).action == "hold"
+    assert step([], evidence=completed_evidence(lmt=-0.35)).action == "hold"
+    assert step([], evidence=completed_evidence(legs=OPEN_LEGS)).action == "hold"
+
+
+def test_open_status_evidence_uses_orderstatus_fill_and_our_client_orderid():
+    assert step([], evidence=status_evidence()).action == "send"
+    assert step([], evidence=status_evidence(filled=1.0)).action == "hold"
+    assert step([], evidence=status_evidence(oid=32)).action == "hold"           # our client, other orderId
+    assert step([], evidence=status_evidence(oid=32, cid=3)).action == "send"    # orderId not compared across clients
+    assert step([], evidence=status_evidence(st="PendingCancel")).action == "hold"
+
+
+def test_hand_made_or_stale_evidence_is_refused():
+    ev = completed_evidence()
+    forged = h.CloseEvidence(**{f: getattr(ev, f) for f in ("source", "ref", "perm_id", "order_id", "client_id",
+                                                            "status", "filled", "fresh", "executions_since_record",
+                                                            "trade")})
+    assert step([], evidence=forged).action == "hold"
+    assert h.close_evidence_from_trade(completed_trade(), source="completed", fresh=False,
+                                       executions_since_record=0) is None
+    assert h.close_evidence_from_trade(completed_trade(), source="guess", fresh=True,
+                                       executions_since_record=0) is None
+    for ex in (1, None, True, 0.0):
+        e = h.close_evidence_from_trade(completed_trade(), source="completed", fresh=True,
+                                        executions_since_record=ex)
+        assert step([], evidence=e).action == "hold"
 
 
 def test_filled_close_with_lagging_positions_never_sends_a_second_close():
-    filled = h.CloseEvidence(31, 55, "Filled", 1.0, True, 2)
-    assert step([], evidence=filled).action == "hold"                    # positions still show +1/-1
+    filled = completed_evidence(status="Filled", filled=1.0)
+    assert step([], evidence=filled).action == "hold"
     assert step([], evidence=filled, positions=[]).action == "hold"
 
 
 def test_resend_needs_journal_and_fresh_positions_pair():
-    for st in ("Cancelled", "ApiCancelled", "Inactive"):
-        ev = h.CloseEvidence(31, 55, st, 0, True, 0)
-        assert step([], evidence=ev).action == "send"
-        assert step([], evidence=ev, journal=False).action == "hold"
-        assert step([], evidence=ev, positions=[pos(LONG, 1.0)]).action == "hold"
-        assert step([], evidence=ev, positions=[]).action == "hold"
+    ev = completed_evidence()
+    assert step([], evidence=ev, journal=False).action == "hold"
+    assert step([], evidence=ev, positions=[pos(LONG, 1.0)]).action == "hold"
+    assert step([], evidence=ev, positions=[]).action == "hold"
     assert step([], close=None, journal=1).action == "hold"
     assert step([], close=None, positions=[pos(LONG, 1.0), pos(SHORT, -1.0), pos(999, 1.0)]).action == "hold"
-
-
-def test_reprice_is_a_recorded_transition_old_or_new_limit_only():
-    repriced = dict(CLOSE_REC, limit="-0.30", prev_limit="-0.40", tries=2)
-    assert step([close_rb(lmt=-0.40)], close=repriced).action == "wait"   # modify not yet acked
-    assert step([close_rb(lmt=-0.30)], close=repriced).action == "wait"
-    assert step([close_rb(lmt=-0.20)], close=repriced).action == "hold"   # unrecorded limit
-    assert step([close_rb(lmt=-0.30)]).action == "hold"                   # no recorded reprice
 
 
 def test_readback_routing_and_session_semantics_checked():
@@ -336,6 +385,7 @@ def test_readback_routing_and_session_semantics_checked():
                    lambda t: setattr(t.contract, "symbol", "NVDA"),
                    lambda t: setattr(t.contract, "exchange", "CBOE"),
                    lambda t: setattr(t.contract.comboLegs[0], "exchange", "CBOE"),
+                   lambda t: setattr(t.order, "lmtPrice", -0.35),
                    lambda t: setattr(t.order, "smartComboRoutingParams", [TagValue("NonGuaranteed", "1")])):
         rb = close_rb()
         mutate(rb)
@@ -358,30 +408,55 @@ def test_restart_working_open_bag_recognised_and_stocks_paused():
     assert own.open_trade is rb and not own.mismatch
     assert explain(lane, [], [rb]) is not None
     assert explain(lane, [], [rb], terminal=lambda t: t is rb) is not None   # sent is never settled
-    assert step([rb], lane=lane).action == "wait"                          # no close while not open
+    assert step([rb], lane=lane).action == "wait"
+
+
+def test_open_bag_recognised_by_order_id_before_perm_is_known():
+    lane = _lane("pending_send")                     # order_id bound in consume, no permId yet (P2a)
+    rb = readback(OPEN_LEGS, ref=REF, oid=12, perm=0, lmt=1.80)
+    assert h.own_orders(lane, None, [rb], in_account=YES, terminal=NO).open_trade is rb
+    rb_other_client = readback(OPEN_LEGS, ref=REF, oid=12, perm=0, lmt=1.80, cid=3)
+    assert h.own_orders(lane, None, [rb_other_client], in_account=YES, terminal=NO).mismatch
+
+
+def test_order_id_is_client_scoped_and_perm_falls_back_to_order_status():
+    foreign = readback(CLOSE_LEGS, ref="", oid=31, perm=999, lmt=-0.40, cid=1)   # same orderId, other client
+    own = h.own_orders(_lane("open"), CLOSE_REC, [foreign], in_account=YES, terminal=NO)
+    assert not own.mismatch and own.foreign == 1
+    rb = close_rb(perm=0, oid=0, status_perm=55)                                # permId only on orderStatus
+    assert h.own_orders(_lane("open"), CLOSE_REC, [rb], in_account=YES, terminal=NO).close_trade is rb
+
+
+def test_duplicate_rows_of_one_order_are_merged_but_differing_semantics_hold():
+    a, b = close_rb(), close_rb()
+    assert step([a, b]).action == "wait"                                 # _refresh_open() + ib.trades()
+    c = close_rb()
+    c.order.lmtPrice = -0.35
+    assert step([a, c]).action == "hold"
+    d = close_rb(perm=0, oid=31)                                         # same order, permId not yet on one row
+    assert step([a, d]).action == "wait"
+    e = close_rb(perm=77, oid=40)                                        # another order under our ref
+    assert step([a, e]).action == "hold"
 
 
 @pytest.mark.parametrize("bad", [
-    dict(lmt=-0.35),                     # limit differs from the close record
     dict(perm=56),                       # our ref, another permId
     dict(perm=0, oid=0),                 # our ref, no positive id
     dict(ref="sa-something-else"),       # our ids, another ref
 ])
-def test_close_identity_or_semantic_mismatch_is_hold(bad):
-    s = step([close_rb(**bad)])
-    assert s.action == "hold"
+def test_close_identity_mismatch_is_hold(bad):
+    assert step([close_rb(**bad)]).action == "hold"
 
 
 def test_close_semantic_leg_or_qty_mismatch_is_hold():
-    rb = close_rb()
-    rb.contract.comboLegs[0].action = "BUY"
-    assert step([rb]).action == "hold"
-    rb = close_rb()
-    rb.order.totalQuantity = 2.0
-    assert step([rb]).action == "hold"
-    rb = close_rb()
-    rb.order.tif = "GTC"
-    assert step([rb]).action == "hold"
+    for mutate in (lambda t: setattr(t.contract.comboLegs[0], "action", "BUY"),
+                   lambda t: setattr(t.order, "totalQuantity", 2.0),
+                   lambda t: setattr(t.order, "totalQuantity", True),
+                   lambda t: setattr(t.contract.comboLegs[0], "ratio", True),
+                   lambda t: setattr(t.order, "tif", "GTC")):
+        rb = close_rb()
+        mutate(rb)
+        assert step([rb]).action == "hold"
 
 
 def test_open_identity_mismatch_is_hold():
@@ -393,9 +468,7 @@ def test_open_identity_mismatch_is_hold():
 
 
 def test_foreign_or_duplicate_working_option_order_blocks_the_ladder():
-    foreign = readback(CLOSE_LEGS, ref="josh-tws", oid=900, perm=901, lmt=-0.40)
-    assert step([foreign]).action == "hold"
-    assert step([close_rb(), close_rb()]).action == "hold"
+    assert step([readback(CLOSE_LEGS, ref="josh-tws", oid=900, perm=901, lmt=-0.40)]).action == "hold"
     assert step([close_rb()], lane=_lane("hold")).action == "wait"
     assert step([], tries=True).action == "hold"
 
@@ -403,7 +476,7 @@ def test_foreign_or_duplicate_working_option_order_blocks_the_ladder():
 @pytest.mark.parametrize("rec_session", [None, "", 20261208, "2026-12-8", "2026-12-09", "2026-12-08 ", "20261208"])
 def test_try_cap_not_bypassable_by_a_malformed_or_future_record_session(rec_session):
     rec = dict(CLOSE_REC, session=rec_session, tries=6)
-    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+    assert step([], close=rec, evidence=completed_evidence()).action == "hold"
     assert step([close_rb()], close=rec, want_reprice=True).action == "hold"
 
 
@@ -412,28 +485,81 @@ def test_malformed_caller_session_is_hold(session):
     assert step([], close=None, session=session).action == "hold"
 
 
-def test_earlier_record_session_resets_the_cap():
-    rec = dict(CLOSE_REC, session="2026-12-07", tries=6)     # Monday before
-    assert step([], close=rec, evidence=CANCELLED).action == "send"
-
-
 @pytest.mark.parametrize("bad", [
-    dict(ref=""), dict(ref=None), dict(order_id=0), dict(order_id=True), dict(order_id="31"), dict(perm_id=-1),
-    dict(perm_id=1.0), dict(limit=-0.40), dict(limit="0.10"), dict(limit="-0.405"), dict(limit="nan"), dict(limit="-0.4e0"), dict(limit=" -0.40"),
-    dict(limit="-0.4"), dict(limit="-0.40\n"),
-    dict(prev_limit="0.05"), dict(prev_limit=-0.4), dict(status="filled"), dict(status=None), dict(tries=7),
-    dict(tries=-1), dict(tries=1.0), dict(tries=True), dict(session="2026-12-05"),   # a Saturday
+    dict(ref=""), dict(ref=None), dict(order_id=0), dict(order_id=None), dict(order_id=True), dict(order_id="31"),
+    dict(client_id=None), dict(client_id=-1), dict(client_id=True), dict(perm_id=-1), dict(perm_id=1.0),
+    dict(limit=-0.40), dict(limit="0.10"), dict(limit="-0.405"), dict(limit="nan"), dict(limit="-0.4e0"),
+    dict(limit=" -0.40"), dict(limit="-0.4"), dict(limit="-0.40\n"), dict(status="filled"), dict(status=None),
+    dict(tries=0), dict(tries=7), dict(tries=-1), dict(tries=1.0), dict(tries=True), dict(session="2026-12-05"),
 ])
 def test_malformed_close_record_field_is_hold(bad):
     rec = dict(CLOSE_REC, **bad)
     assert h.close_record_problem(rec)
     assert step([close_rb()], close=rec).action == "hold"
-    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+    assert step([], close=rec, evidence=completed_evidence()).action == "hold"
 
 
 def test_close_record_extra_or_missing_key_is_hold():
-    assert step([], close=dict(CLOSE_REC, extra=1), evidence=CANCELLED).action == "hold"
+    assert step([], close=dict(CLOSE_REC, prev_limit=None), evidence=completed_evidence()).action == "hold"
     rec = dict(CLOSE_REC)
-    del rec["prev_limit"]
-    assert step([], close=rec, evidence=CANCELLED).action == "hold"
+    del rec["client_id"]
+    assert step([], close=rec, evidence=completed_evidence()).action == "hold"
     assert h.close_record_problem(CLOSE_REC) == ""
+
+
+# --- P1 / P3 (option_probe.py) ----------------------------------------------------------------
+
+PROOF = {"by": "josh", "at": "2026-12-08T17:00:00+00:00", "open_orders": "none", "completed_orders": "none",
+         "executions": "none", "positions": "none"}
+
+
+def test_clear_no_send_refused_once_an_id_is_bound_or_the_lane_was_sent():
+    held = _lane("hold")                                  # pending_send -> hold, order_id bound in consume
+    with pytest.raises(ValueError, match="clear_no_send is refused"):
+        op.operator_action(held, clear_no_send=PROOF)
+    after_open = op.transition(_lane("open"), "hold", ref=REF)
+    with pytest.raises(ValueError, match="clear_no_send is refused"):
+        op.operator_action(after_open, clear_no_send=PROOF)
+    unbound = dict(held, order_id=None, client_id=None)   # a hold with no broker id ever bound
+    assert op.operator_action(unbound, clear_no_send=PROOF)["status"] == "cleared_no_send"
+    for bad in (dict(unbound, sent_ever=True), dict(unbound, perm_id=42)):
+        with pytest.raises(ValueError):
+            op.operator_action(bad, clear_no_send=PROOF)
+
+
+def test_load_rejects_inconsistent_ids_and_sent_ever():
+    lane = _lane("open")
+    assert op.load(op.dump(lane))["sent_ever"] is True
+    for bad in (dict(lane, sent_ever=False), dict(lane, sent_ever=1), dict(lane, order_id=None),
+                dict(lane, client_id=True), dict(lane, order_id=0)):
+        with pytest.raises(ValueError):
+            op.load(op.dump(bad))
+    cleared = dict(lane, status="cleared_no_send")
+    with pytest.raises(ValueError):
+        op.load(op.dump(cleared))
+
+
+def test_bind_order_id_once_in_pending_send_only():
+    lane = _lane("pending_send")
+    with pytest.raises(ValueError):
+        op.bind_order_id(lane, ref=REF, order_id=13, client_id=7)          # already bound
+    raw = dict(lane, order_id=None, client_id=None)
+    for oid, cid in ((0, 7), (True, 7), (13, -1), (13, True), (13.0, 7)):
+        with pytest.raises(ValueError):
+            op.bind_order_id(raw, ref=REF, order_id=oid, client_id=cid)
+    with pytest.raises(ValueError):
+        op.bind_order_id(dict(_lane("sent"), order_id=None, client_id=None), ref=REF, order_id=13, client_id=7)
+
+
+def test_is_probe_close_order_strict_types():
+    lane = _lane("open")
+    good = [(LONG, "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)]
+    kw = dict(bag_action="BUY", limit=D("-0.40"), tif="DAY", outside_rth=False, smart_routing=[], symbol="SMH",
+              sec_type="BAG", exchange="SMART", order_type="LMT", leg_exchanges=("SMART", "SMART"),
+              held={LONG: D(1), SHORT: D(-1)})
+    assert op.is_probe_close_order(lane, legs=good, qty=D(1), **kw)
+    assert not op.is_probe_close_order(lane, legs=good, qty=True, **kw)
+    assert not op.is_probe_close_order(lane, legs=good, qty=1.0, **kw)
+    for legs in ([(LONG, "SELL", True, 2), (SHORT, "BUY", D(1), 2)], [(float(LONG), "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)],
+                 [(LONG, "SELL", D(1), 2.9), (SHORT, "BUY", D(1), 2)], [(LONG, "SELL", D(1), True), (SHORT, "BUY", D(1), 2)]):
+        assert not op.is_probe_close_order(lane, legs=legs, qty=D(1), **kw)

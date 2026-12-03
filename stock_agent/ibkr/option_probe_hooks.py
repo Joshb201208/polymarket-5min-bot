@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
@@ -171,16 +171,22 @@ def m9_probe_explains(lane: Mapping[str, Any], positions: Iterable[Any], trades:
     return None
 
 
-# --- lifecycle identity (lead ruling 3 Dec, 21:33 (3)) -----------------------------------
+# --- lifecycle identity (lead rulings 3 Dec 21:33 (3), L1-L4, P2/P4 amended 21:47) ---------
 # Exits never depend on shape-matching a readback. Our own working open / close BAG is
-# recognised by durable identity only - the recorded orderId / permId by exact positive
-# association plus orderRef - and then cross-checked on semantic fields (leg conIds,
-# ratios, actions; BAG action; quantity; limit; tif). A semantic mismatch, or our ref
-# without a positive id match, is "mismatch" (hold + critical alert). Broker-filled
-# fields (auxPrice, openClose, clearingIntent, filledQuantity, BAG conId ...) are ignored.
+# recognised by durable identity - positive exact permId (Order.permId, or
+# orderStatus.permId when the order's is 0) plus orderRef, or, where the row genuinely
+# carries one for OUR clientId, the API orderId - and then cross-checked on semantic
+# fields. IBKR orderIds are per clientId: an orderId is never compared across clientIds.
+# A semantic mismatch, or our ref without a clean id match, is "mismatch" (hold + critical
+# alert). Broker-filled fields (auxPrice, openClose, clearingIntent, filledQuantity, BAG
+# conId ...) are ignored.
 
 def _pos_int(v: Any) -> int | None:
     return v if type(v) is int and 0 < v < _UNSET_INTEGER else None
+
+
+def _client(v: Any) -> int | None:
+    return v if type(v) is int and 0 <= v < _UNSET_INTEGER else None
 
 
 def _legs_semantic(c: Any) -> list[tuple[int, str, Decimal]] | None:
@@ -188,7 +194,7 @@ def _legs_semantic(c: Any) -> list[tuple[int, str, Decimal]] | None:
         out = []
         for cl in c.comboLegs:
             con, r = _pos_int(cl.conId), _num(cl.ratio)
-            if con is None or r is None or not isinstance(cl.action, str):
+            if con is None or r is None or isinstance(cl.ratio, bool) or not isinstance(cl.action, str):
                 return None
             out.append((con, cl.action, r))
         return sorted(out)
@@ -196,17 +202,30 @@ def _legs_semantic(c: Any) -> list[tuple[int, str, Decimal]] | None:
         return None
 
 
-def _associated(o: Any, rec_ref: str, order_id: Any, perm_id: Any) -> str:
-    """'yes' (our ref and a positive id match, no id conflict), 'no' (not ours) or
-    'conflict' (our ref or one of our ids, but not a clean positive association)."""
-    ref = _str(getattr(o, "orderRef", ""))
-    oid, pid = _pos_int(getattr(o, "orderId", None)), _pos_int(getattr(o, "permId", None))
-    want_oid, want_pid = _pos_int(order_id), _pos_int(perm_id)
-    id_hit = (want_pid is not None and pid == want_pid) or (want_oid is not None and oid == want_oid)
-    id_clash = (want_pid is not None and pid is not None and pid != want_pid)
-    if ref != rec_ref:
-        return "conflict" if id_hit else "no"
-    return "yes" if id_hit and not id_clash else "conflict"
+def _ids(t: Any) -> tuple[int | None, int | None, int | None]:
+    """(permId, orderId, clientId) of a Trade row; permId falls back to orderStatus.permId
+    only when the order's is not a positive int (P2b(1))."""
+    o = t.order
+    perm = _pos_int(getattr(o, "permId", None))
+    if perm is None:
+        perm = _pos_int(getattr(getattr(t, "orderStatus", None), "permId", None))
+    return perm, _pos_int(getattr(o, "orderId", None)), _client(getattr(o, "clientId", None))
+
+
+def _associated(t: Any, rec_ref: str, *, perm_id: Any, order_id: Any, client_id: Any) -> str:
+    """'yes' (our ref and a clean positive id match), 'no' (not ours) or 'conflict' (our
+    ref or one of our ids, but not a clean association)."""
+    ref = _str(getattr(t.order, "orderRef", ""))
+    perm, oid, cid = _ids(t)
+    want_perm, want_oid, want_cid = _pos_int(perm_id), _pos_int(order_id), _client(client_id)
+    perm_hit = want_perm is not None and perm == want_perm
+    perm_clash = want_perm is not None and perm is not None and perm != want_perm
+    oid_hit = want_oid is not None and want_cid is not None and oid == want_oid and cid == want_cid
+    if not rec_ref or ref != rec_ref:
+        return "conflict" if (perm_hit or oid_hit) else "no"
+    if perm_clash:
+        return "conflict"
+    return "yes" if (perm_hit or oid_hit) else "conflict"
 
 
 def _non_guaranteed(o: Any) -> bool:
@@ -221,22 +240,39 @@ def _non_guaranteed(o: Any) -> bool:
         return True
 
 
-def _semantic_ok(t: Any, legs: list[tuple[int, str, Decimal]], limits: Iterable[Any], symbol: str) -> bool:
-    """Semantic cross-check of an identity-matched readback. Broker-filled fields are
-    ignored; ``limits`` = the recorded limit and, during a reprice, the previous one
-    (harness L3: TWS may still report the old limit until the modify is acked)."""
+def _semantic_ok(t: Any, legs: list[tuple[int, str, Decimal]], limit: Any, symbol: str) -> bool:
+    """Semantic cross-check of an identity-matched row (broker-filled fields ignored)."""
     try:
         c, o = t.contract, t.order
-        lim = _num(getattr(o, "lmtPrice", None))
-        wants = {w for w in (_num(x) for x in limits) if w is not None}
+        lim, want = _num(getattr(o, "lmtPrice", None)), _num(limit)
+        q = getattr(o, "totalQuantity", None)
         return (_str(getattr(c, "secType", "")) == "BAG" and _legs_semantic(c) == legs
                 and _str(getattr(c, "symbol", "")) == symbol and _str(getattr(c, "exchange", "")) == "SMART"
                 and all(_str(getattr(cl, "exchange", "")) == "SMART" for cl in c.comboLegs)
-                and _str(o.action) == "BUY" and _num(o.totalQuantity) == 1 and _str(o.orderType) == "LMT"
-                and lim is not None and lim in wants and _str(o.tif) == "DAY"
-                and getattr(o, "outsideRth", False) is not True and not _non_guaranteed(o))
+                and _str(o.action) == "BUY" and not isinstance(q, bool) and _num(q) == 1
+                and _str(o.orderType) == "LMT" and lim is not None and want is not None and lim == want
+                and _str(o.tif) == "DAY" and getattr(o, "outsideRth", False) is not True and not _non_guaranteed(o))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _same_order(a: Any, b: Any) -> bool:
+    """P2c: two rows for one order - the same positive permId, or (no permId on one of
+    them) the same positive orderId for the same clientId with no permId conflict."""
+    pa, oa, ca = _ids(a)
+    pb, ob, cb = _ids(b)
+    if pa is not None and pb is not None:
+        return pa == pb
+    return oa is not None and oa == ob and ca is not None and ca == cb
+
+
+def _dedup(rows: list[Any]) -> list[Any] | None:
+    out: list[Any] = []
+    for t in rows:
+        if any(_same_order(t, u) for u in out):
+            continue
+        out.append(t)
+    return out
 
 
 @dataclass(frozen=True)
@@ -249,14 +285,16 @@ class OwnOrders:
 
 def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades: Iterable[Any], *,
                in_account: Callable[[Any], bool], terminal: Callable[[Any], bool]) -> OwnOrders:
-    """Classify the working non-STK orders by durable identity (never by shape).
-    ``close`` is the durable close record {ref, order_id, perm_id, limit, prev_limit,
-    status, tries, session} of the LAST close (None if no close was ever sent)."""
+    """Classify the working non-STK orders by durable identity (never by shape). ``close``
+    is the durable close record (close_record_problem) of the LAST close, or None. Rows
+    for one order seen twice (e.g. _refresh_open() + ib.trades()) are merged; every row
+    must pass the semantic check, so two rows of one order that differ = mismatch."""
     rec = lane.get("record") or {}
     pins = op._pins(lane)  # noqa: SLF001 - same module family
     if pins is None:
         return OwnOrders(mismatch="probe lane has no record")
     long_c, short_c = pins
+    sym = _str(rec.get("underlying"))
     open_legs = sorted([(long_c, "BUY", Decimal(1)), (short_c, "SELL", Decimal(1))])
     close_legs = sorted([(long_c, "SELL", Decimal(1)), (short_c, "BUY", Decimal(1))])
     found_open, found_close, foreign = [], [], 0
@@ -264,67 +302,103 @@ def own_orders(lane: Mapping[str, Any], close: Mapping[str, Any] | None, trades:
         for t in trades:
             if _str(getattr(t.contract, "secType", "")) == "STK" or not in_account(t.order) or terminal(t):
                 continue
-            a_open = _associated(t.order, _str(rec.get("ref")), lane.get("order_id"), lane.get("perm_id"))
+            a_open = _associated(t, _str(rec.get("ref")), perm_id=lane.get("perm_id"),
+                                 order_id=lane.get("order_id"), client_id=lane.get("client_id"))
             a_close = ("no" if not close else
-                       _associated(t.order, _str(close.get("ref")), close.get("order_id"), close.get("perm_id")))
+                       _associated(t, _str(close.get("ref")), perm_id=close.get("perm_id"),
+                                   order_id=close.get("order_id"), client_id=close.get("client_id")))
             if a_open == "conflict" or a_close == "conflict":
                 return OwnOrders(mismatch="a working order carries a probe ref or id without a clean match")
             if a_open == "yes":
-                if not _semantic_ok(t, open_legs, [rec.get("limit")], _str(rec.get("underlying"))):
+                if not _semantic_ok(t, open_legs, rec.get("limit"), sym):
                     return OwnOrders(mismatch="the working probe open BAG differs from the record")
                 found_open.append(t)
             elif a_close == "yes":
-                if not _semantic_ok(t, close_legs, [close.get("limit"), close.get("prev_limit")],
-                                    _str(rec.get("underlying"))):
+                if not _semantic_ok(t, close_legs, close.get("limit"), sym):
                     return OwnOrders(mismatch="the working probe close BAG differs from the close record")
                 found_close.append(t)
             else:
                 foreign += 1
     except Exception:  # noqa: BLE001
         return OwnOrders(mismatch="working order rows malformed")
+    found_open, found_close = _dedup(found_open), _dedup(found_close)
     if len(found_open) > 1 or len(found_close) > 1 or (found_open and found_close):
         return OwnOrders(mismatch="more than one probe order is working")
     return OwnOrders(found_open[0] if found_open else None, found_close[0] if found_close else None, foreign)
 
 
-CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close RECORDS (first + replacements) per NY session
+CLOSE_TRIES_PER_SESSION = 6     # X1: at most 6 close RECORDS (sends) per NY session
 CLOSE_RESEND_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Inactive"})
+EVIDENCE_SOURCES = frozenset({"open", "status", "completed"})
 
 
 @dataclass(frozen=True)
 class LadderStep:
-    action: str                  # "hold" | "wait" | "send" | "replace" | "exhausted"
+    action: str                  # "hold" | "wait" | "send" | "cancel" | "exhausted"
     why: str = ""
-    order_id: int | None = None  # the working close to modify (replace)
+    order_id: int | None = None  # cancel: the working close's orderId (our clientId)
+
+
+_MINT = object()
 
 
 @dataclass(frozen=True)
 class CloseEvidence:
-    """Fresh broker evidence about the RECORDED close (lead ruling L1): from an open-orders
-    or completed-orders response read in this decision, never inferred from absence."""
-    order_id: Any
-    perm_id: Any
-    status: Any                  # orderStatus.status as reported
-    filled: Any                  # cumulative filled quantity as reported
-    fresh: Any                   # True only if read in this decision's fresh round
-    executions_since_record: Any  # executions for the close ids OR either leg conId since the record
+    """Broker evidence about the RECORDED close; built ONLY by close_evidence_from_trade
+    (lead ruling L1 amended): hand-made instances are refused."""
+    source: str
+    ref: str
+    perm_id: int | None
+    order_id: int | None
+    client_id: int | None
+    status: str
+    filled: Decimal | None
+    fresh: bool
+    executions_since_record: Any
+    trade: Any = field(repr=False, compare=False, default=None)
+    _mint: Any = field(repr=False, compare=False, default=None)
+
+
+def close_evidence_from_trade(trade: Any, *, source: str, fresh: bool,
+                              executions_since_record: int) -> CloseEvidence | None:
+    """The one adapter (L1 amended, P4). ``source``: "open" / "status" (live openOrder /
+    orderStatus in this session) or "completed" (reqCompletedOrders). ib_async 2.1.0's
+    completedOrder carries no orderId and a synthetic orderStatus (filled 0.0, permId 0):
+    for "completed" the fill is Order.filledQuantity ONLY (UNSET = not zero) and no
+    orderId is taken; for open/status the fill is orderStatus.filled."""
+    if source not in EVIDENCE_SOURCES or fresh is not True:
+        return None
+    try:
+        o, st = trade.order, trade.orderStatus
+        status = getattr(st, "status", None)
+        if source == "completed":
+            perm, oid, cid = _pos_int(getattr(o, "permId", None)), None, None
+            raw = getattr(o, "filledQuantity", None)
+        else:
+            perm, oid, cid = _ids(trade)
+            raw = getattr(st, "filled", None)
+        filled = _num(raw) if isinstance(raw, (int, float, Decimal)) and not isinstance(raw, bool) else None
+        return CloseEvidence(source=source, ref=_str(getattr(o, "orderRef", "")), perm_id=perm, order_id=oid,
+                             client_id=cid, status=status if isinstance(status, str) else "", filled=filled,
+                             fresh=True, executions_since_record=executions_since_record, trade=trade,
+                             _mint=_MINT)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _iso_day(v: Any) -> date | None:
-    """A strict ISO YYYY-MM-DD string -> date; anything else None."""
+    """A strict ISO YYYY-MM-DD weekday string -> date; anything else None."""
     if type(v) is not str or len(v) != 10:
         return None
     try:
         d = date.fromisoformat(v)
     except ValueError:
         return None
-    return d if d.isoformat() == v and d.weekday() < 5 else None   # a trading date is a weekday
+    return d if d.isoformat() == v and d.weekday() < 5 else None
 
 
-CLOSE_RECORD_KEYS = frozenset({"ref", "order_id", "perm_id", "limit", "prev_limit", "status", "tries", "session"})
+CLOSE_RECORD_KEYS = frozenset({"ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session"})
 CLOSE_STATUSES = frozenset({"pending_send", "working", "terminal"})
-
-
 _PENNY_STR = re.compile(r"-?[0-9]+\.[0-9]{2}")
 
 
@@ -340,21 +414,24 @@ def _penny_credit(v: Any) -> bool:
 
 
 def close_record_problem(close: Any) -> str:
-    """'' if the durable close record is well formed on read (lead ruling L4: a record that
-    fails validation is a hold, never a default); else what is wrong."""
+    """'' if the durable close record is well formed on read (L4: a record that fails
+    validation is a hold, never a default); else what is wrong. order_id / client_id are
+    bound in the record BEFORE placeOrder (P2a, same COMMIT pattern as the open); perm_id
+    is None until the broker reports it."""
     if not isinstance(close, Mapping) or set(close) != CLOSE_RECORD_KEYS:
         return "close record keys malformed"
     if type(close["ref"]) is not str or not close["ref"]:
         return "close record ref malformed"
-    for k in ("order_id", "perm_id"):
-        if close[k] is not None and _pos_int(close[k]) is None:
-            return f"close record {k} malformed"
-    if not _penny_credit(close["limit"]) or (close["prev_limit"] is not None and not _penny_credit(close["prev_limit"])):
+    if _pos_int(close["order_id"]) is None or _client(close["client_id"]) is None:
+        return "close record order_id / client_id malformed"
+    if close["perm_id"] is not None and _pos_int(close["perm_id"]) is None:
+        return "close record perm_id malformed"
+    if not _penny_credit(close["limit"]):
         return "close record limit malformed"
-    if close["status"] not in CLOSE_STATUSES or type(close["status"]) is not str:
+    if type(close["status"]) is not str or close["status"] not in CLOSE_STATUSES:
         return "close record status malformed"
     t = close["tries"]
-    if type(t) is not int or not 0 <= t <= CLOSE_TRIES_PER_SESSION:
+    if type(t) is not int or not 1 <= t <= CLOSE_TRIES_PER_SESSION:
         return "close record tries malformed"
     if _iso_day(close["session"]) is None:
         return "close record session is not an ISO trading date"
@@ -364,7 +441,7 @@ def close_record_problem(close: Any) -> str:
 def _tries(close: Mapping[str, Any] | None, session: str) -> int | None:
     """Close records used in ``session``: the record's tries if its session is the same
     day, 0 if strictly earlier; None (hold) if either session is missing or malformed or
-    the record's session is LATER than ours (clock / restart skew; harness cap bypass)."""
+    the record's session is LATER than ours."""
     today = _iso_day(session)
     if today is None:
         return None
@@ -379,18 +456,25 @@ def _tries(close: Mapping[str, Any] | None, session: str) -> int | None:
     return t if type(t) is int and t >= 0 else None
 
 
-def _resend_proven(close: Mapping[str, Any], ev: CloseEvidence | None) -> str:
-    """'' if the recorded close is broker-confirmed terminal with a present zero fill and no
-    executions since the record; else why not."""
-    if not isinstance(ev, CloseEvidence) or ev.fresh is not True:
-        return "no fresh broker status for the recorded close"
-    oid, pid = _pos_int(close.get("order_id")), _pos_int(close.get("perm_id"))
-    if oid is None or pid is None or _pos_int(ev.order_id) != oid or _pos_int(ev.perm_id) != pid:
-        return "broker status is not for the recorded close's orderId + permId"
-    if not isinstance(ev.status, str) or ev.status not in CLOSE_RESEND_STATUSES:
+def _resend_proven(lane: Mapping[str, Any], close: Mapping[str, Any], ev: Any) -> str:
+    """'' if the recorded close is broker-confirmed terminal with a present zero fill, no
+    executions since the record, and is provably THIS close (permId + orderRef +
+    semantics, + orderId only where the source carries one for our clientId)."""
+    if not isinstance(ev, CloseEvidence) or ev._mint is not _MINT or ev.fresh is not True:
+        return "no fresh adapter-built broker evidence for the recorded close"
+    pid = _pos_int(close.get("perm_id"))
+    if pid is None or ev.perm_id != pid or ev.ref != close.get("ref"):
+        return "broker evidence is not for the recorded close's permId + orderRef"
+    if ev.source in ("open", "status") and ev.client_id is not None and ev.client_id == close.get("client_id") \
+            and ev.order_id is not None and ev.order_id != close.get("order_id"):
+        return "broker evidence orderId differs from the recorded close"
+    pins = op._pins(lane)  # noqa: SLF001
+    if pins is None or not _semantic_ok(ev.trade, sorted([(pins[0], "SELL", Decimal(1)), (pins[1], "BUY", Decimal(1))]),
+                                        close.get("limit"), _str((lane.get("record") or {}).get("underlying"))):
+        return "broker evidence differs from the recorded close"
+    if ev.status not in CLOSE_RESEND_STATUSES:
         return f"recorded close status {ev.status!r} is not Cancelled/ApiCancelled/Inactive"
-    f = ev.filled if isinstance(ev.filled, (int, float, Decimal)) else None
-    if f is None or _num(f) != 0:
+    if ev.filled is None or ev.filled != 0:
         return "recorded close fill is not a present zero"
     if type(ev.executions_since_record) is not int or ev.executions_since_record != 0:
         return "executions seen since the close record"
@@ -402,17 +486,13 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
                       in_account: Callable[[Any], bool], terminal: Callable[[Any], bool],
                       want_close: bool, want_reprice: bool, journal_holds_pair: bool,
                       evidence: CloseEvidence | None = None) -> LadderStep:
-    """X1/B1 close ladder decision (RTH, lmt <= 0); lead rulings L1-L3 (3 Dec).
-    - Our working close is recognised by identity (own_orders), so a readback with
-      broker-filled fields is OURS: no second close; a reprice modifies that orderId and
-      the caller records it ({limit, prev_limit, tries+1}, fsynced) BEFORE the modify.
-    - Once a close record exists and it is not working, a new close is sent ONLY if fresh
-      broker evidence shows that exact orderId + permId Cancelled/ApiCancelled/Inactive
-      with a present zero fill and no executions since the record, the journal shows the
-      +1/-1 pair and fresh positions are exactly +1/-1. Anything else (not visible,
-      Filled while the lane is still open, unknown status, nonzero/missing fill,
-      positions or journal disagreeing) = HOLD + critical alert, zero orders.
-    - The six-try cap counts close RECORDS in this session (close["tries"])."""
+    """X1/B1 close ladder decision (RTH, lmt <= 0). No order modify in this release
+    (L2 amended): a reprice is "cancel" of our working close (by its orderId for our
+    clientId), then - once the cancel is proven terminal-unfilled - a fresh close with a
+    NEW record (6 records per session). A new close after a record is sent ONLY on
+    adapter-built evidence (close_evidence_from_trade) that the recorded close is
+    Cancelled/ApiCancelled/Inactive with a present zero fill and no executions, with
+    the journal and fresh positions exactly +1/-1. Anything else = HOLD, zero orders."""
     if lane.get("status") != "open":
         return LadderStep("wait", f"lane is {lane.get('status')}")
     if close is not None:
@@ -431,13 +511,13 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
         if not want_reprice:
             return LadderStep("wait", "our close is working")
         if tries >= CLOSE_TRIES_PER_SESSION:
-            return LadderStep("exhausted", "6 close tries recorded this session")
-        oid = _pos_int(getattr(own.close_trade.order, "orderId", None))
-        if oid is None:
-            return LadderStep("hold", "our working close has no orderId to modify")
-        return LadderStep("replace", order_id=oid)
+            return LadderStep("exhausted", "6 close records this session; no reprice")
+        _, oid, cid = _ids(own.close_trade)
+        if oid is None or cid is None or cid != close.get("client_id") or oid != close.get("order_id"):
+            return LadderStep("hold", "our working close cannot be cancelled by orderId from this client")
+        return LadderStep("cancel", order_id=oid)
     if close is not None:
-        why = _resend_proven(close, evidence)
+        why = _resend_proven(lane, close, evidence)
         if why:
             return LadderStep("hold", f"{why}; no second close")
     if not want_close:
@@ -448,7 +528,7 @@ def close_ladder_step(lane: Mapping[str, Any], close: Mapping[str, Any] | None, 
     if held is None or pins is None or held != {pins[0]: Decimal(1), pins[1]: Decimal(-1)}:
         return LadderStep("hold", "fresh positions are not exactly the +1/-1 pair; no close sent")
     if tries >= CLOSE_TRIES_PER_SESSION:
-        return LadderStep("exhausted", "6 close tries recorded this session")
+        return LadderStep("exhausted", "6 close records this session")
     return LadderStep("send")
 
 
@@ -491,5 +571,6 @@ def open_permitted(lane: Mapping[str, Any], contract: Any, order: Any, *, accoun
 
 
 __all__ = ["CLOSE_RESEND_STATUSES", "CLOSE_TRIES_PER_SESSION", "CloseEvidence", "LadderStep", "OwnOrders",
-           "close_ladder_step", "close_permitted", "close_record_problem", "held_non_stk", "m9_probe_explains", "open_permitted",
-           "own_orders", "shape_violations", "working_from_trade"]
+           "close_evidence_from_trade", "close_ladder_step", "close_permitted", "close_record_problem",
+           "held_non_stk", "m9_probe_explains", "open_permitted", "own_orders", "shape_violations",
+           "working_from_trade"]

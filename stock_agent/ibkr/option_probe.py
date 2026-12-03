@@ -377,7 +377,20 @@ CLEAR_PROOF_KEYS = ("by", "at", "open_orders", "completed_orders", "executions",
 
 def fresh_state() -> dict[str, Any]:
     return {"ticket": None, "ticket_rev": 0, "status": "idle", "record": None, "perm_id": None,
-            "replaces_used": 0, "history": []}
+            "order_id": None, "client_id": None, "sent_ever": False, "replaces_used": 0, "history": []}
+
+
+def bind_order_id(lane: dict[str, Any], *, ref: str, order_id: int, client_id: int) -> dict[str, Any]:
+    """P2a: the API orderId (per clientId) is bound durably inside consume, in
+    pending_send, BEFORE placeOrder; once, never rebound."""
+    r = lane["record"]
+    if r is None or r["ref"] != ref or lane["status"] != "pending_send":
+        raise ValueError("an orderId is bound only to the pending_send probe record")
+    if type(order_id) is not int or order_id <= 0 or type(client_id) is not int or client_id < 0:
+        raise ValueError("orderId must be a positive int and clientId a non-negative int")
+    if lane.get("order_id") is not None or lane.get("client_id") is not None:
+        raise ValueError("the option probe orderId is already bound")
+    return dict(lane, order_id=order_id, client_id=client_id)
 
 
 def record(ticket: Mapping[str, str], o: OptionProbeOrder, at: datetime) -> dict[str, str]:
@@ -451,6 +464,8 @@ def transition(lane: dict[str, Any], to: str, *, ref: str, perm_id: int | None =
         if lane.get("perm_id") not in (None, perm_id):
             raise ValueError("the option probe permId is already bound to a different value")
         new["perm_id"] = perm_id
+    if to in ("sent", "open"):
+        new["sent_ever"] = True
     if to == "not_sent_recheck_failed":
         new["history"] = [*lane["history"], dict(r, outcome="not_sent_recheck_failed")]
     return new
@@ -469,7 +484,8 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
         if st == "not_sent_recheck_failed":
             if lane["replaces_used"] >= MAX_REPLACEMENTS:
                 raise ValueError("the one replacement option probe ticket was already used")
-            new.update(status="idle", record=None, perm_id=None, replaces_used=lane["replaces_used"] + 1)
+            new.update(status="idle", record=None, perm_id=None, order_id=None, client_id=None, sent_ever=False,
+                       replaces_used=lane["replaces_used"] + 1)
         elif st != "idle" or lane["record"] is not None:
             raise ValueError(f"the option probe lane is {st}: a new ticket could never be used")
         new["ticket"] = validate_ticket(approve)
@@ -482,6 +498,10 @@ def operator_action(lane: dict[str, Any], *, approve: Mapping[str, Any] | None =
         # turns it into hold at restart (operator process never clears a live send).
         if lane["status"] != "hold" or lane["record"] is None:
             raise ValueError("only a held option probe can be cleared")
+        if lane.get("perm_id") is not None or lane.get("order_id") is not None or lane.get("sent_ever") is not False:
+            # P1: once a broker id is bound or the lane ever reached sent/open, "no send"
+            # cannot be proven by empty reads (they roll over); resolve by identity instead
+            raise ValueError("the option probe has a bound broker id or was sent; clear_no_send is refused")
         proof = {k: str(clear_no_send.get(k) or "").strip() for k in CLEAR_PROOF_KEYS}
         try:
             at = datetime.fromisoformat(proof["at"])
@@ -528,14 +548,22 @@ def load(text: str | None) -> dict[str, Any]:
     if type(j["ticket_rev"]) is not int or j["ticket_rev"] < 0 or j["status"] not in STATUSES \
             or type(j["replaces_used"]) is not int or not 0 <= j["replaces_used"] <= MAX_REPLACEMENTS \
             or not isinstance(j["history"], list) \
-            or not (j["perm_id"] is None or (type(j["perm_id"]) is int and j["perm_id"] > 0)):
+            or not (j["perm_id"] is None or (type(j["perm_id"]) is int and j["perm_id"] > 0)) \
+            or not (j["order_id"] is None or (type(j["order_id"]) is int and j["order_id"] > 0)) \
+            or not (j["client_id"] is None or (type(j["client_id"]) is int and j["client_id"] >= 0)) \
+            or (j["order_id"] is None) != (j["client_id"] is None) or type(j["sent_ever"]) is not bool:
         raise ValueError("option probe state is malformed")
     st = dict(j)
     st["ticket"] = None if j["ticket"] is None else validate_ticket(j["ticket"])
     st["record"] = None if j["record"] is None else _record(j["record"])
     idle = st["status"] == "idle"
     if idle != (st["record"] is None) or (st["ticket"] is not None and not idle) \
-            or (st["perm_id"] is not None and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed")):
+            or (st["perm_id"] is not None and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
+                                                               "cleared_no_send")) \
+            or (st["sent_ever"] and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
+                                                     "cleared_no_send")) \
+            or (st["order_id"] is not None and st["status"] in ("idle", "cleared_no_send")) \
+            or (st["status"] in ("sent", "open") and not st["sent_ever"]):
         raise ValueError("option probe state is inconsistent")
     return st
 
@@ -690,8 +718,14 @@ def is_probe_close_order(lane: Mapping[str, Any], *, bag_action: str,
     if pins is None or lane.get("status") != "open":
         return False
     try:
-        got = sorted((int(c), str(a), Decimal(q), int(oc)) for c, a, q, oc in legs)
+        raw = list(legs)
+        if not all(type(c) is int and type(a) is str and type(oc) is int
+                   and isinstance(q, (int, Decimal)) and not isinstance(q, bool) for c, a, q, oc in raw):
+            return False      # P3: no bool / float conIds, ratios or openClose
+        got = sorted((c, a, Decimal(q), oc) for c, a, q, oc in raw)
     except Exception:  # noqa: BLE001
+        return False
+    if isinstance(qty, bool) or not isinstance(qty, (int, Decimal)):
         return False
     h = _held(held)
     if h is None or not isinstance(limit, Decimal) or not limit.is_finite():
