@@ -510,6 +510,9 @@ _LANE_HW_DEFAULTS: dict[str, Any] = {"option_probe_used": 0, "option_probe_state
 CLOSE_KEYS = ("ref", "client_id", "order_id", "perm_id", "limit", "status", "tries", "session")
 CLOSE_STATUSES = ("pending_send", "working", "terminal", "terminal_unfilled", "cleared")
 CLOSE_DONE = ("terminal", "terminal_unfilled", "cleared")      # finished: a new close record may follow
+# lead Q1 (3 Dec): a PLACED close (placeOrder returned, no permId) is tool-cleared only when
+# read 1 is at least this long after close_placed_at (same session; Way 2 in the hooks proof)
+CLOSE_PLACED_CLEAR_MIN_S = 120
 _TICK = Decimal("0.01")
 
 
@@ -1502,8 +1505,20 @@ class _EntryFence:
             if hw_close != c:
                 raise ValueError("the high-water close record differs from the DB (a bound permId, another "
                                  "status or another ref): close clear refused")
+            placed = self._close_placed_at(db)
+            fields = dict(proof.audit())
+            if placed is not None:
+                # Q1: placeOrder returned with no permId seen. The hooks proof already demands the
+                # same NY session, Way 2 (runner lock free + eviction on the close's clientId),
+                # ref / ids / both legs absent and positions exactly +1/-1; the store adds the
+                # 120 s settle after the placement and the distinct audit kind.
+                r1 = _utc_or_none(proof.reads[0].at)
+                if r1 is None or (r1 - _utc_or_none(placed)).total_seconds() < CLOSE_PLACED_CLEAR_MIN_S:  # type: ignore[operator]
+                    raise ValueError(f"close {ref} was placed at {placed}: read 1 must be at least "
+                                     f"{CLOSE_PLACED_CLEAR_MIN_S} s after the placement")
+                fields.update(clear_kind="close_clear_placed_api_proven", placed_at=placed)
             new = hooks.cleared_close_record(lane, c, proof)
-            audit = " ".join(f"{k}={v}" for k, v in proof.audit().items())
+            audit = " ".join(f"{k}={v}" for k, v in fields.items())
             self._write_close(db, new, f"close clear {ref} orderId {c['order_id']} clientId {c['client_id']}: "
                               f"{audit}", at)
         return self._close_tx(fn)

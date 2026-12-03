@@ -880,8 +880,20 @@ def test_placed_without_a_perm_id_stays_pending_send_stamped_and_boot_holds_it(t
     r = reopen(tmp_path, s)
     v = r.option_probe_boot(at=AT)
     assert v["status"] == "hold" and v["close"]["status"] == "pending_send" and v["close_placed_at"]
-    v = r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r))
+    def ts(sec):
+        return (AT + timedelta(seconds=sec)).isoformat()
+    for r1 in (0, 60, 119):                                     # Q1: read 1 >= 120 s after the placement
+        with pytest.raises(ValueError, match="at least 120 s"):
+            r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r, reads_at=(ts(r1), ts(r1 + 31)), at=ts(r1 + 40)))
+    nxt = AT + timedelta(days=1)
+    with pytest.raises(ValueError, match="same-NY-session"):    # a later session: no tool clear
+        ccproof(r, reads_at=(nxt.isoformat(), (nxt + timedelta(seconds=31)).isoformat()),
+                at=(nxt + timedelta(seconds=40)).isoformat())
+    v = r.option_probe_close_clear(CLOSE, at=AT, proof=ccproof(r, reads_at=(ts(120), ts(151)), at=ts(160)))
     assert v["close"]["status"] == "cleared" and v["close_placed_at"] == AT.isoformat()   # the audit keeps it
+    (label,) = [x for (x,) in r._db.execute("SELECT label FROM option_probe_log WHERE label LIKE 'close clear %'")]
+    assert "clear_kind=close_clear_placed_api_proven" in label and f"placed_at={AT.isoformat()}" in label
+    assert "clear_kind=close_clear_api_proven" not in label
     r.option_probe_transition(REF, "open", at=AT)
     assert intent(r, CLOSE2)["close_placed_at"] is None          # a new record starts unplaced
 
