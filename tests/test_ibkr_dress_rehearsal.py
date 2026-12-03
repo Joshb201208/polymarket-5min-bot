@@ -1,0 +1,105 @@
+"""scripts/ibkr_dress_rehearsal.py against the mini fake (a live account, synthetic ids):
+it passes on a refusing adapter, writes nothing into the real data dir, never prints the
+account id, and its tripwire fails the run if an order call reaches the socket layer."""
+
+import importlib.util
+import os
+
+import pytest
+from pathlib import Path
+from tests.test_ibkr_equity import _gateway_marker  # noqa: F401
+
+
+def _load(wt):
+    spec = importlib.util.spec_from_file_location("dress", Path(wt) / "scripts/ibkr_dress_rehearsal.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+@pytest.mark.parametrize("mode", ["fresh", "existing", "allow_live_env", "gate_bypassed", "lock_held",
+                                  "timeout_refusal", "fault_refusal", "holding", "executions_none"])
+def test_dress(tmp_path, monkeypatch, capsys, mode):
+    import stock_agent.ibkr.ib_api as ib_api
+
+    holder = {}
+    from tests.test_ibkr_equity import make
+
+    def mk():
+        ib, _c = make()
+        holder["ib"] = ib
+        return ib
+
+    def mk2():
+        ib = mk()
+        if mode == "holding":
+            from tests.ibkr_mini_fake import Position
+            from tests.test_ibkr_equity import stock
+
+            ib.positions.append(Position("U0000001", stock("SPYX"), 10, 40.0))
+        if mode == "executions_none":
+            async def none(*_a, **_k):
+                return None
+            ib.reqExecutionsAsync = none
+        return ib
+
+    monkeypatch.setattr(ib_api, "make_ib", mk2)
+    data = tmp_path / "data"
+    data.mkdir()
+    if mode == "existing":
+        from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+        s = SqliteOrderStore(data / "ibkr_orders.sqlite3")
+        s.close()
+    pin = tmp_path / "account"
+    pin.write_text("IBKR_ACCOUNT=U0000001\n")
+    for k in list(os.environ):
+        if k.startswith("IBKR_"):
+            monkeypatch.delenv(k)
+    if mode == "allow_live_env":
+        monkeypatch.setenv("IBKR_ALLOW_LIVE", "true")
+    m = _load(Path.cwd())
+    before = sorted(p.name for p in data.iterdir())
+    if mode == "gate_bypassed":  # self-test: the tripwire must catch a send
+        from stock_agent.ibkr.client import IbkrClient
+
+        async def leaky(self, req, **kw):
+            return self.ib.placeOrder(None, None)  # a guard regression that reaches the socket
+
+        monkeypatch.setattr(IbkrClient, "submit_order", leaky)
+    if mode in ("timeout_refusal", "fault_refusal"):  # not a deliberate guard refusal: FAIL
+        from stock_agent.broker import BrokerError
+        from stock_agent.ibkr.client import IbkrClient
+
+        async def odd(self, req, **kw):
+            if mode == "timeout_refusal":
+                raise BrokerError("timeout", "IBKR read-only: (looks like the gate, but a timeout)")
+            raise KeyError("programming fault")
+
+        monkeypatch.setattr(IbkrClient, "submit_order", odd)
+    held = None
+    if mode == "lock_held":  # the bot is running: no storage read, no connect
+        import fcntl
+
+        held = (data / "agent.lock").open("a")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    rc = m.main(["--data-dir", str(data), "--account-file", str(pin), "--timeout", "20"])
+    out = capsys.readouterr().out
+    print(out)
+    keep = lambda names: sorted(n for n in names if not n.endswith(("-wal", "-shm")) and n != "agent.lock")
+    assert keep(p.name for p in data.iterdir()) == keep(before)  # nothing created in the real dir
+    assert holder.get("ib") is None or holder["ib"].placed == []
+    assert "U0000001" not in out
+    if mode == "gate_bypassed":
+        assert "RESULT FAIL" in out and "reached the socket layer" in out and rc == 1
+    elif mode == "lock_held":
+        held.close()
+        assert "RESULT FAIL" in out and "stop the bot first" in out and rc == 1
+        assert "holder" not in dir() or "ib" not in holder  # never built an IB, never connected
+    elif mode != "fresh" and mode != "existing" and mode != "allow_live_env":
+        bad = {"timeout_refusal": '"check": "refusal.buy"', "fault_refusal": "not a guard refusal",
+               "holding": '"check": "positions"', "executions_none": "reqExecutions gave no list answer"}[mode]
+        fails = [ln for ln in out.splitlines() if '"ok": false' in ln]
+        assert "RESULT FAIL" in out and rc == 1 and any(bad in ln for ln in fails), fails
+    else:
+        assert "RESULT PASS" in out and rc == 0
