@@ -190,6 +190,8 @@ class MiniIB:
         self.errorEvent, self.connectedEvent, self.disconnectedEvent = Event(), Event(), Event()
         self.orderStatusEvent, self.execDetailsEvent, self.commissionReportEvent = Event(), Event(), Event()
         self.accountValueEvent, self.accountSummaryEvent = Event(), Event()
+        # as ib_async.IB: the inventory events the bootstrap/probe coherence window counts
+        self.openOrderEvent, self.positionEvent, self.updatePortfolioEvent = Event(), Event(), Event()
         self.account_subscribed = False  # ib_async subscribes inside connectAsync
         self.summary_answers = True      # False: accountSummaryEnd never arrives
         self.summary_values: list[AccountValue] | None = None  # None: same as values

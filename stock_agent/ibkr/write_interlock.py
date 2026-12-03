@@ -371,7 +371,10 @@ def inventory_text(inv: dict[str, Any]) -> str:
     keys = ("positions", "positions_other_accounts", "open_orders", "executions", "generation",
             "generation_after", "elapsed_s")
     hist = {k: v for k, v in (inv.get("history") or {}).items() if v}
-    return ", ".join(f"{k} {inv.get(k)}" for k in keys) + (f", history {hist}" if hist else "")
+    text = ", ".join(f"{k} {inv.get(k)}" for k in keys) + (f", history {hist}" if hist else "")
+    if inv.get("incoherent"):              # an event voided the proof: say so first
+        text = f"{inv['incoherent']}; {text}"
+    return text
 
 
 def read_freezes(path: Path) -> dict[str, str]:

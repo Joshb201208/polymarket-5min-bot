@@ -508,3 +508,39 @@ def test_the_probe_needs_an_epoch_armed_process(tmp_path, dress):
             await c.aclose()
             c.orders.close()
     run(b())
+
+
+@pytest.mark.parametrize("event", ["openOrderEvent", "orderStatusEvent", "execDetailsEvent",
+                                   "commissionReportEvent", "positionEvent", "updatePortfolioEvent"])
+def test_each_inventory_event_inside_the_proof_holds_and_says_the_inventory_changed(tmp_path, dress, monkeypatch,
+                                                                                     event):
+    """Lead (1)(2) 4 Dec: every event the coherence window counts, emitted on the fake IB
+    during the proof's last request, voids it; the HELD why and the page name the change."""
+    from stock_agent.ibkr.client import IbkrClient
+
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    real, hit = IbkrClient._req, {"n": 0}
+
+    async def req(self, fn, name, *a, **k):
+        got = await real(self, fn, name, *a, **k)
+        if name == "reqExecutions" and self._proof_dispatched and not hit["n"]:
+            hit["n"] += 1
+            mine = [h for h in getattr(self.ib, event).handlers if getattr(h, "__func__", None)
+                    is IbkrClient._on_signal]                 # subscribed: the coherence counter
+            assert mine
+            for h in mine:
+                h(object())
+        return got
+    monkeypatch.setattr(IbkrClient, "_req", req)
+
+    async def go():
+        ib, c, seen = await _boot(data)
+        try:
+            rec = _rec(_p(data))
+            assert hit["n"] == 1 and rec["state"] == wil.HELD and "changed during the proof" in rec["why"]
+            assert any(lvl == "critical" and "changed during the proof" in b for lvl, _t, b in seen)
+        finally:
+            await c.aclose()
+            c.orders.close()
+    run(go())
