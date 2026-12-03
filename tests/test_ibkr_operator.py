@@ -227,6 +227,21 @@ def test_status_reads_back_the_consumed_probe_record_by_fingerprint(tmp_path):
     assert d["probe"]["primary_exchange"] == "ARCA" and d["probe"]["at"].startswith("2026-12-03T14:40:00")
 
 
+def test_a_stored_record_of_another_account_reads_as_a_mismatch_without_the_raw_id(tmp_path):
+    """Risk: a nested account field is fingerprinted from its own value, not the pin."""
+    env = Env(tmp_path)
+    assert env("--by", "operator", *_probe())[0] == 0
+    store = env.store()
+    st = store.fence_state()
+    store._db.execute("UPDATE entry_fence SET state=? WHERE id=1",       # test fixture: an old/restored ticket
+                      (entry_fence.dump(dict(st, ticket=dict(st["ticket"], account=OTHER))),))
+    store._db.commit()
+    store.close()
+    code, body = env("--by", "operator", "status")
+    assert code == 0 and body["account"] == FP
+    assert body["result"]["durable"]["ticket"]["account"] == f"fp:{fingerprint(OTHER)} (account mismatch)"
+
+
 def test_status_never_writes_the_orders_db(tmp_path):
     env = Env(tmp_path)
     ro = op._read_only_store(tmp_path / op.ORDER_DB)

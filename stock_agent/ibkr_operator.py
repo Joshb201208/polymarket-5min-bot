@@ -127,10 +127,21 @@ class Redactor(logging.Filter):
 
     def value(self, v: Any) -> Any:
         if isinstance(v, dict):
-            return {k: (self.fp if k == "account" else self.value(x)) for k, x in v.items()}
+            return {k: (self._account(x) if k == "account" else self.value(x)) for k, x in v.items()}
         if isinstance(v, list):
             return [self.value(x) for x in v]
         return self.text(v) if isinstance(v, str) else v
+
+    def _account(self, x: Any) -> Any:
+        """A stored account field shows its own fingerprint, never the pin's: a record from
+        another (old or restored) account reads as a mismatch, without the raw id."""
+        from stock_agent.ibkr.settings import fingerprint
+
+        if x is None or x == "":
+            return x
+        if str(x) == self.account or x == self.fp:
+            return self.fp
+        return f"fp:{fingerprint(str(x))} (account mismatch)"
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
