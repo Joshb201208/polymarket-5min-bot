@@ -31,6 +31,7 @@ def _summary(gen, **over):
     for tag, v in vals.items():
         if v is not None:
             cap.add(Row(LIVE, tag, v, "USD"))
+    cap.end()
     return cap
 
 
@@ -81,6 +82,7 @@ def test_a1_a_row_for_another_account_refuses():
     cap = Capture(req_id=1, generation=3)
     for t in REQUIRED_USD:
         cap.add(Row("U0000009", t, "10000", "USD"))
+    cap.end()
     assert IbkrClient.clear_account_reason(_fake(cap)) is not None
 
 
@@ -120,3 +122,158 @@ def test_a3_a_quote_without_an_ask_size_attribute_is_refused():
 def test_a3_control_with_an_ask_size_it_prices():
     q = SimpleNamespace(symbol="SPYX", bid=29.9, ask=30.0, as_of=NOW, source="alpaca_iex_book", ask_size=100)
     assert probe_price(q, NOW, _tk(), feed="iex")[0] is not None
+
+
+# ------------------------------------------------------------------ risk on 533407f (1): the
+# summary is part of the final bounded proof; no earlier Boolean is consumed at the CAS
+
+def test_r1_the_bound_checks_refuse_another_generation_an_open_summary_and_age():
+    import time
+
+    fake = _fake(_summary(3))
+    fake._clear_summary_mono = time.monotonic()
+    assert IbkrClient.clear_account_reason(fake, generation=3, since_mono=fake._clear_summary_mono - 1,
+                                           max_age_s=60) is None
+    assert "another connection" in IbkrClient.clear_account_reason(fake, generation=2)
+    assert "before the inventory" in IbkrClient.clear_account_reason(fake, since_mono=time.monotonic() + 1)
+    fake._clear_summary_mono = time.monotonic() - 61
+    assert "older" in IbkrClient.clear_account_reason(fake, max_age_s=60)
+    open_cap = _summary(3)
+    open_cap.ended = False
+    assert "did not complete" in IbkrClient.clear_account_reason(_fake(open_cap))
+
+
+from tests.test_ibkr_bootstrap_interlock import DB, _epoch, _rec, dress  # noqa: E402,F401
+from tests.test_ibkr_dress_rehearsal import _restore_logging  # noqa: E402,F401
+from stock_agent.ibkr import write_interlock as wil  # noqa: E402
+
+
+def _bump(c):
+    c.ib.errorEvent.emit(-1, 1100, "synthetic connectivity", None)
+
+
+def _new_position(c):
+    from tests.ibkr_mini_fake import Position
+    from tests.test_ibkr_equity import stock
+    c.ib.positionEvent.emit(Position(LIVE, stock("SPYX", 1000001), 1.0, 40.0))
+
+
+def _refuses(tmp_path, dress, monkeypatch, *, before_inv=None, during_refresh=None, skip_refresh=False,
+             slow=False, stall=False):
+    import asyncio
+
+    data = _epoch(tmp_path)
+    p = data / (DB + ".write-interlock")
+    before = p.read_bytes()
+    real_inv, real_refresh = IbkrClient.bootstrap_inventory, getattr(IbkrClient, "refresh_clear_summary", None)
+    seen: dict = {}
+
+    async def inv(self):
+        if stall:
+            await asyncio.sleep(0.6)                  # the earlier checks age; the inventory is fresh
+        if before_inv:
+            g0 = self.session.connection_generation
+            before_inv(self)
+            self.ib.errorEvent.emit(-1, 1102, "synthetic connectivity restored", None)
+            for _ in range(200):                      # the reconcile of the new generation
+                if self.session.ready and self.session.connection_generation > g0 \
+                        and self.reconciled_generation == self.session.connection_generation:
+                    break
+                await asyncio.sleep(0.01)
+            seen["gen"] = (g0, self.session.connection_generation, self.session.ready)
+        got = await real_inv(self)
+        seen["inv_ok"] = got.get("ok")
+        return got
+
+    async def refresh(self):
+        if skip_refresh:
+            return None
+        await real_refresh(self)
+        if during_refresh:
+            during_refresh(self)
+        if slow:
+            await asyncio.sleep(0.6)
+    monkeypatch.setattr(IbkrClient, "bootstrap_inventory", inv)
+    monkeypatch.setattr(IbkrClient, "refresh_clear_summary", refresh, raising=False)
+    if slow or stall:
+        monkeypatch.setattr(IbkrClient, "BOOTSTRAP_READ_S", 0.5)
+    rc, out, rows = dress(data)
+    assert rc == 1 and "RESULT FAIL" in out, out[-800:]
+    assert _rec(p)["state"] == wil.BOOTSTRAP and p.read_bytes() == before
+    assert rows["clear_bootstrap"]["cleared"] is False, rows["clear_bootstrap"]
+    if before_inv:
+        assert seen["inv_ok"] is True and seen["gen"][1] > seen["gen"][0], seen   # risk's exact shape
+    return rows["clear_bootstrap"]["why"]
+
+
+def test_r1_control_the_refreshed_clear_still_clears(tmp_path, dress):
+    data = _epoch(tmp_path)
+    rc, out, rows = dress(data)
+    assert rc == 0 and rows["clear_bootstrap"]["cleared"] is True, out[-800:]
+
+
+def test_r1_a_summary_taken_before_the_inventory_never_clears(tmp_path, dress, monkeypatch):
+    why = _refuses(tmp_path, dress, monkeypatch, skip_refresh=True)
+    assert "read before the inventory" in why
+
+
+def test_r1_gen_a_summary_then_a_clean_gen_b_inventory_never_clears(tmp_path, dress, monkeypatch):
+    assert "connection changed after the earlier checks" in _refuses(tmp_path, dress, monkeypatch,
+                                                                     before_inv=_bump)
+
+
+def test_r1_a_generation_bump_during_the_summary_refresh_never_clears(tmp_path, dress, monkeypatch):
+    assert "did not hold up to the write" in _refuses(tmp_path, dress, monkeypatch, during_refresh=_bump)
+
+
+def test_r1_a_position_event_during_the_summary_refresh_never_clears(tmp_path, dress, monkeypatch):
+    assert "did not hold up to the write" in _refuses(tmp_path, dress, monkeypatch,
+                                                      during_refresh=_new_position)
+
+
+def test_r1_a_summary_refresh_that_ages_the_inventory_past_the_window_never_clears(tmp_path, dress,
+                                                                                    monkeypatch):
+    assert "did not hold up to the write" in _refuses(tmp_path, dress, monkeypatch, slow=True)
+
+
+# ------------------------------------------------------------------ risk on 533407f (2): the
+# stored stop proof is bound to the broker change mark and compared on every read
+
+def test_r2_a_mark_moved_after_the_proof_unproves_it_immediately(world, tmp_path, monkeypatch):
+    from tests.test_ibkr_r15_e5d_fixes import _engine
+
+    eng, _calls = _engine(world, tmp_path, monkeypatch)
+    ref = eng.filled_probes()[0].client_order_id
+    mark = {"v": 5}
+    eng.broker.probe_event_mark = lambda: mark["v"]
+    assert run(eng._verify_probe_stop("SPYX", ref)) is True
+    assert not [i for i in eng.unproven_probes() if i is None or i.client_order_id == ref]   # control
+    mark["v"] += 1                                    # an order / fill / position event after publishing
+    assert [i for i in eng.unproven_probes() if i is not None and i.client_order_id == ref]
+    mark["v"] -= 1
+    assert not [i for i in eng.unproven_probes() if i is None or i.client_order_id == ref]
+
+
+def test_r2_an_unknown_mark_or_a_proof_without_one_is_no_proof(world, tmp_path, monkeypatch):
+    from tests.test_ibkr_r15_e5d_fixes import _engine
+
+    eng, _calls = _engine(world, tmp_path, monkeypatch)
+    ref = eng.filled_probes()[0].client_order_id
+    eng.broker.probe_event_mark = lambda: 7
+    assert run(eng._verify_probe_stop("SPYX", ref)) is True
+    key = eng.PROBE_PROOF_KEY + ref
+    proof = dict(eng._kv_get(key))
+    assert proof["mark"] == 7
+
+    def boom():
+        raise RuntimeError("x")
+    eng.broker.probe_event_mark = boom
+    assert [i for i in eng.unproven_probes() if i is not None and i.client_order_id == ref]
+    eng.broker.probe_event_mark = lambda: 7
+    proof.pop("mark")
+    eng._kv_set(key, proof)                           # a legacy proof without a mark
+    assert [i for i in eng.unproven_probes() if i is not None and i.client_order_id == ref]
+
+
+def test_r1_earlier_checks_older_than_the_window_never_clear(tmp_path, dress, monkeypatch):
+    assert "older than the evidence window" in _refuses(tmp_path, dress, monkeypatch, stall=True)

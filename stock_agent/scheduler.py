@@ -2468,7 +2468,8 @@ class StockAgentScheduler:
         self._broker_protection_key = None
         if got.filled_qty > 0:
             await self._alert("info", "IBKR stage 1 probe filled",
-                              f"{got.symbol}: {got.filled_qty:g} at {got.avg_price} ({got.order_id}).",
+                              f"{got.symbol}: {got.filled_qty:g} at {got.avg_price} (the bot's probe; "
+                              "broker identity in the server journal).",
                               key=f"ibkr-probe-filled:{got.intent_id}")
 
     async def _resume_execution(self):

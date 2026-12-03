@@ -832,7 +832,14 @@ class IbkrClient:
 
     BOOTSTRAP_READ_S = BOOTSTRAP_READ_S
 
-    def clear_account_reason(self) -> str | None:
+    async def refresh_clear_summary(self) -> None:
+        """Risk on 533407f: the bootstrap clear's own, request-scoped account summary, read
+        inside the final bounded proof (after bootstrap_inventory, before the CAS). Raises
+        BrokerError when the read is not answered (the clear then fails)."""
+        await self._account_view()
+
+    def clear_account_reason(self, *, generation: int | None = None, since_mono: float | None = None,
+                             max_age_s: float | None = None) -> str | None:
         """Lead A1 on 3179d2b: the bootstrap clear (read_only, so no entry permit) needs this
         connection's last account summary to be coherent: no contradictory duplicate row, every
         required USD tag present for the pinned account (the capture keeps only its rows) as
@@ -840,9 +847,20 @@ class IbkrClient:
         negative. None = coherent; else why, with no amount in it."""
         from stock_agent.ibkr.account_proof import REQUIRED_USD
 
+        import time as _time
+
         sm = getattr(self, "_clear_summary", None)
         if sm is None or getattr(sm, "generation", None) != self.session.connection_generation:
             return "no account summary on this connection"
+        if generation is not None and sm.generation != generation:
+            return "the account summary is from another connection than the inventory"
+        if not getattr(sm, "ended", False):
+            return "the account summary did not complete"
+        sent = getattr(self, "_clear_summary_mono", None)
+        if since_mono is not None and (sent is None or sent < since_mono):
+            return "the account summary was read before the inventory"
+        if max_age_s is not None and (sent is None or not 0 <= _time.monotonic() - sent <= max_age_s):
+            return "the account summary is older than the evidence window"
         if sm.conflict:
             return "the account summary has contradictory duplicate rows"
         for tag in REQUIRED_USD:
@@ -1673,6 +1691,8 @@ class IbkrClient:
             self._account_rows = []           # unknown until this read is proven
             gen = self.session.connection_generation
             sent_at = self.now()
+            import time as _time
+            sent_mono = _time.monotonic()
             c = self.ib.client
             summary = await self._capture(
                 "reqAccountSummary", gen, lambda r: c.reqAccountSummary(r, "All", ACCOUNT_SUMMARY_TAGS),
@@ -1688,7 +1708,8 @@ class IbkrClient:
                 if r.tag in STREAM_ONLY or (r.tag, r.currency) not in merged:
                     merged[(r.tag, r.currency)] = r
             self._account_rows = list(merged.values())
-            self._clear_summary = summary         # lead A1 on 3179d2b: what clear_account_reason judges
+            # lead A1 on 3179d2b: what clear_account_reason judges, with its own send time
+            self._clear_summary, self._clear_summary_mono = summary, sent_mono
             return self._account_rows, summary, sent_at
 
     def _hold_book(self) -> ExecBook:
@@ -2489,10 +2510,13 @@ class IbkrClient:
             open_ids = {order_id_of(t.order, t.orderStatus) for t in await self._refresh_open()}
             return self._view(trade, open_ids=open_ids)
         if trade is None:
-            await self._require_completed(f"order {order_id}")
+            # security P4 on 533407f: a page never carries the broker id; it is in the log only
+            logger.info("IBKR get_order: %s not in this session; resolving from completed orders", order_id)
+            await self._require_completed("the order (identity in the server journal)")
             trade = self._find(order_id)
         if trade is None:
-            raise BrokerError("not_found", f"IBKR order {order_id} not found today", path="ibkr:order")
+            logger.warning("IBKR get_order: %s not found today", order_id)
+            raise BrokerError("not_found", "IBKR order not found today (identity in the server journal)", path="ibkr:order")
         return self._view(trade)
 
     async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
@@ -3868,10 +3892,11 @@ class IbkrClient:
     def _own_trade(self, order_id: str, op: str) -> Any:
         trade = self._find(order_id)
         if trade is None:
-            raise BrokerError("not_found", f"IBKR order {order_id} not found", path=f"ibkr:{op}")
+            logger.warning("IBKR %s: %s not found", op, order_id)      # security P4: id in the log only
+            raise BrokerError("not_found", "IBKR order not found (identity in the server journal)", path=f"ibkr:{op}")
         origin = self._origin(trade.order)
         if origin != OWN:
-            raise BrokerError("guard", f"refused: order {order_id} is not the bot's ({origin}); watch-only",
+            raise BrokerError("guard", f"refused: {_page_order(trade)} is not the bot's ({origin}); watch-only",
                               path=f"ibkr:{op}")
         return trade
 
@@ -3915,8 +3940,8 @@ class IbkrClient:
             err = [e for e in trade.log[n_log:] if getattr(e, "errorCode", 0)]
             if err:
                 code = int(err[-1].errorCode)
-                raise BrokerError(error_kind(code), f"IBKR modify of {order_id} refused: {code} {err[-1].message}",
-                                  code=code, path="ibkr:replace")
+                raise BrokerError(error_kind(code), f"IBKR modify of {_page_order(trade)} refused: {code} "
+                                  f"{_safe_reason(str(err[-1].message))}", code=code, path="ibkr:replace")
             if len(trade.log) > n_log:
                 break
             await asyncio.sleep(self._poll_s)
@@ -3952,7 +3977,7 @@ class IbkrClient:
             self._option_write_gate("replace")
         gen = self.session.require_write("replace", risk_reducing=reducing)
         if self._view(trade).is_terminal:
-            raise BrokerError("conflict", f"order {order_id} is already terminal", path="ibkr:replace")
+            raise BrokerError("conflict", f"{_page_order(trade)} is already terminal", path="ibkr:replace")
         order = trade.order
         lmt = round_price(float(fields["limit_price"])) if fields.get("limit_price") is not None else order.lmtPrice
         aux = round_price(float(fields["stop_price"])) if fields.get("stop_price") is not None else None

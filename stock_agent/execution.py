@@ -344,9 +344,10 @@ class ExecutionEngine:
         if not final.is_terminal:
             # T3: no next SELL without terminal proof of this one; keep whatever is resting
             await self.alert("critical", f"{order.symbol}: cancel not confirmed",
-                             f"Cancel of {order.side} order {order.id} is not confirmed terminal (status "
+                             f"Cancel of {order.side} order {order.client_order_id or order.symbol} is not confirmed "
+                             f"terminal (status "
                              f"{final.status}); nothing new is sent and resting orders stay.",
-                             key=f"cancel-unproven-{order.id}")
+                             key=f"cancel-unproven-{order.id}")   # a dedupe key, not page text
             err = BrokerError("conflict", f"cancel of {order.symbol} order not confirmed (status {final.status})",
                               uncertain=True)
             err.cancel_unproven = True  # type: ignore[attr-defined]
@@ -544,7 +545,7 @@ class ExecutionEngine:
             # Accepted (HTTP 200) but rejected afterwards by the broker: as loud as a refused submit.
             await self.alert("warning" if it.side == "buy" and it.kind != "cover" else "critical",
                              f"{it.symbol}: {it.side} rejected by the broker",
-                             f"Order {order.id} for {it.symbol} was accepted, then rejected (status "
+                             f"Order {it.client_order_id} for {it.symbol} was accepted, then rejected (status "
                              f"{order.status}); nothing filled.", key=f"rejected-{it.intent_id}")
         if it.side == "buy" and filled > 0 and it.kind != "cover":
             try:  # books match the broker before the stop is recorded against the position
@@ -912,6 +913,11 @@ class ExecutionEngine:
             return False
         # risk on 335cbf1 (4): proof age is a hard validity limit, on this process's monotonic
         # clock (the epoch already ties a proof to this process and connection generation)
+        # risk on 533407f: the proof is bound to the broker change mark it was taken at; any
+        # order / fill / position event since (or an unknown mark) makes it no proof on read
+        mark = self._probe_mark()
+        if mark is None or "mark" not in proof or proof.get("mark") != mark:
+            return False
         mono = proof.get("mono")
         if type(mono) not in (int, float):
             return False
@@ -1050,7 +1056,8 @@ class ExecutionEngine:
         if why is None:
             try:
                 self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
-                                                          "epoch": epoch, "mono": _time.monotonic()})
+                                                          "epoch": epoch, "mono": _time.monotonic(),
+                                                          "mark": mark})
                 return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"

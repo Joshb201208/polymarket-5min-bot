@@ -65,6 +65,7 @@ only with ``--detail``.
 from __future__ import annotations
 
 import argparse
+import time
 import asyncio
 import dataclasses
 import fcntl
@@ -103,6 +104,8 @@ class Report:
         self.ok = True
         self.secrets: list[str] = []
         self.interlock: tuple[Any, str | None] = (None, None)
+        self.checked_generation: int | None = None   # the generation the earlier checks ran on
+        self.checked_mono: float | None = None       # and when (monotonic), bounded at the CAS
 
     def line(self, check: str, ok: bool, **info: Any) -> None:
         from stock_agent.logging_setup import redact_text
@@ -305,6 +308,7 @@ async def rehearse(rep: Report, args: argparse.Namespace, scratch: Path) -> None
                  live_account=s.is_paper_account is False)
         try:
             acct = await asyncio.wait_for(c.get_account(), timeout=args.timeout)
+            rep.checked_generation, rep.checked_mono = c.connection_generation, time.monotonic()
             # PASS means entry readiness: a valid same-generation account permit (cash,
             # ledger and stream proof), not merely that get_account returned (it also
             # returns a reporting-only account). No amounts are printed.
@@ -391,6 +395,10 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
     inv = await asyncio.wait_for(c.bootstrap_inventory(), timeout=args.timeout)
     if not inv.get("ok"):
         return fail(f"the account is not provably empty: {wil.inventory_text(inv)}")
+    try:   # risk on 533407f: the account summary is part of the final bounded proof
+        await asyncio.wait_for(c.refresh_clear_summary(), timeout=args.timeout)
+    except Exception as e:  # noqa: BLE001
+        return fail(f"the account summary could not be re-read ({type(e).__name__})")
     bind = {**c.bootstrap_binding(), "data_dir": os.path.realpath(str(real))}
     if any(v is None for v in bind.values()):
         return fail("the account pin, endpoint or build is unknown")
@@ -409,6 +417,17 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
             or (why := "; ".join(wil.never_admitted(db, rec0)[:4])):
         return fail("the connection, the inventory, the epoch, the read_only mode or the 60 s bound did not hold "
                     "up to the write")
+    # risk on 533407f: no earlier Boolean is consumed here. The summary was re-read after the
+    # inventory (same generation, completed, pinned, monotonic age), the inventory is still
+    # coherent through that await (bootstrap_coherent above), and the earlier checks ran on
+    # this same connection generation.
+    if why := c.clear_account_reason(generation=inv["generation"], since_mono=inv["t0_mono"],
+                                     max_age_s=c.BOOTSTRAP_READ_S):
+        return fail(f"the account summary does not prove the clear: {why}")
+    if rep.checked_generation is None or rep.checked_generation != inv["generation"]:
+        return fail("the connection changed after the earlier checks; run the dress again")
+    if rep.checked_mono is None or not 0 <= time.monotonic() - rep.checked_mono <= c.BOOTSTRAP_READ_S:
+        return fail("the earlier checks are older than the evidence window; run the dress again")
     try:
         rec = wil.cas(path, rec0["nonce"], wil.CLEARED, expect=wil.BOOTSTRAP, by=args.by, proof=args.proof,
                       prior_nonce=rec0["nonce"], run_id=_secrets.token_hex(8), binding=bind,
