@@ -17,8 +17,8 @@ reqAccountUpdatesMulti also writes: ib.py:2069-2074, wrapper.py:537-549), with:
 - this connection's accountDownloadEnd for the pinned account after its initial rows,
 - one recognised TradingType-S, locked until reconnect (a change revokes the proof),
 - AccountReady explicitly "true" (anything else revokes the proof at once),
-- a raw pinned updateAccountValue within ACCOUNT_PROOF_TTL_S. updateAccountTime is
-  recorded but never renews liveness (it carries no account). Silence fails closed.
+- an advancing updateAccountTime heartbeat within HEARTBEAT_S (lead ruling F4: a flat
+  account sends no value rows; the heartbeat is the observed liveness signal).
 https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates
 """
 
@@ -42,7 +42,7 @@ class Row:
 # Tags this adapter requires from THIS refresh before entries are allowed (USD rows
 # unless noted). Absent, unparsable or contradictory -> account not proven.
 REQUIRED_USD = (
-    "NetLiquidation", "TotalCashValue", "BuyingPower", "EquityWithLoanValue",
+    "NetLiquidation", "TotalCashValue", "GrossPositionValue", "BuyingPower", "EquityWithLoanValue",
     "InitMarginReq", "MaintMarginReq", "AvailableFunds", "ExcessLiquidity",
     "FullInitMarginReq", "FullMaintMarginReq", "FullAvailableFunds", "FullExcessLiquidity",
     "LookAheadInitMarginReq", "LookAheadMaintMarginReq", "LookAheadAvailableFunds",
@@ -140,19 +140,51 @@ SCHEDULE_TAGS = frozenset({"SettledCashByDate", "SettledCashByDate-S"})
 STREAM_ONLY = frozenset({"AccountReady", "TradingType-S"})   # no summary tag carries these
 
 
+HEARTBEAT_S = 240.0          # updateAccountTime cadence observed live: 180 s (C4.1 S16)
+LEDGER_PREFIX = "$LEDGER-"
+CURRENCY_OK = frozenset({"USD", "BASE"})
+
+
 class _Acct:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], Row] = {}
         self.download_done = False
         self.regime: str | None = None
         self.regime_conflict = False
-        self.last_row: float | None = None
+        self.ready_initial = False        # AccountReady "true" inside the initial batch
+        self.ready_lost = False           # any later non-true AccountReady
+        self.ledger: dict[tuple[str, str], str] = {}   # initial batch $LEDGER- rows only
+        self.foreign: set[str] = set()     # any currency outside {USD, BASE}, any time
+
+
+def _minute(stamp: str) -> int | None:
+    """updateAccountTime's "HH:MM" as minutes since midnight (None: malformed)."""
+    head, colon, tail = str(stamp).strip().partition(":")
+    if not colon or not head.isdigit() or not tail[:2].isdigit():
+        return None
+    h, m = int(head), int(tail[:2])
+    return h * 60 + m if h < 24 and m < 60 else None
 
 
 class StreamProof:
     """The legacy account stream of one socket connection, from raw wrapper callbacks.
     Rows are kept per account (the pin is learned after connectAsync's download) and
-    judged for the pinned account only."""
+    judged for the pinned account only.
+
+    Lead rulings F2/F4 (3 Dec 2026):
+    - readiness: AccountReady explicitly true in this connection's initial batch (before
+      accountDownloadEnd), never anything else afterwards;
+    - regime: TradingType-S from the initial batch, locked until reconnect;
+    - liveness: an updateAccountTime heartbeat whose minute value advanced, received
+      within HEARTBEAT_S (a flat account sends no value rows, so value silence is fine;
+      duplicate arrivals of the same minute do not renew it);
+    - foreign currency: "none" only when the initial batch's $LEDGER- rows have exactly the
+      currencies {USD, BASE} with numeric USD $LEDGER-CashBalance and $LEDGER-TotalCashBalance,
+      and no pinned row (ledger, SettledCashByDate or other) has ever carried another
+      currency; any other currency = "some" until a new connection; otherwise "unknown".
+      These rows prove coverage only, never an amount.
+    reset(): a new socket connection or an upstream loss/restore (1100/1101/1102).
+    """
 
     def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
         self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
@@ -163,10 +195,12 @@ class StreamProof:
         self.reset()
 
     def reset(self) -> None:
-        """A new socket connection: nothing from the previous one counts."""
+        """Nothing from before counts (new socket, or IBKR upstream lost/restored)."""
         self.incarnation += 1
         self._accts: dict[str, _Acct] = {}
-        self.account_times: list[str] = []   # updateAccountTime payloads (instrumented only)
+        self.account_times: list[str] = []   # updateAccountTime payloads (instrumented)
+        self._beat_minute: int | None = None
+        self._beat_at: float | None = None
 
     def _pinned(self) -> _Acct:
         return self._accts.get(self._account() or "") or _Acct()
@@ -192,27 +226,49 @@ class StreamProof:
                 orig_end(account)
 
         def stamp(timestamp: str) -> None:
-            self.account_times = (self.account_times + [str(timestamp)])[-10:]
-            if orig_time is not None:
-                orig_time(timestamp)
+            try:
+                self.on_time(timestamp)
+            finally:
+                if orig_time is not None:
+                    orig_time(timestamp)
 
         wrapper.updateAccountValue, wrapper.accountDownloadEnd, wrapper.updateAccountTime = value, end, stamp
+
+    def on_time(self, timestamp: str) -> None:
+        """The raw heartbeat (ib_async's own handler only stores it). Counts only when its
+        minute moved forward (by at most an hour, across midnight too)."""
+        self.account_times = (self.account_times + [str(timestamp)])[-10:]
+        m = _minute(timestamp)
+        if m is None:
+            return
+        if self._beat_minute is None or 0 < (m - self._beat_minute) % 1440 <= 60:
+            self._beat_minute, self._beat_at = m, self._mono()
 
     def on_value(self, tag: str, val: str, currency: str, account: str) -> None:
         if not account:
             return
         a = self._accts.setdefault(account, _Acct())
-        a.last_row = self._mono()
         prior = a.rows.get((tag, currency))
         a.rows[(tag, currency)] = Row(account, tag, val, currency)
         pinned = account == self._account()
+        cur = str(currency or "").strip()
+        if cur and cur not in CURRENCY_OK:
+            if cur not in a.foreign and (pinned or not self._account()):
+                self.incarnation += 1
+            a.foreign.add(cur)
+        if tag.startswith(LEDGER_PREFIX) and not a.download_done:
+            a.ledger[(tag, cur)] = str(val)
         if tag == "AccountReady":
             ready = str(val).strip().casefold() == "true"
             if (pinned or not self._account()) and (
                     prior is None or (prior.value.strip().casefold() == "true") != ready):
                 self.incarnation += 1                  # false->true needs a refresh sent after it
-            if not ready and pinned:
-                self._revoke(f"AccountReady {str(val).strip() or 'empty'}")
+            if ready and not a.download_done:
+                a.ready_initial = True
+            elif not ready:
+                a.ready_lost = True
+                if pinned:
+                    self._revoke(f"AccountReady {str(val).strip() or 'empty'}")
         elif tag == "TradingType-S":
             regime = TRADING_TYPES.get("".join(ch for ch in str(val).lower() if ch.isalnum()))
             if regime is None or (a.regime is not None and regime != a.regime):
@@ -221,12 +277,29 @@ class StreamProof:
                     self.incarnation += 1
                 if pinned:
                     self._revoke(f"TradingType-S {val!r} on this connection")
-            else:
-                a.regime = regime
+            elif a.regime is None and not a.download_done:
+                a.regime = regime                       # only the initial batch sets it
 
     def regime(self) -> str | None:
         a = self._pinned()
         return None if a.regime_conflict else a.regime
+
+    def currency_state(self) -> str:
+        """"none" | "some" | "unknown" for the pinned account (see the class docstring)."""
+        a = self._pinned()
+        if a.foreign:
+            return "some"
+        if not a.download_done or not a.ledger:
+            return "unknown"
+        if {c for _, c in a.ledger} != CURRENCY_OK:
+            return "unknown"
+        for tag in ("CashBalance", "TotalCashBalance"):
+            if _num(a.ledger.get((LEDGER_PREFIX + tag, "USD"))) is None:
+                return "unknown"
+        return "none"
+
+    def heartbeat_age(self) -> float | None:
+        return None if self._beat_at is None else self._mono() - self._beat_at
 
     def reason(self) -> str | None:
         """Why the stream does not (or no longer) prove readiness and regime (None: it does)."""
@@ -235,11 +308,11 @@ class StreamProof:
             return "account download not complete on this connection"
         if a.regime is None or a.regime_conflict:
             return "TradingType-S not proven on this connection"
-        ready = a.rows.get(("AccountReady", ""))
-        if ready is None or ready.value.strip().casefold() != "true":
+        if not a.ready_initial or a.ready_lost:
             return "AccountReady not true"
-        if a.last_row is None or not 0 <= self._mono() - a.last_row <= self.ttl_s:
-            return f"no account-stream update for the pinned account in {self.ttl_s:.0f} s"
+        age = self.heartbeat_age()
+        if age is None or not 0 <= age <= HEARTBEAT_S:
+            return f"no account-time heartbeat in {HEARTBEAT_S:.0f} s"
         return None
 
     def mapper_rows(self) -> list[Row]:
@@ -264,7 +337,7 @@ def proof_gaps(summary: Capture) -> list[str]:
         row = s.get((tag, "")) or s.get((tag, "USD"))
         if _num(getattr(row, "value", None)) is None:
             gaps.append(tag)
-    # Actual USD funding: the ledger's USD wallet from this summary ($LEDGER:ALL).
-    if _num(getattr(s.get(("CashBalance", "USD")), "value", None)) is None:
-        gaps.append("CashBalance USD (ledger)")
+    # CashBalance is not spend proof (risk ruling 3 Dec 2026): IBKR returns $LEDGER rows as
+    # Account=All, which are never the pinned account. Spend = pinned SettledCash; foreign
+    # currency state is judged separately (client.currency_state) and fails closed.
     return gaps

@@ -11,7 +11,7 @@ import pytest
 
 from stock_agent.ibkr import first_contact as fc
 from tests.fakes.clock import SimClock
-from tests.fakes.ibkr import FakeGateway, FakeIbkr, write_gateway_marker
+from tests.fakes.ibkr import FakeGateway, FakeIbkr, IbkrBehaviour, write_gateway_marker
 
 try:
     from ib_async import BarData, OptionComputation  # type: ignore[import-not-found]
@@ -24,7 +24,8 @@ EXP = date(2026, 12, 18)
 
 def _build(tmp_path, monkeypatch, cash=10_000.0):
     clock = SimClock.at_et(2026, 11, 24, 10, 0)
-    gw = FakeGateway(clock, cash=cash, account=ACCT)
+    # bare ledger names (the Gateway prefix setting off): the form these probe tests model
+    gw = FakeGateway(clock, cash=cash, account=ACCT, behaviour=IbkrBehaviour(ledger_prefix=False))
     spy = gw.add_stock("SPY", primary="ARCA")
     gw.price(spy, 600.00, 600.02)
     xsp = gw.add_index("XSP")

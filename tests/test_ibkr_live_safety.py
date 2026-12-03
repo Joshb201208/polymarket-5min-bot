@@ -179,6 +179,7 @@ async def _own_aaa(b, world, gw, qty, n):
     gw.pump()
     done = await b.wait_terminal(o.id, timeout_s=60)
     assert done.status == "filled" and done.filled_qty == qty
+    await b._settle_sleep(5.1)  # F3: a permit summary goes out >= 5 s after the last fill callback
 
 
 def test_stale_after_latch_allows_only_risk_reducing_stock_writes(world, gw, monkeypatch, marker_dir):
@@ -522,6 +523,7 @@ def test_knob_account_summary_unanswered_latches_entries_but_exits_pass(world, g
         ex = await b.submit_order(sell("sa-exit-31", 2))             # the bot's own exit still goes
         assert ex.client_order_id == "sa-exit-31" and len(gw.orders) == n + 1
         gw.behaviour.account_summary_unanswered = False
+        await b._settle_sleep(5.1)                                   # after the exit's fill (F3)
         await b.get_account()                                        # verified refresh clears it
         assert "account_proof" not in b.session.entry_blocks
     run(go())
@@ -548,10 +550,10 @@ def test_knob_account_stream_frozen_does_not_feed_entries_and_silence_fails_clos
         assert acct.cash < 10_000                                    # from this refresh, not the stream
         assert b.session.account_proof_reason() is None
         real = b.session._mono
-        b.session._mono = lambda: real() + 211
+        b.session._mono = lambda: real() + 241
         await b.get_account()                                        # silent stream: no entry proof
-        assert "no account-stream update" in b.session.entry_blocks["account_proof"]
-        assert any("no account-stream update" in str(a) for a in alerts)
+        assert "no account-time heartbeat in 240 s" in b.session.entry_blocks["account_proof"]
+        assert any("no account-time heartbeat" in str(a) for a in alerts)
         b.session.require_write("submit", risk_reducing=True)
     run(go())
 

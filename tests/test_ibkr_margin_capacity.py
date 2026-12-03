@@ -130,7 +130,9 @@ def live_sized_book(*holdings, orders=(), watched=frozenset(), **fields):
     } | fields
     account = map_account(rows(**raw), at=NOW)
     base = snapshot(*holdings, cash=str(account.cash), equity=str(account.equity), orders=orders)
-    return CapacitySnapshot(**(vars(base) | {"margin_capacity": account.margin_capacity,
+    # the adapter sets the stream's proven currency state (F2); here: USD-only proven
+    cap = replace(account.margin_capacity, currency_state="none")
+    return CapacitySnapshot(**(vars(base) | {"margin_capacity": cap,
                                              "watch_only_symbols": watched, "as_of": NOW}))
 
 

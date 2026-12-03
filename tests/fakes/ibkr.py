@@ -205,6 +205,14 @@ class IbkrBehaviour:
     # currency -> [(settle date, signed change to settled cash on that date)] for the auto row:
     # -500 = a purchase that settles then (trade-date cash is already down), +500 = sale proceeds.
     pending_settlements: dict = field(default_factory=dict)
+    # Gateway "per-currency account value prefix" setting (C4.2.1, 3 Dec 2026: ON, so the
+    # stream sends $LEDGER-CashBalance / -TotalCashBalance / -ExchangeRate per currency and
+    # BASE, and no bare names). False sends the bare names (setting off).
+    # https://www.interactivebrokers.com/docs/tws-api/doc/tws-settings/per-currency-account-value-prefix
+    ledger_prefix: bool = True
+    # updateAccountTime ("HH:MM") is sent at connect and whenever the minute changes while
+    # the stream is live (C4.1 S16: a flat account's only stream traffic). False: none.
+    account_time_heartbeat: bool = True
 
 
 try:  # ib_async's request error when IB.RaiseRequestErrors is set
@@ -487,12 +495,15 @@ class FakeGateway:
             for cur in [*sorted(self.cash), "BASE"]:
                 raw = b.settled_cash_by_date if b.settled_cash_by_date != "auto" else self._settled_by_date(cur)
                 out.append(AccountValue(self.account, "SettledCashByDate", raw, cur, ""))
+        pre = "$LEDGER-" if b.ledger_prefix else ""
+        total = _f(sum(v * self.fx.get(c, 1.0) for c, v in self.cash.items()))
         for cur, v in sorted(self.cash.items()):
-            out.append(AccountValue(self.account, "CashBalance", _f(v), cur, ""))
-            out.append(AccountValue(self.account, "TotalCashBalance", _f(v), cur, ""))
-            out.append(AccountValue(self.account, "ExchangeRate", f"{self.fx.get(cur, 1.0):.4f}", cur, ""))
-        out.append(AccountValue(self.account, "CashBalance",
-                                _f(sum(v * self.fx.get(c, 1.0) for c, v in self.cash.items())), "BASE", ""))
+            out.append(AccountValue(self.account, f"{pre}CashBalance", _f(v), cur, ""))
+            out.append(AccountValue(self.account, f"{pre}TotalCashBalance", _f(v), cur, ""))
+            out.append(AccountValue(self.account, f"{pre}ExchangeRate", f"{self.fx.get(cur, 1.0):.4f}", cur, ""))
+        out.append(AccountValue(self.account, f"{pre}CashBalance", total, "BASE", ""))
+        if b.ledger_prefix:
+            out.append(AccountValue(self.account, f"{pre}TotalCashBalance", total, "BASE", ""))
         return out
 
     def summary_rows(self) -> list[AccountValue]:
@@ -1193,9 +1204,21 @@ class _FakeClient:
         return self._next_req
 
     def reqAccountUpdates(self, subscribe: bool, acctCode: str) -> None:
-        self._ib._require()
+        ib = self._ib
+        ib._require()
         if not subscribe:
-            self._ib.account_subscribed = False
+            ib.account_subscribed = False
+            return
+        if ib.account_subscribed and ib.gateway.behaviour.account_resubscribe_unanswered:
+            return  # already subscribed: no second download (Phase B)
+        # Fresh subscription after an unsubscribe: a full download then accountDownloadEnd.
+        # Whether the live Gateway answers this unsubscribe/resubscribe is unverified
+        # (ASSUMPTIONS F4); without it entries stay paused until a reconnect.
+        ib.account_subscribed = True
+        ib._streamed, ib._streamed_beat = {}, False
+        ib._stream()
+        ib._heartbeat()
+        ib.wrapper.accountDownloadEnd(acctCode or ib.gateway.managed[0])
 
     def reqAccountSummary(self, reqId: int, groupName: str, tags: str) -> None:
         """Rows arrive as the real decoder dispatches them: wrapper.accountSummary(reqId, ...)
@@ -1320,6 +1343,15 @@ class FakeIbkr:
         self.gateway.pump()
         if self.account_subscribed and not self.gateway.behaviour.account_stream_frozen:
             self._stream()
+            self._heartbeat()
+
+    def _heartbeat(self) -> None:
+        if not self.gateway.behaviour.account_time_heartbeat:
+            return
+        stamp = self.gateway.clock.now_et().strftime("%H:%M")
+        if getattr(self, "_last_beat", None) != stamp or not self._streamed_beat:
+            self._last_beat, self._streamed_beat = stamp, True
+            self.wrapper.updateAccountTime(stamp)
 
     def _stream(self) -> None:
         """The legacy account stream: changed values only, through the raw wrapper callback."""
@@ -1410,8 +1442,10 @@ class FakeIbkr:
             self.account_subscribed = True
         self._frozen_rows = list(gw.account_rows()) if self.account_subscribed else []
         self._streamed = {}
+        self._streamed_beat = False
         if self.account_subscribed:
             self._stream()
+            self._heartbeat()
             self.wrapper.accountDownloadEnd(account or gw.managed[0])
         self.connectedEvent.emit()
         await asyncio.sleep(0)
@@ -1855,6 +1889,22 @@ def client_kwargs(gw: FakeGateway, config: object) -> dict[str, object]:
     return {"order_store": store, "clock": gw.clock.now}
 
 
+def skip_settle(client: object) -> None:
+    """The adapter waits SETTLE_S after an execution/commission callback before it sends a
+    permit summary; here the wait advances the session's monotonic clock instead of
+    sleeping (same as the mini fake's skip_clock)."""
+    sess = getattr(client, "session", None)
+    if sess is None or not hasattr(client, "_settle_sleep") or getattr(client, "_skip_settle", False):
+        return
+    real = sess._mono
+    client._skip_settle, client._skip = True, 0.0  # type: ignore[attr-defined]
+    sess._mono = lambda: real() + client._skip  # type: ignore[attr-defined]
+
+    async def settle(seconds: float) -> None:
+        client._skip += seconds  # type: ignore[attr-defined]
+    client._settle_sleep = settle  # type: ignore[attr-defined]
+
+
 def reads_account_before_writes(client: object) -> object:
     """Test-driver stand-in for the bot's pre-trade ledger refresh: before a write, if the
     session has no current account proof, read the account once (as reconcile does). The
@@ -1863,6 +1913,7 @@ def reads_account_before_writes(client: object) -> object:
 
     from stock_agent.broker import BrokerError
 
+    skip_settle(client)
     for name in ("submit_order", "replace_order", "submit_raw_order", "exercise"):
         fn = getattr(client, name, None)
         if fn is None:

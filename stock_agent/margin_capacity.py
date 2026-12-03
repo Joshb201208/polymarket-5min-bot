@@ -60,6 +60,10 @@ class MarginCapacity:
     securities_excess: Decimal | None = None
     day_trades_remaining: int | None = None
     foreign_cash_present: bool = False
+    # Foreign currency state: "none" only from an IBKR-proven, account-scoped, complete
+    # all-currency ledger; "some" when pinned rows show foreign cash/debt; else "unknown".
+    # Entries need "none" (risk ruling 3 Dec 2026). Unknown is never read as zero.
+    currency_state: str = "unknown"
     ready: bool = False
     fx_rates: tuple[tuple[str, FxToUsd], ...] = ()
     usd_ledger_cash: Decimal | None = None

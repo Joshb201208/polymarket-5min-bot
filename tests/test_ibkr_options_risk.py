@@ -151,7 +151,7 @@ def test_final_risk_gate_requires_session_anchor_and_stop_and_keeps_physical_sho
         full_initial_margin=D(0), full_maintenance_margin=D(0), full_available=D(9_000), full_excess=EQUITY,
         lookahead_initial_margin=D(0), lookahead_maintenance_margin=D(0), lookahead_available=D(9_000),
         lookahead_excess=EQUITY, lookahead_next_change=DESK_NOW + timedelta(hours=4),
-        sma=EQUITY, cushion=D(1), day_trades_remaining=-1, ready=True,
+        sma=EQUITY, cushion=D(1), day_trades_remaining=-1, ready=True, currency_state="none",
     )
     book = replace(account(), equity=EQUITY, cash=D(5_000), margin_capacity=cap)
     long, controls = desk_fixture(credit=False)

@@ -56,7 +56,7 @@ def test_singapore_entity_rows(gw):
     assert ("SettledCash", "USD") not in rows
     assert rows[("DayTradesRemaining", "")] == "-1"
     assert rows[("NetLiquidation", "USD")] == "10000.00"
-    assert rows[("CashBalance", "BASE")] == "10000.00"
+    assert rows[("$LEDGER-CashBalance", "BASE")] == "10000.00"  # prefix setting on (C4.2.1)
     assert all(isinstance(v, str) for v in rows.values())
 
 

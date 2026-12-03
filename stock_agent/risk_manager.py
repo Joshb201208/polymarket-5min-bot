@@ -895,6 +895,10 @@ class RiskManager:
             projection = self._project_book(snapshot, controls, stock_mark_floor=self._add_mark_floor(intent, kind),
                                             as_of=now)
             if projection.capital_required:
+                cap = getattr(snapshot, "margin_capacity", None)
+                if (broker_name(self.config) == "ibkr" and isinstance(cap, MarginCapacity)
+                        and cap.currency_state != "none"):
+                    return RiskVerdict(False, ("currency_state_unproven",), projection.totals())
                 if projection.capital is None:
                     cap = getattr(snapshot, "margin_capacity", None)
                     reason = ("convert_cash_to_usd" if isinstance(cap, MarginCapacity) and cap.foreign_cash_present

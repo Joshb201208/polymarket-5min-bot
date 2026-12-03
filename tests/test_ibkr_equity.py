@@ -48,7 +48,20 @@ def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
     # the client's local clock follows the fake gateway's (a skew test moves one of them)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
     ib.values = proven_rows(pin)        # entries need a proven account read (account_proof)
+    skip_clock(c)
     return ib, c
+
+
+def skip_clock(c):
+    """The session's monotonic clock plus ``c.skip`` seconds; the post-fill settle wait
+    advances it instead of sleeping."""
+    real = c.session._mono
+    c.skip = 0.0
+    c.session._mono = lambda: real() + c.skip
+
+    async def settle(seconds):
+        c.skip += seconds
+    c._settle_sleep = settle
 
 
 def run(coro):
@@ -402,7 +415,8 @@ def test_get_account_passes_one_capture_to_mapper():
         assert seen["at"] == ib.now and str(seen["usd"]) == "1000.5"
         assert seen["unsettled"] == "x"   # not passed: risk's schedule + ledger evidence own it (no double count)
         assert all(r.account == LIVE for r in seen["rows"])
-        assert {k: str(v) for k, v in c.cash_by_currency().items()} == {"USD": "1000.5", "SGD": "20"}
+        with pytest.raises(BrokerError, match="not proven complete"):   # unknown is never zero
+            c.cash_by_currency()
         cfg = await c.get_account_config()
         assert cfg.no_shorting and cfg.fractional_trading is False
         with pytest.raises(BrokerError):

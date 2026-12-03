@@ -2,39 +2,35 @@
 
 A refresh issues a single immutable EntryPermit: connection generation, the stream's
 readiness incarnation captured BEFORE the summary request was sent, the pinned regime,
-the funding figure from the real mapper/projection net of every hold below, and an
-expiry. Every non-risk-reducing write needs a valid permit and spends its all-in cost
-from it at send time (IbkrSession.require_write / spend). No permit: refused.
+the funding and margin-excess budgets from the real mapper/projection net of every
+hold below, and an expiry. Every non-risk-reducing write needs a valid permit and
+spends its all-in cost (and margin use) from it at send time (IbkrSession.spend). No
+permit: refused. Any capital event the permit did not already pay for (a foreign or
+manual buy, a fill or fee beyond what was charged, an unknown status) voids it at once.
 
-Holds subtracted from the funding figure (ExecBook), each kept until positively
-covered, unknown = kept:
-- open buy orders: remaining quantity x limit + fee reserve; an open buy with no limit
-  is unbounded and voids the permit;
-- buy executions (own and foreign, seen live or in a refresh's request-scoped
-  reqExecutions): notional + commission (the fee reserve until the report lands). A
-  batch is covered only by a later verified summary, sent after every execution in it
-  and its commission report were received, whose TotalCashValue USD is at or below
-  the baseline summary's cash less the batch's net debits; or by the first verified
-  summary of a later New York trading day. A deposit or any other unexplained credit
-  therefore keeps the hold until the next day: conservative, never a double spend;
-- orders seen cancelled with an unfilled remainder: the remainder is held until a
-  refresh whose request-scoped executions read started after the cancel was received
-  (a last fill racing the cancel then shows up as an execution hold instead).
-Corrections (execId "base.NN") replace the earlier revision of the same execution.
+Holds subtracted from the budgets (ExecBook), kept until positively covered; unknown =
+kept, and nothing is released by a calendar date or a time:
+- buy executions (own and foreign, live or from a refresh's reqExecutions): notional +
+  commission (the fee reserve until the report lands). A batch is covered only by a
+  later fully verified refresh, sent after every execution in it and its commission
+  report were received, whose own spend figure (the projection's stock funds, the
+  exact source a permit spends) is at or below the baseline refresh's figure less the
+  batch's debits. A deposit or any other unexplained credit therefore keeps the hold.
+- execution corrections ("base.NN"): only a newer revision counts; an upward revision
+  or fee after coverage reopens the increase as a fixed hold;
+- orders seen cancelled with an unfilled remainder: held until the executions seen for
+  that order account for every share IBKR reports filled.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
-from zoneinfo import ZoneInfo
 
 ZERO = Decimal(0)
-_NY = ZoneInfo("America/New_York")
 GST = Decimal("1.09")                 # IBKR Singapore adds 9% GST to commissions
-COVER_TOLERANCE = Decimal("1.00")     # USD rounding between our notional and IBKR's ledger
+COVER_TOLERANCE = Decimal("1.00")     # USD rounding between our notional and IBKR's figure
 
 
 def stock_fee_reserve(qty: Decimal, limit: Decimal, minimum: Decimal) -> Decimal:
@@ -48,91 +44,145 @@ def stock_fee_reserve(qty: Decimal, limit: Decimal, minimum: Decimal) -> Decimal
     return (base * GST).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
 
 
-def ny_day(t: datetime) -> date:
-    return t.astimezone(_NY).date()
-
-
 @dataclass(frozen=True)
 class EntryPermit:
     generation: int
     incarnation: int
     regime: str
     funds: Decimal
-    issued: float      # session monotonic seconds
+    issued: float      # session monotonic seconds (the summary send)
     expires: float
+    excess: Decimal = ZERO   # margin-excess budget above the entry buffer
 
 
 @dataclass
 class _Exec:
-    side: str          # "BOT" / "SLD"
+    side: str          # "BOT" / "SLD" / "FIX" (a fixed reopened increase)
     shares: Decimal
     price: Decimal
-    received: float    # monotonic
-    day: date
+    received: float    # monotonic: the latest input (execution or its report)
+    order: str = ""
+    rev: int = 0
     commission: Decimal | None = None
+    con: int = 0
+
+
+def split_exec_id(exec_id: str) -> tuple[str, int]:
+    head, dot, tail = str(exec_id).rpartition(".")
+    return (head, int(tail)) if dot and tail.isdigit() else (str(exec_id), 0)
 
 
 @dataclass
 class ExecBook:
     fee_minimum: Decimal
     execs: dict[str, _Exec] = field(default_factory=dict)
-    cancel_holds: dict[str, tuple[Decimal, float]] = field(default_factory=dict)   # order key -> (amount, received)
-    baseline: tuple[Decimal, float] | None = None      # (TotalCashValue USD, summary sent) with nothing open
-    covered: set[str] = field(default_factory=set)     # base exec ids already released
+    cancel_holds: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # order -> (amount, filled)
+    baseline: tuple[Decimal, dict[int, Decimal], float] | None = None   # (cash, positions, sent), nothing held
+    covered: dict[str, tuple[int, Decimal, Decimal | None]] = field(default_factory=dict)  # base -> (rev, debit, fee)
+    order_shares: dict[str, dict[str, Decimal]] = field(default_factory=dict)   # order -> base -> shares
+    _fixes: int = 0
 
-    @staticmethod
-    def base_id(exec_id: str) -> str:
-        head, dot, tail = exec_id.rpartition(".")
-        return head if dot and tail.isdigit() else exec_id
-
-    def record(self, exec_id: str, side: str, shares: Any, price: Any, received: float, day: date) -> None:
-        key = self.base_id(str(exec_id))
-        prior = self.execs.get(key)
-        if prior is None and key in self.covered:
-            return                                     # already covered: a resync re-read
-        self.execs[key] = _Exec(str(side).upper(), Decimal(str(shares)), Decimal(str(price)),
-                                prior.received if prior else received, day,
-                                prior.commission if prior else None)
-
-    def commission(self, exec_id: str, amount: Any, received: float) -> None:
-        e = self.execs.get(self.base_id(str(exec_id)))
-        if e is not None and amount is not None:
-            try:
-                e.commission = abs(Decimal(str(amount)))
-            except ArithmeticError:
-                return
-            e.received = max(e.received, received)
-
-    def hold_cancel(self, key: str, amount: Decimal, received: float) -> None:
-        if amount > ZERO:
-            self.cancel_holds[key] = (amount, received)
+    def _reserve(self, e: _Exec) -> Decimal:
+        return stock_fee_reserve(e.shares, e.price, self.fee_minimum)
 
     def _debit(self, e: _Exec) -> Decimal:
-        fee = e.commission if e.commission is not None else stock_fee_reserve(e.shares, e.price, self.fee_minimum)
+        if e.side == "FIX":
+            return e.commission or ZERO
+        fee = e.commission if e.commission is not None else self._reserve(e)
         notional = e.shares * e.price
         return notional + fee if e.side == "BOT" else fee - notional
 
-    def held(self) -> Decimal:
-        """Everything not yet covered: buy debits (sells never fund), cancel remainders."""
-        buys = sum((self._debit(e) for e in self.execs.values() if e.side == "BOT"), ZERO)
-        fees = sum((self._debit(e) + e.shares * e.price for e in self.execs.values() if e.side != "BOT"), ZERO)
-        return buys + fees + sum((a for a, _ in self.cancel_holds.values()), ZERO)
+    def _fix(self, base: str, amount: Decimal, received: float) -> None:
+        if amount > ZERO:
+            self._fixes += 1
+            self.execs[f"{base}#fix{self._fixes}"] = _Exec("FIX", ZERO, ZERO, received, commission=amount)
 
-    def cover(self, *, cash: Decimal | None, sent: float, day: date, executions_read_started: float) -> None:
-        """Apply one verified refresh (its summary was sent at ``sent``)."""
-        for key, e in list(self.execs.items()):
-            if e.day < day and e.received < sent:
-                del self.execs[key]                    # IBKR's overnight batch has booked it
-                self.covered.add(key)
-        for key, (_, received) in list(self.cancel_holds.items()):
-            if received < executions_read_started:
-                del self.cancel_holds[key]
-        if self.execs and cash is not None and self.baseline is not None:
-            cash0, sent0 = self.baseline
+    def record(self, exec_id: str, side: str, shares: Any, price: Any, received: float, order: str = "",
+               con: int = 0) -> bool:
+        """True when this changes what is held (a new execution or a newer revision)."""
+        base, rev = split_exec_id(exec_id)
+        e = _Exec(str(side).upper(), Decimal(str(shares)), Decimal(str(price)), received, order, rev, con=con)
+        prior = self.execs.get(base)
+        if prior is not None and rev <= prior.rev:
+            return False                               # a re-read or an older arrival
+        done = self.covered.get(base)
+        if done is not None:
+            if rev <= done[0]:
+                return False
+            new = e.shares * e.price + self._reserve(e) if e.side == "BOT" else self._reserve(e)
+            self.covered[base] = (rev, max(done[1], new), None)
+            self._fix(base, new - done[1], received)   # reopen only the increase
+        else:
+            self.execs[base] = e
+        if order:
+            self.order_shares.setdefault(order, {})[base] = e.shares
+        return True
+
+    def commission(self, exec_id: str, amount: Any, received: float) -> None:
+        """Record a USD fee. A fee for an execution already covered (a later or larger
+        report) reopens the increase as a fixed hold; one for an unknown execution or
+        another revision is ignored here (the caller voids the permit for every report)."""
+        base, rev = split_exec_id(exec_id)
+        try:
+            fee = abs(Decimal(str(amount)))
+        except (ArithmeticError, ValueError):
+            return
+        if not fee.is_finite():
+            return
+        e = self.execs.get(base)
+        if e is not None and e.side != "FIX":
+            if rev == e.rev:
+                e.commission, e.received = fee, max(e.received, received)
+            return
+        done = self.covered.get(base)
+        if done is not None and done[0] == rev and (done[2] is None or fee > done[2]):
+            self._fix(base, fee - (done[2] if done[2] is not None else ZERO), received)
+            self.covered[base] = (rev, done[1], fee)
+
+    def hold_cancel(self, order: str, amount: Decimal, filled: Any) -> None:
+        if amount > ZERO:
+            self.cancel_holds[order] = (amount, Decimal(str(filled or 0)))
+
+    def order_filled(self, order: str) -> Decimal:
+        return sum(self.order_shares.get(order, {}).values(), ZERO)
+
+    def held(self) -> Decimal:
+        """Everything not yet covered: buy debits, sell fees, fixed increases, cancel
+        remainders (sells never fund)."""
+        total = ZERO
+        for e in self.execs.values():
+            total += self._debit(e) if e.side in ("BOT", "FIX") else self._debit(e) + e.shares * e.price
+        return total + sum((a for a, _ in self.cancel_holds.values()), ZERO)
+
+    def cover(self, *, cash: Decimal | None, positions: dict[int, Decimal], sent: float,
+              settle: float = 0.0) -> None:
+        """Apply one fully verified refresh (lead ruling F3): ``cash`` is its summary's USD
+        TotalCashValue, ``positions`` its fresh positions read (conId -> quantity), its
+        summary sent at ``sent``. The held batch is covered only when every execution in it
+        and its fee were received after the baseline refresh and at least ``settle`` before
+        this one, every traded position moved by exactly the batch's shares, and cash moved
+        by the batch's debits within COVER_TOLERANCE (either way: an unrelated deposit or
+        drop keeps the hold). Nothing else releases it."""
+        for order, (_, filled) in list(self.cancel_holds.items()):
+            if self.order_filled(order) >= filled:
+                del self.cancel_holds[order]           # every reported fill is accounted for
+        if cash is None:
+            return
+        if self.execs and self.baseline is not None:
+            cash0, pos0, sent0 = self.baseline
             batch = list(self.execs.values())
-            if (all(sent0 < e.received < sent and e.commission is not None for e in batch)
-                    and cash <= cash0 - sum((self._debit(e) for e in batch), ZERO) + COVER_TOLERANCE):
-                self.covered.update(self.execs)
+            moved: dict[int, Decimal] = {}
+            for e in batch:
+                if e.side in ("BOT", "SLD"):
+                    moved[e.con] = moved.get(e.con, ZERO) + (e.shares if e.side == "BOT" else -e.shares)
+            timely = all(sent0 < e.received <= sent - settle and (e.side == "FIX" or e.commission is not None)
+                         for e in batch)
+            shares_ok = all(con and positions.get(con, ZERO) - pos0.get(con, ZERO) == d for con, d in moved.items())
+            debit = sum((self._debit(e) for e in batch), ZERO)
+            if timely and shares_ok and abs((cash0 - cash) - debit) <= COVER_TOLERANCE:
+                for key, e in self.execs.items():
+                    if e.side != "FIX":
+                        self.covered[key] = (e.rev, self._debit(e), e.commission)
                 self.execs.clear()
-        if not self.execs and cash is not None:
-            self.baseline = (cash, sent)
+        if not self.execs:
+            self.baseline = (cash, dict(positions), sent)

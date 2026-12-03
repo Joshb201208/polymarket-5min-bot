@@ -119,6 +119,11 @@ class IbkrSession:
         # latched off). permit_spent: all-in cost already sent against it.
         self.permit: Any = None
         self.permit_spent = Decimal(0)
+        self.permit_excess_spent = Decimal(0)
+        # Opening orders charged to a permit and not yet seen at IBKR (client order id ->
+        # (cost, margin use)): an unknown transmit outcome, or a send that overlapped the
+        # refresh, stays charged against the next permit until IBKR shows the order.
+        self.sent_unseen: dict[str, tuple[Decimal, Decimal]] = {}
         # The client's stream readiness incarnation (a permit carries the value it captured).
         self.incarnation: Callable[[], int] = lambda: 0
         # Extra entry evidence checked at every non-reducing write (the client's account
@@ -266,11 +271,17 @@ class IbkrSession:
     def account_proof(self) -> Any:
         return self.permit
 
-    def account_proven(self, permit: Any) -> None:
-        """A refresh proved every permissive input and issued this permit."""
+    def account_proven(self, permit: Any, seen: Any = ()) -> None:
+        """A refresh proved every permissive input and issued this permit. ``seen``: own
+        order refs that refresh's open-order read showed (their cost is in the permit's
+        open-order reserve); every other order sent and not yet seen stays charged."""
         if permit.generation != self.connection_generation:
             return
-        self.permit, self.permit_spent = permit, Decimal(0)
+        for key in seen:
+            self.sent_unseen.pop(key, None)
+        self.permit = permit
+        self.permit_spent = sum((c for c, _ in self.sent_unseen.values()), Decimal(0))
+        self.permit_excess_spent = sum((m for _, m in self.sent_unseen.values()), Decimal(0))
         self.unblock_entries("account_proof")
         self._marker_alerted.discard("account_evidence")
 
@@ -309,18 +320,31 @@ class IbkrSession:
             return f"account proof older than {ACCOUNT_PROOF_TTL_S:.0f} s"
         return None
 
-    def spend(self, op: str, cost: Decimal | None) -> None:
+    def spend(self, op: str, cost: Decimal | None, margin: Decimal | None = Decimal(0), key: str = "") -> None:
         """At send time, with nothing awaited before the send: the permit must still be
-        valid and cover this order's all-in cost; then it is charged."""
+        valid and cover this order's all-in cost and margin use; then it is charged (and
+        kept charged under ``key`` until IBKR shows the order)."""
         if (why := self.account_proof_reason()) is not None:
             raise BrokerError("guard", f"IBKR new trades paused: {why}", path=f"ibkr:{op}")
-        if cost is None or not cost.is_finite() or cost < 0:
+        if (cost is None or margin is None or not cost.is_finite() or not margin.is_finite()
+                or cost < 0 or margin < 0):
             raise BrokerError("guard", "IBKR opening order has no bounded all-in cost; not sent", path=f"ibkr:{op}")
         left = self.permit.funds - self.permit_spent
         if cost > left:
             raise BrokerError("guard", f"IBKR opening order costs {cost} USD all-in; the account refresh "
                               f"permits {max(left, Decimal(0))} USD; not sent", path=f"ibkr:{op}")
+        if margin > self.permit.excess - self.permit_excess_spent:
+            raise BrokerError("guard", "IBKR opening order would take margin excess below the entry buffer; "
+                              "not sent", path=f"ibkr:{op}")
         self.permit_spent += cost
+        self.permit_excess_spent += margin
+        if key:
+            prior = self.sent_unseen.get(key, (Decimal(0), Decimal(0)))
+            self.sent_unseen[key] = (prior[0] + cost, prior[1] + margin)
+
+    def seen_at_broker(self, key: str) -> None:
+        """IBKR shows the order terminal with its exposure in the execution/cancel holds."""
+        self.sent_unseen.pop(key, None)
 
     def unblock_entries(self, key: str) -> None:
         if self.entry_blocks.pop(key, None) is not None:

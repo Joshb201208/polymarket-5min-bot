@@ -7,8 +7,9 @@
 A. AccountReady and TradingType-S (no summary tag) come only from the legacy stream
    ib_async opens in connectAsync, captured at the raw wrapper.updateAccountValue
    callback for the pinned account: this connection's accountDownloadEnd, explicit
-   "true", one recognised regime locked until reconnect, a pinned row within the TTL;
-   false/invalid/regime change revokes synchronously; updateAccountTime never renews.
+   "true" in the initial batch, one recognised regime locked until reconnect, and an
+   advancing updateAccountTime heartbeat within 240 s (lead ruling F4); false/invalid/
+   regime change revokes synchronously until reconnect.
 5. Rows are captured per reqId: a late row from an earlier (timed-out or cancelled)
    request, a row after the request's own end, or a row for another live request is
    never credited to this refresh.
@@ -25,6 +26,7 @@ import pytest
 
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr import session as session_mod
+from stock_agent.ibkr.ib_types import Order
 from tests.ibkr_mini_fake import AccountValue, Position, proven_rows
 from tests.test_ibkr_equity import LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
 
@@ -87,12 +89,15 @@ def test_required_permissive_field_missing_from_this_refresh_refuses_entries():
     run(go())
 
 
-def test_usd_wallet_must_be_proven_by_this_refresh():
+def test_a_summary_amount_not_carried_as_usd_refuses_entries():
+    """Lead addendum 2: every summary amount the permit uses must be explicitly USD; a
+    BASE NetLiquidation is never read as USD."""
     async def go():
         ib, c = await _connected()
-        ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "CashBalance"]
+        rows = [r for r in proven_rows(LIVE) if r.tag != "GrossPositionValue"]
+        ib.summary_values = rows + [AccountValue(LIVE, "GrossPositionValue", "0", "BASE")]
         await c.get_account()
-        assert "CashBalance USD" in c.session.entry_blocks["account_proof"]
+        assert "GrossPositionValue USD" in c.session.entry_blocks["account_proof"]
         with pytest.raises(BrokerError, match="paused"):
             await c.submit_order(req())
         await c.aclose()
@@ -167,7 +172,11 @@ def test_account_ready_false_after_a_refresh_revokes_before_send():
         ib.push("AccountReady", "true")
         with pytest.raises(BrokerError, match="paused"):       # false -> true: no resurrection
             c.session.require_write("submit")
-        await c.get_account()                                  # a new complete proof
+        await c.get_account()                                  # F4: not on this connection
+        assert "AccountReady not true" in c.session.entry_blocks["account_proof"]
+        ib.disconnect()
+        await c.connect()                                      # a new initial batch proves it
+        await c.get_account()
         await c.submit_order(req())
         await c.aclose()
     run(go())
@@ -178,10 +187,11 @@ def test_account_ready_false_between_final_check_inputs_is_seen_at_write_time():
         ib, c = await _connected()
         await c.get_account()
         gen = c.session.connection_generation
-        c._final_admission(gen, "submit", cost=Decimal(100))                      # proven
+        c.session.require_write("submit")                                         # proven
         ib.push("AccountReady", "false")
-        with pytest.raises(BrokerError):
-            c._final_admission(gen, "submit", cost=Decimal(100))
+        with pytest.raises(BrokerError, match="AccountReady"):
+            c._final_admission(gen, "submit", cost=Decimal(100), order=Order(
+                action="BUY", totalQuantity=1, lmtPrice=100, orderRef="sa-x"), symbol="SPYX")
         c._final_admission(gen, "submit", risk_reducing=True)
         await c.aclose()
     run(go())
@@ -215,18 +225,16 @@ def _skip(c):
     return skip
 
 
-def test_flat_account_first_buy_after_more_than_210s_quiet_with_stream_cadence():
-    """Day one: connect flat, no trades for > 210 s, then the first BUY. IBKR resends
-    changed values at most every 3 min; while pinned rows keep arriving at that cadence
-    the account stays eligible. (Whether a flat real account sends a row every 210 s is
-    first-contact evidence, not something this fake can prove.)"""
+def test_flat_account_first_buy_after_more_than_210s_quiet_with_the_heartbeat():
+    """Day one: connect flat, no value rows at all for > 210 s (C4.1 S16: a flat account
+    sends none), then the first BUY. The 180 s updateAccountTime heartbeat keeps it live."""
     async def go():
         ib, c = await _connected()
         skip = _skip(c)
         for i in range(1, 4):                                  # 540 s of no trading
             skip[0] = 180.0 * i
             ib.now += timedelta(seconds=180)
-            ib.push("AccruedCash", f"{i}", "USD")               # a pinned stream update
+            ib.heartbeat(f"15:{3 * i:02d}")
         await c.get_account()                                  # the bot's pre-trade refresh
         await c.submit_order(req())                            # the first buy goes
         assert len(ib.placed) == 1
@@ -234,41 +242,76 @@ def test_flat_account_first_buy_after_more_than_210s_quiet_with_stream_cadence()
     run(go())
 
 
-def test_true_stream_silence_past_the_ttl_fails_closed_and_alerts_once():
+def test_no_heartbeat_for_more_than_240s_fails_closed_and_alerts_once():
     async def go():
         ib, c = await _connected()
         alerts = []
         c.session.alert = lambda *a: alerts.append(a)
         skip = _skip(c)
         await c.get_account()
-        skip[0] = 211.0
+        skip[0] = 241.0
         with pytest.raises(BrokerError):
             c.session.require_write("submit")
         with pytest.raises(BrokerError):
             c.session.require_write("submit")
         assert [a[3] for a in alerts] == ["ibkr:account_evidence"]
-        await c.get_account()                                  # a fresh summary does not revive it
-        assert "no account-stream update" in c.session.entry_blocks["account_proof"]
+        ib.push("AccruedCash", "1", "USD")                     # value rows do not renew liveness
+        await c.get_account()                                  # nor does a fresh summary
+        assert "heartbeat" in c.session.entry_blocks["account_proof"]
         c.session.require_write("submit", risk_reducing=True)  # exits still go
-        ib.push("AccruedCash", "1", "USD")
+        ib.heartbeat("15:04")
         await c.get_account()
         c.session.require_write("submit")
         await c.aclose()
     run(go())
 
 
-def test_update_account_time_and_other_accounts_never_renew_liveness():
+def test_heartbeat_boundary_and_duplicate_minutes():
+    """F4: 240 s is the boundary; a repeated minute (duplicate burst arrivals) or a minute
+    running backwards does not renew; another account's rows never do."""
     async def go():
         ib, c = await _connected()
         skip = _skip(c)
+        skip[0] = 239.5
+        await c.get_account()
+        assert "account_proof" not in c.session.entry_blocks   # inside 240 s: still live
         skip[0] = 200.0
-        ib.wrapper.updateAccountTime("15:00")                  # no account: instrument only
+        ib.heartbeat("15:00")                                  # the initial minute again
+        ib.heartbeat("14:57")                                  # backwards
         ib.wrapper.updateAccountValue("AccruedCash", "1", "USD", "U0000009")   # not pinned
         ib.accountValueEvent.emit(AccountValue(LIVE, "AccruedCash", "1", "USD"))  # cache traffic
-        skip[0] = 211.0
+        skip[0] = 241.0
         await c.get_account()
-        assert "no account-stream update" in c.session.entry_blocks["account_proof"]
-        assert c.stream.account_times == ["15:00"]
+        assert "heartbeat" in c.session.entry_blocks["account_proof"]
+        assert c.stream.account_times == ["15:00", "15:00", "14:57"]
+        ib.heartbeat("15:03")
+        await c.get_account()
+        assert "account_proof" not in c.session.entry_blocks
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("code", [1100, 1101, 1102])
+def test_upstream_loss_or_restore_resets_the_stream_until_a_fresh_batch(code):
+    """F4: 1100/1101/1102 discard the earlier batch (readiness, regime, ledger, heartbeat);
+    nothing is reused. On restore the pinned stream is resubscribed; a fresh initial batch
+    and download end prove it again."""
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        assert c.session.permit is not None
+        resubscribed = []
+        ib.client.reqAccountUpdates = lambda on, acct: resubscribed.append(on)
+        ib.errorEvent.emit(-1, code, "connectivity", None)
+        assert c.session.permit is None
+        assert c.stream.reason() is not None and c.stream.currency_state() == "unknown"
+        assert resubscribed == ([] if code == 1100 else [False, True])
+        if code != 1100:
+            for v in ib.values:                                # the Gateway's fresh batch
+                ib.wrapper.updateAccountValue(v.tag, v.value, v.currency, v.account)
+            ib.wrapper.updateAccountTime("15:01")
+            ib.wrapper.accountDownloadEnd(LIVE)
+            assert c.stream.reason() is None and c.stream.currency_state() == "none"
         await c.aclose()
     run(go())
 
@@ -351,12 +394,12 @@ def test_no_entry_before_the_first_proof_after_expiry_or_on_a_new_connection():
     async def go():
         ib, c = await _connected()
         with pytest.raises(BrokerError, match="not proven"):
-            await c.submit_order(req())                           # cold start
+            c.session.require_write("submit")                     # cold start
         await c.get_account()
         real, skip = c.session._mono, [0.0]
         c.session._mono = lambda: real() + skip[0]
         skip[0] = getattr(session_mod, "ACCOUNT_PROOF_TTL_S", 210.0) + 1                         # the proof ages past its TTL
-        ib.push("AccruedCash", "1", "USD")                        # the stream itself is live
+        ib.heartbeat("15:03")                                     # the stream itself is live
         with pytest.raises(BrokerError, match="older than"):
             c.session.require_write("submit")
         await c.get_account()

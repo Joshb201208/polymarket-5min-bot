@@ -192,6 +192,8 @@ def map_account(
         securities_excess=securities_excess,
         day_trades_remaining=int(count) if count is not None and count == count.to_integral_value() else None,
         foreign_cash_present=foreign_cash_present,
+        # No proven complete all-currency source exists yet: never "none" from here.
+        currency_state="some" if foreign_balances else "unknown",
         ready=(not conflict and not foreign_debt_or_unknown and readiness <= {"true", "1"}
                and scalar("BaseCurrency") in {None, "USD"}
                and (("ExcessLiquidity-S", "USD") not in fields or securities_excess is not None)),

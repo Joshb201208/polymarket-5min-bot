@@ -125,8 +125,11 @@ def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) ->
            "ExcessLiquidity": cash, "FullInitMarginReq": "0", "FullMaintMarginReq": "0",
            "FullAvailableFunds": cash, "FullExcessLiquidity": cash, "LookAheadInitMarginReq": "0",
            "LookAheadMaintMarginReq": "0", "LookAheadAvailableFunds": cash, "LookAheadExcessLiquidity": cash,
-           "SMA": cash, "CashBalance": cash}
+           "SMA": cash, "CashBalance": cash, "GrossPositionValue": "0"}
     rows = [AccountValue(account, t, v, "USD") for t, v in usd.items()]
+    # the per-currency stream ledger (Gateway "$LEDGER-" prefix setting on): USD + BASE only
+    rows += [AccountValue(account, f"$LEDGER-{t}", cash, cur)
+             for t in ("CashBalance", "TotalCashBalance") for cur in ("USD", "BASE")]
     rows += [AccountValue(account, t, v, "") for t, v in (
         ("Cushion", "1"), ("LookAheadNextChange", "1893456000"), ("AccountReady", "true"), ("TradingType-S", "cash"),
         ("DayTradesRemaining", "-1"))]
@@ -183,6 +186,7 @@ class MiniIB:
         # for the subscribed account, then accountDownloadEnd unless download_ends is False.
         self.stream_values: list[AccountValue] | None = None
         self.download_ends = True
+        self.heartbeat_ts = "15:00"      # sent once in the initial batch ("" = none)
         # before/after/after_end(kind, req_id): run inside a request before its rows, after
         # its rows (before the end marker), and after its end marker (interleaving tests)
         self.before: Any = None
@@ -228,8 +232,15 @@ class MiniIB:
             for v in (self.values if self.stream_values is None else self.stream_values):
                 if v.account == acct:
                     self.wrapper.updateAccountValue(v.tag, v.value, v.currency, v.account)
+            if self.heartbeat_ts:
+                self.wrapper.updateAccountTime(self.heartbeat_ts)
             if self.download_ends:
                 self.wrapper.accountDownloadEnd(acct)
+
+    def heartbeat(self, ts):
+        """One updateAccountTime ("HH:MM"); IBKR sends it about every 180 s (C4.1 S16)."""
+        self.heartbeat_ts = ts
+        self.wrapper.updateAccountTime(ts)
 
     def push(self, tag, value, currency="", account=None):
         """One streamed account update (IBKR resends changed values, at most every 3 min)."""

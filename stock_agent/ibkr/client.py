@@ -13,6 +13,7 @@ import dataclasses
 import inspect
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -58,7 +59,8 @@ from stock_agent.ibkr.mapping import (
 from stock_agent.ibkr.ports import FillJournal, MemoryOrderStore, OrderStore
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
-from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, ny_day, stock_fee_reserve
+from stock_agent.margin_capacity import ENTRY_BUFFER
+from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, stock_fee_reserve
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,24 @@ _ACK_STATES = frozenset({"PreSubmitted", "Submitted", "Filled", "Cancelled", "Ap
 
 def _dec(x: float) -> Decimal:
     return Decimal(str(x))
+
+
+def _usd(summary: Any, tag: str) -> Decimal | None:
+    """A summary amount carried explicitly as USD (lead addendum 2); else None."""
+    row = summary.rows.get((tag, "USD"))
+    v = _dec(getattr(row, "value", None)) if row is not None and getattr(row, "currency", "") == "USD" else None
+    return v if v is not None and v.is_finite() and abs(v) < Decimal("1e12") else None
+
+
+def _min_free_cash(config: Any) -> Decimal:
+    """The risk manager's free-cash floor (MIN_FREE_CASH_PCT), kept at the final send too."""
+    from stock_agent.config import Config
+    return Decimal(str(getattr(config or Config, "MIN_FREE_CASH_PCT", 0.02)))
+
+
+def _min_excess(config: Any) -> Decimal:
+    from stock_agent.config import Config
+    return Decimal(str(getattr(config or Config, "MARGIN_MIN_EXCESS_PCT", 0) or 0))
 
 
 def _fee_minimum() -> Decimal:
@@ -131,6 +151,13 @@ CLOCK_SAMPLES = 3
 # cash total that still disagrees with a fresh summary after 3 min + 30 s alerts. Equal to
 # margin_capacity.ACCOUNT_MAX_AGE. The stream never enables entries.
 ACCOUNT_STREAM_LAG_S = 210.0
+# Lead ruling F3: a permit's summary must be sent at least this long after the last
+# execution or commission callback (late corrections and reports land first).
+SETTLE_S = 5.0
+# Refusals that clear on their own at the next refresh (no operator alert).
+_TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh")
+PERMIT_ATTEMPTS = 2       # account refreshes one entry may ask for
+PERMIT_BUDGET_S = 20.0
 
 
 class IbkrClient:
@@ -183,9 +210,17 @@ class IbkrClient:
             self.stream.install(ib.wrapper)
             self._rows.install(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
+        if getattr(ib, "errorEvent", None) is not None:
+            ib.errorEvent += self._on_upstream
         self.session.entry_evidence.append(self.stream.reason)
         self.session.incarnation = lambda: self.stream.incarnation
         self.holds = ExecBook(fee_minimum=_fee_minimum())    # executed/cancelled holds (entry_permit)
+        self._capital_epoch = 0
+        self._last_capital_cb: float | None = None   # monotonic: last execution/commission callback
+        self._fees_seen: set[tuple[str, str, str]] = set()
+        self._refusals_logged: set[str] = set()
+        self._settle_sleep = asyncio.sleep
+        self._order_state: dict[str, tuple[str, str, str, str]] = {}
         self._clock_lock = asyncio.Lock()                # reqCurrentTime uses one fixed key
         self._completed_lock = asyncio.Lock()            # so does reqCompletedOrders
         self._contracts: dict[str, Any] = {}
@@ -452,15 +487,28 @@ class IbkrClient:
             if getattr(fill.contract, "secType", "") == "BAG":
                 return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
             self.fills.record_execution(fill.contract, ex)
+        except Exception as e:  # noqa: BLE001 - never let an event crash the loop
+            logger.exception("IBKR fill journal failed: %s", e)
+        try:
             mult = _dec(getattr(fill.contract, "multiplier", "") or 1) or Decimal(1)
             price = _dec(ex.price)
-            self.holds.record(ex.execId, ex.side, ex.shares, (price or Decimal(0)) * mult, self.session._mono(),
-                              ny_day(getattr(fill, "time", None) or self.now()))
+            if price is None:
+                raise ValueError("execution without a price")
+            changed = self.holds.record(ex.execId, ex.side, ex.shares, price * mult, self.session._mono(),
+                                        self._order_key(ex.permId, ex.orderId, ex.clientId),
+                                        con=int(getattr(fill.contract, "conId", 0) or 0))
+            if changed:
+                self._capital_event("execution", callback=True)
             rep = getattr(fill, "commissionReport", None)
             if rep is not None and getattr(rep, "execId", ""):
                 self._on_commission(None, fill, rep)
-        except Exception as e:  # noqa: BLE001 - never let an event crash the loop
-            logger.exception("IBKR fill journal failed: %s", e)
+        except Exception as e:  # noqa: BLE001 - fail closed: entries wait for the next refresh
+            logger.exception("IBKR execution hold failed: %s", e)
+            self._capital_event("execution not recorded")
+
+    @staticmethod
+    def _order_key(perm_id: Any, order_id: Any, client_id: Any) -> str:
+        return f"p{perm_id}" if perm_id else f"o{client_id}:{order_id}"
 
     def now(self) -> datetime:
         """Injected clock for id-map timestamps (tests), else wall clock in UTC."""
@@ -476,25 +524,49 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
             logger.exception("IBKR permId learn failed: %s", e)
         try:
-            st = str(getattr(trade.orderStatus, "status", ""))
-            if st in {"Cancelled", "ApiCancelled", "Inactive"} and trade.order.action == "BUY":
-                left = _dec(trade.orderStatus.remaining) or Decimal(0)
-                lmt = _dec(trade.order.lmtPrice)
-                if left > 0 and lmt is not None and lmt > 0:
-                    mult = _dec(getattr(trade.contract, "multiplier", "") or 1) or Decimal(1)
-                    self.holds.hold_cancel(f"{trade.order.orderId}:{trade.order.permId}",
-                                           left * lmt * mult + stock_fee_reserve(left, lmt * mult, _fee_minimum()),
-                                           self.session._mono())
-        except Exception as e:  # noqa: BLE001
-            logger.exception("IBKR cancel hold failed: %s", e)
+            o, st = trade.order, trade.orderStatus
+            ref = getattr(o, "orderRef", "") or ""
+            status = str(getattr(st, "status", ""))
+            key = self._order_key(getattr(o, "permId", 0) or getattr(st, "permId", 0), o.orderId, o.clientId)
+            state = (o.action, str(o.totalQuantity), str(o.lmtPrice), str(getattr(o, "auxPrice", "")),
+                     status, str(st.filled))
+            if self._order_state.get(key) != state:   # re-reads of an unchanged order are no event
+                self._order_state[key] = state
+                self._capital_event(f"order {status or 'update'}")
+            bound = self._open_debit(trade)
+            debit = o.action == "BUY" or getattr(trade.contract, "secType", "") == "BAG"
+            if debit and status in {"Cancelled", "ApiCancelled", "Inactive"} and bound is not None:
+                # remaining is no longer working, but a last fill can race the cancel
+                left = _dec(st.remaining) or Decimal(0)
+                lmt = abs(_dec(o.lmtPrice) or Decimal(0))
+                if left > 0 and lmt > 0:
+                    mult = (Decimal(100) if getattr(trade.contract, "secType", "") == "BAG"
+                            else _dec(getattr(trade.contract, "multiplier", "") or 1) or Decimal(1))
+                    self.holds.hold_cancel(key, left * lmt * mult + stock_fee_reserve(left, lmt * mult,
+                                                                                       _fee_minimum()),
+                                           st.filled)
+                self.session.seen_at_broker(ref)          # the race is in the cancel hold now
+            elif debit and status == "Filled" and self.holds.order_filled(key) >= (_dec(st.filled) or Decimal(0)) > 0:
+                self.session.seen_at_broker(ref)          # every share is an execution hold
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.exception("IBKR order hold failed: %s", e)
+            self._capital_event("order not recorded")
 
     def _on_exec(self, trade: Any, fill: Any) -> None:
         self._journal(fill)
 
     def _on_commission(self, trade: Any, fill: Any, report: Any) -> None:
-        if str(getattr(report, "currency", "") or "").upper() == "USD":   # else the fee reserve stays
-            self.holds.commission(getattr(report, "execId", ""), getattr(report, "commission", None),
-                                  self.session._mono())
+        try:
+            ident = (str(getattr(report, "execId", "")), str(getattr(report, "currency", "")),
+                     str(getattr(report, "commission", "")))
+            if ident not in self._fees_seen:          # a re-read of the same report is no event
+                self._fees_seen.add(ident)
+                if ident[1].upper() == "USD":
+                    self.holds.commission(ident[0], getattr(report, "commission", None), self.session._mono())
+                self._capital_event("commission", callback=True)   # non-USD: the fee reserve stays
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.debug("IBKR commission hold: %s", e)
+            self._capital_event("commission not recorded", callback=True)
         try:
             self.fills.record_commission(report)
         except Exception as e:  # noqa: BLE001
@@ -567,11 +639,12 @@ class IbkrClient:
         self.session.require_read("account")
         gen = self.session.connection_generation
         token = self.stream.incarnation          # captured BEFORE the summary is sent
+        epoch = self._capital_epoch              # any capital event after this voids issuance
         sent_mono = self.session._mono()
         quiet = False
+        cap = None
         try:
             rows, summary, sent_at = await self._account_view()
-            exec_started = self.session._mono()
             for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
                 self._journal(fill)              # request-scoped: foreign and missed fills too
             at = min(await self._check_clock(), sent_at).astimezone(timezone.utc)
@@ -583,67 +656,156 @@ class IbkrClient:
             cap = getattr(account, "margin_capacity", None)
             if cap is None or not cap.ready or cap.regime is None:
                 gaps.append("mapper: capacity not ready")
+            if (state := self.stream.currency_state()) != "none":
+                gaps.append(f"foreign-currency state {state}")
             if "clock_skew" in self.session.entry_blocks:
                 gaps.append("gateway clock out of bounds")
-            if self.session.connection_generation != gen:
-                gaps.append("connection changed during the account read")
-            cash = _dec(getattr(summary.rows.get(("TotalCashValue", "USD")), "value", None))
-            # only a verified summary covers
-            self.holds.cover(cash=None if gaps else cash, sent=sent_mono, day=ny_day(at),
-                             executions_read_started=exec_started)
             regime = self.stream.regime()
             pin = _norm_regime(self.settings.expected_regime) if self.settings.expected_regime else None
             if pin is None:
                 gaps.append("IBKR_EXPECTED_REGIME not set (cash | regt | portfolio)")
             elif regime != pin:
                 gaps.append(f"TradingType-S {regime or 'unknown'} is not the pinned {pin}")
-            funds = None if gaps else await self._permit_funds(cap, at)
+            if self._last_capital_cb is not None and sent_mono - self._last_capital_cb < SETTLE_S:
+                gaps.append(f"settling: an execution or commission arrived under {SETTLE_S:.0f} s "
+                            "before the summary was sent")
+            budget = None if gaps else await self._permit_budget(at)
             if self.stream.incarnation != token:
                 gaps.append("account readiness changed during the refresh")
             if self.session.connection_generation != gen:
                 gaps.append("connection changed during the account read")
-            if not gaps and (funds is None or funds <= 0):
-                gaps.append("no funds for entries in this refresh")
-                quiet = True
+            if self._capital_epoch != epoch:
+                gaps.append("a capital event arrived during the refresh")
+            if not gaps and budget is None:
+                gaps.append("an open order has no executable bound")
+            if not gaps:
+                commit_cost, commit_margin, seen, positions = budget
+                self.holds.cover(cash=_usd(summary, "TotalCashValue"), positions=positions,
+                                 sent=sent_mono, settle=SETTLE_S)                # fully verified only
+                funds, excess = self._spend_limit(summary, commit_cost, commit_margin, self.holds.held())
+                if funds is None:
+                    gaps.append("a summary amount is not explicitly USD")
+                elif funds <= 0 or excess <= 0:
+                    gaps.append("no funds for entries in this refresh")
+                    quiet = True
         except BaseException as e:
             self.session.account_unproven(f"account read failed: {type(e).__name__}")
             raise
         if gaps:
             self.session.account_unproven("account not proven: " + ", ".join(gaps),
-                                          quiet=quiet or gaps == ["gateway clock out of bounds"])
+                                          quiet=quiet or gaps == ["gateway clock out of bounds"]
+                                          or all(g.startswith(_TRANSIENT_GAPS) for g in gaps))
             if cap is not None and cap.ready:   # reporting and exits only; never sizes an entry
                 account = account.model_copy(update={"margin_capacity": dataclasses.replace(cap, ready=False)})
         else:
             self.session.account_proven(EntryPermit(gen, token, regime, funds, sent_mono,
-                                                    sent_mono + ACCOUNT_PROOF_TTL_S))
+                                                    sent_mono + ACCOUNT_PROOF_TTL_S, excess), seen)
         return account
 
-    async def _permit_funds(self, cap: Any, at: datetime) -> Decimal | None:
-        """The real projection's stock funds, less every hold (entry_permit). None: no
-        permit (no projection, or an open buy with no executable bound)."""
+    def _spend_limit(self, summary: Any, commits: Decimal, commit_margin: Decimal,
+                     holds: Decimal) -> tuple[Decimal | None, Decimal]:
+        """Lead ruling F1 (3 Dec 2026), every amount from this refresh's pinned, reqId-keyed
+        summary and explicitly USD (None: one is not):
+        (a) G x NetLiquidation - GrossPositionValue - commitments - holds, G = 0.98 with
+            borrowing off, MAX_GROSS_EXPOSURE_PCT with it on;
+        (b) min(AvailableFunds, LookAheadAvailableFunds) - commitments - holds - 2% NetLiq;
+        (c) borrowing off: TotalCashValue - commitments - holds - 2% NetLiq (trade-date
+            cash: no intended loan);
+        (d) when SettledCash is delivered: SettledCash - commitments - holds - 2% NetLiq.
+        Funds = the minimum. The margin-excess budget is min(ExcessLiquidity,
+        LookAheadExcessLiquidity) above max(ENTRY_BUFFER, MARGIN_MIN_EXCESS_PCT) x NetLiq,
+        less the commitments' margin use and the holds."""
+        nlv, gpv, tcv = (_usd(summary, t) for t in ("NetLiquidation", "GrossPositionValue", "TotalCashValue"))
+        af, la_af = _usd(summary, "AvailableFunds"), _usd(summary, "LookAheadAvailableFunds")
+        el, la_el = _usd(summary, "ExcessLiquidity"), _usd(summary, "LookAheadExcessLiquidity")
+        if None in (nlv, gpv, tcv, af, la_af, el, la_el):
+            return None, Decimal(0)
         borrowing = bool(getattr(self.config, "MARGIN_ENABLED", False)) if self.config is not None else False
-        # server re-reads: every client's orders (manual/TWS too) and every position
+        gross = (Decimal(str(getattr(self.config, "MAX_GROSS_EXPOSURE_PCT", 1))) if borrowing
+                 else Decimal("0.98"))
+        floor = nlv * _min_free_cash(self.config)
+        used = commits + holds
+        limits = [gross * nlv - gpv - used, min(af, la_af) - used - floor]
+        if not borrowing:
+            limits.append(tcv - used - floor)
+        if ("SettledCash", "USD") in summary.rows:
+            settled = _usd(summary, "SettledCash")
+            if settled is None:
+                return None, Decimal(0)
+            limits.append(settled - used - floor)
+        excess = min(el, la_el) - nlv * max(ENTRY_BUFFER, _min_excess(self.config)) - commit_margin - holds
+        return min(limits), excess
+
+    async def _permit_budget(self, at: datetime) -> tuple[Decimal, Decimal, list[str], dict[int, Decimal]] | None:
+        """(open-order cost, open-order margin use, own refs seen open, positions by conId)
+        from fresh all-clients open-order and positions reads. None: an open debit has no
+        executable bound."""
         opens = [t for t in await self._refresh_open() if self._in_account(t.order)]
-        held_pos = [p for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []
-                    if getattr(p, "position", 0) and getattr(p, "account", self.account) in ("", self.account)]
-        flat = not opens and not held_pos
-        proj = cap.project(at, borrowing=borrowing, flat=flat)
-        if proj is None:
-            return None
-        held = self.holds.held()
+        positions: dict[int, Decimal] = {}
+        for p in await self._req(self.ib.reqPositionsAsync, "reqPositions") or []:
+            if getattr(p, "account", self.account) in ("", self.account):
+                con = int(getattr(p.contract, "conId", 0) or 0)
+                positions[con] = positions.get(con, Decimal(0)) + (_dec(p.position) or Decimal(0))
+        cost = margin = Decimal(0)
         for t in opens:
-            if t.order.action != "BUY":
-                continue
-            left = _dec(t.orderStatus.remaining)
-            left = _dec(t.order.totalQuantity) if left is None else left
-            lmt = _dec(t.order.lmtPrice)
-            if left is None or left <= 0:
-                continue
-            if lmt is None or lmt <= 0 or lmt > Decimal("1e9"):
+            bound = self._open_debit(t)
+            if bound is None:
                 return None                       # unbounded hold: no permit
-            mult = _dec(getattr(t.contract, "multiplier", "") or 1) or Decimal(1)
-            held += left * lmt * mult + stock_fee_reserve(left, lmt * mult, _fee_minimum())
-        return proj.stock_funds - held
+            cost += bound[0]
+            margin += bound[1]
+        return cost, margin, [r for t in opens if (r := getattr(t.order, "orderRef", "") or "")], positions
+
+    def _open_debit(self, t: Any) -> tuple[Decimal, Decimal] | None:
+        """(cash, margin use) a working order can still take. Combos (BAG) carry no
+        multiplier: 100 per unit, |limit| (a credit is a negative limit), never funding."""
+        left = _dec(t.orderStatus.remaining)
+        left = _dec(t.order.totalQuantity) if left is None else left
+        if left is None or left <= 0:
+            return Decimal(0), Decimal(0)
+        lmt = _dec(t.order.lmtPrice)
+        if getattr(t.contract, "secType", "") == "BAG":
+            if lmt is None or abs(lmt) > Decimal("1e9"):
+                return None
+            debit = left * abs(lmt) * 100
+            return debit + stock_fee_reserve(left, abs(lmt) * 100, _fee_minimum()), debit
+        if t.order.action != "BUY":
+            return Decimal(0), Decimal(0)
+        if lmt is None or lmt <= 0 or lmt > Decimal("1e9"):
+            return None
+        mult = _dec(getattr(t.contract, "multiplier", "") or 1) or Decimal(1)
+        notional = left * lmt * mult
+        return notional + stock_fee_reserve(left, lmt * mult, _fee_minimum()), notional
+
+    # ------------------------------------------------------------ capital events
+
+    def _on_upstream(self, req_id: Any, code: Any, *args: Any) -> None:
+        """1100 lost / 1101, 1102 restored: nothing from the earlier stream counts (no
+        stale readiness, regime, ledger or heartbeat). On restore, resubscribe the pinned
+        stream so a fresh initial batch and accountDownloadEnd can prove it again."""
+        try:
+            code = int(code)
+        except (TypeError, ValueError):
+            return
+        if code not in (1100, 1101, 1102):
+            return
+        self.stream.reset()
+        self._capital_event(f"IBKR upstream {code}")
+        if code != 1100 and self.account:
+            try:
+                self.ib.client.reqAccountUpdates(False, self.account)
+                self.ib.client.reqAccountUpdates(True, self.account)
+            except Exception as e:  # noqa: BLE001 - stays unproven until a reconnect
+                logger.warning("IBKR account stream resubscribe failed: %s", e)
+
+    def _capital_event(self, why: str, *, callback: bool = False) -> None:
+        """Lead ruling F3: any capital event voids the current permit and any refresh in
+        flight. ``callback``: an execution or commission (the next summary must be sent at
+        least SETTLE_S later)."""
+        self._capital_epoch += 1
+        if callback:
+            self._last_capital_cb = self.session._mono()
+        if self.session.permit is not None:
+            self.session.account_unproven(f"capital event since the account refresh ({why})", quiet=True)
 
     def _check_settled_cash(self, summary: Any) -> None:
         """With borrowing off, only this summary's SettledCash USD can fund a buy (lead
@@ -668,7 +830,13 @@ class IbkrClient:
         # I17 unsettled sale proceeds are NOT derived here: risk's mapper reads the broker's
         # SettledCashByDate, and the ledger's guarded journal evidence is applied once at the
         # snapshot build (cap.with_unsettled_usd_debits), so it is never subtracted twice.
-        return mapper(rows, **kw)
+        account = mapper(rows, **kw)
+        cap = getattr(account, "margin_capacity", None)
+        if cap is not None and getattr(cap, "currency_state", "unknown") != "some":
+            # F2: the stream's initial $LEDGER- batch is the only "none" proof
+            account = account.model_copy(update={"margin_capacity": dataclasses.replace(
+                cap, currency_state=self.stream.currency_state())})
+        return account
 
     def accrued_usd(self) -> dict[str, Decimal | None]:
         """AccruedCash (month-to-date interest) and AccruedDividend (declared, unpaid), USD
@@ -687,14 +855,13 @@ class IbkrClient:
         return out
 
     def cash_by_currency(self) -> dict[str, Decimal]:
-        """Per-currency CashBalance from the last account download (I16/I21)."""
+        """Per-currency cash (I16/I21). Refused: IBKR returns the summary's $LEDGER rows as
+        Account=All and the stream's prefixed rows are not complete proof, so no source
+        proves the pinned account's complete currency set. Unknown is never an empty or
+        zero answer (risk ruling 3 Dec 2026)."""
         self.session.require_read("cash")
-        out: dict[str, Decimal] = {}
-        for v in self._account_rows:
-            if v.account == self.account and v.tag == "CashBalance" and v.currency not in ("", "BASE"):
-                if not unset(v.value):
-                    out[v.currency] = Decimal(v.value)
-        return out
+        raise BrokerError("server", "IBKR per-currency cash for the pinned account is not proven complete",
+                          path="ibkr:cash_by_currency")
 
     async def get_account_config(self) -> AccountConfig:
         """Synthesised: IBKR has no account-config API. Long-only is enforced by the
@@ -822,7 +989,7 @@ class IbkrClient:
     # ------------------------------------------------------------ orders: write
 
     def _final_admission(self, gen: int, op: str, *, risk_reducing: bool = False,
-                         cost: Decimal | None = None) -> None:
+                         cost: Decimal | None = None, order: Any = None, symbol: str = "") -> None:
         """No await between this check and the send. An opening write spends its all-in
         cost from the entry permit (refused when it does not fit)."""
         if self.session.connection_generation != gen:
@@ -833,7 +1000,22 @@ class IbkrClient:
             if reason:
                 raise BrokerError("guard", f"write admission refused: {reason}", path=f"ibkr:{op}")
         if not risk_reducing:
-            self.session.spend(op, cost)
+            ref = getattr(order, "orderRef", "") or "" if order is not None else ""
+            margin = self._margin_use(order, symbol) if order is not None else None
+            self.session.spend(op, cost, margin, key=ref)
+            self._capital_event(f"own {op} sent")     # F3: one entry per permit; the order is
+                                                      # charged until a refresh sees it
+
+    @staticmethod
+    def _margin_use(order: Any, symbol: str) -> Decimal | None:
+        """Maintenance an opening stock order adds (risk_manager's rate table), plus its fee."""
+        if order.action != "BUY":
+            return Decimal(0)
+        q, lmt = _dec(order.totalQuantity), _dec(order.lmtPrice)
+        if q is None or lmt is None or q <= 0 or lmt <= 0:
+            return None
+        from stock_agent.risk_manager import _maintenance_rate
+        return q * lmt * _maintenance_rate(symbol, lmt) + stock_fee_reserve(q, lmt, _fee_minimum())
 
     @classmethod
     def _order_cost(cls, order: Any, qty: Any = None, limit: Any = None) -> Decimal | None:
@@ -883,6 +1065,8 @@ class IbkrClient:
         await self._started()
         self.session.require_read("submit")
         reducing = await self._is_risk_reducing(req)
+        if not reducing:
+            await self._renew_permit()
         gen = self.session.require_write("submit", risk_reducing=reducing)
         fields = stock_order_fields(req, account=self.account)
         if not skip_guard:
@@ -897,10 +1081,44 @@ class IbkrClient:
         cid = req.client_order_id
         self._record_intent(cid, float(order.totalQuantity))
         cost = self._order_cost(order)
-        self._final_admission(gen, "submit", risk_reducing=reducing, cost=cost)
+        self._final_admission(gen, "submit", risk_reducing=reducing, cost=cost, order=order, symbol=req.symbol)
         trade = self.ib.placeOrder(contract, order)
         self.orders.record_ids(cid, order_id=trade.order.orderId)
         return await self._await_ack(trade, cid)
+
+    async def _renew_permit(self) -> None:
+        """Lead ruling (one entry per permit): an entry finding no valid permit asks for a
+        new account refresh, waiting out the post-fill settle delay, within
+        PERMIT_ATTEMPTS refreshes and PERMIT_BUDGET_S. Other entry blocks are not retried.
+        Each refusal reason is logged once; the send path still re-checks everything."""
+        start = self.session._mono()
+        for _ in range(PERMIT_ATTEMPTS):
+            why = self.session.account_proof_reason()
+            if (why is None or set(self.session.entry_blocks) - {"account_proof"}
+                    or self.session.write_reason is not None):
+                return
+            if self._last_capital_cb is not None:
+                wait = self._last_capital_cb + SETTLE_S + 0.1 - self.session._mono()
+                if wait > 0:
+                    if self.session._mono() + wait - start > PERMIT_BUDGET_S:
+                        return
+                    await self._settle_sleep(wait)
+            try:
+                await self.get_account()
+            except BrokerError as e:
+                self._log_refusal(f"account refresh failed: {e}")
+                return
+            if self.session.permit is None:
+                self._log_refusal(self.session.entry_blocks.get("account_proof", "no permit"))
+            if self.session._mono() - start > PERMIT_BUDGET_S:
+                return
+
+    def _log_refusal(self, why: str) -> None:
+        if why not in self._refusals_logged:
+            if len(self._refusals_logged) > 100:
+                self._refusals_logged.clear()
+            self._refusals_logged.add(why)
+            logger.warning("IBKR entry permit not issued: %s", why)
 
     async def _await_ack(self, trade: Any, cid: str) -> BrokerOrder:
         waited = 0.0
@@ -1074,6 +1292,8 @@ class IbkrClient:
             new_qty is None or new_qty <= float(trade.order.totalQuantity)) and \
             float(new_qty if new_qty is not None else trade.order.totalQuantity) <= await self.own_held_qty(
                 bot_symbol(trade.contract))
+        if not reducing:
+            await self._renew_permit()
         gen = self.session.require_write("replace", risk_reducing=reducing)
         allowed = {"qty", "limit_price", "stop_price"}
         bad = set(k for k, v in fields.items() if v is not None) - allowed
@@ -1085,7 +1305,12 @@ class IbkrClient:
         order = trade.order
         # the whole new order is charged again (conservative)
         cost = self._order_cost(order, new_qty, fields.get("limit_price"))
-        self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost)  # before mutating anything
+        after = SimpleNamespace(action=order.action, orderRef=getattr(order, "orderRef", ""),
+                                totalQuantity=new_qty if new_qty is not None else order.totalQuantity,
+                                lmtPrice=(round_price(float(fields["limit_price"])) if fields.get("limit_price")
+                                          is not None else order.lmtPrice))
+        self._final_admission(gen, "replace", risk_reducing=reducing, cost=cost, order=after,
+                              symbol=bot_symbol(trade.contract))  # before mutating anything
         if new_qty is not None:
             order.totalQuantity = new_qty
         if fields.get("limit_price") is not None:

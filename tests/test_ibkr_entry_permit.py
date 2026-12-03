@@ -1,26 +1,29 @@
-"""One entry permit per verified refresh (lead ruling, 3 Dec 2026; entry_permit.py).
+"""One entry permit per verified refresh (lead rulings F1-F4, 3 Dec 2026; entry_permit.py).
 
 Every non-risk-reducing write needs the permit of the last verified account refresh: same
 connection generation, same stream readiness incarnation (captured BEFORE the summary was
-sent), the pinned regime, unexpired, and the order's all-in cost within the permit's funds.
-Fills keep their reservation until positively covered. Synthetic ids, round numbers.
+sent), the pinned regime, unexpired, and the order's all-in cost within the permit's funds
+(F1: min of the gross, broker and trade-date cash caps, 2% NetLiq floor). Any capital
+event voids it (F3); fills keep their hold until positions and cash both reflect them.
+Synthetic ids, round numbers.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from datetime import date, timedelta
+from types import SimpleNamespace
 from decimal import Decimal
 
 import pytest
 
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr.entry_permit import ExecBook, stock_fee_reserve
-from tests.ibkr_mini_fake import AccountValue, CommissionReport, Position, proven_rows
-from tests.test_ibkr_equity import LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
+from stock_agent.ibkr.ib_types import Contract, Order
+from tests.ibkr_ibsg_fake import ibsg_summary_rows, make_ibsg
+from tests.ibkr_mini_fake import AccountValue, CommissionReport, Position, Trade, proven_rows
+from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, req, run, stock  # noqa: F401 - fixture
 
 D = Decimal
-DAY = date(2026, 11, 24)
 
 
 def _sell():
@@ -44,22 +47,19 @@ async def _connected(prep=None, *, regime="cash", **kw):
 # ------------------------------------------------------------------ risk's reproduced cases
 
 
-def test_summary_without_settled_cash_issues_no_permit_and_a_direct_buy_is_refused():
-    """Risk (a): the summary omits SettledCash, the stream holds a recent pinned event and
-    every other proof input passes; the old code set account_proven and accepted a direct
-    submit_order BUY. Now no permit: the BUY is refused, the exit goes."""
+def test_stream_amounts_never_fund_a_permit():
+    """Risk (a), under F1: the summary omits SettledCash and the stream holds a large
+    SettledCash and NetLiquidation; only this refresh's summary amounts fund the permit."""
     async def go():
         ib, c = await _connected()
         ib.summary_values = [r for r in proven_rows(LIVE) if r.tag != "SettledCash"]
-        ib.push("NetLiquidation", "10000", "USD")      # a recent unrelated pinned stream row
+        ib.push("SettledCash", "50000", "USD")
+        ib.push("NetLiquidation", "50000", "USD")
         await c.get_account()
-        assert c.session.permit is None
-        n = len(ib.placed)
-        with pytest.raises(BrokerError, match="paused"):
-            await c.submit_order(req())
-        assert len(ib.placed) == n
+        assert c.session.permit.funds == D(9800)
+        with pytest.raises(BrokerError, match="permits"):
+            await c.submit_order(req(qty=200, limit_price=50.0))
         await c.submit_order(_sell())                  # exits still go
-        assert len(ib.placed) == n + 1
         await c.aclose()
     run(go())
 
@@ -67,7 +67,7 @@ def test_summary_without_settled_cash_issues_no_permit_and_a_direct_buy_is_refus
 def test_account_ready_flap_after_the_summary_end_issues_no_permit():
     """Risk (b): AccountReady false -> true lands right after the summary End, before the
     clock and map steps. The token captured before the summary send no longer matches, so
-    this refresh issues nothing; the next refresh (started after recovery) does."""
+    this refresh issues nothing; F4: neither does any later one on this connection.""" 
     async def go():
         ib, c = await _connected()
 
@@ -81,7 +81,11 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
         with pytest.raises(BrokerError, match="paused"):
             await c.submit_order(req())
         ib.after_end = None
-        await c.get_account()                          # started after the recovery
+        await c.get_account()                          # F4: a later false latches until reconnect
+        assert c.session.permit is None
+        ib.disconnect()
+        assert await c.connect()
+        await c.get_account()
         assert c.session.permit is not None
         await c.submit_order(req())
         await c.aclose()
@@ -103,6 +107,65 @@ def test_missing_or_mismatched_regime_pin_means_no_entries(pin):
     run(go())
 
 
+# ------------------------------------------------------------------ F1 funding
+
+
+def _rows(**usd):
+    """proven_rows with some USD amounts replaced (round numbers)."""
+    rows = [r for r in proven_rows(LIVE) if not (r.tag in usd and r.currency == "USD")]
+    return rows + [AccountValue(LIVE, t, v, "USD") for t, v in usd.items()]
+
+
+def test_ibsg_account_without_settled_cash_gets_a_permit_and_a_buy_goes():
+    """C4.1 S5: the IBSG summary has no SettledCash. F1 funds the permit from the summary:
+    min(0.98 x 10000 - 0, 10000 - 2%, 10000 - 2%) = 9800, and a buy is sent."""
+    async def go():
+        ib, c = make_ibsg(marker=_MARKER["path"])
+        assert await c.connect()
+        await c.get_account()
+        assert c.session.permit is not None and c.session.permit.funds == D(9800)
+        await c.submit_order(req(qty=10, limit_price=50.0, client_order_id="sa-ibsg-1"))
+        assert len(ib.placed) == 1
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("usd, borrowing, funds", [
+    ({}, False, D(9800)),                                                    # 2% floor
+    ({"GrossPositionValue": "4000", "TotalCashValue": "6000"}, False, D(5800)),   # (a) and (c)
+    ({"AvailableFunds": "3000"}, False, D(2800)),                            # (b) AvailableFunds
+    ({"LookAheadAvailableFunds": "2000"}, False, D(1800)),                   # (b) look-ahead
+    ({"SettledCash": "1000"}, False, D(800)),                                # delivered: extra min
+    ({"AvailableFunds": "66000", "LookAheadAvailableFunds": "66000", "TotalCashValue": "10000"}, False, D(9800)),
+    ({"AvailableFunds": "66000", "LookAheadAvailableFunds": "66000", "SettledCash": "66000",
+      "ExcessLiquidity": "66000", "LookAheadExcessLiquidity": "66000"}, True, D(20000)),  # (a) 2 x NLV
+])
+def test_f1_spend_limit_is_the_minimum_of_the_caps(usd, borrowing, funds):
+    async def go():
+        ib, c = await _connected()
+        if borrowing:
+            c.config = SimpleNamespace(MARGIN_ENABLED=True, MAX_GROSS_EXPOSURE_PCT=2.0, MIN_FREE_CASH_PCT=0.02,
+                                       MARGIN_MIN_EXCESS_PCT=0.25)
+        ib.summary_values = _rows(**usd)
+        await c.get_account()
+        assert c.session.permit is not None and c.session.permit.funds == funds
+        await c.aclose()
+    run(go())
+
+
+def test_the_2pct_floor_is_kept_at_the_final_send():
+    """Risk BLOCK 5f88479 (2): 196 x 50 left 92 USD. The floor is part of the permit, so
+    the adapter refuses it even when the strategy preflight is bypassed."""
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        with pytest.raises(BrokerError, match="permits"):
+            await c.submit_order(req(qty=196, limit_price=50.0, client_order_id="sa-floor"))
+        assert not ib.placed
+        await c.aclose()
+    run(go())
+
+
 # ------------------------------------------------------------------ spending the permit
 
 
@@ -110,11 +173,38 @@ def test_permit_is_spent_at_send_time_and_refuses_what_it_cannot_cover():
     async def go():
         ib, c = await _connected()
         await c.get_account()
-        assert c.session.permit.funds == D(10000)
+        assert c.session.permit.funds == D(9800)
         await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))   # ~5000 + fees
-        with pytest.raises(BrokerError, match="permits"):
+        assert c.session.permit is None                # F3: one entry per permit
+        with pytest.raises(BrokerError, match="permits"):   # renewed: sa-a is a commitment
             await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-b"))
         await c.submit_order(req(qty=10, limit_price=50.0, client_order_id="sa-c"))     # fits the rest
+        assert [o.orderRef for _, o in ib.placed] == ["sa-a", "sa-c"]
+        await c.aclose()
+    run(go())
+
+
+def test_an_order_sent_but_not_yet_seen_stays_charged_into_the_next_permit():
+    """Resubmit-on-reconnect gate: an own buy IBKR has not shown yet stays charged until
+    a refresh's open-order read shows it (then it is an open-order commitment)."""
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        hidden = []
+        real_open = ib.reqAllOpenOrdersAsync
+
+        async def unseen():
+            return [t for t in await real_open() if t.order.orderRef not in hidden]
+        ib.reqAllOpenOrdersAsync = unseen
+        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
+        hidden.append("sa-a")
+        await c.get_account()
+        cost = D(5000) + stock_fee_reserve(D(100), D(50), D(1))
+        assert c.session.permit.funds == D(9800)
+        assert c.session.permit_spent == cost          # carried, not reset
+        hidden.clear()
+        await c.get_account()
+        assert c.session.permit.funds == D(9800) - cost and c.session.permit_spent == 0
         await c.aclose()
     run(go())
 
@@ -125,7 +215,7 @@ def test_open_buys_and_unbounded_buys_reduce_or_void_the_next_permit():
         await c.get_account()
         await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
         await c.get_account()                          # the resting buy is reserved, fees too
-        assert c.session.permit.funds == D(10000) - D(5000) - stock_fee_reserve(D(100), D(50), D(1))
+        assert c.session.permit.funds == D(9800) - D(5000) - stock_fee_reserve(D(100), D(50), D(1))
         ib._trades[-1].order.lmtPrice = 0              # a manual buy with no executable bound
         await c.get_account()
         assert c.session.permit is None
@@ -143,22 +233,161 @@ def test_market_buy_has_no_bounded_cost_and_is_refused():
     run(go())
 
 
-def test_a_fill_stays_reserved_until_a_later_summary_shows_it():
-    """No 5 s expiry: the summary sent after the fill but still showing the old cash keeps
-    the hold; one showing the debit releases it."""
+def test_renewal_is_bounded_and_logs_each_reason_once(caplog):
     async def go():
         ib, c = await _connected()
-        await c.get_account()                          # baseline: cash 10000, nothing open
-        o = await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
-        f = ib.fill(ib._trades[-1], 100, 50.0, "0000e.01")
-        c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
-        assert o.client_order_id == "sa-a"
-        await c.get_account()                          # summary unchanged: not yet reflected
-        assert c.session.permit.funds == D(10000) - D(5001)
-        rows = proven_rows(LIVE, nlv="10000", cash="4999")      # the debit is reflected
-        ib.values = [r for r in rows if r.tag != "Cushion"] + [AccountValue(LIVE, "Cushion", "0.4999", "")]
+        ib.summary_values = _rows(TotalCashValue="100")          # never enough
+        n = ib.summary_ids
+        for i in range(3):
+            with pytest.raises(BrokerError, match="paused"):
+                await c.submit_order(req(client_order_id=f"sa-r{i}"))
+        assert len(n) <= 6                              # at most 2 refreshes per entry
+        await c.aclose()
+    run(go())
+    assert sum("permit not issued" in r.message for r in caplog.records) == 1
+
+
+# ------------------------------------------------------------------ F3 capital events
+
+
+def _foreign_buy(ib, qty=100, lmt=60.0):
+    o = Order(action="BUY", totalQuantity=qty, lmtPrice=lmt, orderType="LMT", orderId=77, clientId=0,
+              permId=990077, orderRef="", account=LIVE)
+    t = Trade(stock(), o, __import__("tests.ibkr_mini_fake", fromlist=["OrderStatus"]).OrderStatus(
+        77, "Submitted", 0, qty, permId=990077, clientId=0))
+    ib._trades.append(t)
+    return t
+
+
+def test_a_foreign_buy_and_a_foreign_fill_after_issue_void_the_permit():
+    """Risk BLOCK 5f88479 (3): a manual buy appears and 6000 executes after the permit was
+    issued; the permit must not stay at its old funds."""
+    async def go():
+        ib, c = await _connected()
         await c.get_account()
-        assert not c.holds.execs                       # covered by the reflected debit
+        assert c.session.permit is not None
+        t = _foreign_buy(ib)
+        c._on_order(t)
+        assert c.session.permit is None                # voided synchronously
+        c.skip += 6
+        await c.get_account()                          # counted as a commitment now
+        assert c.session.permit.funds == D(9800) - D(6000) - stock_fee_reserve(D(100), D(60), D(1))
+        ib.fill(t, 100, 60.0, "0000f.01")
+        c._journal(t.fills[-1])
+        assert c.session.permit is None
+        await c.get_account()                          # under 5 s since the execution
+        assert "settling" in c.session.entry_blocks["account_proof"]
+        c.skip += 6
+        await c.get_account()                          # not reflected: the hold stays
+        assert c.session.permit.funds == D(9800) - D(6000) - stock_fee_reserve(D(100), D(60), D(1))
+        await c.aclose()
+    run(go())
+
+
+def test_unchanged_order_re_reads_are_not_capital_events():
+    async def go():
+        ib, c = await _connected()
+        t = _foreign_buy(ib)
+        c._on_order(t)
+        c.skip += 6
+        await c.get_account()
+        assert c.session.permit is not None
+        c._on_order(t)                                 # the same state again
+        assert c.session.permit is not None
+        t.order.lmtPrice = 61.0                        # a modify
+        c._on_order(t)
+        assert c.session.permit is None
+        await c.aclose()
+    run(go())
+
+
+def test_a_capital_event_during_the_refresh_voids_its_issuance():
+    async def go():
+        ib, c = await _connected()
+        t = _foreign_buy(ib)
+        ib.after_end = lambda kind, rid: kind == "summary" and c._on_order(t)
+        await c.get_account()
+        assert c.session.permit is None
+        assert "capital event" in c.session.entry_blocks["account_proof"]
+        await c.aclose()
+    run(go())
+
+
+def test_a_fill_stays_held_until_positions_and_cash_both_reflect_it():
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()                          # baseline: cash 10000, 2 shares
+        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
+        f = ib.fill(ib._trades[-1], 100, 50.0, "0000e.01")
+        c._journal(f)
+        c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
+        c.skip += 6
+        await c.get_account()                          # summary unchanged: not yet reflected
+        assert c.session.permit.funds == D(9800) - D(5001)
+        ib.summary_values = _rows(TotalCashValue="4999", GrossPositionValue="5000")
+        await c.get_account()                          # cash moved, positions did not
+        assert c.holds.execs and c.session.permit is None      # counted twice until proven: no funds
+        assert "no funds" in c.session.entry_blocks["account_proof"]
+        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        await c.get_account()                          # both reflect it
+        assert not c.holds.execs
+        assert c.session.permit.funds == D(4999) - D(200)
+        await c.aclose()
+    run(go())
+
+
+def test_an_unrelated_cash_drop_does_not_release_the_hold():
+    """Risk BLOCK 5f88479 (1): cash fell, but by more than the fill (or a deposit masked
+    it); one aggregate movement is never taken as the fill."""
+    async def go():
+        ib, c = await _connected()
+        await c.get_account()
+        await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
+        f = ib.fill(ib._trades[-1], 100, 50.0, "0000e.01")
+        c._journal(f)
+        c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
+        c.skip += 6
+        ib.positions = [Position(LIVE, stock(), 2, 40.0), Position(LIVE, ib._trades[-1].contract, 100, 50.0)]
+        for cash in ("3999", "6999"):                  # an extra 1000 drop; a 2000 deposit
+            ib.summary_values = _rows(TotalCashValue=cash)
+            await c.get_account()
+            assert c.holds.execs
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ F2 currency
+
+
+@pytest.mark.parametrize("prep, state", [
+    (lambda ib: ib.push("$LEDGER-CashBalance", "100", "EUR"), "some"),
+    (lambda ib: ib.push("SettledCashByDate", "20261201 100", "SGD"), "some"),
+    (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if not r.tag.startswith("$LEDGER-")]
+                        + [AccountValue(LIVE, "CashBalance", "10000", "USD")]), "unknown"),     # bare names only
+    (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.currency != "BASE"]), "unknown"),
+    (lambda ib: setattr(ib, "stream_values", [r for r in proven_rows(LIVE) if r.tag != "$LEDGER-TotalCashBalance"
+                                              or r.currency != "USD"]), "unknown"),
+])
+def test_foreign_currency_state_must_be_proven_none(prep, state):
+    async def go():
+        ib, c = make()
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        if state == "unknown":
+            prep(ib)
+        assert await c.connect()
+        if state == "some":
+            prep(ib)                                   # a later row: veto until reconnect
+        account = await c.get_account()
+        assert c.stream.currency_state() == state
+        assert account.margin_capacity.currency_state == state
+        assert f"foreign-currency state {state}" in c.session.entry_blocks["account_proof"]
+        with pytest.raises(BrokerError, match="paused"):
+            await c.submit_order(req())
+        if state == "some":
+            ib.disconnect()
+            assert await c.connect()                   # a clean batch on a new connection
+            await c.get_account()
+            assert c.session.permit is not None
         await c.aclose()
     run(go())
 
@@ -170,63 +399,83 @@ def _book():
     return ExecBook(fee_minimum=D(1))
 
 
-def test_execution_hold_kept_until_a_summary_sent_after_it_shows_the_debit():
+def _covered(b, cash, shares=10, sent=4.0):
+    b.cover(cash=D(cash), positions={5: D(shares)}, sent=sent)
+
+
+def test_execution_hold_kept_until_cash_and_positions_reflect_it():
     b = _book()
-    b.cover(cash=D(10000), sent=1.0, day=DAY, executions_read_started=1.5)        # baseline
-    b.record("0000a.01", "BOT", 10, 100, received=2.0, day=DAY)
+    _covered(b, 10000, 0, sent=1.0)                                                # baseline
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
     assert b.held() == D(1000) + stock_fee_reserve(D(10), D(100), D(1))           # fee unknown: reserve
     b.commission("0000a.01", "1.09", received=2.5)
     assert b.held() == D("1001.09")
-    b.cover(cash=D(10000), sent=3.0, day=DAY, executions_read_started=3.5)        # not reflected
+    _covered(b, 10000, 10, sent=3.0)                                               # cash not reflected
+    _covered(b, "8998.91", 0, sent=3.5)                                            # positions not reflected
+    b.cover(cash=D("8998.91"), positions={5: D(10)}, sent=2.2)                    # sent before the report
     assert b.held() == D("1001.09")
-    b.cover(cash=D("8998.91"), sent=2.2, day=DAY, executions_read_started=2.3)    # sent before the report
-    assert b.held() == D("1001.09")
-    b.cover(cash=D("8998.91"), sent=4.0, day=DAY, executions_read_started=4.5)
+    _covered(b, "8998.91", 10, sent=4.0)
     assert b.held() == 0
 
 
-def test_a_deposit_hides_the_debit_so_the_hold_stays_until_the_next_day():
+def test_a_deposit_or_unrelated_drop_keeps_the_hold_with_no_calendar_release():
     b = _book()
-    b.cover(cash=D(10000), sent=1.0, day=DAY, executions_read_started=1.5)
-    b.record("0000a.01", "BOT", 10, 100, received=2.0, day=DAY)
+    _covered(b, 10000, 0, sent=1.0)
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
     b.commission("0000a.01", "1", received=2.0)
-    b.cover(cash=D(10000) - D(1001) + D(2000), sent=3.0, day=DAY, executions_read_started=3.5)
+    _covered(b, 10000 - 1001 + 2000, sent=3.0)                                     # a deposit
+    _covered(b, 10000 - 1001 - 500, sent=4.0)                                      # an unrelated drop
+    _covered(b, 10000 - 1001 + 2000, sent=1e9)                                     # days later
     assert b.held() == D(1001)
-    b.cover(cash=D(11000), sent=5.0, day=DAY + timedelta(days=1), executions_read_started=5.5)
-    assert b.held() == 0
-    b.record("0000a.01", "BOT", 10, 100, received=6.0, day=DAY)                     # a resync re-read
-    assert b.held() == 0
 
 
-def test_a_correction_replaces_the_earlier_revision():
+def test_a_re_read_or_an_older_revision_changes_nothing():
     b = _book()
-    b.record("0000a.01", "BOT", 10, 100, received=2.0, day=DAY)
-    b.record("0000a.02", "BOT", 5, 100, received=3.0, day=DAY)                       # corrected to 5
-    assert len(b.execs) == 1
+    assert b.record("0000a.02", "BOT", 5, 100, received=2.0, con=5)
+    assert not b.record("0000a.02", "BOT", 5, 100, received=3.0, con=5)           # a re-read
+    assert not b.record("0000a.01", "BOT", 10, 100, received=3.0, con=5)          # arrives late
     assert b.held() == D(500) + stock_fee_reserve(D(5), D(100), D(1))
 
 
-def test_a_cancel_remainder_is_held_until_a_later_executions_read():
-    """A last fill can race the cancel: the remainder stays reserved until a refresh whose
-    executions read started after the cancel was received."""
+def test_an_upward_correction_or_larger_fee_after_coverage_reopens_the_increase():
+    """Risk repro: covered rev .01 for 1001, then .02 for 2002 was still held at 0."""
     b = _book()
-    b.hold_cancel("7:70", D(500), received=2.0)
-    b.cover(cash=D(10000), sent=1.0, day=DAY, executions_read_started=1.9)
-    assert b.held() == D(500)
-    b.cover(cash=D(10000), sent=3.0, day=DAY, executions_read_started=3.1)
+    _covered(b, 10000, 0, sent=1.0)
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
+    b.commission("0000a.01", "1", received=2.0)
+    _covered(b, 8999, 10, sent=3.0)
     assert b.held() == 0
+    assert b.record("0000a.02", "BOT", 20, 100, received=4.0, con=5)
+    assert b.held() >= D(1000)                                                     # the increase
+    b2 = _book()
+    _covered(b2, 10000, 0, sent=1.0)
+    b2.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)
+    b2.commission("0000a.01", "1", received=2.0)
+    _covered(b2, 8999, 10, sent=3.0)
+    b2.commission("0000a.01", "4", received=4.0)                                  # a larger fee later
+    assert b2.held() == D(3)
+
+
+def test_a_cancel_remainder_is_held_until_executions_account_for_every_fill():
+    b = _book()
+    b.hold_cancel("p7", D(500), filled=5)
+    _covered(b, 10000, sent=1.0)
+    assert b.held() == D(500)
+    b.record("0000c.01", "BOT", 5, 100, received=2.0, order="p7", con=5)
+    _covered(b, 10000, sent=3.0)
+    assert D(500) not in [a for a, _ in b.cancel_holds.values()]
 
 
 def test_sells_never_fund_only_their_fees_are_held():
     b = _book()
-    b.record("0000s.01", "SLD", 10, 100, received=2.0, day=DAY)
+    b.record("0000s.01", "SLD", 10, 100, received=2.0, con=5)
     b.commission("0000s.01", "1", received=2.0)
     assert b.held() == D(1)
 
 
 def test_an_unknown_previous_baseline_never_covers():
     b = _book()
-    b.record("0000a.01", "BOT", 10, 100, received=2.0, day=DAY)                     # before any baseline
+    b.record("0000a.01", "BOT", 10, 100, received=2.0, con=5)                     # before any baseline
     b.commission("0000a.01", "1", received=2.0)
-    b.cover(cash=D(0), sent=3.0, day=DAY, executions_read_started=3.5)
+    _covered(b, 0, sent=3.0)
     assert b.held() == D(1001)
