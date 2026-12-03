@@ -645,7 +645,7 @@ def test_six_close_records_per_session_the_seventh_is_refused_and_a_new_session_
     s = store(tmp_path)
     opened(s)
     intent(s, "sa-opt-close-1")
-    s.option_probe_close_bind("sa-opt-close-1", at=AT)
+    s.option_probe_close_bind("sa-opt-close-1", perm_id=9071, at=AT)
     for n in range(2, 7):
         v = resend(s, f"sa-opt-close-{n - 1}", f"sa-opt-close-{n}", D("-0.40"), 70 + n)
         assert v["close"]["tries"] == n
@@ -658,7 +658,7 @@ def test_six_close_records_per_session_the_seventh_is_refused_and_a_new_session_
     nxt = AT + timedelta(days=1)
     v = intent(s, "sa-opt-close-7", session="2026-12-09", at=nxt, order_id=81)
     assert (v["close"]["tries"], v["close"]["session"]) == (1, "2026-12-09")
-    s.option_probe_close_bind("sa-opt-close-7", at=nxt)
+    s.option_probe_close_bind("sa-opt-close-7", perm_id=9081, at=nxt)
     s.option_probe_close_terminal("sa-opt-close-7", at=nxt, filled=False)
     with pytest.raises(ValueError, match="backwards"):
         intent(s, "sa-opt-close-8", order_id=82)
@@ -925,7 +925,7 @@ def test_clear_keeps_the_higher_tries_and_the_unfinished_status_of_the_same_clos
     s = store(tmp_path)
     opened(s)
     intent(s, "sa-opt-close-1")
-    s.option_probe_close_bind("sa-opt-close-1", at=AT)
+    s.option_probe_close_bind("sa-opt-close-1", perm_id=9071, at=AT)
     for n in range(2, 5):
         resend(s, f"sa-opt-close-{n - 1}", f"sa-opt-close-{n}", D("-0.40"), 70 + n)
     last = s.option_probe_state()["close"]
@@ -1146,3 +1146,39 @@ def test_p1_a_replacement_ticket_starts_without_the_old_order_id(tmp_path):
     assert s.option_probe_state()["order_id"] is None
     consume(s, order(REF2), order_id=56)
     assert s.option_probe_state()["order_id"] == 56
+
+
+# ------------------------------------------------------------------ deck review S5 / S7 (3 Dec)
+def test_s5_a_terminal_needs_a_working_close_with_its_perm_id_bound(tmp_path):
+    s = store(tmp_path)
+    opened(s)
+    intent(s)
+    for filled in (False, True):                       # pending_send: may be live but unseen
+        with pytest.raises(ValueError, match="close_clear"):
+            s.option_probe_close_terminal(CLOSE, at=AT, filled=filled)
+    s.option_probe_close_bind(CLOSE, at=AT)            # placeOrder returned, no permId yet
+    with pytest.raises(ValueError, match="permId none"):
+        s.option_probe_close_terminal(CLOSE, at=AT, filled=False)
+    with pytest.raises(ValueError, match="terminal"):
+        intent(s, CLOSE2)                              # the next close stays locked out
+    s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)
+    assert s.option_probe_close_terminal(CLOSE, at=AT, filled=False)["close"]["status"] == "terminal"
+
+
+def test_s7_a_close_perm_id_is_never_the_opens_a_stock_orders_or_an_earlier_closes(tmp_path):
+    s = store(tmp_path)
+    opened(s)                                          # the open's permId is 9001
+    s.record_send("sa-stk-1", client_id=7, submitted_at=AT, qty=1.0)
+    s.record_ids("sa-stk-1", order_id=12, perm_id=9050)
+    intent(s)
+    for perm in (9001, 9050):
+        with pytest.raises(ValueError, match="never a close's"):
+            s.option_probe_close_bind(CLOSE, perm_id=perm, at=AT)
+    assert s.option_probe_state()["close"]["perm_id"] is None
+    s.option_probe_close_bind(CLOSE, perm_id=9100, at=AT)
+    s.option_probe_close_terminal(CLOSE, at=AT, filled=False)
+    intent(s, CLOSE2)
+    with pytest.raises(ValueError, match="never a close's"):
+        s.option_probe_close_bind(CLOSE2, perm_id=9100, at=AT)
+    s.option_probe_close_bind(CLOSE2, perm_id=910, at=AT)           # "permId 910" never LIKE-matches 9100
+    assert s.option_probe_state()["close"]["perm_id"] == 910

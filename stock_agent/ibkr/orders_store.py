@@ -1362,6 +1362,15 @@ class _EntryFence:
                 raise ValueError(f"no close in flight for {ref}")
             if perm_id is not None and c["perm_id"] not in (None, perm_id):
                 raise ValueError("the close permId is already bound to a different value")
+            if perm_id is not None and c["perm_id"] is None:
+                lane, _, _ = self._lane_row(db)
+                # S7: a broker permId belongs to one order: never the open's, a stock order's
+                # or an earlier close's
+                if perm_id == lane["perm_id"] or db.execute(
+                        "SELECT 1 FROM orders WHERE perm_id=?", (perm_id,)).fetchone() or db.execute(
+                        "SELECT 1 FROM option_probe_log WHERE substr(label, 1, 11) = 'close bind ' AND label LIKE ?",
+                        (f"% permId {perm_id}",)).fetchone():
+                    raise ValueError(f"permId {perm_id} is already bound to another order: never a close's")
             new = dict(c, status="working", perm_id=c["perm_id"] if perm_id is None else perm_id)
             self._write_close(db, new, f"close bind {ref} orderId {new['order_id']} permId {new['perm_id']}", at)
         return self._close_tx(fn)
@@ -1380,6 +1389,11 @@ class _EntryFence:
             c = self._lane_close(db)
             if c is None or c["status"] in CLOSE_DONE or c["ref"] != ref:
                 raise ValueError(f"no close in flight for {ref}")
+            if c["status"] != "working" or c["perm_id"] is None:
+                # S5: a pending_send close (or one the broker never confirmed) may be live but
+                # unseen; only the audited close_clear resolves it, never a terminal
+                raise ValueError(f"close {ref} is {c['status']} with permId {c['perm_id'] or 'none'}: terminal "
+                                 "needs a working close with its broker permId bound (else close_clear)")
             label = f"close terminal {ref} " + ("filled" if filled else "unfilled")
             if filled:
                 new_lane = option_probe.transition(lane, "closed", ref=lane["record"]["ref"])
