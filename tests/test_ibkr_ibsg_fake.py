@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from tests.ibkr_ibsg_fake import (
-    IBSG_HEARTBEAT_S, IBSG_LEDGER_CURRENCIES, IBSG_LEDGER_TAGS, IBSG_SUMMARY_TAGS, IbsgIB, make_ibsg,
+    IBSG_BARE_PER_CURRENCY_TAGS, IBSG_HEARTBEAT_S, IBSG_LEDGER_CURRENCIES, IBSG_LEDGER_TAGS, IBSG_SUMMARY_TAGS, IbsgIB, make_ibsg,
 )
 from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, run  # noqa: F401 - fixture
 
@@ -44,7 +44,12 @@ def test_connect_batch_has_ready_regime_and_ledger_rows_in_usd_and_base_then_dow
         for cur in IBSG_LEDGER_CURRENCIES:
             for tag in IBSG_LEDGER_TAGS:
                 float(vals[(tag, cur)])
-        assert ("CashBalance", "USD") not in vals and ("SettledCash", "USD") not in vals
+        for tag in IBSG_LEDGER_TAGS:                            # prefixed only, never bare
+            assert {cur for (t, cur) in vals if t == tag.removeprefix("$LEDGER-")} == set()
+        for tag in IBSG_BARE_PER_CURRENCY_TAGS:                 # bare only, never prefixed
+            assert {cur for (t, cur) in vals if t == tag} == set(IBSG_LEDGER_CURRENCIES)
+            assert not [t for (t, _cur) in vals if t == "$LEDGER-" + tag]
+        assert ("SettledCash", "USD") not in vals and ("SettledCash", "BASE") not in vals
         assert seen == [("end", LIVE)]
         assert c.stream._accts[LIVE].download_done
         await c.aclose()
@@ -72,6 +77,8 @@ def test_a_later_foreign_currency_ledger_row_can_be_pushed():
     async def go():
         ib, c = make_ibsg(marker=_MARKER["path"])
         assert await c.connect()
+        ib.push_settled_by_date("EUR", value="100")
+        assert {v.currency for v in ib.accountValues(LIVE) if v.tag == "SettledCashByDate"} == {"USD", "BASE", "EUR"}
         ib.push_ledger("EUR", value="100")
         assert {v.currency for v in ib.accountValues(LIVE) if v.tag.startswith("$LEDGER-")} == {"USD", "BASE", "EUR"}
         await c.aclose()

@@ -5,16 +5,19 @@ every value is a synthetic round number. What it models:
 
 - reqAccountSummary answers with exactly the 21 tags in IBSG_SUMMARY_TAGS. There is no
   SettledCash, AccountReady or TradingType-S.
-- The connect-time reqAccountUpdates batch carries AccountReady, TradingType-S and the
-  per-currency "$LEDGER-" rows ($LEDGER-CashBalance, $LEDGER-TotalCashBalance) in exactly
-  USD and BASE, then accountDownloadEnd. There is no plain CashBalance row.
+- The connect-time reqAccountUpdates batch carries AccountReady, TradingType-S, the
+  "$LEDGER-" prefixed CashBalance, TotalCashBalance, ExchangeRate and
+  NetLiquidationByCurrency rows, and the bare (never prefixed) SettledCashByDate and
+  SettledCashByDate-S rows. Every family is in exactly USD and BASE. Then comes
+  accountDownloadEnd. None of the prefixed four ever arrives bare (C4.2.1 S4 key forms).
 - A flat account then sends no value rows, only updateAccountTime ("HH:MM", minute
   resolution) every 180 s.
 - Gateway connectivity notices 1100/1101/1102 arrive on errorEvent with reqId -1. The
   API socket stays up.
 
-IbsgIB subclasses MiniIB, so every MiniIB knob still works. heartbeat() and `mono` mirror
-the names broker_execution is adding to MiniIB; drop the local copies once those land.
+IbsgIB subclasses MiniIB, so every MiniIB knob still works. heartbeat() wraps
+MiniIB.heartbeat and also records the stamp. `mono` is real monotonic time plus a skip, so
+the session's polling still advances.
 """
 
 from __future__ import annotations
@@ -35,7 +38,9 @@ IBSG_SUMMARY_TAGS = (
     "LookAheadInitMarginReq", "LookAheadMaintMarginReq", "LookAheadNextChange", "MaintMarginReq",
     "NetLiquidation", "TotalCashValue",
 )
-IBSG_LEDGER_TAGS = ("$LEDGER-CashBalance", "$LEDGER-TotalCashBalance")
+IBSG_LEDGER_TAGS = ("$LEDGER-CashBalance", "$LEDGER-TotalCashBalance", "$LEDGER-ExchangeRate",
+                    "$LEDGER-NetLiquidationByCurrency")
+IBSG_BARE_PER_CURRENCY_TAGS = ("SettledCashByDate", "SettledCashByDate-S")
 IBSG_LEDGER_CURRENCIES = ("USD", "BASE")
 IBSG_HEARTBEAT_S = 180.0
 CONNECTIVITY_CODES = (1100, 1101, 1102)
@@ -67,7 +72,9 @@ def ibsg_stream_rows(account: str, *, cash: str = "10000", regime: str = "cash",
     """The connect-time stream batch (before accountDownloadEnd)."""
     rows = [AccountValue(account, "AccountReady", ready, ""), AccountValue(account, "TradingType-S", regime, "")]
     for cur in currencies:
-        rows += [AccountValue(account, tag, cash, cur) for tag in IBSG_LEDGER_TAGS]
+        vals = {"$LEDGER-ExchangeRate": "1"}           # synthetic: USD-based account
+        rows += [AccountValue(account, tag, vals.get(tag, cash), cur) for tag in IBSG_LEDGER_TAGS]
+        rows += [AccountValue(account, tag, cash, cur) for tag in IBSG_BARE_PER_CURRENCY_TAGS]
     return rows
 
 
@@ -120,10 +127,10 @@ class IbsgIB(MiniIB):
         return self.mono
 
     def heartbeat(self, ts: str | None = None) -> str:
-        """One updateAccountTime. The default is "HH:MM" of gateway time."""
+        """One updateAccountTime via MiniIB.heartbeat. The default is "HH:MM" of gateway time."""
         ts = ts if ts is not None else (self.now + self.gateway_clock_offset).strftime("%H:%M")
         self.account_times.append(ts)
-        self.wrapper.updateAccountTime(ts)
+        super().heartbeat(ts)
         return ts
 
     def advance(self, seconds: float, *, heartbeats: bool = False) -> int:
@@ -142,6 +149,11 @@ class IbsgIB(MiniIB):
 
     def push_ledger(self, currency: str, tag: str = "$LEDGER-CashBalance", value: str = "0", account=None) -> None:
         """A later per-currency ledger row, e.g. EUR appearing after a conversion."""
+        self.push(tag, value, currency, account)
+
+    def push_settled_by_date(self, currency: str, value: str = "0", tag: str = "SettledCashByDate",
+                             account=None) -> None:
+        """A later bare SettledCashByDate(-S) row in another currency."""
         self.push(tag, value, currency, account)
 
     def connectivity(self, code: int, msg: str = "") -> None:
