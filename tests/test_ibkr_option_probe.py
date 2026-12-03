@@ -54,6 +54,13 @@ def consumed():
     return op.apply(fence(), armed(), order(), ticket_rev=1)
 
 
+def _bound(lane):
+    """P2a: the orderId is bound inside consume before placeOrder (and before 'sent')."""
+    if lane.get("order_id") is None and lane["status"] == "pending_send":
+        return op.bind_order_id(lane, ref=lane["record"]["ref"], order_id=12, client_id=7)
+    return lane
+
+
 # ------------------------------------------------------------------ ticket
 def test_valid_ticket_normalises():
     t = op.validate_ticket(ticket())
@@ -274,14 +281,14 @@ def test_audited_clear_needs_every_read_none_and_never_rearms():
     with pytest.raises(ValueError):
         op.operator_action(cleared, approve=ticket())
     with pytest.raises(ValueError, match="only a held"):
-        op.operator_action(op.transition(lane, "sent", ref=REF), clear_no_send=proof)
+        op.operator_action(op.transition(_bound(lane), "sent", ref=REF), clear_no_send=proof)
     with pytest.raises(ValueError, match="only a held"):
         op.operator_action(lane, clear_no_send=proof)            # pending_send may be in flight
 
 
 def test_perm_id_binds_once():
     _, lane = consumed()
-    sent = op.transition(lane, "sent", ref=REF, perm_id=42)
+    sent = op.transition(_bound(lane), "sent", ref=REF, perm_id=42)
     assert sent["perm_id"] == 42 and op.load(op.dump(sent)) == sent
     assert op.transition(sent, "open", ref=REF, perm_id=42)["perm_id"] == 42
     with pytest.raises(ValueError, match="different"):
@@ -289,14 +296,14 @@ def test_perm_id_binds_once():
     with pytest.raises(ValueError, match="positive int"):
         op.transition(lane, "not_sent_recheck_failed", ref=REF, perm_id=42)
     with pytest.raises(ValueError, match="positive int"):
-        op.transition(lane, "sent", ref=REF, perm_id=True)
+        op.transition(_bound(lane), "sent", ref=REF, perm_id=True)
     with pytest.raises(ValueError, match="inconsistent"):
         op.load(op.dump(dict(lane, perm_id=42)))                  # pending_send never has one
 
 
 def test_transitions_and_stage_change():
     _, lane = consumed()
-    sent = op.transition(lane, "sent", ref=REF)
+    sent = op.transition(_bound(lane), "sent", ref=REF)
     opened = op.transition(sent, "open", ref=REF)
     assert op.transition(opened, "closed", ref=REF)["status"] == "closed"
     with pytest.raises(ValueError, match="not allowed"):
@@ -324,14 +331,14 @@ HELD = {LONG: D(1), SHORT: D(-1)}
 
 def opened():
     _, lane = consumed()
-    return op.transition(op.transition(lane, "sent", ref=REF), "open", ref=REF)
+    return op.transition(op.transition(_bound(lane), "sent", ref=REF), "open", ref=REF)
 
 
 def test_positions_match_exact_only():
     lane = opened()
     assert op.positions_match(lane, HELD, days_left=5, underlying_unexplained=D(0))
     assert not op.positions_match(lane, {}, days_left=5, underlying_unexplained=D(0))      # D1: open + {} mismatch
-    sent = op.transition(consumed()[1], "sent", ref=REF)
+    sent = op.transition(_bound(consumed()[1]), "sent", ref=REF)
     assert op.positions_match(sent, {}, days_left=5, underlying_unexplained=D(0))
     assert not op.positions_match(sent, HELD, days_left=5, underlying_unexplained=D(0))
     pending = consumed()[1]
@@ -391,11 +398,11 @@ def test_working_match_b2():
     assert op.working_match(lane, [close], HELD, close_refs=frozenset({"sa-opt-close-1"}))
     assert not op.working_match(lane, [close], HELD)                         # unrecorded close
     assert not op.working_match(lane, [close, close], HELD, close_refs=frozenset({"sa-opt-close-1"}))
-    sent = op.transition(consumed()[1], "sent", ref=REF)
+    sent = op.transition(_bound(consumed()[1]), "sent", ref=REF)
     open_bag = op.WorkingOption(REF, 42, "BUY", ((LONG, "BUY", D(1), 0), (SHORT, "SELL", D(1), 0)), D("1.80"), D(1),
                                 **WO)
     assert op.working_match(sent, [open_bag], {})                             # permId not bound yet
-    bound = op.transition(consumed()[1], "sent", ref=REF, perm_id=42)
+    bound = op.transition(_bound(consumed()[1]), "sent", ref=REF, perm_id=42)
     assert op.working_match(bound, [open_bag], {})
     assert not op.working_match(bound, [replace(open_bag, perm_id=43)], {})   # reused ref, other permId
     assert not op.working_match(sent, [open_bag], {LONG: D(1)})              # partial fill

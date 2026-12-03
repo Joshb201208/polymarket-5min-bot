@@ -563,3 +563,10 @@ def test_is_probe_close_order_strict_types():
     for legs in ([(LONG, "SELL", True, 2), (SHORT, "BUY", D(1), 2)], [(float(LONG), "SELL", D(1), 2), (SHORT, "BUY", D(1), 2)],
                  [(LONG, "SELL", D(1), 2.9), (SHORT, "BUY", D(1), 2)], [(LONG, "SELL", D(1), True), (SHORT, "BUY", D(1), 2)]):
         assert not op.is_probe_close_order(lane, legs=legs, qty=D(1), **kw)
+
+
+def test_sent_requires_a_bound_order_id():
+    raw = dict(_lane("pending_send"), order_id=None, client_id=None)
+    with pytest.raises(ValueError, match="bind the orderId"):
+        op.transition(raw, "sent", ref=REF)
+    assert op.transition(_lane("pending_send"), "sent", ref=REF)["sent_ever"] is True

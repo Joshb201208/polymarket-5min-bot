@@ -457,6 +457,8 @@ def transition(lane: dict[str, Any], to: str, *, ref: str, perm_id: int | None =
         raise ValueError("no option probe record for that ref")
     if lane["status"] not in _TRANSITIONS.get(to, ()):
         raise ValueError(f"option probe {lane['status']} -> {to} is not allowed")
+    if to == "sent" and lane.get("order_id") is None:
+        raise ValueError("bind the orderId (bind_order_id, inside consume) before the probe is sent")
     new = dict(lane, status=to)
     if perm_id is not None:
         if type(perm_id) is not int or perm_id <= 0 or to == "not_sent_recheck_failed":
@@ -563,7 +565,8 @@ def load(text: str | None) -> dict[str, Any]:
             or (st["sent_ever"] and st["status"] in ("idle", "pending_send", "not_sent_recheck_failed",
                                                      "cleared_no_send")) \
             or (st["order_id"] is not None and st["status"] in ("idle", "cleared_no_send")) \
-            or (st["status"] in ("sent", "open") and not st["sent_ever"]):
+            or (st["status"] in ("sent", "open") and not st["sent_ever"]) \
+            or (st["sent_ever"] and st["order_id"] is None):
         raise ValueError("option probe state is inconsistent")
     return st
 
