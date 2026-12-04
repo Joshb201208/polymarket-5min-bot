@@ -74,12 +74,11 @@ logger = logging.getLogger(__name__)
 def _exc_text(exc: BaseException) -> str:
     """Security S3 on 335cbf1: page text for an IBKR probe-path exception: our own typed
     BrokerError / ExecutionError message, else only the class (and errno) name, never raw
-    SDK / OS text."""
-    from stock_agent.broker import BrokerError
-    from stock_agent.ibkr.session import exc_name
-    if isinstance(exc, BrokerError):
-        return f"{type(exc).__name__}: {exc}"
-    return exc_name(exc)
+    SDK / OS text. Security S-B4-1: exactly execution._page_reason: controlled text only for an
+    ExecutionError or a guard-kind BrokerError with no OSError cause / context, through the
+    page filter; anything else is the class name (raw detail: server-only log)."""
+    from stock_agent.execution import _page_reason
+    return _page_reason(exc)
 
 try:
     ET = ZoneInfo("US/Eastern")

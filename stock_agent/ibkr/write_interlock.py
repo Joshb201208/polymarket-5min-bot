@@ -42,6 +42,7 @@ fsync, atomic rename, directory fsync; free text is redacted and capped first.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -483,19 +484,24 @@ def prepare_cas(path: Path, basis: dict[str, Any], state: str, **extra: Any) -> 
     return {"tmp": tmp, "rec": rec, "basis": dict(basis)}
 
 
-def publish_prepared_locked(path: Path, prep: dict[str, Any], check: Callable[[], bool]) -> dict[str, Any] | None:
+def publish_prepared_locked(path: Path, prep: dict[str, Any], check: Callable[[], bool],
+                            admit: Any = None) -> dict[str, Any] | None:
     """Caller holds the interlock flock (and its own publication gate). The file must
     still be exactly the prepared basis, and ``check()`` (the caller's epoch / close /
     absolute monotonic bound test) must pass IMMEDIATELY before the atomic replace, which
-    is the linearisation point; then the directory fsync. None = not published."""
+    is the linearisation point; then the directory fsync. ``admit`` (the caller's close-
+    request lock, risk on B4 (1)) is held across exactly ``check()`` and the replace, so a
+    close request is ordered strictly before (nothing published) or after. None = not
+    published."""
     rec, _ = read_record(path)
     if rec is None or rec != prep["basis"] or prep.get("tmp") is None:
         return None
-    if not check():
-        return None
-    os.replace(prep["tmp"], path)
-    prep["tmp"] = None
-    dfd = os.open(str(path.parent), os.O_RDONLY)
+    with admit if admit is not None else contextlib.nullcontext():
+        if not check():
+            return None
+        os.replace(prep["tmp"], path)
+        prep["tmp"] = None
+    dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
         os.fsync(dfd)
     finally:

@@ -90,14 +90,19 @@ class StopNotListed(str):
     """Risk on 3721d2e (5): a stop-proof reason that is ONLY "the probe's stop is not listed
     at IBKR", typed with the probe ref, the lane attempt and the connection generation the
     proof read on. The engine suppresses a re-proof page for it only when all of these equal
-    the delivered first page's incident; anything else pages."""
+    the delivered first page's incident; anything else pages. Risk on B4 (2): it also
+    carries the broker event mark and the coverage epoch sampled BEFORE the read; the
+    client types the result only when neither (nor the generation) moved during the read,
+    and a late result is never typed."""
 
     ref: str | None = None
     attempt: str | None = None
     gen: int | None = None
+    mark: int | None = None
+    epoch: str | None = None
 
     def __new__(cls, text: str, *, ref: str | None = None, attempt: str | None = None,
-                gen: int | None = None) -> "StopNotListed":
+                gen: int | None = None, mark: int | None = None, epoch: str | None = None) -> "StopNotListed":
         o = super().__new__(cls, text)
-        o.ref, o.attempt, o.gen = ref, attempt, gen
+        o.ref, o.attempt, o.gen, o.mark, o.epoch = ref, attempt, gen, mark, epoch
         return o

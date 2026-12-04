@@ -154,6 +154,14 @@ An existing production epoch with a missing interlock is held and cannot be clea
 - Once the probe was sent in this account (in this process, or shown by a post-probe or ticket-bound interlock record after a restart), every write-interlock page carries only one of two receipts: "durable HOLD verified by read-back" with the latch receipt label and the staffed text (only after this process read back its own durable hold), or the exact UNVERIFIED text above. If the record cannot be read, the page uses the UNVERIFIED text. These pages never say "act at IBKR directly" or that resting stops stay. The connection-loss page after the probe is the only page on that path.
 - Any graceful close of an epoch in which a probe BUY frame was handed ends HELD (post-probe), never CLEAN. The record says `post_probe_proof: historical` (a stop proof passed earlier in the process, not re-proved at close) or `unproved`, with `post_probe_proof_current: false`; it never says the stop is currently proven.
 
+### B5: close ordering, incident identity, not-handed proof, page text (risk + security on B4)
+
+- A graceful close requested after the final open check never lets a "durable HOLD verified by read-back" receipt be committed or sent: the final close check and the verified assignment are made under the same lock as the close request. Waiting for an in-flight retry to finish has no time bound of its own; the shutdown's outer timeout fails closed (held, no receipt).
+- A probe incident page is suppressed only when the coverage epoch, the broker event mark and the page facts (buy evidence, stop text, observed state) are all unchanged and known. A "stop not listed" read during which the connection, the epoch or the event mark moved, or one finished after its deadline, is a failed read: it pages and never suppresses a later page.
+- "The probe stop was not handed to IBKR" is reported only when the whole handed-frame journal is well-formed, the refusal row is a coherent own-probe refusal (stage, kind, operation, message id and "refused before the transport" all agree, this process, this attempt, a real timestamp), and the exact own probe BUY row is present. Anything else is reported as unknown.
+- In Stage 1 a stop proof of "no permId yet" or "not re-read from IBKR" on the general check latches every write and raises the strict incident; it is never the "checked again on the next pass" warning.
+- Page text for broker errors carries only controlled text or the error type; raw detail stays in the server log. Currency amounts written as "USD 900", "-$900", quoted order / perm ids, and text near the length limit are filtered before the cut. The bot's own probe refs (`sa-probe-` + 12 lowercase hex, optional `-ps`) are shown intact.
+
 ## Restore rules (summary)
 
 - Restore state files only with the bot stopped, the market closed and zero working orders.

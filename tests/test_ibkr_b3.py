@@ -11,6 +11,8 @@ from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import os
+
 import pytest
 
 from stock_agent.broker import BrokerError
@@ -977,9 +979,11 @@ def _adapter_c(tmp_path, how, tamper=None):
             # the probe BUY's own possibly-handed line, as the fence writes it (this fixture
             # fills the BUY without the fenced journal)
             wil.record_handed(wil.interlock_path(c.orders), {
-                "kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 1,
+                # B5 (risk on B4 (3)): exactly as the fence writes it: placeOrder (msg 3), the
+                # probe's own generation, this process
+                "kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 3,
                 "op": "submit", "ref": c._probe_ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
-                "gen": c.session.connection_generation, "pid": 1, "at": "2026-12-07T15:00:00+00:00"})
+                "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-07T15:00:00+00:00"})
             if how == "lane":
                 b["gen"] = (b["gen"] or 0) + 1
                 with pytest.raises(BrokerError, match="not bound"):
@@ -1048,7 +1052,14 @@ def _snl(text, **kw):
     from stock_agent import probe_policy as pp
     cls = getattr(pp, "StopNotListed", None)
     if cls is not None:
-        return cls(text, **kw)
+        try:
+            return cls(text, **kw)
+        except TypeError:                   # an older type without mark / epoch: set them after
+            base = {k: v for k, v in kw.items() if k in ("ref", "attempt", "gen")}
+            o = cls(text, **base)
+            for k, v in kw.items():
+                setattr(o, k, v)
+            return o
 
     class _Old(str):
         pass
@@ -1075,7 +1086,8 @@ def _c_engine(world, tmp_path, monkeypatch, case, *, not_handed=None, upgrade=Fa
         eng.broker.probe_stop_incident = (lambda ref: {"ref": ref, "attempt": _ATT, "gen": 0}
                                           if eng.broker.probe_stop_not_handed(ref) is True else None)
         calls["proof"] = proof if proof is not None else _snl(
-            "0 working SELL order(s) of SPYX, not exactly one own stop", ref=REF, attempt=_ATT, gen=0)
+            "0 working SELL order(s) of SPYX, not exactly one own stop", ref=REF, attempt=_ATT, gen=0,
+            mark=0, epoch="e0:0")
         sink = eng._alert_fn
 
         def acking(sev, title, body, key=None):
@@ -1137,15 +1149,21 @@ def test_c_2_a_later_monitor_recheck_is_not_deduped(world, tmp_path, monkeypatch
 
 def _b4_5_proof(kind):
     from tests.test_ibkr_probe_lifecycle import REF
-    return {"other_attempt": _snl("0 listed", ref=REF, attempt="0000000000000002", gen=0),
-            "new_generation": _snl("0 listed", ref=REF, attempt=_ATT, gen=1),
-            "other_ref": _snl("0 listed", ref="sa-probe-000000000009", attempt=_ATT, gen=0),
+    same = dict(mark=0, epoch="e0:0")
+    return {"other_attempt": _snl("0 listed", ref=REF, attempt="0000000000000002", gen=0, **same),
+            "new_generation": _snl("0 listed", ref=REF, attempt=_ATT, gen=1, **same),
+            "other_ref": _snl("0 listed", ref="sa-probe-000000000009", attempt=_ATT, gen=0, **same),
+            # B5 (risk on B4 (2)): a changed coverage epoch or event mark on the proof, or none
+            "other_epoch": _snl("0 listed", ref=REF, attempt=_ATT, gen=0, mark=0, epoch="e1:0"),
+            "other_mark": _snl("0 listed", ref=REF, attempt=_ATT, gen=0, mark=1, epoch="e0:0"),
+            "no_mark_or_epoch": _snl("0 listed", ref=REF, attempt=_ATT, gen=0),
             "untyped": "0 working SELL order(s) of SPYX, not exactly one own stop",
             "another_cause": "the stop price 26.5 is not the recorded 27.0"}[kind]
 
 
 @pytest.mark.parametrize("case", ["lane", "sink"])
-@pytest.mark.parametrize("kind", ["other_attempt", "new_generation", "other_ref", "untyped", "another_cause"])
+@pytest.mark.parametrize("kind", ["other_attempt", "new_generation", "other_ref", "untyped", "another_cause",
+                                  "other_epoch", "other_mark", "no_mark_or_epoch"])
 def test_b4_5_a_re_proof_failure_that_is_not_the_same_typed_incident_still_pages(world, tmp_path, monkeypatch,
                                                                                 kind, case):
     eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, case, dedupe=True, proof=_b4_5_proof(kind))
@@ -1245,9 +1263,10 @@ def test_c_the_real_socket_sink_refusal_records_no_handoff_only_when_durable(tmp
                     c._interlock_nonce = r1["nonce"]
             c._fence_rec = wil.read_record(path)[0]
             c._probe_stop_attempt = "0000000000000001"
-            buy = {"kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 1,
+            c._probe_gen = c.session.connection_generation      # the generation the probe went out on
+            buy = {"kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 3,
                    "op": "submit", "ref": ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
-                   "gen": c.session.connection_generation, "pid": 1, "at": "2026-12-07T15:00:00+00:00"}
+                   "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-07T15:00:00+00:00"}
             wil.record_handed(path, buy)
             k, o = _rs_k(lib), _rs_o(lib, orderRef=probe_stop_cid(ref))
             with pytest.raises(BrokerError, match="not sent") as ei:

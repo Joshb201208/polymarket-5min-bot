@@ -1194,6 +1194,7 @@ class IbkrClient:
     def _hold_after_dispatch(self, why: str) -> None:
         """Risk da1 (1): a cancelled or closed admission after the proof began: durable HELD
         now, synchronously, by CAS on the proof-in-progress record (never a foreign one)."""
+        why = _page_safe(why)                    # security S-B4-3: the record and the hold are page-safe
         rec = self._proof_rec or self._bootstrap_pending
         self._bootstrap_pending = None
         self._interlock_armed = False
@@ -1248,11 +1249,12 @@ class IbkrClient:
                 logger.warning("IBKR write interlock: %s re-proved by this process; writes armed", rec["state"])
                 return
             self._interlock_armed = False
+            why = _page_safe(why)                # security S-B4-3: the record and the hold are page-safe
             wil.cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300], prior=rec["state"])
         except Exception as e:  # noqa: BLE001 - stays held
             why = f"{why or 'admission re-proved'}; the interlock write failed or changed ({type(e).__name__})"
             self._interlock_armed = False          # never overwrites a changed / foreign record
-        self._interlock_hold = why
+        self._interlock_hold = _page_safe(str(why))
         self._page_interlock(str(why))
 
     async def _admission_transport_failure(self) -> None:
@@ -1983,8 +1985,9 @@ class IbkrClient:
         """Risk on B4: join EVERY retry worker dispatched before the close request, even one
         that has not reached the publication gate yet (it then sees the close and exits
         without publishing). Registration and the close request share ``_retry_cv``, so no
-        worker is dispatched after the snapshot. Bounded: a worker's gate and flock waits
-        are each bounded by min(MUTEX_BOT_S, time left)."""
+        worker is dispatched after the snapshot. A worker's gate and flock waits are each
+        bounded by min(MUTEX_BOT_S, time left); its fsyncs are not, so this join is not
+        time-bounded (risk on B4 (1)): commit C's outer timeout fails closed."""
         with self._retry_cv:
             self._closing = True
             workers = list(self._retry_workers)
@@ -1999,9 +2002,11 @@ class IbkrClient:
         SAME publication gate a retry replaces under, BLOCKING (no timeout): once it wins no
         replace is admitted; an attempt already admitted is joined first, and its read-back
         never upgrades the receipt (the close request precedes this). Every dispatched worker
-        is joined first (``_join_dispatched_retries``). It cannot hang: an attempt holds the gate
-        only for its own flock wait (bounded by min(MUTEX_BOT_S, time left)), the atomic
-        replace, the directory fsync and the read-back. Close makes no attempt of its own."""
+        is joined first (``_join_dispatched_retries``). The gate and flock WAITS are bounded
+        (min(MUTEX_BOT_S, time left)), but the join is NOT time-bounded: a worker may sit in
+        its temp or directory fsync (risk on B4 (1)). It is not claimed that this cannot
+        hang; the outer shutdown timeout (commit C) fails closed with no receipt if a join
+        does not finish. Close makes no attempt of its own."""
         self._join_dispatched_retries()
         with self._retry_gate:
             self._closing = True
@@ -2076,12 +2081,17 @@ class IbkrClient:
                 if not (left > 0):
                     return False
                 with wil.mutex(path, timeout_s=min(wil.MUTEX_BOT_S, left)):
-                    wrote = wil.publish_prepared_locked(path, prep, self._latch_retry_open)
+                    wrote = wil.publish_prepared_locked(path, prep, self._latch_retry_open, admit=self._retry_cv)
                     if wrote is None:
                         return False
                     back, _ = wil.read_record(path)
-                    # no late upgrade: the read-back counts only while still open (bound, close)
-                    self._latch_durable = self._own_durable_hold(back, wrote) and self._latch_retry_open()
+                    ok = self._own_durable_hold(back, wrote)
+                    # no late upgrade (risk on B4 (1)): the close flag / bound re-check and the
+                    # verified assignment are ONE step under the close-request lock
+                    # (``_request_close`` sets ``_closing`` under it): a close request is
+                    # ordered strictly before (no upgrade) or after this assignment
+                    with self._retry_cv:
+                        self._latch_durable = ok and self._latch_retry_open()
             finally:
                 self._retry_gate.release()
         except Exception:  # noqa: BLE001 - still unverified; the next attempt may succeed
@@ -2272,6 +2282,57 @@ class IbkrClient:
 
     _HANDED_KINDS = frozenset({"order", "sink_refused", "late_refused", "lane_refused"})
     _HANDED_TYPES = (("msg", int), ("op", str), ("ref", str), ("gen", int), ("pid", int), ("at", str))
+    # risk on B4 (3): the whole journal per schema: the exact key set of each kind, the
+    # supported (message id, op) pairs of the write fence, fixed status / handoff texts
+    _HANDED_BASE = frozenset({"kind", "msg", "op", "ref", "epoch", "gen", "pid", "at"})
+    _HANDED_KEYS = {"order": _HANDED_BASE | {"status"}, "late_refused": _HANDED_BASE,
+                    "sink_refused": _HANDED_BASE | {"handoff"}}
+    _WITNESS_KEYS = _HANDED_BASE | {"stage", "attempt", "handoff"}
+    _HANDED_OPS = frozenset({(3, "submit"), (3, "replace"), (4, "cancel")})
+    _HANDED_STATUS = "possibly handed (pre-transport; not confirmed)"
+    _SINK_HANDOFF = "none: refused at the sink before the transport"
+    _WITNESS_HANDOFF = "none: refused before the transport"
+    # the refusal witness per stage: its kind and the exact (msg, op) the stage records
+    _WITNESS_STAGES = {"lane": ("lane_refused", (0, "submit")), "sink_before_call": ("sink_refused", (0, "submit")),
+                       "sink": ("sink_refused", (3, "submit"))}
+
+    @staticmethod
+    def _handed_at_ok(v: Any) -> bool:
+        if type(v) is not str:
+            return False
+        try:
+            t = datetime.fromisoformat(v)
+        except ValueError:
+            return False
+        return t.tzinfo is not None
+
+    @classmethod
+    def _handed_row_kind(cls, e: Any) -> str | None:
+        """The schema kind of one journal line ("order", "late_refused", "sink_refused",
+        "witness"), or None (unknown / malformed: the whole journal is unknown)."""
+        if not isinstance(e, dict) or e.get("kind") not in cls._HANDED_KINDS:
+            return None
+        if any(type(e.get(k)) is not t for k, t in cls._HANDED_TYPES):
+            return None
+        if not (e["gen"] >= 0 and e["pid"] > 0 and cls._handed_at_ok(e["at"])):
+            return None
+        if not (e.get("epoch") is None or (type(e["epoch"]) is str and e["epoch"])):
+            return None
+        keys = frozenset(e)
+        if "stage" in e:                                   # a refusal witness of the probe stop
+            st = cls._WITNESS_STAGES.get(e.get("stage"))
+            if (st is None or keys != cls._WITNESS_KEYS or e["kind"] != st[0] or (e["msg"], e["op"]) != st[1]
+                    or e.get("handoff") != cls._WITNESS_HANDOFF or type(e.get("attempt")) is not str
+                    or not re.fullmatch(r"[0-9a-f]{16}", e["attempt"])):
+                return None
+            return "witness"
+        if keys != cls._HANDED_KEYS.get(e["kind"]) or (e["msg"], e["op"]) not in cls._HANDED_OPS:
+            return None
+        if e["kind"] == "order" and e.get("status") != cls._HANDED_STATUS:
+            return None
+        if e["kind"] == "sink_refused" and e.get("handoff") != cls._SINK_HANDOFF:
+            return None
+        return e["kind"]
 
     def _witness_no_handoff(self, ref: str, stage: str, *, op: str = "submit", msg: int = 0,
                             gen: int | None = None, locked: bool = False) -> None:
@@ -2324,17 +2385,26 @@ class IbkrClient:
             return False
         if err is not None:
             return False
-        for e in entries:
-            if (not isinstance(e, dict) or e.get("kind") not in self._HANDED_KINDS
-                    or any(type(e.get(k)) is not t for k, t in self._HANDED_TYPES)):
-                return False                      # incomplete / foreign schema: unknown
+        kinds = [self._handed_row_kind(e) for e in entries]
+        if None in kinds:
+            return False                          # risk on B4 (3): any line off-schema = unknown
         stop = probe_stop_cid(ref)
-        kind = "lane_refused" if ev.get("stage") == "lane" else "sink_refused"
-        if not any(e["kind"] == kind and e["ref"] == stop and e.get("epoch") == epoch and e["gen"] == gen
-                   and e["pid"] == pid and e.get("attempt") == att for e in entries):
+        st = self._WITNESS_STAGES.get(ev.get("stage"))
+        if st is None or ev.get("kind") != st[0]:
+            return False                          # the in-memory evidence's own stage / kind disagree
+        if not any(k == "witness" and e["kind"] == st[0] and e["stage"] == ev.get("stage") and e["ref"] == stop
+                   and e.get("epoch") == epoch and e["gen"] == gen and e["pid"] == pid == os.getpid()
+                   and e["attempt"] == att
+                   for k, e in zip(kinds, entries)):
             return False
-        orders = [e for e in entries if e["kind"] == "order" and (e.get("epoch") is None or e.get("epoch") == epoch)]
-        if not any(e["ref"] == ref for e in orders) or any(e.get("epoch") is None or e["ref"] != ref for e in orders):
+        orders = [e for k, e in zip(kinds, entries)
+                  if k == "order" and (e.get("epoch") is None or e.get("epoch") == epoch)]
+        # risk on B4 (3): the EXACT own probe BUY line: this ref, a place-order submit, this
+        # epoch, the generation the probe went out on and this process
+        if not any(e["ref"] == ref and (e["msg"], e["op"]) == (3, "submit") and e.get("epoch") == epoch
+                   and e["gen"] == self._probe_gen and e["pid"] == os.getpid() for e in orders):
+            return False
+        if any(e.get("epoch") is None or e["ref"] != ref for e in orders):
             return False                          # a stop (or anything else) was possibly handed
         return True
 
@@ -4165,8 +4235,11 @@ class IbkrClient:
                 return f"the stop could not be verified ({exc_name(e)})"
             if not (loop.time() < end):
                 self._probe_last_proof = False
+                # risk on B4 (2): a late "not listed" is an expired read, never a typed cause
                 return ("the stop proof completed after its original deadline; a late result is not "
-                        "accepted (not proven)" if why is None else why if isinstance(why, StopNotListed) else str(why))
+                        "accepted (not proven)" if why is None else
+                        f"{str(why)} (a late read after the original deadline; not proven)"
+                        if isinstance(why, StopNotListed) else str(why))
             # risk on 39a8d78 (i): only a positively identified initial PendingSubmit of the
             # bot's own stop, with every other check of the proof passing, is re-read
             if why is None or not isinstance(why, ProofPending):
@@ -4211,6 +4284,9 @@ class IbkrClient:
         async with self._write_lock:
             own = dict(self.orders.open_sell_intents())
             mark = self._mark(con)
+            # risk on B4 (2): the typed cause's identity is sampled BEFORE the read and must
+            # be unchanged after it (generation, event mark, coverage epoch)
+            gen0, emark0, epoch0 = self.session.connection_generation, self.probe_event_mark(), self.coverage_epoch()
             snap = await self._refresh_open()       # fresh, every client of the account
             # risk on 3179d2b (class sweep): every listed order that is or may be the contract
             # counts (a conId-0 / unknown-identity row is never filtered away), and exactly one
@@ -4218,12 +4294,17 @@ class IbkrClient:
             sells = self._orders_of(snap, symbol, con)
             n_sell = sum(1 for t in sells if str(getattr(t.order, "action", "")) == "SELL")
             if not sells:
+                text = (f"0 working SELL order(s) and 0 other listed order(s) of {symbol} (conId {con}), "
+                        "not exactly one own stop")
+                if (self.session.connection_generation, self.probe_event_mark(), self.coverage_epoch()) != \
+                        (gen0, emark0, epoch0):
+                    # risk on B4 (2): the read is not coherent: a failed read, never a typed cause
+                    return f"{text} (the connection or broker events changed during the read)"
                 # risk on 3721d2e (5): typed, so the engine can tell this one cause apart
                 ev = self._probe_stop_no_handoff if isinstance(self._probe_stop_no_handoff, dict) else {}
-                return StopNotListed(f"0 working SELL order(s) and 0 other listed order(s) of {symbol} (conId {con}), "
-                                     "not exactly one own stop", ref=self._probe_ref,
+                return StopNotListed(text, ref=self._probe_ref,
                                      attempt=ev.get("attempt") if ev.get("ref") == self._probe_ref else None,
-                                     gen=self.session.connection_generation)
+                                     gen=gen0, mark=emark0, epoch=epoch0)
             if len(sells) != 1 or n_sell != 1:
                 return (f"{n_sell} working SELL order(s) and {len(sells) - n_sell} other listed order(s) of "
                         f"{symbol} (conId {con}), not exactly one own stop")

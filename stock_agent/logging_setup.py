@@ -118,22 +118,46 @@ def redact_text(
 # tokens removed.
 PAGE_LONG_NUMBER_RE = re.compile(r"\d[\d,]{4,}(?:\.\d+)?")
 PAGE_PATH_RE = re.compile(r"(?:~|\.{1,2})?(?:/[^\s'\"()\[\]{}<>,;:]+){2,}/?")
-PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution id)s?\b\s*[=:#]?\s*[\w.\-]+")
+# security S-B4-2 (b): a quoted id value (orderId='4321', permId="8765") is removed too
+PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution id)s?\b\s*[=:#]?\s*"
+                              r"(?:'[^']*'|\"[^\"]*\"|[\w.\-]+)")
 PAGE_EXEC_ID_RE = re.compile(r"\b[0-9a-f]{4,}(?:\.[0-9a-f]+){2,}\b", re.I)
 # security S-B3-1c: a dollar / currency amount (a balance) never reaches a record or a
-# page (policy P2); stripped before every other filter
-PAGE_MONEY_RE = re.compile(r"(?i)(?:US)?\$\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)?|"
+# page (policy P2); stripped before every other filter. S-B4-2 (a): also a prefix
+# currency code ("USD 900.50", "USD900") and a leading minus before the dollar sign
+PAGE_MONEY_RE = re.compile(r"(?i)-?(?:US)?\$\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)?|"
+                           r"\bUSD\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)?|"
                            r"-?\d[\d,]*(?:\.\d+)?\s*(?:usd|dollars?)\b")
+# security ruling (b) on B4: the bot's own probe refs (exact lowercase hex, exact length,
+# word boundaries) are kept intact by the long-number rewrite
+PAGE_OWN_REF_RE = re.compile(r"\bsa-probe-[0-9a-f]{12}(?:-ps)?\b|\bsa-[0-9a-f]{16}\b")
 
 
 def page_safe_text(text: Any, limit: int = 300) -> str:
     """Operator / exception text before it reaches a chat page, a status line or a record.
-    ``limit`` bounds the REASON only (callers wrap it in their fixed template)."""
-    out = PAGE_MONEY_RE.sub("[amount]", redact_text(str(text), [], include_config_secrets=True))[:limit]
-    out = PAGE_LONG_NUMBER_RE.sub("[n]", redact_text(out))
-    out = PAGE_PATH_RE.sub("[path]", out)
+    ``limit`` bounds the REASON only (callers wrap it in their fixed template).
+
+    Security S-B4-2 (c): the raw input is capped at max(limit * 4, 4096) characters; every
+    redaction pass (secrets / account ids, amounts, id fields, exec ids, paths, then long
+    numbers) runs on that whole text FIRST and the result is cut to ``limit`` LAST, never
+    inside a trailing ``[..]`` placeholder."""
+    raw = str(text).replace("\x00", "")[:max(limit * 4, 4096)]
+    out = PAGE_MONEY_RE.sub("[amount]", redact_text(raw, [], include_config_secrets=True))
     out = PAGE_ID_FIELD_RE.sub(lambda m: f"{m.group(1)} [id]", out)
-    return PAGE_EXEC_ID_RE.sub("[id]", out)
+    out = PAGE_EXEC_ID_RE.sub("[id]", out)
+    out = PAGE_PATH_RE.sub("[path]", out)
+    kept: list[str] = []
+
+    def _keep(m: re.Match[str]) -> str:
+        kept.append(m.group(0))
+        return f"\x00{len(kept) - 1}\x00"
+    out = PAGE_OWN_REF_RE.sub(_keep, out)
+    out = PAGE_LONG_NUMBER_RE.sub("[n]", out)
+    out = re.sub("\x00(\\d+)\x00", lambda m: kept[int(m.group(1))], out)
+    out = out[:limit]
+    if out.rfind("[") > out.rfind("]"):
+        out = out[:out.rfind("[")]               # never a cut-open placeholder
+    return out
 
 
 class SecretRedactingFilter(logging.Filter):

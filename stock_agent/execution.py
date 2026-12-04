@@ -1003,7 +1003,7 @@ class ExecutionEngine:
                                           intent.intent_id, intent.symbol, cur2.status,
                                           _f(meta.get("filled_qty")), meta.get("avg_price"), reason=str(e))
                     await self.alert("warning", f"{intent.symbol}: order recovered after a broker error",
-                                     f"{e}; the remainder was cancelled on retry and the filled shares "
+                                     f"{_page_reason(e)}; the remainder was cancelled on retry and the filled shares "
                                      "are protected.", key=f"accepted-{intent.intent_id}")
                     return ExecResult(intent.intent_id, intent.symbol, cur2.status,
                                       _f(meta.get("filled_qty")), meta.get("avg_price"), reason=str(e))
@@ -1015,9 +1015,9 @@ class ExecutionEngine:
                 logger.warning("protect after failure for %s: %s", intent.symbol, pe)
             if intent.origin == self.PROBE_ORIGIN:
                 self._freeze_probe(intent.client_order_id, f"probe {intent.client_order_id} accepted, outcome "
-                                                           f"unresolved: {e}")
+                                                           f"unresolved: {_page_reason(e)}")
             await self.alert("critical", f"{intent.symbol}: filled shares may be unprotected",
-                             f"{intent.side} {intent.symbol}: {e}. The broker would not cancel the rest of order "
+                             f"{intent.side} {intent.symbol}: {_page_reason(e)}. The broker would not cancel the rest of order "
                              f"{intent.client_order_id}, and a stop cannot rest beside it. Retrying the cancel "
                              "and the stop on every monitoring tick.", key=f"accepted-{intent.intent_id}")
             return ExecResult(intent.intent_id, intent.symbol, cur.status, reason=str(e))
@@ -1026,7 +1026,7 @@ class ExecutionEngine:
                 self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
             if cur is None or not await self._notify_owner_stock_uncertainty(cur):
                 await self.alert("critical", f"{intent.symbol}: order outcome unknown",
-                                 f"{intent.side} {intent.symbol}: {e}. Not resubmitting until the broker "
+                                 f"{intent.side} {intent.symbol}: {_page_reason(e)}. Not resubmitting until the broker "
                                  f"confirms order {intent.client_order_id}.", key=f"ambiguous-{intent.intent_id}")
             return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
         if (intent.side == "buy" and intent.kind != "cover" and e.insufficient_buying_power
@@ -1051,7 +1051,7 @@ class ExecutionEngine:
                                        meta=self._code_meta("broker_rejected", str(e)))
                 self._funnel(intent, "skipped", "broker_rejected", str(e))
         await self.alert("warning" if intent.side == "buy" else "critical",
-                         f"{intent.symbol}: {intent.side} failed", f"Broker refused or failed: {e}",
+                         f"{intent.symbol}: {intent.side} failed", f"Broker refused or failed: {_page_reason(e)}",
                          key=f"fail-{intent.intent_id}")
         return ExecResult(intent.intent_id, intent.symbol, IntentStatus.REJECTED, reason=str(e),
                           code="broker_rejected")
@@ -1311,7 +1311,19 @@ class ExecutionEngine:
         raw = getattr(exc, "raw", None)
         if raw is not None:
             try:              # private, server-side only: both raw prices and the evidence ids
-                self._kv_set("exec.probe_incident." + ref, {"at": self.now().isoformat(), "why": why, **raw})
+                # security ruling (a) on B4: raw detail stays, but every string is secret-redacted
+                from stock_agent.logging_setup import redact_text
+
+                def _red(v: Any) -> Any:
+                    if isinstance(v, str):
+                        return redact_text(v, [], include_config_secrets=True)
+                    if isinstance(v, dict):
+                        return {k: _red(x) for k, x in v.items()}
+                    if isinstance(v, (list, tuple)):
+                        return [_red(x) for x in v]
+                    return v
+                self._kv_set("exec.probe_incident." + ref,
+                             {"at": self.now().isoformat(), "why": _red(why), **_red(dict(raw))})
             except Exception:  # noqa: BLE001
                 logger.exception("probe incident record not saved")
 
@@ -1325,16 +1337,19 @@ class ExecutionEngine:
         # attributable lane/sink non-handoff (positive evidence, a known attempt and
         # generation) AND the page's delivery was acknowledged; anything else pages again
         self._paged_incidents().pop(ref, None)
-        inc = self._stop_incident(ref, cause)
+        observed = self._probe_stop_observed(ref)
+        inc = self._stop_incident(ref, cause, (verified, PROBE_STOP_UNVERIFIED, observed))
         ok = await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
-                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED,
-                                             observed=self._probe_stop_observed(ref)),
+                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED, observed=observed),
                               key=f"probe-lane:{ref}")
         if ok and inc is not None:
             self._paged_incidents()[ref] = inc
 
-    def _stop_incident(self, ref: str, cause: str) -> dict[str, Any] | None:
-        """The same-cause identity of a lane/sink non-handoff, or None (not attributable)."""
+    def _stop_incident(self, ref: str, cause: str, facts: tuple[Any, ...]) -> dict[str, Any] | None:
+        """The same-cause identity of a lane/sink non-handoff, or None (not attributable).
+        Risk on B4 (2): the FULL outward identity: ref, typed cause, lane attempt, generation,
+        coverage epoch, broker event mark, durable status and the page's facts (buy
+        verified, stop text, observed); an unknown epoch or mark = not attributable."""
         if cause not in ("lane", "sink") or not self._stop_not_handed(ref):
             return None
         try:
@@ -1342,20 +1357,27 @@ class ExecutionEngine:
             ev = fn(ref) if fn is not None else None
             if not isinstance(ev, dict) or ev.get("ref") != ref or not ev.get("attempt") or ev.get("gen") is None:
                 return None
+            epoch, mark = self._coverage_epoch(), self._probe_mark()
+            if epoch is None or mark is None:
+                return None
             return {"cause": cause, "durable": self._durable_verified(), "ref": ref,
-                    "attempt": ev["attempt"], "gen": ev["gen"]}
+                    "attempt": ev["attempt"], "gen": ev["gen"], "epoch": epoch, "mark": mark,
+                    "facts": tuple(facts)}
         except Exception:  # noqa: BLE001 - unknown = not attributable
             return None
 
-    def _same_incident(self, ref: str, why: Any, prior: dict[str, Any] | None) -> bool:
-        """Risk on 3721d2e (5): suppress a re-proof page only for the same ref AND attempt,
-        an unchanged generation and durable status, a typed "stop not listed" result read on
-        that generation, and an acknowledged first page."""
+    def _same_incident(self, ref: str, why: Any, prior: dict[str, Any] | None, facts: tuple[Any, ...]) -> bool:
+        """Risk on 3721d2e (5) / B4 (2): suppress a re-proof page only for the same ref AND
+        attempt, an unchanged generation, coverage epoch, event mark, durable status and page
+        facts, a typed "stop not listed" result read coherently on exactly that generation /
+        epoch / mark, and an acknowledged first page."""
         if not isinstance(prior, dict) or not isinstance(why, StopNotListed):
             return False
-        now = self._stop_incident(ref, prior.get("cause", ""))
+        now = self._stop_incident(ref, prior.get("cause", ""), facts)
         return (now is not None and now == prior and why.ref == ref
-                and why.attempt == prior["attempt"] and why.gen == prior["gen"])
+                and why.attempt == prior["attempt"] and why.gen == prior["gen"]
+                and why.epoch is not None and why.epoch == prior["epoch"]
+                and why.mark is not None and why.mark == prior["mark"])
 
     def _probe_epoch_locked(self) -> bool:
         """Risk q7b oracle (B2): from the moment a probe BUY frame may have been handed (the
@@ -1528,15 +1550,16 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - every write is already latched; the page still goes
             logger.exception("probe entry freeze not saved")
         prior = self._paged_incidents().pop(ref, None)
-        if self._same_incident(ref, why, prior):
+        buy = filled and self._probe_buy_verified(ref)
+        observed = self._probe_stop_observed(ref)
+        if self._same_incident(ref, why, prior, (buy, PROBE_STOP_UNVERIFIED, observed)):
             # risk on scenario C / 3721d2e (5): the same acknowledged incident (ref, attempt,
             # generation, cause, durable status) already paged: not a second outward page
             logger.critical("IBKR probe %s: re-proof failed (%s); same incident already paged", ref, why)
             return False
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
                          f"{symbol}: IBKR probe outcome not verified",
-                         self._q7b_page(buy_verified=filled and self._probe_buy_verified(ref),
-                                        stop=PROBE_STOP_UNVERIFIED, observed=self._probe_stop_observed(ref)),
+                         self._q7b_page(buy_verified=buy, stop=PROBE_STOP_UNVERIFIED, observed=observed),
                          key=f"probe-stop:{ref}")
         return False
 
@@ -2410,7 +2433,7 @@ class ExecutionEngine:
             final = await self._place_and_wait(req)
         except BrokerError as e:
             await self.alert("critical", f"{symbol}: could not buy back short",
-                             f"Buy-to-cover of {qty:g} ({reason}) failed: {e}", key=f"cover-{symbol}")
+                             f"Buy-to-cover of {qty:g} ({reason}) failed: {_page_reason(e)}", key=f"cover-{symbol}")
             raise
         if _f(final.filled_qty) + 1e-9 >= qty:
             await self.alert("warning", f"{symbol}: short covered", f"Bought back {qty:g} shares ({reason}).")
@@ -2453,7 +2476,7 @@ class ExecutionEngine:
                     await self._probe_stop_unverified(pos.symbol, "protection check failed", e)
                     continue
                 await self.alert("critical", f"{pos.symbol}: stop not in place", f"Could not place or check the "
-                                 f"protective stop: {e}", key=f"protect-{pos.symbol}")
+                                 f"protective stop: {_page_reason(e)}", key=f"protect-{pos.symbol}")
         await self._read_only_protection_notice(rep)
         return rep
 
@@ -2466,9 +2489,11 @@ class ExecutionEngine:
                 await self._probe_stop_unverified(sym, "stop change due while held")
             return
         if rep.needs_write:
+            from stock_agent.logging_setup import page_safe_text
+            ro = page_safe_text(self._read_only_reason())     # security S-B4-1: the page filter
             await self._alert_once(
                 "protect-read-only", "warning", "Stops cannot be changed right now",
-                f"{self._read_only_reason()}. Stop changes are due for: {', '.join(sorted(set(rep.needs_write)))}. "
+                f"{ro}. Stop changes are due for: {', '.join(sorted(set(rep.needs_write)))}. "
                 "Existing broker stops stay in place; changes are made once writes are allowed again.")
         else:
             self._clear_once("protect-read-only")
@@ -2548,14 +2573,17 @@ class ExecutionEngine:
                 unproven[exp.symbol] = proof.reason
         for sym, why in unproven.items():
             before = len(rep.placed) + len(rep.renewed)
+            if self._probe_epoch_locked():
+                # F-q2 / ruling 2: no automatic repair in Stage 1 and no text promising one.
+                # Risk on B4 (4): checked BEFORE the transient branch: in Stage 1 a "no permId
+                # yet" / "not re-read" proof on this generic verifier latches the strict
+                # incident; only the dedicated initial PendingSubmit proof polls (bounded)
+                await self._probe_stop_unverified(sym, "stop not proven", observed="stop_proof_failed")
+                continue
             if why.startswith(self._TRANSIENT_PROOF):
                 # the stop is there but this connection has not re-read it yet: never churn it
                 await self._alert_once(f"stop-proof-{sym}", "warning", f"{sym}: stop not yet re-confirmed",
                                        f"{why}; it is checked again on the next pass.")
-                continue
-            if self._probe_epoch_locked():
-                # F-q2 / ruling 2: no automatic repair in Stage 1 and no text promising one
-                await self._probe_stop_unverified(sym, "stop not proven", observed="stop_proof_failed")
                 continue
             try:
                 pos = await self.broker.get_position(sym)
@@ -2584,7 +2612,7 @@ class ExecutionEngine:
                 await self._probe_stop_unverified(symbol, "protective stop not confirmed", e)
                 return
             await self.alert("critical", f"{symbol}: stop not in place",
-                             f"Filled, but the protective stop could not be placed: {e}", key=f"protect-{symbol}")
+                             f"Filled, but the protective stop could not be placed: {_page_reason(e)}", key=f"protect-{symbol}")
 
     async def _coverable(self, pos: BrokerPosition, own_stops: list[BrokerOrder]) -> int:
         """Whole shares one own stop should cover: free shares plus what our stops hold,
@@ -2740,7 +2768,7 @@ class ExecutionEngine:
             rep.normalise = await self.normalise_step()
         except Exception as e:  # normalise failures are loud but must not stop protection
             rep.errors.append(f"normalise: {e}")
-            await self.alert("critical", "Account clean-up failed", str(e), key="normalise-failed")
+            await self.alert("critical", "Account clean-up failed", _page_reason(e), key="normalise-failed")
         if self.normalised:
             key = f"exec.no_shorting_checked.{self.session_date().isoformat()}"
             last = self._kv_get(key, None)
@@ -2763,7 +2791,7 @@ class ExecutionEngine:
             rep.executed = await self.execute_due()
         except BrokerError as e:
             rep.errors.append(str(e))
-            await self.alert("critical", "Broker unavailable during monitoring", str(e), key="monitor-broker")
+            await self.alert("critical", "Broker unavailable during monitoring", _page_reason(e), key="monitor-broker")
         return rep
 
     async def drain(self, timeout_s: float = 60.0) -> bool:
@@ -2861,7 +2889,7 @@ class ExecutionEngine:
                 await self.ensure_protection()
             except BrokerError:
                 pass
-            await self.alert("critical", "Account clean-up stopped", f"{e}. Entries stay held; it will retry.",
+            await self.alert("critical", "Account clean-up stopped", f"{_page_reason(e)}. Entries stay held; it will retry.",
                              key="normalise-failed")
             return await self._norm_fail(str(e), done)
 
@@ -2881,7 +2909,7 @@ class ExecutionEngine:
                 return True
             why = "read-back still shows shorting allowed"
         except BrokerError as e:
-            why = str(e)
+            why = _page_reason(e)
         await self.alert("critical", "Could not turn shorting off at the broker",
                          f"{why}. Continuing: every sell is still checked against shares held, "
                          "so no order can open a short. Will retry on the next clean-up.",

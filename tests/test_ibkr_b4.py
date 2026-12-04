@@ -421,10 +421,25 @@ def test_b4_6_another_epoch_s_lines_are_not_this_probe_s(tmp_path):
     from tests.test_ibkr_b3 import _adapter_c
 
     def foreign(c):
-        wil.record_handed(wil.interlock_path(c.orders), {"kind": "order", "msg": 1, "op": "submit",
+        # B5 (risk on B4 (3)): a well-formed line of ANOTHER epoch (another process): the whole
+        # journal is schema-valid and that line is not this probe's
+        wil.record_handed(wil.interlock_path(c.orders), {"kind": "order", "msg": 3, "op": "submit",
+                                                         "status": "possibly handed (pre-transport; not confirmed)",
                                                          "ref": "sa-0000000000000009", "epoch": "0000000000000009",
-                                                         "gen": 1, "pid": 1, "at": "x"})
+                                                         "gen": 1, "pid": 1, "at": "2026-12-01T15:00:00+00:00"})
     assert _adapter_c(tmp_path, "lane", foreign)["nh"] is True
+
+
+@pytest.mark.parametrize("bad", ["malformed_other_epoch", "bad_timestamp", "unsupported_op", "extra_key"])
+def test_b5_3_any_off_schema_line_anywhere_in_the_journal_is_unknown(tmp_path, bad):
+    from tests.test_ibkr_b3 import _adapter_c
+    row = {"kind": "order", "msg": 3, "op": "submit", "status": "possibly handed (pre-transport; not confirmed)",
+           "ref": "sa-0000000000000009", "epoch": "0000000000000009", "gen": 1, "pid": 1,
+           "at": "2026-12-01T15:00:00+00:00"}
+    row = {"malformed_other_epoch": {k: v for k, v in row.items() if k != "status"} | {"msg": 1, "at": "x"},
+           "bad_timestamp": dict(row, at="not a time"), "unsupported_op": dict(row, msg=4),
+           "extra_key": dict(row, note="extra")}[bad]
+    assert _adapter_c(tmp_path, "lane", lambda c: wil.record_handed(wil.interlock_path(c.orders), row))["nh"] is False
 
 
 # ------------------------------------------------------------- (7) one read-back-qualified receipt
@@ -1176,3 +1191,231 @@ def test_item5_e_the_client_page_identity_is_ids_only_and_only_for_its_own_probe
         c.session.connection_generation += 1
         assert c.probe_page_identity("p0000001")["gen"] == got["gen"] + 1
     run(go())
+
+
+# ---- B5 (risk on B4 a795871 (1)): the close request vs the verified receipt
+
+@pytest.mark.parametrize("at", ["publish_check", "final_check"])
+def test_b5_1_a_close_request_racing_the_retry_is_ordered_before_or_after_never_inside(tmp_path, monkeypatch, at):
+    """The retry's open check (close flag + bound) passes; a close request is made right
+    then (in another thread). The replace / the verified assignment must not land after
+    that close request returned: either the request waits for them (ordered after) or
+    nothing is published / upgraded (ordered before)."""
+    import threading
+
+    from stock_agent.ibkr import client as cl
+    from tests.test_ibkr_b3 import _contended_latch
+    seen = {"replace_after_close": [], "durable_at_close": None}
+    trigger = {"publish_check": 3, "final_check": 4}[at]
+
+    async def body(c, path, release, proc):
+        c.LATCH_RETRY_S = 60.0
+        c.hold_all_writes("synthetic proof failure")
+        assert c._latch_durable is False
+        release.set()
+        proc.join(20)
+        real_open, real_replace = c._latch_retry_open, cl.wil.os.replace
+        n = {"calls": 0}
+        closed = threading.Event()
+
+        def close_req():
+            _close_request(c)
+            seen["durable_at_close"] = c._latch_durable
+            closed.set()
+
+        def is_open():
+            got = real_open()
+            if threading.current_thread().name == "b5-worker":
+                n["calls"] += 1
+                if n["calls"] == trigger:
+                    threading.Thread(target=close_req, name="b5-close", daemon=True).start()
+                    closed.wait(0.5)                    # the request completes unless it is ordered
+            return got
+
+        def replace(src, dst, *a, **k):
+            if threading.current_thread().name == "b5-worker" and str(dst) == str(path):
+                seen["replace_after_close"].append(closed.is_set())
+            return real_replace(src, dst, *a, **k)
+        c._latch_retry_open = is_open
+        monkeypatch.setattr(cl.wil.os, "replace", replace)
+        th = threading.Thread(target=c._retry_durable_hold, name="b5-worker", daemon=True)
+        th.start()
+        th.join(10)
+        assert closed.wait(10)
+        monkeypatch.setattr(cl.wil.os, "replace", real_replace)
+        seen.update(calls=n["calls"], alive=th.is_alive(), durable=c._latch_durable)
+        del c._latch_retry_open
+        await c.aclose()
+    _contended_latch(tmp_path, body)
+    assert not seen["alive"] and seen["calls"] >= trigger, seen
+    assert True not in seen["replace_after_close"], f"published after the close request returned: {seen}"
+    assert seen["durable"] == seen["durable_at_close"], f"the receipt changed after the close request: {seen}"
+
+
+# ---- B5 (risk on B4 (2)): the client types "stop not listed" only for a coherent, timely read
+
+def test_b5_2_a_coherent_not_listed_read_is_typed_with_its_pre_read_identity(tmp_path):
+    from stock_agent.probe_policy import StopNotListed
+    from tests.test_ibkr_probe_stop_proof import _filled_probe
+
+    async def go():
+        _ib, c = await _filled_probe(tmp_path)
+        gen, mark, epoch = c.connection_generation, c.probe_event_mark(), c.coverage_epoch()
+        why = await c._probe_stop_proof("SPYX", 1)
+        assert isinstance(why, StopNotListed), repr(why)
+        assert (why.gen, getattr(why, "mark", None), getattr(why, "epoch", None)) == (gen, mark, epoch)
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("moves", ["event_mark", "generation"])
+def test_b5_2_a_not_listed_read_during_which_the_mark_or_generation_moved_is_never_typed(tmp_path, moves):
+    from stock_agent.probe_policy import StopNotListed
+    from tests.test_ibkr_probe_stop_proof import _filled_probe
+
+    async def go():
+        _ib, c = await _filled_probe(tmp_path)
+        real = c._refresh_open
+
+        async def refresh(*a, **k):
+            got = await real(*a, **k)
+            if moves == "event_mark":
+                c._pos_unknown += 1                 # an unexplained position change during the read
+            else:
+                c.session.connection_generation += 1
+            return got
+        c._refresh_open = refresh
+        why = await c._probe_stop_proof("SPYX", 1)
+        assert why and not isinstance(why, StopNotListed), repr(why)
+        await c.aclose()
+    run(go())
+
+
+def test_b5_2_a_late_not_listed_result_is_an_expired_read_never_typed(tmp_path):
+    import asyncio
+
+    from stock_agent.probe_policy import StopNotListed
+    from tests.test_ibkr_probe_stop_proof import _filled_probe, _stop
+
+    async def go():
+        _ib, c = await _filled_probe(tmp_path)
+        await _stop(c)
+        loop = asyncio.get_running_loop()
+        real_time, shift = loop.time, {"s": 0.0}
+        loop.time = lambda: real_time() + shift["s"]
+
+        async def late(symbol, want):
+            shift["s"] = 3600.0                     # the read completes after the original deadline
+            return StopNotListed("0 working SELL order(s), not exactly one own stop", ref=c._probe_ref,
+                                 attempt="0000000000000001", gen=c.connection_generation)
+        c._probe_stop_proof = late
+        try:
+            why = await c.verify_probe_stop("SPYX", 27)
+        finally:
+            loop.time = real_time
+        assert why and not isinstance(why, StopNotListed), repr(why)
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("case", ["lane", "sink"])
+@pytest.mark.parametrize("change", ["buy_evidence", "event_mark_after_first_page"])
+def test_b5_2_a_changed_fact_after_the_acknowledged_first_page_pages_again(world, tmp_path, monkeypatch, case, change):
+    """Same ref / attempt / generation / typed cause, but a page fact (the buy evidence) or
+    the broker event mark changed after the acknowledged first page: not the same incident."""
+    from stock_agent.execution import ExecutionEngine
+    from tests.test_ibkr_b3 import _c_engine
+    real = ExecutionEngine.alert
+    n = {"pages": 0}
+
+    async def alert(self, sev, title, body, key=None):
+        ok = await real(self, sev, title, body, key=key)
+        if sev == "critical":
+            n["pages"] += 1
+            if n["pages"] == 1:
+                if change == "buy_evidence":
+                    def gone(ref):
+                        raise RuntimeError("the fill evidence is no longer available")
+                    self.broker.probe_fill_evidence = gone
+                else:
+                    self.broker.probe_event_mark = lambda: 7
+        return ok
+    monkeypatch.setattr(ExecutionEngine, "alert", alert)
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, case, dedupe=True)
+    assert len(crit) == 2, (change, [t for t, _b in crit])
+
+
+def _rewrite_rows(c, pick, change):
+    """Rewrite the durable handed-frame journal: ``change`` applied to every row ``pick`` selects."""
+    import json
+    hp = wil.handed_path(wil.interlock_path(c.orders))
+    rows = [json.loads(x) for x in hp.read_text().splitlines() if x.strip()]
+    n = 0
+    for r in rows:
+        if pick(r):
+            change(r)
+            n += 1
+    assert n, rows
+    hp.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+
+
+_WIT = {"stage_other_path": lambda r: r.update(stage="sink" if r["stage"] == "lane" else "lane"),
+        "kind_flipped": lambda r: r.update(kind="sink_refused" if r["kind"] == "lane_refused" else "lane_refused"),
+        "op_cancel": lambda r: r.update(op="cancel", msg=4),
+        "handoff_handed": lambda r: r.update(handoff="handed to the transport")}
+
+
+@pytest.mark.parametrize("how", ["lane", "sink"])
+@pytest.mark.parametrize("tamper", sorted(_WIT))
+def test_b5_3_a_tampered_refusal_witness_row_is_unknown_never_not_handed(tmp_path, how, tamper):
+    """Risk on B4 (3) / tester: the durable witness row itself must be a coherent genuine
+    own-probe refusal (stage, kind, op, msg, handoff all agree); else Unknown."""
+    from tests.test_ibkr_b3 import _adapter_c
+    out = _adapter_c(tmp_path, how, lambda c: _rewrite_rows(c, lambda r: "stage" in r, _WIT[tamper]))
+    assert out["nh"] is False, out
+
+
+_BUY = {"cancel_row": lambda r: r.update(op="cancel", msg=4),
+        "wrong_pid": lambda r: r.update(pid=r["pid"] + 1),
+        "wrong_generation": lambda r: r.update(gen=r["gen"] + 1),
+        "invalid_timestamp": lambda r: r.update(at="2026-13-45 not a time"),
+        "naive_timestamp": lambda r: r.update(at="2026-12-07T15:00:00")}
+
+
+@pytest.mark.parametrize("how", ["lane", "sink"])
+@pytest.mark.parametrize("tamper", sorted(_BUY))
+def test_b5_3_only_the_exact_own_probe_buy_line_counts(tmp_path, how, tamper):
+    """A same-ref line that is not the exact own probe BUY (a cancel, another pid or
+    generation, an invalid timestamp) is never taken as the BUY: Unknown."""
+    from tests.test_ibkr_b3 import _adapter_c
+
+    def change(c):
+        _rewrite_rows(c, lambda r: r.get("kind") == "order" and r.get("ref") == c._probe_ref, _BUY[tamper])
+    out = _adapter_c(tmp_path, how, change)
+    assert out["nh"] is False, out
+
+
+@pytest.mark.parametrize("how", ["lane", "sink"])
+def test_b5_3_control_the_untampered_genuine_refusal_is_not_handed(tmp_path, how):
+    from tests.test_ibkr_b3 import _adapter_c
+    assert _adapter_c(tmp_path, how)["nh"] is True
+
+
+@pytest.mark.parametrize("why", ["no permId yet (the stop is PendingSubmit)", "not re-read from IBKR on this connection"])
+def test_b5_4_stage1_transient_proof_on_the_generic_verifier_latches_the_strict_incident(world, tmp_path,
+                                                                                         monkeypatch, why):
+    """Risk on B4 (4): in Stage 1 the generic verifier checks the probe lock BEFORE the
+    transient-proof branch: "no permId yet" / "not re-read" latches and pages the strict
+    incident, never the generic "not yet re-confirmed, next pass" warning."""
+    from types import SimpleNamespace
+    eng, calls, n_held = _stage1_engine(world, tmp_path, monkeypatch)
+
+    async def verify(exps):
+        assert exps, "the probe's stop is listed in this fixture"
+        return [SimpleNamespace(protecting=False, reason=why) for _ in exps]
+    eng.broker.verify_stops = verify
+    run(eng.verify_protection())
+    assert calls["stop_cids"] == [], "an automatic re-place in Stage 1"
+    assert not any("re-confirmed" in t or "next pass" in b for _s, t, b in eng.alerts), eng.alerts
+    _strict_only(eng)
+    assert len(calls["held"]) > n_held
