@@ -565,17 +565,19 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
             print(json.dumps(red.value({"ok": False, "action": "hold-all-writes", "unsafe": True, "do_not_log_in": True,
                                         "error": red.text(f"{type(e).__name__}: {e}")}), sort_keys=True), file=out)
             return 4
-        # lead on 39a8d78 (A): "handed" = given to the IBKR transport (possibly sent), from the
-        # journal the bot writes under the same flock BEFORE each transport write. Never read
-        # as "nothing was sent": the journal proves only what was handed, not what is at IBKR.
+        # lead on 39a8d78 (A) / risk on df08ece (4): the journal line is written and fsynced
+        # under the same flock BEFORE each transport write, so it proves only a POSSIBLE
+        # handoff (a crash or a late refusal after the line leaves the same line). Never read
+        # as "nothing was sent", and never as "was handed".
         handed, hwhy = wil.read_handed(path, rec.get("epoch_id"))
         frames = [e for e in handed if e.get("kind") == "order"]
         refs = sorted({str(e.get("ref") or "?") for e in frames})
         if hwhy:
             sent_line = f"the handed-frame journal is not fully readable ({hwhy}): orders may be at IBKR"
         elif frames:
-            sent_line = (f"{len(frames)} order frame(s) were handed to the IBKR transport in this epoch before "
-                         "the hold and may be at IBKR")
+            sent_line = (f"{len(frames)} order frame(s) were possibly handed to the IBKR transport in this epoch "
+                         "before the hold (recorded just before each transport write, not confirmed) and may be "
+                         "at IBKR")
         else:
             sent_line = ("no handed order frame is recorded in this epoch; that is not proof that nothing is at "
                          "IBKR")
@@ -599,7 +601,7 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
             alerted = False
         print(json.dumps(red.value({"ok": True, "action": "hold-all-writes", "alert": line, "alerted": alerted,
                                     "handed": {"frames": len(frames), "refs": refs, "journal_error": hwhy,
-                                               "meaning": "handed to the transport = possibly sent"},
+                                               "meaning": "recorded just before the transport write = possibly handed, possibly sent; not confirmed"},
                                     "result": {"write_interlock": rec["state"], "all_writes": True,
                                                "post_probe": bool(rec.get("post_probe")), "verified": True}}),
                          sort_keys=True), file=out)

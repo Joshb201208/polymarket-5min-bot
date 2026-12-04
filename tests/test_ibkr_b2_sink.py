@@ -530,7 +530,9 @@ def test_b2_A_the_operator_verb_reports_a_handed_frame_and_never_says_nothing_wa
     assert code == 0 and got["ok"]
     assert got["handed"]["frames"] == 1 and got["handed"]["refs"] == ["sa-probe-000000000001"], got["handed"]
     body = alerts[0][2]
-    assert "1 order frame(s) were handed" in body and "may be at IBKR" in body
+    # B3 MIGRATION (risk on df08ece (4)): the pre-transport line proves only a POSSIBLE handoff
+    assert "1 order frame(s) were possibly handed" in body and "may be at IBKR" in body
+    assert "not confirmed" in body and "were handed" not in body
     assert "nothing was sent" not in body.lower() and "nothing is at ibkr" not in body.lower()
 
 

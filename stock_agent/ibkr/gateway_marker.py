@@ -81,31 +81,60 @@ def marker_state(mode_file: Path | str | None, *, strict: bool | None = None,
     return MarkerState("ok")
 
 
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+
+
+def _read_fd(fd: int, limit: int) -> bytes:
+    """Read at most ``limit`` bytes from ``fd`` (looping over short reads)."""
+    chunks, n = [], 0
+    while n < limit:
+        b = os.read(fd, limit - n)
+        if not b:
+            break
+        chunks.append(b)
+        n += len(b)
+    return b"".join(chunks)
+
+
 def _one(p: Path, name: str, want: str, *, strict: bool, uid: int | None, t: float,
          max_age_s: float) -> MarkerState:
+    """Security S-B2-2 (df08ece): lstat, then open the same name with O_NOFOLLOW |
+    O_NONBLOCK and require the open descriptor to be the lstat'ed regular inode; owner, mode
+    and age are validated from fstat of that descriptor and the content is read from it (no
+    stat-to-open race)."""
     try:
-        st = os.lstat(p)
+        ls = os.lstat(p)
     except FileNotFoundError:
         return MarkerState("degraded", f"gateway health {name} file is missing")
     except OSError as e:
         return MarkerState("invalid", f"gateway health {name} file unreadable ({type(e).__name__})")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    if stat.S_ISLNK(ls.st_mode) or not stat.S_ISREG(ls.st_mode):
         return MarkerState("invalid", f"gateway health {name} file is not a regular file")
-    if strict and (st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o644):
-        return MarkerState("invalid", f"gateway health {name} file has the wrong owner or permissions")
-    if stat.S_IMODE(st.st_mode) & 0o022:
-        return MarkerState("invalid", f"gateway health {name} file is group/world writable")
-    age = t - st.st_mtime
-    if age < -_FUTURE_SLACK_S:
-        return MarkerState("invalid", f"gateway health {name} file is dated in the future")
-    if age > max_age_s:
-        return MarkerState("degraded", f"gateway health {name} file is stale ({age:.0f}s old)")
     try:
-        with open(p, "rb") as fh:
-            raw = fh.read(_MAX_BYTES + 1)
-        text = raw.decode("ascii")
-    except (OSError, UnicodeDecodeError) as e:
+        fd = os.open(str(p), _OPEN_FLAGS)
+    except OSError as e:
         return MarkerState("invalid", f"gateway health {name} file unreadable ({type(e).__name__})")
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (ls.st_dev, ls.st_ino) or not stat.S_ISREG(st.st_mode):
+            return MarkerState("invalid", f"gateway health {name} file changed while it was opened")
+        if strict and (st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o644):
+            return MarkerState("invalid", f"gateway health {name} file has the wrong owner or permissions")
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            return MarkerState("invalid", f"gateway health {name} file is group/world writable")
+        age = t - st.st_mtime
+        if age < -_FUTURE_SLACK_S:
+            return MarkerState("invalid", f"gateway health {name} file is dated in the future")
+        if age > max_age_s:
+            return MarkerState("degraded", f"gateway health {name} file is stale ({age:.0f}s old)")
+        try:
+            text = _read_fd(fd, _MAX_BYTES + 1).decode("ascii")
+        except (OSError, UnicodeDecodeError) as e:
+            return MarkerState("invalid", f"gateway health {name} file unreadable ({type(e).__name__})")
+    except OSError as e:
+        return MarkerState("invalid", f"gateway health {name} file unreadable ({type(e).__name__})")
+    finally:
+        os.close(fd)
     if text == want:
         return MarkerState("ok")
     if name == "mode" and text == "read_only\n":
@@ -140,17 +169,19 @@ def file_witness(paths: Any) -> tuple[tuple[Any, ...], ...]:
             continue
         if not stat.S_ISREG(ls.st_mode):
             raise OSError(f"witness {p} is not a regular file")
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+        fd = os.open(p, _OPEN_FLAGS)
         try:
             st = os.fstat(fd)
             if (st.st_dev, st.st_ino) != (ls.st_dev, ls.st_ino) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"witness {p} changed while it was opened")
             if st.st_size > _WITNESS_MAX:
                 raise OSError(f"witness {p} is too large")
-            raw = os.read(fd, _WITNESS_MAX + 1)
+            raw = _read_fd(fd, _WITNESS_MAX + 1)     # security S-B2-2: loop over short reads
+            if len(raw) > _WITNESS_MAX or len(raw) != st.st_size:
+                raise OSError(f"witness {p} changed size while it was read")
         finally:
             os.close(fd)
-        out.append((p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+        out.append((p, st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
                     hashlib.sha256(raw).hexdigest()))
     return tuple(out)
 

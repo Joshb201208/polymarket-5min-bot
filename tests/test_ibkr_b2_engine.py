@@ -177,7 +177,10 @@ def test_b2_close_after_a_probe_is_held_never_clean_and_says_proven_or_unproved(
         await c.aclose()
         rec = wil.read_record(path)[0]
         assert rec["state"] == wil.HELD and rec.get("post_probe")
-        assert rec.get("post_probe_proof") == ("proven" if proven else "unproved")
+        # B3 MIGRATION (risk on df08ece (5)): nothing is re-read at close: an earlier good
+        # proof is labelled historical, never current
+        assert rec.get("post_probe_proof") == ("historical" if proven else "unproved")
+        assert rec.get("post_probe_proof_current") is False
     run(go())
 
 
@@ -286,11 +289,22 @@ def test_b2_the_admission_shim_is_test_only_and_unreachable_from_production():
     """No production module imports the tests package or the shim, and the shim is only
     installed by tests/conftest.py (the production IbkrClient methods are the originals
     whenever the shim is not installed)."""
+    import re
+
+    # B3 MIGRATION (security S-B2-3): also dynamic imports of the tests package, and any
+    # production module outside client.py touching the grant state or patching IbkrClient
+    shim_mod = re.compile(r"(?<![A-Za-z0-9])_probe_grant\b")     # tests/_probe_grant.py, any import form
+    dyn = re.compile(r"""(import_module|__import__)\(\s*[rbf]?["']tests\b""")
+    grant = re.compile(r"\._probe_grant_(ev|rejected)\b|setattr\(\s*IbkrClient\b|IbkrClient\.\w+\s*=[^=]")
     hits = []
     for p in (ROOT / "stock_agent").rglob("*.py"):
         text = p.read_text(encoding="utf-8")
-        if "ibkr_admission_shim" in text or "from tests" in text or "import tests" in text:
-            hits.append(str(p.relative_to(ROOT)))
+        rel = str(p.relative_to(ROOT))
+        if ("ibkr_admission_shim" in text or shim_mod.search(text)
+                or "from tests" in text or "import tests" in text or dyn.search(text)):
+            hits.append(rel)
+        if rel != "stock_agent/ibkr/client.py" and grant.search(text):
+            hits.append(rel)
     assert hits == [], hits
     conf = (ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert "from tests.ibkr_admission_shim import install" in conf
@@ -305,10 +319,34 @@ def test_b2_under_real_admission_the_client_methods_are_the_originals():
         assert fn.__module__ == "stock_agent.ibkr.client" and fn.__qualname__ == f"IbkrClient.{name}", name
 
 
-def test_b2_make_broker_ibkr_builds_the_production_client_class():
+@pytest.mark.real_admission
+def test_b2_make_broker_ibkr_builds_the_production_client_class(tmp_path):
+    """B3 MIGRATION (security S-B2-3): make_broker lives in stock_agent/broker_factory.py
+    (the old test inspected stock_agent.broker). Inspect the factory and the ibkr package,
+    and build the real client through make_broker under real admission: every privileged
+    method is the class original, not an instance or shim override."""
     import inspect
+    import re
 
-    from stock_agent import broker as b
+    from stock_agent import broker_factory as bf
+    from stock_agent import ibkr as pkg
+    from stock_agent.ibkr import client as cl
 
-    src = inspect.getsource(b)
-    assert "ibkr_admission_shim" not in src and "tests." not in src
+    for mod in (bf, pkg, cl):
+        src = inspect.getsource(mod)
+        assert "ibkr_admission_shim" not in src and "from tests" not in src and "import tests" not in src, mod
+        assert not re.search(r"(?<![A-Za-z0-9])_probe_grant\b", src), mod   # the test-only grant helper module
+    pytest.importorskip("ib_async")              # the mirror env has no SDK: construction needs it
+    c = bf.make_broker(environ={"BROKER": "ibkr", "IBKR_ACCOUNT": "DU0000001", "DATA_DIR": str(tmp_path)})
+    try:
+        assert type(c) is cl.IbkrClient
+        for name in ("_arm_interlock", "_probe_current_proof", "_probe_current_check", "_probe_inventory_now",
+                     "_probe_sink_gate", "_probe_stop_sink", "_wire_fence", "hold_all_writes",
+                     "probe_stop_lane", "probe_fill_evidence"):
+            assert name not in vars(c), name
+            fn = getattr(type(c), name)
+            assert fn.__module__ == "stock_agent.ibkr.client" and fn.__qualname__ == f"IbkrClient.{name}", name
+    finally:
+        orders = getattr(c, "orders", None)
+        if orders is not None:
+            orders.close()

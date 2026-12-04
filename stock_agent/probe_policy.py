@@ -18,6 +18,8 @@ LATCH_UNVERIFIED_TEXT = (
     "under this receipt. Staffed broker route now."
 )
 
+LATCH_RECEIPT_LABEL = ("Latch receipt (in-process latch and durable read-back only); not an incident "
+                       "classification.")
 PROBE_STAFFED_TEXT = (
     "The bot cannot verify the one-share probe and its working stop. This does not mean the share is "
     "still open. At IBKR, refresh the exact live account and verify the position, executions, and ALL "
@@ -46,6 +48,32 @@ def probe_incident_text(*, buy_verified: bool, stop: str) -> str:
                     PROBE_STOP_NOT_EXECUTED):
         stop = PROBE_STOP_UNVERIFIED
     return f"{PROBE_BUY_VERIFIED if buy_verified is True else PROBE_BUY_UNKNOWN} {stop} {PROBE_INCIDENT_TAIL}"
+
+
+# Lead ruling on Risk's optional point (df08ece): after the exact body, at most ONE separate
+# line beginning "Observed:", carrying only a positively observed reason from this fixed,
+# typed list: no ids, no paths, no inferred condition. Unknown key = no line.
+PROBE_OBSERVED = {
+    # risk on scenario C: ONLY with positive same-attempt pre-transport refusal evidence and
+    # no contradicting "possibly handed" journal line (adapter probe_stop_not_handed)
+    "stop_not_handed": "The bot did not hand a protective stop to the broker connection",
+    "stop_proof_failed": "the bot's stop proof did not pass",
+    "buy_not_terminal": "the probe BUY was not terminal when read",
+    "buy_failed_after_handoff": "the probe BUY call failed after its frame was handed",
+    "booking_failed": "booking the probe outcome failed",
+    "write_refused": "a bot order write after the probe was refused",
+}
+
+
+def probe_q7b_page(*, durable_verified: bool, buy_verified: bool, stop: str, observed: str | None = None) -> str:
+    """Risk on df08ece (6): the ONE q7b page body. A VERIFIED durable HOLD: exactly
+    probe_incident_text + blank line + PROBE_STAFFED_TEXT. Otherwise: exactly the local-only
+    LATCH_UNVERIFIED_TEXT (no checklist, no "stopped", no "flat"). Then, optionally, one
+    "Observed:" line from PROBE_OBSERVED."""
+    body = (probe_incident_text(buy_verified=buy_verified, stop=stop) + "\n\n" + PROBE_STAFFED_TEXT
+            if durable_verified is True else LATCH_UNVERIFIED_TEXT)
+    seen = PROBE_OBSERVED.get(observed or "")
+    return body + (f"\nObserved: {seen}." if seen else "")
 
 
 # Stage 1: automatic probe settlement does not exist (neither created nor consumed).

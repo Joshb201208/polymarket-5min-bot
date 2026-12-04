@@ -591,6 +591,9 @@ def _engine(world, tmp_path, monkeypatch, **kw):
     eng, calls = _setup(world, tmp_path, monkeypatch, **kw)
     calls["held"], calls["lanes"], calls["stop_cids"] = [], [], []
     eng.broker.hold_all_writes = calls["held"].append
+    # B3 MIGRATION (risk on df08ece (6)): q7b pages consult the adapter's durable status;
+    # this recorder models the adapter's read-back-verified durable HOLD once it was called
+    eng.broker.durable_hold_verified = lambda: bool(calls["held"])
     eng.broker.probe_handed = lambda: True
     in_lane = []
 
@@ -698,7 +701,11 @@ def test_engine_a_non_terminal_probe_buy_is_never_cancelled(world, tmp_path, mon
     assert calls["held"] and REF in calls["held"][0]
     bodies = [b for _, _, b in eng.alerts]
     assert not any("Nothing is at IBKR" in b for b in bodies)
-    assert any("may still be working or may have filled" in b and "no authority to trade" in b for b in bodies)
+    # B3 MIGRATION (risk on df08ece (6)): the one exact q7b body (verified durable HOLD),
+    # never a free-text variant; stricter than the earlier phrase match
+    from stock_agent.probe_policy import PROBE_STOP_UNVERIFIED, probe_q7b_page
+    want = probe_q7b_page(durable_verified=True, buy_verified=False, stop=PROBE_STOP_UNVERIFIED)
+    assert any(b.split("\nObserved: ")[0] == want for b in bodies), bodies
 
 
 def test_engine_a_refused_send_before_handoff_is_still_a_plain_refusal(world, tmp_path, monkeypatch):

@@ -356,7 +356,9 @@ def test_5_an_unsolicited_position_change_during_the_proof_rejects_it(tmp_path, 
     value, the proof is rejected, not published."""
     async def go():
         ib, c = await _probe_with_stop(tmp_path)
-        c.PROBE_STOP_WAIT_S = 0.0                        # one attempt: the reason, not a retry
+        # B3 MIGRATION (risk on df08ece (3)): a zero deadline now allows NO read; a positive
+        # deadline still gives one attempt here (the reason is not a PendingSubmit: no re-read)
+        c.PROBE_STOP_WAIT_S = 5.0                        # one attempt: the reason, not a retry
         ev = {"changed": [_pos(2.0)], "changed_then_restored": [_pos(0.0), _pos(1.0)],
               "unknown_identity": [_pos(1.0, con=0)]}[extra]
         ib.reqPositionsAsync = _sdk_positions(ib, ev)
@@ -374,7 +376,7 @@ def test_5_a_position_event_outside_the_request_moves_the_mark(tmp_path, kind):
         from types import SimpleNamespace
         from tests.test_ibkr_entry_fence import SPYX_CON
         ib, c = await _probe_with_stop(tmp_path)
-        c.PROBE_STOP_WAIT_S = 0.0
+        c.PROBE_STOP_WAIT_S = 5.0                        # B3 MIGRATION: see above
         real_open = ib.reqAllOpenOrdersAsync
 
         async def open_then_event():

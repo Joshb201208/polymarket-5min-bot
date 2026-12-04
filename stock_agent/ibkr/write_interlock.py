@@ -48,6 +48,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -184,6 +185,9 @@ def hold_all_writes(path: Path, *, by: str, reason: str, writer: str = "operator
 HANDED_MAX_LINE = 512
 
 
+HANDED_MAX_BYTES = 16 * 1024 * 1024      # security S-B2-4: read cap of the journal
+
+
 def handed_path(path: Path) -> Path:
     """The append-only journal of order frames handed to the IBKR transport (lead on 39a8d78
     (A)): one line per frame, written and fsynced UNDER the write mutex immediately before
@@ -193,20 +197,39 @@ def handed_path(path: Path) -> Path:
 
 
 def record_handed(path: Path, entry: dict[str, Any]) -> None:
-    """Append one handed-frame line (O_APPEND|O_NOFOLLOW, 0600, fsync). Called under the
-    mutex; a failure raises and the caller does not send."""
+    """Append one "possibly handed" line (O_APPEND|O_NOFOLLOW, 0600, fsync; on first
+    creation also the directory). Called under the mutex; a failure raises and the caller
+    does not send."""
     line = (json.dumps({k: clean_text(v, 128) if isinstance(v, str) else v for k, v in entry.items()},
                        sort_keys=True) + "\n").encode("utf-8")
     if len(line) > HANDED_MAX_LINE:
         raise ValueError("handed-frame line too long")
-    fd = os.open(str(handed_path(path)), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_CLOEXEC", 0), 0o600)
+    hp = handed_path(path)
+    flags = (os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))     # security S-B2-4: a FIFO never blocks under the flock
     try:
+        fd, created = os.open(str(hp), flags | os.O_CREAT | os.O_EXCL, 0o600), True
+    except FileExistsError:
+        fd, created = os.open(str(hp), flags), False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("the handed-frame journal is not a regular file")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)                 # security S-B2-4: never looser than 0600
         if os.write(fd, line) != len(line):
             raise OSError("short write to the handed-frame journal")
         os.fsync(fd)
     finally:
         os.close(fd)
+    if created:
+        # risk on df08ece (4): a newly created journal is crash-durable only once its
+        # directory entry is: fsync the directory; a failure raises (the caller does not send)
+        dfd = os.open(str(hp.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
 
 def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]], str | None]:
@@ -214,13 +237,18 @@ def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]],
     missing journal = no entry; an unreadable or malformed line is reported, never hidden."""
     hp = handed_path(path)
     try:
-        fd = os.open(str(hp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(str(hp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return [], None
     except OSError as e:
         return [], f"the handed-frame journal is unreadable ({type(e).__name__})"
     with os.fdopen(fd, "rb") as f:
-        raw = f.read()
+        # security S-B2-4: a regular file only (a FIFO never hangs the operator verb), capped
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return [], "the handed-frame journal is not a regular file"
+        raw = f.read(HANDED_MAX_BYTES + 1)
+    if len(raw) > HANDED_MAX_BYTES:
+        return [], f"the handed-frame journal exceeds {HANDED_MAX_BYTES} bytes: orders may be at IBKR"
     out, bad = [], 0
     for ln in raw.splitlines():
         try:
