@@ -536,7 +536,9 @@ def test_any_ibkr_account_id_in_an_error_or_alert_is_scrubbed(tmp_path):
             raise ValueError(f"account {OTHER} / FA0000001 does not match {LIVE}")
         c.entry_stage_action = boom
         return c
-    code, body = env("--by", "operator", "revoke-probe", factory=factory)
+    # B11 risk T1: only a connecting verb installs the session alert hook (an offline verb
+    # never does), so the session page is raised under one
+    code, body = env("--by", "operator", "clear-rollback", factory=factory)
     assert code == 1 and FP in body["error"] and "FA0000001" not in body["error"]
     sent = repr(env.alerts.outbox)                               # refused: queued, not flushed
     assert OTHER not in sent and "DU0000001" not in sent and LIVE not in sent and FP in sent

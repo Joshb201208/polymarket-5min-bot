@@ -267,7 +267,10 @@ def test_a_booking_failure_after_the_socket_pages_freezes_and_never_says_not_sen
 
 def test_an_accepted_probe_after_a_broker_error_is_never_called_protected_without_proof(world, tmp_path,
                                                                                         monkeypatch):
-    """Risk (1): the _broker_failure path verifies strictly instead of saying 'protected'."""
+    """Risk (1): never "protected" without the strict proof. Risk 7 (B11, lead ruling): an
+    ACCEPTED probe whose later call fails is the probe-unknown family path (the latch, no
+    cancel / protect / retry prose); the accepted ledger evidence stays, and the ordinary
+    resolve (reads + the strict proof) settles it later."""
     eng, calls = _setup(world, tmp_path, monkeypatch)
     calls["proof"] = "no stop yet"
     real = eng._place_and_wait
@@ -277,7 +280,13 @@ def test_an_accepted_probe_after_a_broker_error_is_never_called_protected_withou
         raise BrokerError("server", "poll failed after send (test)", uncertain=True)
     monkeypatch.setattr(eng, "_place_and_wait", lost)
     res = run(eng.run_ibkr_probe(_book))
-    assert res.status == IntentStatus.FILLED and calls["verify"] == ["SPYX"]
+    assert res.status == IntentStatus.AMBIGUOUS and calls["verify"] == []
+    assert eng.ledger.get_intent(res.intent_id).status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED)
+    assert _crit(eng) == ["IBKR stage 1 probe outcome unknown"] and calls["held"]
+    assert not any("protected" in b or "recovered" in t for _, t, b in eng.alerts)
+    run(eng.resolve_pending())
+    assert eng.ledger.get_intent(res.intent_id).status == IntentStatus.FILLED
+    assert calls["verify"] == ["SPYX"]
     assert not any("protected" in b for _, _, b in eng.alerts if "recovered" in b)
     assert any("stop not verified" in t for t in _crit(eng)) and eng.unproven_probes()
 

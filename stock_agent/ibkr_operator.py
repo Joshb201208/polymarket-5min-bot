@@ -94,6 +94,12 @@ WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions"
 INIT_REFUSES = (ORDER_DB, ORDER_DB + ".hw", ORDER_DB + ".latch-wal", ORDER_DB + ".write-interlock",
                 ORDER_DB + ".entry-freeze", "ibkr_fills.sqlite3")
 OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-entry-freeze")
+# lead R-G3 / risk T1 (B11): the verbs that connect under agent.lock; ONLY these own the incident
+# page store, install the session alert hook and run the scoped incident drain + seal
+CONNECTING = ("set-stage", "resolve-sell", "clear-rollback")
+# risk T4 (B11): a family page this command could not deliver or keep (NOT_OWNER / STOPPED /
+# a failed final incident save) makes the exit non-zero; the state-change receipt is separate
+EXIT_NOTIFY_FAILED = 5
 
 
 class WriteRefused(RuntimeError):
@@ -587,29 +593,105 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
                          "IBKR")
         line = (f"IBKR operator ({by}): every bot write held (hold-all-writes, record {rec['state']}); no tool clears "
                 f"it in this release. From now on the bot hands no order frame to IBKR; {sent_line}. Check IBKR.")
+        delivery: dict[str, Any] = {"overall": "unverified", "discord": "unknown", "telegram": "unknown"}
         try:
             alerts = alert_factory(config)
-            alerts.alert("critical", "IBKR operator action", red.text(line),
-                         key=f"ibkr-operator:hold-all-writes:{datetime.now(timezone.utc).isoformat()}",
-                         mirror_telegram=True)
+            key = f"ibkr-operator:hold-all-writes:{datetime.now(timezone.utc).isoformat()}"
+            alerts.alert("critical", "IBKR operator action", red.text(line), key=key, mirror_telegram=True)
+            # risk T5 / lead (B11): per-EVENT evidence from this command's own outbox item (the
+            # ordinary path is unchanged; the object keeps its per-sink flags after the flush)
+            item = next((x for x in list(getattr(alerts, "outbox", []) or [])
+                         if getattr(getattr(x, "event", None), "key", None) == key), None)
 
             async def flush() -> None:
                 try:
                     await alerts.flush()
-                except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
-                    logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
+                except Exception as e:  # noqa: BLE001 - reported as unverified below
+                    logger.warning("IBKR operator alert flush failed (%s); alert delivery unverified",
+                                   type(e).__name__)
+                finally:
+                    await _close_sinks(alerts)
             asyncio.run(flush())
-            alerted = True
+            delivery = hold_receipt(alerts, item)
         except Exception as e:  # noqa: BLE001 - the hold is durable and verified either way
             logger.warning("IBKR operator hold-all-writes alert failed (%s)", type(e).__name__)
-            alerted = False
+        alerted = delivery["overall"] == "delivered"
+        if not alerted:
+            delivery["note"] = HOLD_ALERT_UNVERIFIED
         print(json.dumps(red.value({"ok": True, "action": "hold-all-writes", "alert": line, "alerted": alerted,
+                                    "alert_delivery": delivery,
                                     "handed": {"frames": len(frames), "refs": refs, "journal_error": hwhy,
                                                "meaning": "recorded just before the transport write = possibly handed, possibly sent; not confirmed"},
                                     "result": {"write_interlock": rec["state"], "all_writes": True,
                                                "post_probe": bool(rec.get("post_probe")), "verified": True}}),
                          sort_keys=True), file=out)
         return 0
+
+
+# risk T5 (B11): the hold-all-writes alert receipt. "delivered" ONLY on an exactly-True per-event
+# result from every intended sink; partial is named; no route / a halted Discord / anything not
+# proven = unverified. The exit status reflects the verified durable hold only.
+HOLD_ALERT_UNVERIFIED = ("alert delivery unverified; do not rely on the shared outbox for retry. "
+                         "Staffed broker route now: tell the on-call operator and check IBKR directly.")
+
+
+def ordinary_intended_sinks(alerts: Any, ev: Any) -> tuple[bool, bool]:
+    """(Discord intended, Telegram intended) for one ordinary event, computed EXACTLY as
+    ``AlertService.flush`` does (a config-matrix test pins the two equal; no drift)."""
+    from stock_agent.alerts import Severity
+
+    discord, telegram = alerts.discord, alerts.telegram
+    if ev.channel_key.startswith("options:"):
+        fb_key = ev.channel_key.split(":", 1)[1]
+        ch_id = discord.options_channel(fb_key) or discord.channels.get("risk", "")
+    elif ev.channel_key in ("daily_pnl", "daily_summary", "weekly_eli5", "announcements"):
+        ch_id = (
+            discord.channels.get(ev.channel_key)
+            or (discord.channels.get("daily_pnl") if ev.channel_key in ("daily_summary", "weekly_eli5") else "")
+            or discord.channels.get("announcements", "")
+        )
+    else:
+        ch_id = discord.channels.get(ev.channel_key) or discord.channels.get("risk", "")
+    has_discord = bool(discord.token and ch_id)
+    want_telegram = bool(telegram.enabled and (ev.mirror_telegram is True
+                                               or (ev.mirror_telegram is None and ev.severity == Severity.CRITICAL)))
+    return has_discord, want_telegram
+
+
+def hold_receipt(alerts: Any, item: Any) -> dict[str, Any]:
+    """Risk T5: per-sink results from this command's OWN outbox item after the flush."""
+    if item is None:
+        return {"overall": "unverified", "discord": "unknown", "telegram": "unknown",
+                "why": "the alert was not queued"}
+    want = dict(zip(("discord", "telegram"), ordinary_intended_sinks(alerts, item.event)))
+    out: dict[str, Any] = {}
+    for sink, intended in want.items():
+        if not intended:
+            out[sink] = "not intended"
+        elif getattr(item, f"{sink}_done", None) is True:
+            out[sink] = "delivered"
+        else:
+            out[sink] = "not delivered"
+    hit = [s for s, w in want.items() if w and out[s] == "delivered"]
+    if not any(want.values()):
+        out["overall"], out["why"] = "unverified", "no alert route configured"
+    elif all(out[s] == "delivered" for s, w in want.items() if w):
+        out["overall"] = "delivered"
+    elif hit:
+        out["overall"] = "partial"
+    else:
+        out["overall"] = "unverified"
+    return out
+
+
+async def _close_sinks(alerts: Any) -> None:
+    for name in ("discord", "telegram"):         # flush opened their HTTP clients
+        closer = getattr(getattr(alerts, name, None), "close", None)
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:  # noqa: BLE001 - shutdown only
+                pass
 
 
 def _fail(config: Any, e: BaseException, out: Any, red: "Redactor | None" = None) -> int:
@@ -651,14 +733,24 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
             print(json.dumps({"ok": False, "error": "no pinned IBKR account (IBKR_ACCOUNT)"}), file=out)
             return 3
         red.account, red.fp = account, f"fp:{fingerprint(account)}"
+        if args.action not in OFFLINE and args.action not in CONNECTING:      # risk T1: closed set
+            print(json.dumps({"ok": False, "action": args.action, "error": "unknown operator verb"}), file=out)
+            return 2
+        connecting = args.action in CONNECTING
         try:
             alerts = alert_factory(config)
         except Exception as e:  # noqa: BLE001 - precondition, redacted
             return _fail(config, e, out, red)
+        if connecting:
+            # lead R-G3: agent.lock is held (main) and this verb connects: the incident owner
+            claim = getattr(alerts, "claim_incident_owner", None)
+            if callable(claim):
+                claim()
 
         def say(level: str, title: str, text: str, key: str | None = None, **kw: Any) -> None:
             alerts.alert(level, red.text(title), red.text(text), key=key, **kw)
-        client.session.alert = say
+        if connecting:
+            client.session.alert = say              # risk T1: never for an offline verb
         box: dict[str, Any] = {}
         try:
             code, result = asyncio.run(_run(client, args, by, account, say, alerts, box))
@@ -667,8 +759,38 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
             code = 1
             body = {"ok": False, "action": args.action, "account": red.fp, "error": f"{type(e).__name__}: {e}"}
         body.update(box)
+        problem = _incident_problem(box.get("incident_delivery"))
+        if problem is not None:
+            # risk T4: latched into the result, stderr and the exit; the receipt above stays
+            body["incident_pages"] = problem
+            print(red.text(f"IBKR operator: incident page delivery problem: {problem}"), file=sys.stderr)
+            logger.error("IBKR operator: incident page delivery problem: %s", red.text(problem))
+            if code == 0:
+                code = EXIT_NOTIFY_FAILED
         print(json.dumps(red.value(body), sort_keys=True), file=out)
         return code
+
+
+def _incident_problem(rep: Any) -> str | None:
+    """Risk T4 / R-G4 (B11): the honest one-line problem of this command's incident pages, or
+    None. Never "queued for the bot"; never a count of 0 when it could not be read."""
+    if not isinstance(rep, dict):
+        return None
+    parts = []
+    refused = rep.get("refused") or {}
+    if refused.get("incident page refused: not the delivery owner"):
+        parts.append(f"{refused['incident page refused: not the delivery owner']} incident page(s) refused: this "
+                     "command is not the incident delivery owner (NOT_OWNER); not delivered")
+    if refused.get("incident page refused: delivery stopped"):
+        parts.append(f"{refused['incident page refused: delivery stopped']} incident page(s) refused after the "
+                     "incident delivery stopped (STOPPED); not delivered")
+    if rep.get("owner") and rep.get("final_save") is not True:
+        parts.append("the final incident store save FAILED: pending incident pages are not durable")
+    if rep.get("not_recorded_durably"):
+        parts.append("unresolved destination not recorded durably: " + ", ".join(rep["not_recorded_durably"]))
+    if rep.get("unresolved"):
+        parts.append("destination send unresolved at stop (delivery unverified): " + ", ".join(rep["unresolved"]))
+    return "; ".join(parts) or None
 
 
 async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say: Callable[..., None],
@@ -692,20 +814,26 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
             except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
                 logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
         incidents = getattr(alerts, "incidents", None) if hasattr(type(alerts), "incidents") else None
-        pending_incidents = 0
-        if incidents is not None:
-            # lead N6 / N5b (4) (B10): one bounded incident pass (saves first) when no drain task
-            # is running; an incident page this command raised is never left unsaved
+        pending_incidents: int | None = 0
+        if incidents is not None and args.action in CONNECTING:
+            # lead N6 / N5b (4) (B10) / R-G4 (B11): one bounded incident pass when no drain task
+            # is running, then the seal (the one owned final save) before agent.lock is released
             try:
                 async with asyncio.timeout(8):
                     await incidents.drain_scoped()
-            except Exception as e:  # noqa: BLE001 - stays queued for the bot's drain
-                logger.warning("IBKR operator incident pass failed (%s); queued for the bot", type(e).__name__)
+            except Exception as e:  # noqa: BLE001 - the seal below reports what is left
+                logger.warning("IBKR operator incident pass failed (%s); delivery unverified", type(e).__name__)
             try:
-                pending_incidents = len(incidents.items)
-            except Exception:  # noqa: BLE001
-                pending_incidents = 0
-        box["alerts_pending"] = len(getattr(alerts, "outbox", []) or []) + pending_incidents
+                rep = await incidents.stop()
+            except Exception as e:  # noqa: BLE001 - never reported as kept
+                logger.error("IBKR operator incident seal failed (%s)", type(e).__name__)
+                rep = {"owner": True, "final_save": False, "pending": None}
+            box["incident_delivery"] = rep
+            pending_incidents = rep.get("pending") if isinstance(rep.get("pending"), int) else None
+        elif incidents is not None:
+            box["incident_delivery"] = {"owner": False, "refused": {k: v for k, v in incidents.refused.items() if v}}
+        box["alerts_pending"] = (None if pending_incidents is None
+                                 else len(getattr(alerts, "outbox", []) or []) + pending_incidents)
         for name in ("discord", "telegram"):         # flush opened their HTTP clients
             closer = getattr(getattr(alerts, name, None), "close", None)
             if closer is not None:

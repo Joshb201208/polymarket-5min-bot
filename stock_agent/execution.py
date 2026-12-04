@@ -715,13 +715,6 @@ class ExecutionEngine:
                 # A missing lookup is not a confirmed zero-fill terminal order.
                 # Keep the owner generation reserved until a broker order is reconciled.
                 return
-            if it.origin == self.PROBE_ORIGIN:
-                # risk: an unknown probe send stays unresolved (never re-queued) until seen
-                await self.alert("critical", "IBKR stage 1 probe outcome unknown",
-                                 f"Probe {it.client_order_id} is not visible at IBKR; it is not resent. "
-                                 "Check IBKR, then clear the entry intent with clear_intents.",
-                                 key=f"probe-missing:{it.intent_id}")
-                return
             if it.status == IntentStatus.AMBIGUOUS:
                 # The broker confirms no order exists under any of its ids: safe to retry later.
                 self.ledger.ack_intent(it.intent_id, IntentStatus.QUEUED, error="not found at broker after restart")
@@ -1306,25 +1299,33 @@ class ExecutionEngine:
 
     async def _probe_failed(self, intent: OrderIntent, e: Exception) -> ExecResult:
         cur = self.ledger.get_intent(intent.intent_id)
-        handed = getattr(self.broker, "probe_handed", None)
+        # lead M10 / Risk 7 (B11): the hook LOOKUP and the call are both inside the guard; a
+        # raising accessor or callable, None, a non-bool or no hook are all unknown
         try:
+            handed = getattr(self.broker, "probe_handed", None)
             h = handed() if callable(handed) else None
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
-            h = True
-        out = h is True
-        if out:     # risk on Addendum 1 (a): the BUY reached the SDK: never "nothing is at IBKR"
-            self._hold_all_writes(intent.client_order_id, f"the probe BUY failed after its handoff ({type(e).__name__})")
+            h = None
+        # Risk 7 (B11): an accepted ledger (the broker answered the submit) is itself proof of the
+        # handoff: never the generic accepted-order failure path (no cancel / protect / retry)
+        accepted = cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED)
+        if accepted or h is not False:
+            # risk on Addendum 1 (a): the BUY reached (or may have reached) the SDK: never
+            # "nothing is at IBKR"; the conservative latch, worded by its evidence
+            if accepted:
+                observed, why = "buy_failed_after_acceptance", "the probe BUY failed after it was accepted"
+            elif h is True:
+                observed, why = "buy_failed_after_handoff", "the probe BUY failed after its handoff"
+            else:
+                observed, why = "buy_failed_after_possible_handoff", "the probe BUY failed after a possible handoff"
+            self._hold_all_writes(intent.client_order_id, f"{why} ({type(e).__name__})")
             if cur is not None and cur.status == IntentStatus.SUBMITTING:
                 self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
             _reason_of(e)                       # the raw detail: server-only log
             await self.alert("critical", "IBKR stage 1 probe outcome unknown",
-                             self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
-                                            observed="buy_failed_after_handoff"),
+                             self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED, observed=observed),
                              key=f"probe-unknown:{intent.client_order_id}")    # risk on B8 (4): family
             return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
-        if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED) \
-                and isinstance(e, BrokerError):
-            return await self._broker_failure(intent, e)    # accepted: resolve, protect, page
         # lead M10 (B10): "nothing is at IBKR" needs probe_handed() exactly False AND the
         # positive known-rejection proof; None / a non-bool / no hook = unknown (family page)
         known = h is False and isinstance(e, BrokerError) and not e.uncertain
@@ -1463,8 +1464,8 @@ class ExecutionEngine:
         the bot makes ZERO further order writes for the life of the epoch: no cancel, replace,
         re-place, retry, exit or new order. Only the probe's own BUY and the trusted lane's one
         initial stop pass (their call sites exempt them). Unknown = locked."""
-        handed = getattr(self.broker, "probe_handed", None)
         try:
+            handed = getattr(self.broker, "probe_handed", None)    # Risk 7 (B11): lookup guarded too
             if callable(handed) and handed():
                 return True
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR

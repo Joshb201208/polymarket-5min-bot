@@ -60,6 +60,9 @@ PROBE_OBSERVED = {
     "stop_proof_failed": "the bot's stop proof did not pass",
     "buy_not_terminal": "the probe BUY was not terminal when read",
     "buy_failed_after_handoff": "the probe BUY call failed after its frame was handed",
+    # Risk 7 (B11): an unknown / raising / non-bool handoff hook is only a POSSIBLE handoff
+    "buy_failed_after_possible_handoff": "the probe BUY call failed and its frame may have been handed",
+    "buy_failed_after_acceptance": "the probe BUY was accepted by the broker connection, then a later call failed",
     "booking_failed": "booking the probe outcome failed",
     "write_refused": "a bot order write after the probe was refused",
 }

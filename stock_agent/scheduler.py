@@ -211,6 +211,10 @@ class StockAgentScheduler:
         self.alerts = service("alerts", lambda: AlertService(
             self.config, discord=self.discord, telegram=self.telegram, journal=self.journal, clock=_now_utc,
         ))
+        if isinstance(self.alerts, AlertService):
+            # lead R-G3 (B11): the bot runs under the exclusive agent.lock taken in __main__
+            # before this scheduler exists: it is one of the TWO incident delivery owners
+            self.alerts.claim_incident_owner()
         if isinstance(self.alerts, AlertService) and hasattr(self.ledger, "set_exit_fill_handler"):
             self.ledger.set_exit_fill_handler(self.alerts.alert_stop_filled)   # REQ-061: stop fills -> #trades
         self.heartbeat = service("heartbeat", lambda: HeartbeatClient(self.config, clock=_now_utc))
@@ -1461,8 +1465,9 @@ class StockAgentScheduler:
         try:
             async with asyncio.timeout(2):
                 await stop()
-        except Exception as exc:  # noqa: BLE001 - pending pages stay persisted for the next start
-            logger.warning("Incident page delivery did not stop cleanly: %s", type(exc).__name__)
+        except Exception as exc:  # noqa: BLE001 - the seal ran in stop's finally; reported there
+            logger.error("Incident page delivery did not stop cleanly (%s); see the seal report",
+                         type(exc).__name__)
 
     def _schedule_notifications(self) -> None:
         # lead N5 (B10): idempotent (a no-op while the drain task runs; restarts a dead one)
@@ -2557,8 +2562,8 @@ class StockAgentScheduler:
             self._broker_protection_key = None     # risk (4): it may have reached IBKR; never "not sent"
             # risk on B8 (4): only a positively pre-handoff failure (probe_handed() exactly False)
             # keeps the ordinary key; a possible handoff is a family page with the coverage sentence
-            handed = getattr(self.broker, "probe_handed", None)
             try:
+                handed = getattr(self.broker, "probe_handed", None)   # Risk 7 (B11): lookup guarded too
                 pre_handoff = callable(handed) and handed() is False
             except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
                 pre_handoff = False
@@ -3547,6 +3552,11 @@ class StockAgentScheduler:
                         await close()
                 except Exception:
                     logger.warning("Service resource did not close: %s", "broker")
+                except BaseException:
+                    # test K (B11): a cancellation during the broker close never skips the
+                    # incident stop / seal; it propagates after it
+                    await self._cleanup_incident_delivery()
+                    raise
         await self._cleanup_incident_delivery()
         dynamic = (
             "telegram", "discord", "macro", "alerts", "prices", "news", "llm", "broker",

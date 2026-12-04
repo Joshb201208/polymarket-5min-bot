@@ -38,6 +38,7 @@ from stock_agent.incident_delivery import STORE_NAME as INCIDENT_STORE
 from stock_agent.incident_delivery import IncidentDelivery
 from stock_agent.incident_delivery import dropped_extras as incident_dropped_extras
 from stock_agent.incident_delivery import mirror_of as incident_mirror_of
+from stock_agent.incident_delivery import safe_log_key as incident_safe_key
 from stock_agent.incident_delivery import valid_channel_key as incident_valid_channel_key
 from stock_agent.logging_setup import redact_text
 from stock_agent.probe_policy import is_incident_page_key
@@ -316,11 +317,16 @@ class AlertService:
                     self.__dict__["_incidents"] = inc
         return inc
 
+    def claim_incident_owner(self) -> None:
+        """Lead R-G3 (B11): ONLY the bot scheduler and the operator's connecting verbs, each
+        under the exclusive agent.lock, own the incident page store and its delivery."""
+        self.incidents.claim_owner()
+
     def start_incident_delivery(self) -> None:
         self.incidents.start()
 
-    async def stop_incident_delivery(self) -> None:
-        await self.incidents.stop()
+    async def stop_incident_delivery(self) -> dict[str, Any]:
+        return await self.incidents.stop()
 
     @property
     def critical_remind_sec(self) -> int:
@@ -564,6 +570,8 @@ class AlertService:
         raw_key = key.strip() if isinstance(key, str) and key.strip() else None
         dedup_key = redact_secrets_in_text(raw_key, config=self.config) if raw_key else None
         if dedup_key and is_incident_page_key(dedup_key):
+            # security S3 (B11): account ids redacted and the key sanitised BEFORE any log
+            dedup_key = incident_safe_key(dedup_key)
             if resolved:
                 logger.error("Incident page %s: resolved=True refused (family latches are never resolved here)",
                              dedup_key)

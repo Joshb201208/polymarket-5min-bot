@@ -362,9 +362,11 @@ def _all(svc):
 
 
 def _mono_from(svc, clock):
-    """B9: the incident path's monotonic timeline follows the test clock."""
+    """B9: the incident path's monotonic timeline follows the test clock. B11 (lead R-G3): the
+    fixture process is the incident delivery owner (as the bot scheduler is)."""
     if _inc(svc) is not None:
         svc.incidents._mono = lambda: clock().timestamp()
+        svc.claim_incident_owner()
     return svc
 
 
@@ -379,11 +381,10 @@ def _sched(svc):
 
 def _persist(svc):
     """B10 lead N5b (4): with no loop attached an admission is in memory only; start() saves
-    every not-yet-durable item first (then the drain is stopped again)."""
-    async def go():
-        svc.start_incident_delivery()
-        await svc.stop_incident_delivery()
-    run(go())
+    every not-yet-durable item first. B11 (lead R-G4): stop() now SEALS the instance (the
+    process is ending), so a fixture that keeps using it persists with the owner's own save
+    (the same writer start() calls; no loop attached = the owner thread) instead."""
+    svc.incidents._save()
 
 
 async def _flush(svc):
@@ -1609,7 +1610,7 @@ def test_b9_reload_clamps_the_persisted_due_time_to_900_s(tmp_path):
     assert DEGRADED_RATE in svc.incidents.causes                   # a > 900 s wait is visible
     path = tmp_path / "alert_incidents.json"
     raw = json.loads(path.read_text())
-    assert set(raw) == {"version", "items", "sinks"} and list(raw["sinks"]) == ["discord:risk"]
+    assert set(raw) == {"version", "items", "sinks", "notices"} and list(raw["sinks"]) == ["discord:risk"]
     entry = raw["sinks"]["discord:risk"]
     assert set(entry) == {"boot_id", "mono_deadline_ns", "wait_s", "not_before_at"} and entry["wait_s"] == 86400.0
     clock.advance(100)
@@ -1651,7 +1652,10 @@ def _write_store(path, text):
 
 
 def _doc(items, sinks=None):
-    return json.dumps({"version": 2, "items": items, "sinks": {} if sinks is None else sinks})
+    from stock_agent.incident_delivery import STORE_VERSION     # B11 Risk 1: v3 (required set)
+    # B11 Risk 5: v3 also carries the owed degraded notices (strict: the key is required)
+    return json.dumps({"version": STORE_VERSION, "items": items, "sinks": {} if sinks is None else sinks,
+                       "notices": []})
 
 
 def _good_item(**over):
@@ -1660,7 +1664,8 @@ def _good_item(**over):
     d = {"id": "alrt-0000000000000001", "key": _FKEY, "severity": "critical", "title": _FTITLE,
          "body": "one page", "channel_key": "risk", "telegram_mirror": None, "discord_done": False,
          "telegram_done": False, "created_at": "2026-12-04T15:00:00+00:00",
-         "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "identity": None}
+         "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "identity": None,
+         "required": None}         # B11 Risk 1: None = no destination was configured at admission
     d.update(over)
     return d
 
@@ -1682,12 +1687,17 @@ _BAD_ITEMS = [dict(id="alrt-1"), dict(key="ordinary-key"), dict(key="probe-stop:
               dict(created_at="2026-12-04T15:00:00+08:00"), dict(page_digest="ab"),
               dict(telegram_mirror=1), dict(telegram_mirror="yes"), dict(identity="ab"), dict(identity=1),
               dict(key="probe-stop:" + "a" * 128), dict(channel_key="x" * 65), dict(channel_key="r\u00e9"),
-              dict(title="\ud800"), dict(extra=1)]
+              dict(title="\ud800"), dict(extra=1),
+              # B11 Risk 1: the required destination set is exact
+              dict(required=[]), dict(required=[None, False]), dict(required=["risk", True]),
+              dict(required=["discord:risk", 1]), dict(required=["discord:risk", True, 1]),
+              dict(required="discord:risk"), dict(required=["telegram", True])]
 
 
 @pytest.mark.parametrize("text", [
     '{"version": 2, "items": [], "sinks": {}, "x": 1}', '{"version": 2, "items": []}',
     '{"version": 1, "items": [], "sinks": {}}', '{"version": true, "items": [], "sinks": {}}',
+    '{"version": 2, "items": [], "sinks": {}}',          # B11 Risk 1: the B10 v2 layout (unreleased)
     "[]", "not json", '{"version": 2, "version": 2, "items": [], "sinks": {}}',
     '{"version": 2, "items": [NaN], "sinks": {}}',
     "BIG", "DUPITEM", "TOOMANY", *[f"ITEM{i}" for i in range(len(_BAD_ITEMS))]])
@@ -1981,8 +1991,20 @@ def test_b9_only_a_known_not_sent_probe_failure_stays_outside_the_family(world, 
     elif "frame was handed" in body:                   # the ratified q7b receipt (risk on df08ece (6))
         assert body == eng._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
                                      observed="buy_failed_after_handoff"), body
+        assert handed() is True                        # Risk 7 (B11): definite only on exactly True
+    elif kind != "rejected" and handed is not None and not _hook_is_false(handed):
+        # Risk 7 (B11, lead ruling): a raising hook keeps the latch, worded as a POSSIBLE handoff
+        assert body == eng._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
+                                     observed="buy_failed_after_possible_handoff"), body
     else:
         assert body.endswith(PROBE_STOP_UNVERIFIED), body
+
+
+def _hook_is_false(handed):
+    try:
+        return handed() is False
+    except Exception:  # noqa: BLE001 - a raising hook is not False
+        return False
 
 
 def _send_sched(handed, boom):
@@ -2262,11 +2284,13 @@ def test_b9_risk_e_an_unsupported_family_page_is_admitted_by_the_incident_path(t
 def test_b9_risk_b_the_degraded_causes_are_a_fixed_set():
     import stock_agent.incident_delivery as m
     # B10 lead N7 / P3: the closed set and its display priority (test-pinned)
-    assert m.CAUSE_ORDER == (m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK,
-                             m.DEGRADED_FULL, m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
-    assert m.DEGRADED_CAUSES == set(m.CAUSE_ORDER) and len(m.CAUSE_ORDER) == 8
+    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_WRITE,
+                             m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_REFUSED,
+                             m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
+    # B11: + NOT_OWNER / STOPPED (lead R-G3 / R-G4) and REFUSED (Risk 4) = 11
+    assert m.DEGRADED_CAUSES == set(m.CAUSE_ORDER) and len(m.CAUSE_ORDER) == 11
     assert set(m.NOTICE_TEXT) == {m.DEGRADED_FULL, m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_RATE,
-                                  m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET}       # fixed texts only
+                                  m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_REFUSED}  # fixed texts only
 
 
 def test_b9_risk_a_enqueue_filtering_leaves_every_real_producer_body_unchanged(tmp_path):

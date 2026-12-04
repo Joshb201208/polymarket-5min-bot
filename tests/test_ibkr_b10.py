@@ -359,7 +359,10 @@ time.sleep(float(sys.argv[2]))
 """
 
 
-def test_b10_n6_a_second_process_holding_the_lock_bounds_the_save_and_keeps_the_page(tmp_path):
+def test_b10_n6_a_second_process_holding_the_old_lock_file_never_delays_the_owners_save(tmp_path):
+    """B11 (lead R-G3): the merge lock is deleted; the single owner (agent.lock) is the only
+    writer. A process holding the old ``alert_incidents.lock`` never bounds or fails the save.
+    (B10: the save waited FLOCK_LOOP_BOUND_S, failed with WRITE and kept the page.)"""
     m = _inc_mod()
     clock = _Clock()
     svc = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)
@@ -374,24 +377,35 @@ def test_b10_n6_a_second_process_holding_the_lock_bounds_the_save_and_keeps_the_
     finally:
         p.kill()
         p.wait()
-    assert ok is False and m.FLOCK_LOOP_BOUND_S <= dt < m.FLOCK_LOOP_BOUND_S + 0.4, dt
-    assert m.DEGRADED_WRITE in svc.incidents.causes and svc.incidents.items     # kept in memory
-    assert svc.incidents._save() is True and m.DEGRADED_WRITE not in svc.incidents.causes
-    assert len(_ids(tmp_path)) == 1
+    assert ok is True and dt < 0.4, dt
+    assert m.DEGRADED_WRITE not in svc.incidents.causes and len(_ids(tmp_path)) == 1
 
 
-def test_b10_n6_union_merge_keeps_another_processes_pending_page(tmp_path):
+def test_b10_n6_a_non_owner_never_reads_writes_or_sends_and_never_clobbers_the_owner(tmp_path):
+    """B11 (lead R-G3): no union merge. A second instance on the same DATA_DIR that is not the
+    owner (the operator CLI on an offline verb) REFUSES (NOT_OWNER) and never touches the
+    store. (B10: both instances merged their items into one file.)"""
+    from stock_agent.alerts import AlertService
+    from stock_agent.config import Config
+    m = _inc_mod()
     clock = _Clock()
     a = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)
-    b = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)            # the operator CLI, same DATA_DIR
     a.alert("critical", _FTITLE, "bot page", key=_FKEY)
     _persist(a)
-    b.alert("critical", "IBKR: write interlock", "operator page", key="ibkr:write-interlock")
-    _persist(b)
+    before = (tmp_path / "alert_incidents.json").read_bytes()
+    cfg = Config()
+    cfg.DATA_DIR = tmp_path
+    sink_b = _Sink([True])
+    b = AlertService(cfg, discord=sink_b, telegram=_NoTg(), outbox_path=tmp_path / "outbox.json", clock=clock)
+    assert b.incidents.is_owner is False
+    assert not b.alert("critical", "IBKR: write interlock", "operator page", key="ibkr:write-interlock")
+    assert m.DEGRADED_NOT_OWNER in b.incidents.causes and b.incidents.items == []
+    assert b.incidents._save() is False
+    run(b.incidents.drain())
+    assert sink_b.calls == [] and (tmp_path / "alert_incidents.json").read_bytes() == before
     a.alert("critical", _FTITLE, "second bot page", key="probe-stop:sa-probe-000000000002")
     _persist(a)
-    bodies = sorted(d["body"] for d in _store(tmp_path)["items"])
-    assert bodies == ["bot page", "operator page", "second bot page"]          # nobody clobbered
+    assert sorted(d["body"] for d in _store(tmp_path)["items"]) == ["bot page", "second bot page"]
 
 
 def test_b10_n6_a_retired_page_is_not_resurrected_by_the_merge(tmp_path):
@@ -406,14 +420,18 @@ def test_b10_n6_a_retired_page_is_not_resurrected_by_the_merge(tmp_path):
     assert _ids(tmp_path) == []
 
 
-def test_b10_p6_the_retired_id_set_is_bounded(tmp_path):
+def test_b10_p6_the_retired_set_merge_lock_and_adoption_are_gone(tmp_path):
+    """B11 (lead R-G3): the retired-id set (B10 P6 bound), the merge, the adoption and the store
+    lock are deleted; a save never creates the old lock file."""
     m = _inc_mod()
+    for name in ("RETIRED_BOUND", "FLOCK_LOOP_BOUND_S"):
+        assert not hasattr(m, name), name
     svc = _svc2(tmp_path, _Sink([False]), _NoTg(), _Clock())
-    inc = svc.incidents
-    for i in range(m.RETIRED_BOUND + 100):
-        inc._remember_retired(f"alrt-{i:016x}")
-    assert len(inc._retired) == len(inc._retired_set) == m.RETIRED_BOUND
-    assert "alrt-0000000000000000" not in inc._retired_set and f"alrt-{m.RETIRED_BOUND + 99:016x}" in inc._retired_set
+    for name in ("_retired", "_retired_set", "_remember_retired", "_merge", "_adopt", "_flock", "lock_path"):
+        assert not hasattr(svc.incidents, name), name
+    svc.alert("critical", _FTITLE, "one page", key=_FKEY)
+    assert svc.incidents._save() is True
+    assert not (tmp_path / "alert_incidents.lock").exists()
 
 
 # ================================================================ N1 / S-B9-1 / Risk 5: writer = reader
@@ -613,7 +631,7 @@ def test_b10_p1b_a_malformed_sink_section_keeps_the_items_with_the_store_cause(t
     m = _inc_mod()
     from tests.test_ibkr_b7 import _good_item
     p = tmp_path / "alert_incidents.json"
-    p.write_text(json.dumps({"version": m.STORE_VERSION, "items": [_good_item()], "sinks": sinks}))
+    p.write_text(json.dumps({"version": m.STORE_VERSION, "items": [_good_item()], "sinks": sinks, "notices": []}))
     os.chmod(p, 0o600)
     svc = _svc2(tmp_path, _Sink([False]), _NoTg(), _Clock())
     assert len(svc.incidents.items) == 1 and m.DEGRADED_STORE in svc.incidents.causes
@@ -796,7 +814,7 @@ def test_b10_risk4_stop_is_bounded_with_an_indefinitely_resistant_child(tmp_path
         for t in asyncio.all_tasks(loop):
             t.cancel()
         loop.close()
-    assert took["dt"] <= m.STOP_BOUND_S + m.FLOCK_LOOP_BOUND_S + 0.5, took
+    assert took["dt"] <= m.STOP_BOUND_S + 0.5, took        # B11 R-G3: no store lock wait any more
     assert _ids(tmp_path) == [svc.incidents.items[0].event.event_id]       # persisted before returning
 
 
@@ -1040,8 +1058,9 @@ def test_b10_s5_rate_stays_active_while_full_clears(tmp_path):
 
 def test_b10_p3_the_cause_priority_is_pinned():
     m = _inc_mod()
-    assert m.CAUSE_ORDER == (m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK,
-                             m.DEGRADED_FULL, m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
+    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_WRITE,
+                             m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_REFUSED,
+                             m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
 
 
 def test_b10_store_cause_is_sticky_and_a_rejected_store_keeps_early_pages(tmp_path):
@@ -1080,6 +1099,8 @@ def test_b10_p1_two_channel_keys_on_one_destination_share_one_route_state(tmp_pa
 # ================================================================ N6 / S-B9-4b: the operator CLI
 
 def test_b10_s4b_the_operator_runs_a_bounded_incident_pass_and_counts_incidents(tmp_path, monkeypatch):
+    """B11 (lead R-G3 / R-G4, risk T1): only a CONNECTING verb (agent.lock held, the incident
+    owner) runs the bounded pass and then seals; the offline-verb variant is pinned below."""
     from stock_agent import ibkr_operator as op
     clock = _Clock()
     sink = _Sink([False])
@@ -1089,15 +1110,35 @@ def test_b10_s4b_the_operator_runs_a_bounded_incident_pass_and_counts_incidents(
         say("critical", "IBKR: write interlock", "interlock page", "ibkr:write-interlock")
         return 3, {"refused": True}
     monkeypatch.setattr(op, "_act", act)
-    args = types.SimpleNamespace(action=sorted(op.OFFLINE)[0])
+    args = types.SimpleNamespace(action=sorted(op.CONNECTING)[0])
     box = {}
 
     def say(level, title, text, key=None, **kw):
         svc.alert(level, title, text, key=key, **kw)
-    code, _ = run(op._run(types.SimpleNamespace(), args, "tester", "DU0000001", say, svc, box))
+    async def aclose():
+        return None
+    code, _ = run(op._run(types.SimpleNamespace(aclose=aclose), args, "tester", "DU0000001", say, svc, box))
     assert code == 3 and sink.calls == ["interlock page"]             # the pass ran (a refusal too)
     assert box["alerts_pending"] == len(svc.outbox) + 1                # the incident is counted
+    assert box["incident_delivery"]["sealed"] is True and box["incident_delivery"]["final_save"] is True
     assert [d["body"] for d in _store(tmp_path)["items"]] == ["interlock page"]
+
+
+def test_b10_s4b_an_offline_verb_runs_no_incident_pass(tmp_path, monkeypatch):
+    """B11 (lead R-G3: the operator shared drain is deleted): an offline verb never drains."""
+    from stock_agent import ibkr_operator as op
+    sink = _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), _Clock())
+
+    async def act(client, args, by, account, say):
+        return 0, {"ok": True}
+    monkeypatch.setattr(op, "_act", act)
+    svc.alert("critical", "IBKR: write interlock", "interlock page", key="ibkr:write-interlock")
+    box = {}
+    code, _ = run(op._run(types.SimpleNamespace(), types.SimpleNamespace(action=sorted(op.OFFLINE)[0]), "tester",
+                          "DU0000001", lambda *a, **k: None, svc, box))
+    assert code == 0 and sink.calls == [] and box["incident_delivery"]["owner"] is False
+    assert not svc.incidents.sealed
 
 
 # ================================================================ M4c: the three scheduler reset sites
