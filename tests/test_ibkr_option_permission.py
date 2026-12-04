@@ -19,6 +19,7 @@ import pytest
 from stock_agent.broker import BrokerError
 from tests.fakes import ET
 from tests.fakes.ibkr import FakeGateway, FakeIbkr, client_kwargs, write_gateway_marker
+from tests._preview_seam import previews_reenabled  # noqa: F401
 
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
 
@@ -145,6 +146,7 @@ def test_attested_level_grants_by_the_ibkr_chart_and_a_preview_never_upgrades(wo
     assert gw.orders == {} and alerts == []
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_clean_preview_is_permitted_and_transmits_nothing(world, gw, monkeypatch):
     b, alerts = make(world, gw, monkeypatch, level=3)
 
@@ -155,6 +157,7 @@ def test_clean_preview_is_permitted_and_transmits_nothing(world, gw, monkeypatch
     assert gw.orders == {} and gw.positions == {} and alerts == []
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 # -------------------------------------------------------- negative evidence: preview refusal
 def test_preview_permission_refusal_turns_the_family_dark_with_one_alert(world, gw, monkeypatch):
     b, alerts = make(world, gw, monkeypatch, level=3)
@@ -174,6 +177,7 @@ def test_preview_permission_refusal_turns_the_family_dark_with_one_alert(world, 
     assert gw.orders == {}
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_dark_latch_survives_a_restart(world, gw, monkeypatch):
     b, alerts = make(world, gw, monkeypatch, level=3)
     gw.behaviour.options_level = 2
@@ -222,6 +226,7 @@ def _cleared_then_submitted(world, gw, b, cid):
     run(go())
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_real_order_permission_rejection_turns_the_family_dark(world, gw, monkeypatch):
     b, alerts = make(world, gw, monkeypatch, level=3)
     _cleared_then_submitted(world, gw, b, "sa-pp-10")
@@ -231,6 +236,7 @@ def test_real_order_permission_rejection_turns_the_family_dark(world, gw, monkey
     assert [a[0] for a in alerts] == [CREDIT]
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_late_async_permission_rejection_on_a_working_order_is_caught(world, gw, monkeypatch):
     b, alerts = make(world, gw, monkeypatch, level=3)
 
@@ -262,6 +268,7 @@ def test_rejection_of_an_unrecorded_order_darkens_all_option_opens(world, gw, mo
     assert len(alerts) == 1
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_closing_a_held_spread_is_never_gated_by_a_dark_family(world, gw, monkeypatch):
     from stock_agent.options_exec import close_legs, open_legs, order_body
 

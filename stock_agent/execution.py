@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 # unit P: the probe ref while (and only while) its own fill-protection lane runs
 _PROBE_STOP_LANE: contextvars.ContextVar[str | None] = contextvars.ContextVar("probe_stop_lane", default=None)
+# risk on bca40e6 (6): the exact stop price the engine granted the lane (rounded once, here)
+_PROBE_STOP_GRANT: contextvars.ContextVar[float | None] = contextvars.ContextVar("probe_stop_grant", default=None)
 _OCC_LEN = 15  # option symbols are longer than any equity ticker plus date/strike
 
 
@@ -322,6 +324,23 @@ class ExecutionEngine:
         self._last_atr[symbol] = (atr, dist)
         return dist
 
+    async def _probe_stop_grant(self, it: OrderIntent, fill_price: float | None) -> float:
+        """Risk on bca40e6 (6): the probe's one stop price, decided by the engine before the
+        lane opens, from the broker-reported fill price of the probe BUY and the ordinary stop
+        policy (``_stop_price_for``), rounded to the tick ONCE (``round_price``); the lane
+        admits exactly this price. Recorded durably (``exec.probe_stop_grant.<ref>``) before
+        the lane opens; a failed record = no grant (nothing can spend the slot)."""
+        if fill_price is None or not float(fill_price) > 0:
+            raise ExecutionError("no broker fill price for the probe: no stop grant")
+        grant = round_price(await self._stop_price_for(it.symbol, float(fill_price)))
+        if not grant > 0:
+            raise ExecutionError("the probe stop grant is not positive")
+        self._kv_set(self.PROBE_GRANT_KEY + str(it.client_order_id),
+                     {"at": self.now().isoformat(), "symbol": it.symbol, "fill": str(fill_price), "stop": str(grant)})
+        return grant
+
+    PROBE_GRANT_KEY = "exec.probe_stop_grant."
+
     async def _stop_price_for(self, symbol: str, price: float) -> float:
         from stock_agent.risk_manager import stop_price
 
@@ -566,10 +585,14 @@ class ExecutionEngine:
             probe = it.origin == self.PROBE_ORIGIN
             lane_cm = getattr(self.broker, "probe_stop_lane", None) if probe else None
             tok = _PROBE_STOP_LANE.set(it.client_order_id if probe else None)
+            gtok = _PROBE_STOP_GRANT.set(None)
             try:
                 if lane_cm is not None:
                     try:
-                        cm = lane_cm(it.client_order_id)
+                        # risk on bca40e6 (6): the engine's grant, decided BEFORE the lane opens
+                        grant = await self._probe_stop_grant(it, price)
+                        _PROBE_STOP_GRANT.set(grant)
+                        cm = lane_cm(it.client_order_id, stop_price=grant)
                         cm.__enter__()
                     except Exception as e:  # noqa: BLE001 - refused (latched): no stop is attempted
                         await self.alert("critical", f"{it.symbol}: IBKR probe stop lane refused",
@@ -583,8 +606,11 @@ class ExecutionEngine:
                         finally:
                             cm.__exit__(None, None, None)
                 else:
+                    if probe:                # a broker without a lane: the same single granted price
+                        _PROBE_STOP_GRANT.set(await self._probe_stop_grant(it, price))
                     await self._protect_symbol(it.symbol, fill_price=price)
             finally:
+                _PROBE_STOP_GRANT.reset(gtok)
                 _PROBE_STOP_LANE.reset(tok)
             self._journal_entry_fill(it, filled, price, order.id)
         return ExecResult(it.intent_id, it.symbol, status, filled, price, order.status, order.id, code=code)
@@ -1124,13 +1150,18 @@ class ExecutionEngine:
                 return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"
+        # risk on bca40e6 (5): the sticky all-writes latch FIRST (in memory, then durable),
+        # then the best-effort invalidation, freeze and page: none of them can delay it
+        self._hold_all_writes(ref, why)
         try:                                   # risk (c): an adverse re-check kills a stored proof
             self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
                                                       "epoch": None, "failed": why})
         except Exception:  # noqa: BLE001 - the freeze below holds entries
             logger.exception("probe proof invalidation not saved")
-        self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
-        self._hold_all_writes(ref, why)
+        try:
+            self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
+        except Exception:  # noqa: BLE001 - every write is already latched; the page still goes
+            logger.exception("probe entry freeze not saved")
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
                          f"{symbol}: IBKR probe outcome not verified",
                          f"Probe {ref}: {why}. New entries are paused. {PROBE_STAFFED_TEXT}",
@@ -2218,6 +2249,10 @@ class ExecutionEngine:
                 price = _f(stops[0].stop_price)
             elif meta is not None and meta.stop_price is not None and fill_price is None:
                 price = await self._split_adjusted(sym, pos, float(meta.stop_price))
+        if _PROBE_STOP_LANE.get():           # risk (6): inside the lane only the engine's grant
+            price = _PROBE_STOP_GRANT.get()
+            if price is None:
+                raise ExecutionError("the probe stop lane has no grant")
         if price is None:
             ref = fill_price or _f(pos.current_price)
             if ref <= 0:

@@ -345,7 +345,9 @@ async def _restarted(ib, c):
     from stock_agent.ibkr.client import IbkrClient
     from tests.test_ibkr_equity import skip_clock
 
-    stop = next(t for t in ib.trades() if getattr(t.order, "orderRef", "").endswith("-ps"))
+    from stock_agent.probe_policy import probe_stop_cid
+
+    stop = next(t for t in ib.trades() if getattr(t.order, "orderRef", "") == probe_stop_cid(c._probe_ref))
     c2 = IbkrClient(ib=ib, settings=c.settings, order_store=c.orders, fill_journal=c.fills, poll_s=0.01,
                     clock=lambda: ib.now)
     skip_clock(c2)

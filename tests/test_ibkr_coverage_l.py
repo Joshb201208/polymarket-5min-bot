@@ -51,6 +51,7 @@ from stock_agent.scheduler import StockAgentScheduler
 from tests.fakes import ET
 from tests.fakes.ibkr import FakeGateway, FakeIbkr, client_kwargs, sync_ibkr_config, write_gateway_marker
 from tests.options_support import main_config
+from tests._preview_seam import previews_reenabled  # noqa: F401
 
 SYNTHETIC_LIVE_ACCOUNT = "U0000001"
 SYNTHETIC_MISMATCH_ACCOUNT = "U0000002"
@@ -183,6 +184,7 @@ def test_ibkr_capabilities_enforce_live_money_rules() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 @pytest.mark.parametrize(
     ("allow_live", "pinned_account"),
     [

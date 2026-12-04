@@ -1,7 +1,7 @@
 """Hold-all-writes (design 4 Dec + Addendum 1, risk pre-ruling and clarifications).
 
 M: the write mutex. A: the operator verb. W: the wire fence (frame classifier + single-use
-order-frame tokens at the SDK's byte sink, the throttled queue drain too). B: strict
+exact rendered order frame of the one call in flight at the SDK's byte sink; nothing queued). B: strict
 self-escalation on the first failed probe-stop proof. P: Stage 1 monitor-only after the
 probe -- one initial protective stop through the trusted lane, nothing else.
 
@@ -94,31 +94,6 @@ def test_w_id_tables_match_the_pinned_sdk_source():
     ids.add(71)                                                   # startApi: msg = "71\0..."
     assert ids <= wire_fence.SDK_IDS, sorted(ids - wire_fence.SDK_IDS)
     assert wire_fence.ORDER_IDS <= ids and wire_fence.FORBIDDEN_IDS <= ids
-
-
-def test_w_place_order_field_positions_are_the_real_sdks():
-    """The token matcher's ib_async 2.1.0 placeOrder / cancelOrder positions, from real bytes."""
-    ib_async = pytest.importorskip("ib_async")
-    from ib_async.client import Client
-
-    from stock_agent.ibkr.client import IbkrClient as C
-
-    ib = ib_async.IB()
-    sent: list[bytes] = []
-    ib.client.conn = type("Conn", (), {"sendMsg": lambda self, m: sent.append(m), "isConnected": lambda self: True})()
-    ib.client.connState, ib.client._serverVersion = Client.CONNECTED, 176
-    o = ib_async.StopOrder("SELL", 1, 27.0, tif="GTC", account="U0000001", orderRef="sa-x", outsideRth=True)
-    k = ib_async.Stock("SPYX", "SMART", "USD")
-    k.conId = 756733
-    ib.client.placeOrder(7, k, o)
-    ib.client.cancelOrder(7, "")
-    f = sent[0][4:].split(b"\0")
-    assert (f[C._F_ID], f[C._F_CON], f[C._F_ACTION], f[C._F_QTY], f[C._F_TYPE], f[C._F_AUX], f[C._F_TIF],
-            f[C._F_ACCT], f[C._F_REF], f[C._F_RTH]) == (b"7", b"756733", b"SELL", b"1", b"STP", b"27.0", b"GTC",
-                                                         b"U0000001", b"sa-x", b"1")
-    assert wire_fence.classify(sent[0]) == ("order", 3) and wire_fence.classify(sent[1]) == ("order", 4)
-    assert sent[1][4:].split(b"\0")[:3] == [b"4", b"1", b"7"]
-    ib.client.connState = Client.DISCONNECTED
 
 
 # =============================================================== M: the write mutex
@@ -256,10 +231,16 @@ def _stop_req(cid, qty=1):
                position_intent="sell_to_close", client_order_id=cid)
 
 
-def _lane(c, ref):
-    """The trusted lane, or (on the pre-hold head, for fail-before) no lane at all."""
+def _lane(c, ref, stop_price=27.0):
+    """The trusted lane with the engine's grant (risk on bca40e6 (6): the exact stop price),
+    or (on the pre-hold head, for fail-before) no lane at all; on bca40e6 the lane had no
+    grant parameter."""
+    import inspect
+
     lane = getattr(c, "probe_stop_lane", None)
-    return lane(ref) if lane is not None else _nullctx()
+    if lane is None:
+        return _nullctx()
+    return lane(ref, stop_price=stop_price) if "stop_price" in inspect.signature(lane).parameters else lane(ref)
 
 
 def _ref(c):
@@ -401,20 +382,22 @@ def test_p_a_restarted_client_after_the_probe_sends_nothing(tmp_path):
     run(go())
 
 
-# =============================================================== W: tokens at the sink
+# =============================================================== W: the exact frame at the sink
 
 def _wire(c):
     sent: list[bytes] = []
     return sent, (lambda m: sent.append(m))
 
 
-def _armed_token(c, **kw):
-    tok = dict(kw, gen=c.session.connection_generation, probe=False, used=False, op="test")
-    c._wire_tokens.append(tok)
+def _inflight(c, frm, *, probe=False, op="submit", msg=3):
+    """The record ``_send_fenced`` holds for the ONE call in flight (frame = exact bytes)."""
+    tok = {"msg": msg, "frame": frm, "real": False, "op": op, "gen": c.session.connection_generation,
+           "probe": probe, "used": False, "handed": False}
+    c._wire_inflight = tok
     return tok
 
 
-def test_w_an_order_frame_without_its_exact_token_is_dropped_and_latches(tmp_path):
+def test_w_an_order_frame_with_no_call_in_flight_or_one_changed_byte_is_dropped_and_latches(tmp_path):
     from tests.test_ibkr_probe_send import _client
 
     async def go():
@@ -423,64 +406,57 @@ def test_w_an_order_frame_without_its_exact_token_is_dropped_and_latches(tmp_pat
             sent, send = _wire(c)
             assert c._wire_fence(HANDSHAKE, send) is not None or sent == [HANDSHAKE]
             assert c._wire_fence(frame(6, 2, 1, ""), send) is None and len(sent) == 2   # a read passes
-            base = dict(msg=3, ref="sa-x", con=756733, action="SELL", qty=__import__("decimal").Decimal(1),
-                        type="STP", lmt=None, aux=__import__("decimal").Decimal("27.0"), tif="GTC",
-                        acct="U0000001", rth=False, order_id=None)
-            _armed_token(c, **base)
             for bad in (place_frame(ref="sa-y"), place_frame(qty="2"), place_frame(action="BUY"),
                         place_frame(tif="DAY"), place_frame(rth="1"), place_frame(aux="26.0"),
-                        place_frame(con=1), place_frame(acct="U0000002")):
+                        place_frame(con=1), place_frame(acct="U0000002"), place_frame(order_id=8)):
                 c._all_writes_latch = None
                 c._post_probe_hold = c._interlock_hold = None
+                _inflight(c, place_frame())
                 c._wire_fence(bad, send)
                 assert len(sent) == 2 and _latch(c) is not None, bad
+            c._all_writes_latch = c._post_probe_hold = c._interlock_hold = None
+            c._wire_inflight = None
+            c._wire_fence(place_frame(), send)                       # exact bytes, but no call in flight
+            assert len(sent) == 2 and _latch(c) is not None
         finally:
             await c.aclose()
     run(go())
 
 
-def test_w_a_token_is_single_use_and_a_hold_before_the_drain_wins(tmp_path):
-    from decimal import Decimal
-
+def test_w_the_in_flight_frame_passes_once_and_a_hold_before_it_wins(tmp_path):
     from tests.test_ibkr_probe_send import _client
 
     async def go():
         ib, c = await _client(tmp_path, stage=1, lot=0)
         try:
             sent, send = _wire(c)
-            base = dict(msg=3, ref="sa-x", con=756733, action="SELL", qty=Decimal(1), type="STP", lmt=None,
-                        aux=Decimal("27.0"), tif="GTC", acct="U0000001", rth=False, order_id=None)
-            _armed_token(c, **base)
+            t = _inflight(c, place_frame())
             c._wire_fence(place_frame(), send)
-            assert len(sent) == 1 and _latch(c) is None
-            c._wire_fence(place_frame(), send)                     # a replay: no token left
+            assert len(sent) == 1 and _latch(c) is None and t["handed"]
+            c._wire_fence(place_frame(), send)                     # a replay in the same call
             assert len(sent) == 1 and _latch(c) is not None
-            # a queued, reserved frame loses to an operator hold that lands before the drain
-            c2 = c
-            c2._all_writes_latch = c2._post_probe_hold = c2._interlock_hold = None
-            _armed_token(c2, **base)
-            wil.hold_all_writes(wil.interlock_path(c2.orders), by="operator", reason="pause")
-            c2._wire_fence(place_frame(), send)
-            assert len(sent) == 1 and _latch(c2) is not None
+            c._all_writes_latch = c._post_probe_hold = c._interlock_hold = None
+            _inflight(c, place_frame())
+            wil.hold_all_writes(wil.interlock_path(c.orders), by="operator", reason="pause")
+            c._wire_fence(place_frame(), send)
+            assert len(sent) == 1 and _latch(c) is not None
         finally:
             await c.aclose()
     run(go())
 
 
-def test_w_a_generation_change_voids_every_reservation(tmp_path):
-    from decimal import Decimal
-
+def test_w_a_generation_change_voids_the_call_in_flight(tmp_path):
     from tests.test_ibkr_probe_send import _client
 
     async def go():
         ib, c = await _client(tmp_path, stage=1, lot=0)
         try:
             sent, send = _wire(c)
-            _armed_token(c, msg=4, order_id=7)
+            t = _inflight(c, frame(4, 1, 7, ""), op="cancel", msg=4)
             c._on_generation_bump()
-            assert c._wire_tokens == []
-            _armed_token(c, msg=4, order_id=7, qty=Decimal(1))
-            c._wire_tokens[0]["gen"] -= 1                          # reserved on an older socket
+            assert t["used"] and c._wire_inflight is None
+            t = _inflight(c, frame(4, 1, 7, ""), op="cancel", msg=4)
+            t["gen"] -= 1                                          # rendered on an older socket
             c._wire_fence(frame(4, 1, 7, ""), send)
             assert sent == [] and _latch(c) is not None
         finally:
@@ -506,22 +482,16 @@ def test_w_forbidden_unknown_malformed_or_unreserved_frames_latch(tmp_path, msg)
 
 
 def test_w_after_the_probe_only_the_two_authorized_frames_pass(tmp_path):
-    """P2: at most the probe BUY and its one stop; a third reserved frame is still dropped."""
-    from decimal import Decimal
-
+    """P2: at most the probe BUY and its one stop; a third in-flight probe frame is dropped."""
     async def go():
         ib, c = await _probe(tmp_path)
         try:
             sent, send = _wire(c)
             c._probe_wire_left = 1                                 # the BUY's frame is already out
-            base = dict(msg=3, ref="sa-x", con=756733, action="SELL", qty=Decimal(1), type="STP", lmt=None,
-                        aux=Decimal("27.0"), tif="GTC", acct="U0000001", rth=False, order_id=None)
-            t = _armed_token(c, **base)
-            t["probe"] = True
+            _inflight(c, place_frame(), probe=True)
             c._wire_fence(place_frame(), send)
             assert len(sent) == 1
-            t = _armed_token(c, **base)
-            t["probe"] = True
+            _inflight(c, place_frame(), probe=True)
             c._wire_fence(place_frame(), send)
             assert len(sent) == 1 and _latch(c) is not None
         finally:
@@ -529,15 +499,12 @@ def test_w_after_the_probe_only_the_two_authorized_frames_pass(tmp_path):
     run(go())
 
 
-def test_w_a_non_probe_reservation_never_passes_after_the_probe(tmp_path):
-    from decimal import Decimal
-
+def test_w_a_non_probe_frame_never_passes_after_the_probe(tmp_path):
     async def go():
         ib, c = await _probe(tmp_path)
         try:
             sent, send = _wire(c)
-            _armed_token(c, msg=3, ref="sa-x", con=756733, action="SELL", qty=Decimal(1), type="STP", lmt=None,
-                         aux=Decimal("27.0"), tif="GTC", acct="U0000001", rth=False, order_id=None)
+            _inflight(c, place_frame())
             c._wire_fence(place_frame(), send)
             assert sent == [] and _latch(c) is not None
         finally:
@@ -625,8 +592,9 @@ def _engine(world, tmp_path, monkeypatch, **kw):
     in_lane = []
 
     @contextlib.contextmanager
-    def probe_stop_lane(ref):
+    def probe_stop_lane(ref, **kw):
         calls["lanes"].append(ref)
+        calls.setdefault("grants", []).append(kw.get("stop_price"))
         in_lane.append(ref)
         try:
             yield
@@ -657,7 +625,7 @@ def test_engine_the_probe_fill_protection_uses_the_trusted_lane_and_bound_cid(wo
 def test_engine_generic_protection_never_uses_the_lane(world, tmp_path, monkeypatch):
     """scheduler:2431's generic verify / ensure path builds the ordinary cid, outside the
     lane: at the adapter that is refused and latched (test_p_no_other_submitter_...)."""
-    from tests.test_ibkr_probe_lifecycle import _book
+    from tests.test_ibkr_probe_lifecycle import REF, _book
 
     eng, calls = _engine(world, tmp_path, monkeypatch)
     run(eng.run_ibkr_probe(_book))
@@ -666,7 +634,8 @@ def test_engine_generic_protection_never_uses_the_lane(world, tmp_path, monkeypa
     calls["stop_cids"].clear()
     run(eng.ensure_protection())
     assert calls["stop_cids"], "the generic path did not try to re-place (control)"
-    assert all(not cid.endswith("-ps") and lane == [] for cid, lane in calls["stop_cids"])
+    assert all(cid != probe_stop_cid(REF) and cid.startswith("sa-stop-SPYX-") and lane == []
+               for cid, lane in calls["stop_cids"])
 
 
 def test_engine_b_the_first_failed_proof_latches_every_write(world, tmp_path, monkeypatch):
@@ -782,16 +751,21 @@ def test_a_pending_probe_buy_cancel_is_denied_and_a_late_fill_sends_nothing(tmp_
 # =============================================================== W on the real SDK's queue
 
 def _real_sdk_client(c):
-    """A real ib_async 2.1.0 Client whose byte sink is the bot's wire fence, recording what
-    reaches the transport; throttled to one request per 0.2 s so frames queue in _msgQ."""
+    """A real ib_async 2.1.0 IB wired into the bot client ``c`` (``c.ib``: the exact-frame
+    renderer and ``_wire_required`` see the real SDK), its byte sink the bot's wire fence,
+    recording what reaches the transport. API ready, next order id 5; throttled to one
+    request per 0.2 s so a frame can be forced into ``_msgQ``."""
     ib_async = pytest.importorskip("ib_async")
 
     class Transport:
         def __init__(self):
             self.frames: list[bytes] = []
+            self.boom: BaseException | None = None
 
         def write(self, b):
             self.frames.append(bytes(b))
+            if self.boom is not None:
+                raise self.boom
 
         def write_eof(self):
             pass
@@ -802,9 +776,11 @@ def _real_sdk_client(c):
     rc, conn, t = ib.client, ib.client.conn, Transport()
     conn.transport = t
     rc.connState, rc._serverVersion = rc.CONNECTED, 176
+    rc._apiReady, rc._reqIdSeq = True, 5
     raw = conn.sendMsg
     conn.sendMsg = lambda b: c._wire_fence(b, raw)
     rc.MaxRequests, rc.RequestsInterval = 1, 0.2
+    c.ib = ib
     return ib_async, rc, t
 
 
@@ -812,55 +788,267 @@ def _ids(frames):
     return [wire_fence.classify(f)[1] for f in frames]
 
 
-def test_w_real_sdk_reserved_frames_drain_and_unreserved_ones_do_not(tmp_path):
+def _rs_k(ib_async, **kw):
+    k = ib_async.Stock("SPYX", "SMART", "USD")
+    k.conId = 756733
+    for a, v in kw.items():
+        setattr(k, a, v)
+    return k
+
+
+def _rs_o(ib_async, **kw):
+    o = ib_async.StopOrder("SELL", 1, 27.0, orderRef="sa-x-ps", tif="GTC", account="U0000001")
+    for a, v in kw.items():
+        setattr(o, a, v)
+    return o
+
+
+async def _rs(tmp_path, *, stage=2):
     from tests.test_ibkr_probe_send import _client
 
+    ib, c = await _client(tmp_path, stage=stage, lot=0)
+    lib, rc, t = _real_sdk_client(c)
+    rc.MaxRequests = 0                      # unthrottled unless a test says otherwise
+    return lib, c, rc, t
+
+
+async def _rs_close(c, rc):
+    rc.connState = rc.DISCONNECTED
+    await c.aclose()
+
+
+def test_w_real_sdk_the_rendered_frame_is_the_sdks_own_bytes_and_passes_once(tmp_path):
     async def go():
-        ib, c = await _client(tmp_path, stage=2, lot=0)
-        ib_async, rc, t = _real_sdk_client(c)
+        lib, c, rc, t = await _rs(tmp_path)
         try:
-            k = ib_async.Stock("SPYX", "SMART", "USD")
-            k.conId = 756733
-            o = ib_async.LimitOrder("BUY", 1, 30.0, orderRef="sa-0001", tif="DAY")
-            rc.reqCurrentTime()                                          # sent now
-            c._send_fenced("submit", rc.placeOrder, 5, k, o, token=c._order_token(k, o, order_id=5))
-            rc.reqPositions()                                            # queued read
-            assert len(rc._msgQ) == 2 and _ids(t.frames) == [49]
-            await asyncio_sleep(0.7)
-            assert _ids(t.frames) == [49, 3, 61] and _latch(c) is None
-            rc.cancelOrder(5, "")                                        # never reserved
-            await asyncio_sleep(0.5)
-            assert _ids(t.frames) == [49, 3, 61] and _latch(c) is not None
+            k, o = _rs_k(lib), _rs_o(lib)
+            seen = []
+            real_render = c._render_frame
+
+            def spy(tok):
+                out = real_render(tok)
+                seen.append(out)
+                return out
+            c._render_frame = spy
+            c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o))
+            assert o.orderId == 5 and _ids(t.frames) == [3] and _latch(c) is None
+            assert seen[0] == (t.frames[0], None), "the rendered frame is not the SDK's own bytes"
+            assert t.frames[0][4:].split(b"\0")[:3] == [b"3", b"5", b"756733"]
+            c._wire_fence(t.frames[0], t.write)                    # replayed bytes: nothing in flight
+            assert len(t.frames) == 1 and _latch(c) is not None
         finally:
-            rc.connState = rc.DISCONNECTED
-            await c.aclose()
+            await _rs_close(c, rc)
     run(go())
 
 
-def test_w_real_sdk_a_hold_landing_while_frames_queue_wins(tmp_path):
-    from tests.test_ibkr_probe_send import _client
+RS_ORDER_MUT = [("transmit", False), ("parentId", 9), ("ocaGroup", "g1"), ("ocaType", 1), ("outsideRth", True),
+                ("hidden", True), ("displaySize", 1), ("goodTillDate", "20261209 20:00:00"),
+                ("goodAfterTime", "20261209 15:00:00"), ("orderRef", "sa-y-ps"), ("account", "U0000002"),
+                ("tif", "DAY"), ("whatIf", True), ("lmtPrice", 26.5), ("auxPrice", 26.0), ("totalQuantity", 2),
+                ("action", "BUY"), ("orderType", "STP LMT"), ("faGroup", "g"), ("orderId", 6)]
+RS_CONTRACT_MUT = [("symbol", "SPYY"), ("exchange", "ARCA"), ("primaryExchange", "ARCA"), ("currency", "EUR"),
+                   ("secType", "OPT"), ("conId", 1)]
+
+
+@pytest.mark.parametrize("where,attr,val", [("order", a, v) for a, v in RS_ORDER_MUT]
+                         + [("contract", a, v) for a, v in RS_CONTRACT_MUT],
+                         ids=[f"order-{a}" for a, _ in RS_ORDER_MUT] + [f"contract-{a}" for a, _ in RS_CONTRACT_MUT])
+def test_w_real_sdk_one_field_changed_after_rendering_never_reaches_the_wire(tmp_path, where, attr, val):
+    """Risk on bca40e6 (1): the token is the whole immutable frame, the allocated order id
+    and every contract field included; a mutation between render and serialize is dropped,
+    latches every write, and the caller learns "delivery not provable"."""
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+
+            def mutate_then_place(k, o):
+                setattr(o if where == "order" else k, attr, val)
+                return rc.placeOrder(o.orderId, k, o)
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", mutate_then_place, k, o, token=c._order_token(k, o))
+            assert ei.value.kind == "unknown" and ei.value.uncertain
+            assert _ids(t.frames) == [] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_new_order_token_never_admits_a_modify_of_a_live_order_id(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+            c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o))
+            assert o.orderId == 5 and _ids(t.frames) == [3]
+            o2 = _rs_o(lib)                                          # a new order: id allocated = 6
+            with pytest.raises(BrokerError):
+                c._send_fenced("submit", lambda k, o: rc.placeOrder(5, k, o), k, o2, token=c._order_token(k, o2))
+            assert o2.orderId == 6 and _ids(t.frames) == [3] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_busy_sdk_queue_refuses_before_the_call_nothing_queued(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            rc.MaxRequests = 1
+            rc.reqCurrentTime()                                      # the throttle window is full
+            k, o = _rs_k(lib), _rs_o(lib)
+            called = []
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", lambda *a: called.append(a), k, o, token=c._order_token(k, o))
+            assert ei.value.kind == "guard" and not getattr(ei.value, "uncertain", False)
+            assert called == [] and _ids(t.frames) == [49] and len(rc._msgQ) == 0 and _latch(c) is None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_frame_forced_into_the_queue_is_unknown_and_its_later_drain_is_dropped(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+            rc.MaxRequests, rc.RequestsInterval = 1, 0.2
+
+            def queue_then_place(k, o):
+                rc.reqCurrentTime()                                  # fills the window inside the call
+                return c.ib.placeOrder(k, o)
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", queue_then_place, k, o, token=c._order_token(k, o))
+            assert ei.value.uncertain and _latch(c) is not None and len(rc._msgQ) == 1
+            await asyncio_sleep(0.6)                                 # the SDK drains it: the sink drops it
+            assert _ids(t.frames) == [49] and len(rc._msgQ) == 0
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_transport_raise_after_handoff_is_possibly_sent_never_replayed(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+            t.boom = OSError("synthetic transport")
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o))
+            assert ei.value.kind == "unknown" and ei.value.uncertain and "possibly sent" in str(ei.value)
+            assert _ids(t.frames) == [3] and _latch(c) is not None
+            t.boom = None
+            with pytest.raises(BrokerError):
+                c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o))
+            assert _ids(t.frames) == [3]
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_call_that_returns_without_emitting_is_unknown_and_latches(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", lambda *a: None, k, o, token=c._order_token(k, o))
+            assert ei.value.uncertain and t.frames == [] and _latch(c) is not None
+            assert c._wire_inflight is None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_a_generation_bump_inside_the_call_drops_the_frame(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k, o = _rs_k(lib), _rs_o(lib)
+
+            def bump_then_place(k, o):
+                c.session.connection_generation += 1
+                return c.ib.placeOrder(k, o)
+            with pytest.raises(BrokerError):
+                c._send_fenced("submit", bump_then_place, k, o, token=c._order_token(k, o))
+            assert t.frames == [] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_exact_cancel_and_exercise_frames(tmp_path):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            o = _rs_o(lib, orderId=7)
+            c._send_fenced("cancel", c.ib.cancelOrder, o, token=c._cancel_token(o))
+            assert _ids(t.frames) == [4] and t.frames[0][4:].split(b"\0")[:3] == [b"4", b"1", b"7"]
+            with pytest.raises(BrokerError):                          # a cancel of a different id
+                c._send_fenced("cancel", lambda o: rc.cancelOrder(8, ""), o, token=c._cancel_token(o))
+            assert _ids(t.frames) == [4] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+        lib, c, rc, t = await _rs(tmp_path / "x")
+        try:
+            opt = lib.Option("SPYX", "20261218", 30.0, "C", "SMART", currency="USD")
+            opt.conId = 1000001
+            args = (opt, 1, 1, "U0000001", 0)
+            c._send_fenced("exercise", c.ib.exerciseOptions, *args, token=c._exercise_token(*args))
+            assert _ids(t.frames) == [21] and _latch(c) is None
+            with pytest.raises(BrokerError):                          # quantity changed after rendering
+                c._send_fenced("exercise", lambda *a: c.ib.exerciseOptions(opt, 1, 2, "U0000001", 0), *args,
+                               token=c._exercise_token(*args))
+            assert _ids(t.frames) == [21] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+def test_w_real_sdk_an_unpinned_sdk_version_is_a_hook_gap_and_sends_nothing(tmp_path, monkeypatch):
+    import importlib.metadata as md
+
+    from stock_agent.ibkr import client as cmod
 
     async def go():
-        ib, c = await _client(tmp_path, stage=2, lot=0)
-        ib_async, rc, t = _real_sdk_client(c)
+        lib, c, rc, t = await _rs(tmp_path)
         try:
-            k = ib_async.Stock("SPYX", "SMART", "USD")
-            k.conId = 756733
-            rc.reqCurrentTime()
-            for i, ref in ((5, "sa-0001"), (6, "sa-0002")):
-                o = ib_async.LimitOrder("BUY", 1, 30.0, orderRef=ref, tif="DAY")
-                c._send_fenced("submit", rc.placeOrder, i, k, o, token=c._order_token(k, o, order_id=i))
-            c._send_fenced("cancel", rc.cancelOrder, 5, "", token={"msg": 4, "order_id": 5})
-            rc.reqPositions()
-            assert len(rc._msgQ) == 4
-            wil.hold_all_writes(wil.interlock_path(c.orders), by="operator", reason="pause")   # durable only
-            await asyncio_sleep(1.2)
-            assert _ids(t.frames) == [49, 61], "an order frame reached the transport after the hold"
-            assert _latch(c) is not None and len(rc._msgQ) == 0
+            real = md.version
+            monkeypatch.setattr(md, "version", lambda n: "2.1.1" if n == "ib_async" else real(n))
+            assert "2.1.1 is not the pinned 2.1.0" in (cmod.sdk_pin_why() or "")
+            assert "not the pinned 2.1.0" in (c._hook_gaps() or "")
+            k, o = _rs_k(lib), _rs_o(lib)
+            with pytest.raises(BrokerError) as ei:
+                c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o))
+            assert ei.value.kind == "guard" and t.frames == []
         finally:
-            rc.connState = rc.DISCONNECTED
-            await c.aclose()
+            await _rs_close(c, rc)
     run(go())
+
+
+def test_w_the_production_ib_and_any_subclass_or_wrapper_is_real(tmp_path):
+    """Lead (d): the fake-only path (no exact frame) is unreachable for a real SDK object."""
+    ib_async = pytest.importorskip("ib_async")
+    from types import SimpleNamespace
+
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.ibkr.ib_api import make_ib
+
+    class Sub(ib_async.IB):
+        pass
+    for ib in (make_ib(), Sub(), SimpleNamespace(client=ib_async.IB().client)):
+        c = IbkrClient.__new__(IbkrClient)
+        c.ib = ib
+        assert c._wire_required(), type(ib)
+
+
+def test_w_option_previews_are_off_in_this_release_at_every_stage(monkeypatch):
+    from stock_agent.ibkr import entry_fence
+    from stock_agent.ibkr import options_exec_ibkr as ox
+
+    for cap in (1, 2, 3):
+        monkeypatch.setattr(entry_fence, "STAGE_CAP", cap)
+        assert ox.option_preview_off(), cap
 
 
 async def asyncio_sleep(s):
@@ -899,4 +1087,181 @@ def test_graceful_close_under_held_is_far_inside_the_systemd_stop_budget(tmp_pat
         assert wil.all_writes_held(_rec(path))           # close never undoes a hold
         assert took < 10.0, took
         print(f"graceful-close[{how}]={took:.3f}s")
+    run(go())
+
+
+# ============================== security on bca40e6 (S-a): handed only at actual admission
+
+@pytest.mark.parametrize("how", ["operator_hold_before_the_fence", "sdk_raises_after_admission"])
+def test_s_a_the_probe_counts_as_handed_only_once_the_fence_admitted_it(tmp_path, how):
+    from tests.test_ibkr_entry_fence import _send
+    from tests.test_ibkr_probe_send import _armed, _quote
+
+    async def go():
+        ib, c = await _armed(tmp_path)
+        try:
+            n = len(ib.placed)
+            if how == "operator_hold_before_the_fence":
+                gate = c._socket_gate
+
+                def gate_then_hold(*a, **k):
+                    out = gate(*a, **k)
+                    wil.hold_all_writes(wil.interlock_path(c.orders), by="operator", reason="pause")
+                    return out
+                c._socket_gate = gate_then_hold
+            else:
+                def boom(*a, **k):
+                    raise OSError("synthetic SDK failure")
+                ib.placeOrder = boom
+            with pytest.raises(BrokerError if how == "operator_hold_before_the_fence" else OSError) as ei:
+                await _send(c, _quote(ib))
+            assert len(ib.placed) == n
+            if how == "operator_hold_before_the_fence":
+                assert ei.value.kind == "guard" and not ei.value.uncertain
+                assert c.probe_handed() is False, "a provably unsent probe was reported as handed"
+                assert getattr(c, "_post_probe_hold", None) is None or "probe send raised" not in c._post_probe_hold
+            else:
+                assert c.probe_handed() is True, "an admitted probe whose SDK call raised is not handed"
+                assert c._post_probe_hold is not None
+        finally:
+            await c.aclose()
+    run(go())
+
+
+# ============================== risk on bca40e6 (6): the engine's grant binds the one stop
+
+@pytest.mark.parametrize("bad", ["qty2", "buy", "price_1", "price_29_99", "price_45", "ext_hours", "no_grant"])
+def test_6_a_request_in_the_lane_that_is_not_the_grant_latches_spends_the_slot_and_sends_nothing(tmp_path, bad):
+    async def go():
+        ib, c = await _probe(tmp_path)
+        try:
+            ref = _ref(c)
+            cid = probe_stop_cid(ref)
+            r = {"qty2": _stop_req(cid, qty=2), "buy": req(side="buy", qty=1, type="stop", stop_price=27.0,
+                                                            time_in_force="gtc", position_intent="buy_to_open",
+                                                            client_order_id=cid),
+                 "price_1": req(side="sell", qty=1, type="stop", stop_price=1.0, time_in_force="gtc",
+                                position_intent="sell_to_close", client_order_id=cid),
+                 "price_29_99": req(side="sell", qty=1, type="stop", stop_price=29.99, time_in_force="gtc",
+                                    position_intent="sell_to_close", client_order_id=cid),
+                 "price_45": req(side="sell", qty=1, type="stop", stop_price=45.0, time_in_force="gtc",
+                                 position_intent="sell_to_close", client_order_id=cid),
+                 "ext_hours": req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
+                                  position_intent="sell_to_close", client_order_id=cid, extended_hours=True),
+                 "no_grant": _stop_req(cid)}[bad]
+            n, rec0 = len(ib.placed), c.orders.get(cid) if hasattr(c.orders, "get") else None
+            with _lane(c, ref, stop_price=None if bad == "no_grant" else 27.0):
+                with pytest.raises(BrokerError):
+                    await c.submit_order(r)
+                assert len(ib.placed) == n and _latch(c) is not None
+                with pytest.raises(BrokerError):                     # the exact stop: no retry
+                    await c.submit_order(_stop_req(cid))
+            assert len(ib.placed) == n
+            assert wil.all_writes_held(_rec(wil.interlock_path(c.orders)))
+            if rec0 is None and hasattr(c.orders, "get"):
+                assert c.orders.get(cid) is None, "a durable id-map row / release was written"
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_6_the_exact_granted_stop_passes_once(tmp_path):
+    async def go():
+        ib, c = await _probe(tmp_path)
+        try:
+            n = len(ib.placed)
+            with _lane(c, _ref(c), stop_price=27.0):
+                await c.submit_order(_stop_req(probe_stop_cid(_ref(c))))
+            assert len(ib.placed) == n + 1 and _latch(c) is None
+            cid = probe_stop_cid(_ref(c))
+            assert next(t for t in ib.trades() if t.order.orderRef == cid).order.auxPrice == 27.0
+        finally:
+            await c.aclose()
+    run(go())
+
+
+def test_6_the_engine_grants_the_policy_price_from_the_broker_fill_before_the_lane(world, tmp_path, monkeypatch):
+    from stock_agent.broker import round_price
+    from tests.test_ibkr_probe_lifecycle import REF, _book
+
+    eng, calls = _engine(world, tmp_path, monkeypatch)
+    run(eng.run_ibkr_probe(_book))
+    assert calls["lanes"] == [REF] and len(calls["grants"]) == 1
+    g = calls["grants"][0]
+    rec = eng._kv_get(eng.PROBE_GRANT_KEY + REF)
+    assert rec is not None and float(rec["stop"]) == g == round_price(g) and g > 0
+    assert run(eng._stop_price_for("SPYX", float(rec["fill"]))) == pytest.approx(g, abs=0.005)
+
+
+# ============================== lead scope ruling: own cancel under an ordinary HELD
+
+@pytest.mark.parametrize("state", ["ordinary_held", "all_writes", "post_probe"])
+def test_own_cancel_goes_under_an_ordinary_held_but_not_under_all_writes_or_post_probe(tmp_path, state):
+    from tests.test_ibkr_probe_send import _client
+
+    async def go():
+        ib, c = await _client(tmp_path, stage=2, lot=0)
+        try:
+            bo = await c.submit_order(req(qty=1, limit_price=30, client_order_id="sa-0001"))
+            path = wil.interlock_path(c.orders)
+            with wil.mutex(path):
+                rec, _ = wil.read_record(path)
+                extra = {} if state == "ordinary_held" else {"all_writes": True}
+                if state == "post_probe":
+                    extra["post_probe"] = True
+                wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], prior=rec["state"], **extra)
+            k = len(ib.cancelled)
+            if state == "ordinary_held":
+                await c.cancel_order(bo.id)
+                assert len(ib.cancelled) == k + 1 and _latch(c) is None
+                with pytest.raises(BrokerError):                     # a new order is still held
+                    await c.submit_order(req(qty=1, limit_price=30, client_order_id="sa-0002"))
+            else:
+                with pytest.raises(BrokerError):
+                    await c.cancel_order(bo.id)
+                assert len(ib.cancelled) == k and _latch(c) is not None
+        finally:
+            await c.aclose()
+    run(go())
+
+
+# ============================== security on bca40e6 (S-c): unset fields and exercise fields
+
+@pytest.mark.parametrize("attr,val", [("auxPrice", 1.0), ("lmtPrice", 1.0)])
+def test_s_c_an_unset_price_field_becoming_set_never_reaches_the_wire(tmp_path, attr, val):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            k = _rs_k(lib)
+            o = lib.LimitOrder("BUY", 1, 30.0, orderRef="sa-0001", tif="DAY", account="U0000001")
+            if attr == "lmtPrice":
+                o = _rs_o(lib)                                       # STP: lmtPrice unset
+
+            def set_then_place(k, o):
+                setattr(o, attr, val)
+                return rc.placeOrder(o.orderId, k, o)
+            with pytest.raises(BrokerError):
+                c._send_fenced("submit", set_then_place, k, o, token=c._order_token(k, o))
+            assert t.frames == [] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
+    run(go())
+
+
+@pytest.mark.parametrize("i,val", [(1, 2), (2, 2), (3, "U0000002"), (4, 1)], ids=["action", "qty", "account", "override"])
+def test_s_c_one_changed_exercise_field_never_reaches_the_wire(tmp_path, i, val):
+    async def go():
+        lib, c, rc, t = await _rs(tmp_path)
+        try:
+            opt = lib.Option("SPYX", "20261218", 30.0, "C", "SMART", currency="USD")
+            opt.conId = 1000001
+            args = (opt, 1, 1, "U0000001", 0)
+            bad = list(args)
+            bad[i] = val
+            with pytest.raises(BrokerError):
+                c._send_fenced("exercise", lambda *a: c.ib.exerciseOptions(*bad), *args,
+                               token=c._exercise_token(*args))
+            assert t.frames == [] and _latch(c) is not None
+        finally:
+            await _rs_close(c, rc)
     run(go())

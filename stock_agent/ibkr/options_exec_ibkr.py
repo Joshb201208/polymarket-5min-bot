@@ -116,10 +116,13 @@ def _dec(v: Any) -> Decimal | None:
 def option_preview_off() -> str | None:
     """Lead R2 (Friday ships Stage 1 only): ZERO order-shaped option socket calls. While the
     release cap is below stage 2, the what-if preview and the permission preview are hard
-    off (no whatIfOrderAsync, no contract build); the permission stays pending."""
+    off (no whatIfOrderAsync, no contract build); the permission stays pending.
+
+    Risk on bca40e6 (3), lead: the hold-all-writes head has no exact-frame lifecycle for a
+    what-if frame, so previews are OFF in this release at every stage."""
     if entry_fence.STAGE_CAP < 2:
         return f"option previews are off at release cap stage {entry_fence.STAGE_CAP}"
-    return None
+    return "option previews are not available in this release (hold-all-writes head)"
 
 class IbkrOptions:
     def __init__(self, ib: Any, *, account: str | Callable[[], str], client_id: int, store: SqliteOrderStore, journal: FillJournal,
@@ -448,8 +451,6 @@ class IbkrOptions:
             if err_contract is None or err_contract is contract or err_contract == contract:
                 errors.append((int(code), str(msg)))
 
-        # previews are order frames too: fenced first, one reserved what-if frame
-        self._fenced("what_if", lambda: None, token={"msg": 3, "what_if": True, "con": int(contract.conId or 0)})
         ev = getattr(self.ib, "errorEvent", None)
         if ev is not None:
             ev += on_error
@@ -595,11 +596,14 @@ class IbkrOptions:
         if self.write_gate is not None:  # M5 / risk (3): the final gate, no await before the instruction
             self.write_gate("exercise", risk_reducing=False)
         self._fenced("exercise", self.ib.exerciseOptions, contract, action, n, account, override,
-                     token={"msg": 21, "con": int(contract.conId or 0)})
+                     token=self._exercise_token(contract, action, n, account, override))
 
-    def _order_token(self, contract: Any, order: Any) -> dict[str, Any] | None:
-        make = getattr(self._client, "_order_token", None) if self._client is not None else None
-        return make(contract, order) if make is not None else None
+    def _order_token(self, contract: Any, order: Any) -> dict[str, Any]:
+        return {"msg": 3, "spec": ("placeOrder", contract, order)}      # rendered exactly at the fence
+
+    @staticmethod
+    def _exercise_token(contract: Any, action: Any, qty: Any, account: Any, override: Any) -> dict[str, Any]:
+        return {"msg": 21, "spec": ("exerciseOptions", contract, action, qty, account, override)}
 
     def _fenced(self, op: str, fn: Callable[..., Any], *args: Any, token: dict[str, Any] | None = None) -> Any:
         """Through the client's write fence (wired by ``make_options_execution`` for every
@@ -624,7 +628,6 @@ class IbkrOptions:
         self._refuse_dark_route(str(contract.exchange), "what_if")
         order.whatIf = True
         assert order.whatIf is True
-        self._fenced("what_if", lambda: None, token={"msg": 3, "what_if": True, "con": int(contract.conId or 0)})
         st = await self.ib.whatIfOrderAsync(contract, order)
         if st is None:
             raise BrokerError("bad_response", "no what-if answer", method="what_if", path="ibkr")

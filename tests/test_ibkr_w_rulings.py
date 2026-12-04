@@ -76,7 +76,7 @@ def test_w3_two_clients_with_stale_id_checks_cannot_duplicate_one_buy(tmp_path):
             # risk (3): the order gate now uses _release_held()'s RESULT (c2 does not own the
             # record, so it would refuse first); bypassed here only to reach the store guard
             c2._release_held = lambda: None
-            c2._fence_why = lambda: (None, False)   # hold-all-writes: the send fence, same bypass
+            c2._fence_why = lambda **_: (None, False)   # hold-all-writes: the send fence, same bypass
             await c2.get_account()
             for c in (c1, c2):
                 get = c.get_order_by_client_id

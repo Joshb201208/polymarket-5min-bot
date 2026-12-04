@@ -15,6 +15,7 @@ from stock_agent.ibkr.orders_store import SqliteOrderStore
 from tests.fakes.clock import SimClock
 from tests.ibkr_fee_cert import ready_for_opens
 from tests.fakes.ibkr import FakeGateway, FakeIbkr
+from tests._preview_seam import previews_reenabled  # noqa: F401
 
 EXP = date(2026, 12, 18)
 P50, P45 = "AAA261218P00050000", "AAA261218P00045000"
@@ -113,6 +114,7 @@ def test_exercise_and_lapse_use_the_long_position(world):
     assert len(gw.exercise_requests) == 2
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_what_if_never_transmits(world):
     gw, ib, opts = world
     r = run(opts.what_if(body(OPEN_CREDIT, -1.05, "sa-wi")))

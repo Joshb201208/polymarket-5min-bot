@@ -219,7 +219,7 @@ async def _probe_with_stop(tmp_path):
     from stock_agent.probe_policy import probe_stop_cid
 
     ib, c = await _filled_probe(tmp_path)
-    with c.probe_stop_lane(c._probe_ref):   # unit P: the trusted lane and the bound stop id
+    with c.probe_stop_lane(c._probe_ref, stop_price=27.0):   # unit P: the lane, its grant, the bound id
         bo = await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
                                       position_intent="sell_to_close", client_order_id=probe_stop_cid(c._probe_ref)))
     assert await c.verify_probe_stop("SPYX", 27) is None
@@ -379,7 +379,8 @@ def test_r2_stage_1_option_previews_never_reach_the_socket(monkeypatch):
     run(go())
     assert sent == []
     monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)
-    assert ox.option_preview_off() is None
+    # intentional contract change (risk on bca40e6 (3)): previews are off at every stage now
+    assert "not available in this release" in (ox.option_preview_off() or "")
 
 
 # ================================================================ R4: relied-on events attached

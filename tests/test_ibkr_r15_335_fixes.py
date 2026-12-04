@@ -43,8 +43,11 @@ def _state(c):
     return None if rec is None else rec
 
 
-def _stop(ib):
-    return next(t for t in ib.trades() if t.order.orderRef.endswith("-ps"))   # unit P: the bound stop id
+def _stop(ib, c):
+    from stock_agent.probe_policy import probe_stop_cid
+
+    ref = probe_stop_cid(c._probe_ref)                  # unit P: exactly the bound stop id
+    return next(t for t in ib.trades() if t.order.orderRef == ref)
 
 
 def _new_client(ib, c):
@@ -63,7 +66,7 @@ def test_1_a_new_client_after_the_probe_holds_every_write_own_cancels_too(tmp_pa
     cancel of the stop. 'none': no loss at all, a plain restart after the probe holds too."""
     async def go():
         ib, c = await _probe_with_stop(tmp_path)
-        stop = _stop(ib)
+        stop = _stop(ib, c)
         if loss == "1100":
             ib.errorEvent.emit(-1, 1100, "connectivity lost (synthetic)", None)
             await asyncio.sleep(0)

@@ -9,6 +9,7 @@ import pytest
 
 from stock_agent.broker import BrokerError
 from tests.test_ibkr_options_exec import CLOSE_CREDIT, OPEN_CREDIT, body, world  # noqa: F401
+from tests._preview_seam import previews_reenabled  # noqa: F401
 
 FP, EPOCH = "0123456789ab", "ep-000000000001"
 
@@ -31,6 +32,7 @@ def seam(world):  # noqa: F811
     return gw, ib, opts, alerts, level
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_attested_level_grants_and_preview_never_transmits(seam):
     gw, ib, opts, alerts, _ = seam
     st = run(opts.option_open_permission("credit_vertical", minimum_level=3, body=body(OPEN_CREDIT, -1.05, "sa-p1")))
@@ -55,6 +57,7 @@ def test_level_below_minimum_is_denied_without_latching(seam):
     assert opts.option_permission_state() == {} and not alerts
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_preview_permission_refusal_latches_dark_with_one_alert(seam):
     gw, ib, opts, alerts, _ = seam
     gw.behaviour.options_level = 2  # the account really lacks level 3
@@ -112,6 +115,7 @@ def test_client_seam_is_pending_until_the_book_epoch_is_bound(tmp_path, world): 
     assert b.option_permission_state() == {}
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 def test_ambiguous_preview_backs_off_until_the_next_session_day(seam):
     gw, ib, opts, alerts, _ = seam
     fam, _need = gw.option_strategy(*_built(opts, OPEN_CREDIT))

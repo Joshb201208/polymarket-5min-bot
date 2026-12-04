@@ -20,6 +20,7 @@ from stock_agent.state_store import StateStore
 from tests.fakes.ibkr import Event, FakeGateway, FakeIbkr, IbkrBehaviour, write_gateway_marker
 from tests.fakes.world import PLACEHOLDER_CREDENTIALS
 from tests.test_options_desk_production_scan import _approve
+from tests._preview_seam import previews_reenabled  # noqa: F401
 
 _real_sleep = asyncio.sleep
 
@@ -111,6 +112,7 @@ def _seed_index(gateway):
     return legs
 
 
+@pytest.mark.usefixtures("previews_reenabled")   # previews are off in this release; mechanics only
 @pytest.mark.parametrize(("realtime_options", "attested", "actual_level"), [
     (True, True, 3), (False, True, 3), (True, False, 3), (True, True, 2),
 ], ids=["realtime-attested", "no-opra", "unattested", "what-if-denied"])

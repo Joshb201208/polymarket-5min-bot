@@ -167,7 +167,7 @@ async def _probe_with_stop(tmp_path):
     from stock_agent.probe_policy import probe_stop_cid
 
     ib, c = await _filled_probe(tmp_path)
-    with c.probe_stop_lane(c._probe_ref):   # unit P: the trusted lane and the bound stop id
+    with c.probe_stop_lane(c._probe_ref, stop_price=27.0):   # unit P: the lane, its grant, the bound id
         await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
                                  position_intent="sell_to_close", client_order_id=probe_stop_cid(c._probe_ref)))
     assert await c.verify_probe_stop("SPYX", 27) is None
