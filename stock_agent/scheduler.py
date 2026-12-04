@@ -2059,7 +2059,21 @@ class StockAgentScheduler:
             return
         held = getattr(self.broker, "post_probe_hold_reason", None)
         if isinstance(held, str) and held:
-            await self._alert("critical", "IBKR probe: connection changed, all writes held", held,
+            # risk on B7: the strict tri-state receipt (verified only on the client's own exactly-
+            # True read-back), never the bare reason; unknown = the UNVERIFIED text
+            body = None
+            try:
+                page = getattr(self.broker, "post_probe_hold_page", None)
+                body = page() if callable(page) else None
+            except Exception:  # noqa: BLE001 - unknown = unverified
+                body = None
+            if not isinstance(body, str) or not body.strip():
+                from stock_agent.logging_setup import PAGE_WITHHELD, page_safe_text
+                from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT
+                why = page_safe_text(held, 300)
+                why = why if why.strip() and why != PAGE_WITHHELD else "every write held after the probe"
+                body = f"{why}. {LATCH_UNVERIFIED_TEXT}"
+            await self._alert("critical", "IBKR probe: connection changed, all writes held", body,
                               key="ibkr-post-probe-held")
         generation = self._broker_read_generation()
         if generation is None:

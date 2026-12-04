@@ -708,3 +708,589 @@ def test_b7_f_no_stray_closing_bracket():
     for raw in ("orderId=[4321]", "orderId {4321}", "orderId <4321>", "orderId=('4321')"):
         out = page_safe_text(raw, 300)
         assert out == "orderId [id]", out
+
+
+# ================================================================ B8 D1-D3 (risk on B7 e3f0c60)
+
+class _Tg:
+    """A fake Telegram sink: scripted results (the last one repeats)."""
+    enabled = True
+
+    def __init__(self, results):
+        self.results, self.calls = list(results), []
+
+    async def send_message(self, html):
+        self.calls.append(html)
+        r = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if r == "raise":
+            raise RuntimeError("synthetic telegram failure")
+        return r
+
+
+class _NoDiscord(_Sink):
+    token = ""
+
+
+def _svc2(tmp_path, sink, tg, clock):
+    from stock_agent.alerts import AlertService
+    from stock_agent.config import Config
+    cfg = Config()
+    cfg.DATA_DIR = tmp_path
+    return AlertService(cfg, discord=sink, telegram=tg, outbox_path=tmp_path / "outbox.json", clock=clock)
+
+
+_FKEY = "probe-stop:sa-probe-000000000001"
+_FTITLE = "SPYX: IBKR probe filled, stop not verified"
+
+
+def _passes(svc, clock, n=60, body="same text", key=_FKEY):
+    s = _sched(svc)
+    for _ in range(n):                                    # one pass per second for a minute
+        run(s._alert("critical", _FTITLE, body, key=key))
+        run(_flush(svc))
+        clock.advance(1)
+
+
+@pytest.mark.parametrize("bad", [False, None])
+def test_b8_d1_telegram_only_not_true_is_bounded(tmp_path, bad):
+    clock, tg = _Clock(), _Tg([bad])
+    svc = _svc2(tmp_path, _NoDiscord([True]), tg, clock)
+    _passes(svc, clock)
+    assert 2 <= len(tg.calls) <= 10, len(tg.calls)
+
+
+@pytest.mark.parametrize("bad", [False, None])
+def test_b8_d1_telegram_not_true_after_discord_succeeded_is_bounded(tmp_path, bad):
+    clock, sink, tg = _Clock(), _Sink([True]), _Tg([bad])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    assert len(sink.calls) == 1, len(sink.calls)          # delivered (exactly True), not re-sent
+    assert len(tg.calls) <= 10, len(tg.calls)
+
+
+@pytest.mark.parametrize("bad", [False, None])
+def test_b8_d1_both_sinks_not_true_is_bounded(tmp_path, bad):
+    clock, sink, tg = _Clock(), _Sink([bad]), _Tg([bad])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    assert 2 <= len(sink.calls) <= 10 and len(tg.calls) <= 10, (len(sink.calls), len(tg.calls))
+
+
+def test_b8_d2_a_truthy_non_bool_discord_ok_is_not_an_ack(tmp_path):
+    clock, sink = _Clock(), _Sink([1])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    _passes(svc, clock, n=1)
+    assert not svc.__dict__.get("_incident_acked") and not svc.__dict__.get("_incident_page_sent")
+    assert [it.event.key for it in svc.outbox] == [_FKEY]   # still queued: not delivered
+    clock.advance(3600)
+    run(_flush(svc))
+    assert len(sink.calls) == 2                            # it reaches the sink again
+
+
+def test_b8_d2_a_truthy_non_bool_telegram_result_is_not_an_ack(tmp_path):
+    clock, tg = _Clock(), _Tg([1])
+    svc = _svc2(tmp_path, _NoDiscord([True]), tg, clock)
+    _passes(svc, clock, n=1)
+    assert not svc.__dict__.get("_incident_page_sent")
+    assert [it.event.key for it in svc.outbox] == [_FKEY]
+
+
+def test_b8_d2_control_exactly_true_is_an_ack(tmp_path):
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    _passes(svc, clock, n=5)
+    assert len(sink.calls) == 1 and svc.outbox == []
+
+
+class _RaiseFor(_Sink):
+    """Raises for one page body, True for the rest."""
+
+    def __init__(self, bad_body):
+        super().__init__([True])
+        self.bad = bad_body
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        if embeds[0]["description"] == self.bad:
+            self.calls.append(self.bad)
+            raise RuntimeError("synthetic sink failure")
+        return await super().send_payload_once(ch, content=content, embeds=embeds, allowed_mentions=allowed_mentions)
+
+
+def test_b8_d3_a_raising_family_page_does_not_stop_the_pass(tmp_path):
+    clock = _Clock()
+    sink = _RaiseFor("first page")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    s = _sched(svc)
+    run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
+    run(s._alert("critical", "IBKR: every write held", "second page", key="ibkr:all-writes-held"))
+    run(s._alert("warning", "Something else", "third page", key="other-warning"))
+    run(_flush(svc))                                       # never stops the pass
+    assert "second page" in sink.calls and "third page" in sink.calls, sink.calls
+    left = [it.event.body for it in svc.outbox]
+    assert left == ["first page"], left                    # the delivered ones were removed
+    saved = json.loads((tmp_path / "outbox.json").read_text())
+    items = saved if isinstance(saved, list) else saved.get("outbox", saved.get("items", []))
+    assert len(items) == 1 and items[0].get("attempts") == 1, saved      # persisted with backoff
+    run(_flush(svc))
+    assert sink.calls.count("first page") == 1             # backing off: not due again yet
+
+
+@pytest.mark.parametrize("bad", [False, None])
+def test_b8_d1_one_sink_acked_the_other_not_keeps_the_incident(tmp_path, bad):
+    clock, sink, tg = _Clock(), _Sink([True]), _Tg([bad, bad, True])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock, n=5)
+    assert [it.event.key for it in svc.outbox] == [_FKEY]          # not discarded half-acked
+    assert not svc.__dict__.get("_incident_page_sent")
+    assert len(tg.calls) == 1                                      # backing off
+    for _ in range(2):                                             # False again, then exactly True
+        clock.advance(3600)
+        run(_flush(svc))
+    assert len(tg.calls) == 3
+    assert svc.outbox == [] and svc.__dict__.get("_incident_page_sent")
+    assert len(sink.calls) == 1                                    # Discord was not re-sent
+
+
+def test_b8_d1_a_permanent_discord_rejection_never_drops_an_incident(tmp_path):
+    from stock_agent.discord_alerts import SendOutcome
+
+    class _Perm(_Sink):
+        async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+            self.calls.append(embeds[0]["description"])
+            return SendOutcome(ok=False, status_code=400, permanent_error=True, error="bad")
+    clock, sink = _Clock(), _Perm([False])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    _passes(svc, clock)
+    assert [it.event.key for it in svc.outbox] == [_FKEY]
+    assert 2 <= len(sink.calls) <= 10, len(sink.calls)
+
+
+def test_b8_d2_ordinary_alerts_keep_truthy_acks(tmp_path):
+    clock, sink, tg = _Clock(), _Sink([1]), _Tg([1])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    svc.alert("critical", "Ordinary", "legacy body", key="ordinary-key")
+    run(_flush(svc))
+    assert svc.outbox == [] and len(sink.calls) == 1               # legacy truthiness unchanged
+
+
+class _Gated(_Sink):
+    def __init__(self):
+        super().__init__([True])
+        self.gate = None
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        import asyncio
+        self.calls.append(embeds[0]["description"])
+        await self.gate.wait()
+        from stock_agent.discord_alerts import SendOutcome
+        return SendOutcome(ok=True)
+
+
+def test_b8_d4_two_concurrent_flushes_send_a_queued_incident_once(tmp_path):
+    import asyncio
+    clock, sink = _Clock(), _Gated()
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+
+    async def go():
+        sink.gate = asyncio.Event()
+        await _sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY)
+        t1 = asyncio.ensure_future(svc.flush())
+        t2 = asyncio.ensure_future(svc.flush())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        sink.gate.set()
+        await asyncio.gather(t1, t2)
+        await svc.flush()
+    run(go())
+    assert sink.calls == ["one page"], sink.calls
+    assert svc.outbox == []
+
+
+# ================================================================ B8 T1 (tester on B7): key inventory
+
+_CALLS = {"_alert", "alert", "_say", "_alert_once", "_queue_ledger_alert", "alert_and_flush", "block_entries"}
+
+# reviewed: probe- / hold-looking page keys that are NOT probe-stop / probe-hold / all-writes /
+# interlock pages (a new key must be added to the family or here, with a reason)
+_NOT_FAMILY = {
+    "probe-failed:X": "engine probe lifecycle (ledger / submit failure), not a stop or hold page",
+    "probe-finish:X": "engine probe lifecycle",
+    "probe-ledger:X": "engine probe lifecycle",
+    "probe-missing:X": "engine probe lifecycle",
+    "probe-open:X": "engine probe lifecycle",
+    "probe-late:X": "client: the probe was recorded but not sent (one-shot record)",
+    "sell-held:X": "client: one symbol's own SELL held (an entry block), not an all-writes hold",
+    "write-interlock-transport": "warning, not a critical hold page",
+    "ibkr-operator:hold-all-writes:X": "operator CLI confirmation: a unique timestamped key, never throttled",
+    "opt-credit-probe-X": "options desk credit probe, not the IBKR stage-1 probe",
+    "opt-credit-probe-unverified-X": "options desk credit probe",
+    "ibkr-probe-filled:X": "info",
+    "ibkr-probe-send": "the probe SEND failed (the monitor pages its stop separately)",
+}
+
+
+def _lit(n):
+    import ast
+    if isinstance(n, ast.Constant) and isinstance(n.value, str):
+        return n.value
+    if isinstance(n, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "X" for v in n.values)
+    return None
+
+
+def _emitted_page_keys():
+    import ast
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / "stock_agent"
+    out = {}
+    for p in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(p.read_text())):
+            k = None
+            if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["key"]:
+                k = _lit(node.value)
+            elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name)):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                if name not in _CALLS:
+                    continue
+                for kw in node.keywords:
+                    if kw.arg == "key":
+                        k = _lit(kw.value)
+                if k is None and name == "_say" and len(node.args) >= 4:
+                    k = _lit(node.args[3])
+                if k is None and name in ("block_entries", "_alert_once") and node.args:
+                    k = _lit(node.args[0])
+            if k:
+                out.setdefault(k, p.name)
+    return out
+
+
+def test_b8_t1_every_emitted_probe_or_hold_page_key_is_in_the_family_or_reviewed():
+    import re
+
+    from stock_agent.probe_policy import is_incident_page_key
+    keys = _emitted_page_keys()
+    looks = {k: f for k, f in keys.items() if re.search(r"hold|held|interlock|all-writes|probe", k)}
+    assert {"ibkr-post-probe-held", "probe-hold:X:X", "all-writes-held", "probe-stop:X"} <= set(looks), looks
+    unreviewed = []
+    for k, f in sorted(looks.items()):
+        fam = is_incident_page_key(k) or is_incident_page_key("ibkr:" + k)
+        if fam == (k in _NOT_FAMILY):
+            unreviewed.append((f, k, "family" if fam else "not family"))
+    assert unreviewed == [], unreviewed
+
+
+@pytest.mark.parametrize("key", ["ibkr-post-probe-held", "ibkr-probe-monitor-down", "ibkr-probe-monitor",
+                                 "ibkr-probe-recheck"])
+def test_b8_t1_a_changed_scheduler_hold_reason_is_not_throttled(tmp_path, key):
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    s = _sched(svc)
+    run(s._alert("critical", "IBKR probe: connection changed, all writes held", "reason one", key=key))
+    run(_flush(svc))
+    clock.advance(60)
+    run(s._alert("critical", "IBKR probe: connection changed, all writes held", "reason two", key=key))
+    run(_flush(svc))
+    assert sink.calls == ["reason one", "reason two"], sink.calls
+    assert key not in s._last_issue
+
+
+def test_b8_t1_an_identical_scheduler_hold_page_each_tick_is_bounded_by_the_remind_interval(tmp_path):
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    _passes(svc, clock, n=120, body="held reason", key="ibkr-post-probe-held")
+    assert sink.calls == ["held reason"]
+    clock.advance(3600)
+    _passes(svc, clock, n=1, body="held reason", key="ibkr-post-probe-held")
+    assert len(sink.calls) == 2                            # re-reminded after the interval
+
+
+def test_b8_a_reloaded_queued_hold_page_coalesces_with_an_identical_new_one(tmp_path):
+    clock, sink = _Clock(), _Sink([False])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    ss = _session(_sched(svc))
+    ss._say("critical", "IBKR: every write held", "held body", "all-writes-held")
+    svc2 = _svc2(tmp_path, sink, _NoTg(), clock)            # a restart reloads the outbox
+    assert len(svc2.outbox) == 1
+    _session(_sched(svc2))._say("critical", "IBKR: every write held", "held body", "all-writes-held")
+    assert len(svc2.outbox) == 1
+
+
+_COMBOS = [("discord", b) for b in (False, None, "raise")] + [("telegram", b) for b in (False, None, "raise")] \
+    + [("both", b) for b in (False, None, "raise")]
+
+
+@pytest.mark.parametrize("combo,bad", _COMBOS)
+def test_b8_every_sink_combination_is_bounded_and_retried(tmp_path, combo, bad):
+    clock = _Clock()
+    sink = _Sink([bad]) if combo in ("discord", "both") else _NoDiscord([True])
+    tg = _Tg([bad]) if combo in ("telegram", "both") else _NoTg()
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    n_d = len(sink.calls) if combo != "telegram" else None
+    n_t = len(tg.calls) if combo != "discord" else None
+    for n in (n_d, n_t):
+        if n is not None:
+            assert n <= 10, (combo, bad, n_d, n_t)
+    assert max(n for n in (n_d, n_t) if n is not None) >= 2, (combo, bad, n_d, n_t)
+    assert len(svc.outbox) == 1
+
+
+@pytest.mark.parametrize("bad", [False, None, "raise"])
+def test_b8_a_failing_discord_never_starves_the_telegram_mirror(tmp_path, bad):
+    clock, sink, tg = _Clock(), _Sink([bad]), _Tg([True])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    assert len(tg.calls) == 1, len(tg.calls)              # delivered there once (exactly True)
+    assert 2 <= len(sink.calls) <= 10                     # Discord still retried, backing off
+    assert len(svc.outbox) == 1                           # not discarded without the Discord ack
+
+
+def test_b8_d3_a_raising_telegram_family_page_is_surfaced_only_after_the_pass(tmp_path):
+    clock, tg = _Clock(), _Tg(["raise"])
+    sink = _NoDiscord([True])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    s = _sched(svc)
+    run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
+    svc.alert("critical", "Ordinary", "ordinary page", key="ordinary-key", mirror_telegram=False)
+    sink.token = "synthetic"                               # the ordinary page goes to Discord
+
+    with pytest.raises(RuntimeError, match="synthetic telegram failure"):
+        run(svc.flush())
+    assert "ordinary page" in sink.calls                   # the rest of the pass still drained
+    assert [it.event.body for it in svc.outbox] == ["first page"]
+    assert svc.outbox[0].attempts == 1                     # backing off, persisted
+
+
+# ================================================================ B8 (risk scoping): the monitor's hold page body
+
+def _monitor_holder(svc, broker):
+    from stock_agent.scheduler import StockAgentScheduler
+    s = _sched(svc)
+    s.__dict__.update(_shutdown=False, _probe_monitor_generation=None, _probe_monitor_at=None,
+                      _probe_monitor_mark=None, PROBE_MONITOR_REFRESH_S=60.0, broker=broker,
+                      engine=types.SimpleNamespace(invalidate_probe_proofs=lambda why: 0))
+    s._session_broker = lambda: True
+    s._broker_read_generation = lambda: None
+    s._monitor_probe_stops = types.MethodType(StockAgentScheduler._monitor_probe_stops, s)
+    return s
+
+
+def _boom():
+    raise OSError("synthetic")
+
+
+@pytest.mark.parametrize("page", [None, _boom, lambda: "", lambda: None])
+def test_b8_the_monitor_hold_page_without_a_receipt_is_unverified_never_the_bare_reason(tmp_path, page):
+    from stock_agent.probe_policy import LATCH_RECEIPT_LABEL, LATCH_UNVERIFIED_TEXT
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    broker = types.SimpleNamespace(post_probe_hold_reason="the connection changed after the probe (generation 1 -> 2)")
+    if page is not None:
+        broker.post_probe_hold_page = page
+    run(_monitor_holder(svc, broker)._monitor_probe_stops())
+    body = [it.event.body for it in svc.outbox if it.event.key == "ibkr-post-probe-held"]
+    assert len(body) == 1 and body[0].endswith(LATCH_UNVERIFIED_TEXT), body
+    assert LATCH_RECEIPT_LABEL not in body[0]
+
+
+@pytest.mark.parametrize("flag,durable,want", [(True, False, "verified"), (False, False, "unverified"),
+                                               (1, False, "unverified"), (False, True, "verified")])
+def test_b8_the_client_post_probe_page_is_strict_tri_state(tmp_path, flag, durable, want):
+    from stock_agent.probe_policy import LATCH_RECEIPT_LABEL, LATCH_UNVERIFIED_TEXT
+
+    def body(c):
+        c._post_probe_hold = "the connection changed after the probe (generation 1 -> 2)"
+        c._post_probe_verified = flag
+        c.durable_hold_verified = lambda: durable
+        out = c.post_probe_hold_page()
+        if want == "verified":
+            assert "durable HOLD verified by read-back" in out and LATCH_RECEIPT_LABEL in out, out
+        else:
+            assert out.endswith(LATCH_UNVERIFIED_TEXT) and LATCH_RECEIPT_LABEL not in out, out
+        c._post_probe_hold = None
+        assert c.post_probe_hold_page() is None
+    _client_run(tmp_path, body)
+
+
+def test_b8_the_monitor_hold_page_end_to_end_uses_the_client_receipt_and_a_changed_one_is_sent(tmp_path):
+    from stock_agent.probe_policy import LATCH_RECEIPT_LABEL, LATCH_UNVERIFIED_TEXT
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    state = {"v": False}
+    broker = types.SimpleNamespace(post_probe_hold_reason="held after the probe")
+    broker.post_probe_hold_page = lambda: ("held after the probe; durable HOLD verified by read-back. "
+                                           f"{LATCH_RECEIPT_LABEL}" if state["v"] else
+                                           f"held after the probe. {LATCH_UNVERIFIED_TEXT}")
+    s = _monitor_holder(svc, broker)
+    for _ in range(5):
+        run(s._monitor_probe_stops())
+        run(_flush(svc))
+        clock.advance(10)
+    state["v"] = True                                      # the read-back now verified: changed
+    run(s._monitor_probe_stops())
+    run(_flush(svc))
+    held = [c for c in sink.calls if c.startswith("held after the probe")]
+    assert len(held) == 2 and held[0].endswith(LATCH_UNVERIFIED_TEXT) and LATCH_RECEIPT_LABEL in held[1], held
+
+
+# ================================================================ B8 E2 (security S-B7-1): the right edge
+
+_E2_LIMIT = 1100
+_E2_CAP = max(_E2_LIMIT * 4, 4096)
+
+
+def _e2_secrets(monkeypatch, *values):
+    from stock_agent.config import Config
+    monkeypatch.setattr(Config, "secret_values", classmethod(lambda cls: tuple(values)))
+
+
+def _e2_text(shrink, target, cut_in, at):
+    """``target`` placed so that its first ``cut_in`` characters lie before position ``at``,
+    after a prefix of configured-secret copies that the redaction shrinks ~6x."""
+    start = at - cut_in
+    n = start // (len(shrink) + 1) - 1
+    prefix = (shrink + " ") * n
+    prefix += " " * (start - len(prefix))
+    text = prefix + target + " tail words"
+    assert text[at - cut_in:at - cut_in + len(target)] == target
+    return text
+
+
+def _synth(tag, n):
+    return tag + "".join("abcdefghjk"[(i * 7) % 10] for i in range(n))
+
+
+@pytest.mark.parametrize("at", [_E2_CAP, _E2_CAP + 512])
+@pytest.mark.parametrize("kind", ["secret_with_space", "account", "amount", "exec_id", "long_secret"])
+def test_b8_e2_nothing_straddling_the_cap_leaks_after_a_shrinking_prefix(monkeypatch, at, kind):
+    from stock_agent.logging_setup import page_safe_text
+    shrink = _synth("SYNTHSHRINK", 60)
+    secret = _synth("SYNTHSEC", 20) + " " + _synth("PART", 20)
+    long_secret = "\n".join(_synth("LONGSEC%d" % i, 80) for i in range(10))
+    _e2_secrets(monkeypatch, shrink, secret, long_secret)
+    target, frag = {
+        "secret_with_space": (secret, secret[:12]),
+        "account": ("D" + "U" + "0000001", "U000"),
+        "amount": ("900.50 USD", "900.50"),
+        "exec_id": ("0000e1a2.00000001.01.01", "0000e1a2"),
+        "long_secret": (long_secret, "LONGSEC"),
+    }[kind]
+    for cut_in in sorted({1, 4, len(target) // 2, len(target) - 2}):
+        if cut_in <= 0 or cut_in >= len(target):
+            continue
+        out = page_safe_text(_e2_text(shrink, target, cut_in, at), _E2_LIMIT)
+        assert frag not in out and shrink[:12] not in out, (kind, at, cut_in, out[-80:])
+        assert out.strip()
+
+
+def test_b8_e2_text_before_the_cap_is_kept_and_a_secret_crossing_it_is_redacted_whole(monkeypatch):
+    from stock_agent.logging_setup import page_safe_text
+    secret = _synth("SYNTHSEC", 20) + " " + _synth("PART", 20)
+    _e2_secrets(monkeypatch, secret)
+    text = "refused " + " " * (_E2_CAP - 8 - 10) + secret + " after"
+    out = page_safe_text(text, _E2_LIMIT)
+    assert out.startswith("refused") and "SYNTHSEC" not in out and "PART" not in out, out[-60:]
+    assert "after" not in out                              # beyond the cap: never in the working text
+
+
+# ================================================================ B8 (lead's binding list): matrix, day bound, D3, D4
+
+_MODES = ["off", True, False, None, "raise", 1]
+
+
+def _mk_sinks(d, t):
+    sink = _NoDiscord([True]) if d == "off" else _Sink([d])
+    tg = _NoTg() if t == "off" else _Tg([t])
+    return sink, tg
+
+
+@pytest.mark.parametrize("d", _MODES, ids=str)
+@pytest.mark.parametrize("t", _MODES, ids=str)
+def test_b8_d1_the_full_matrix_is_bounded_per_sink(tmp_path, d, t):
+    if d == "off" and t == "off":
+        pytest.skip("no sink configured")
+    clock = _Clock()
+    sink, tg = _mk_sinks(d, t)
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    assert len(sink.calls) <= 10 and len(getattr(tg, "calls", [])) <= 10, (len(sink.calls), tg.__dict__)
+    if (d is True or d == "off") and (t is True or t == "off"):     # 1 is not True
+        assert svc.outbox == []                                     # every configured sink acked
+    else:
+        assert [it.event.key for it in svc.outbox] == [_FKEY]       # never discarded half-acked
+
+
+@pytest.mark.parametrize("d,t", [("off", False), ("off", None), ("off", 1), (True, False), (True, None),
+                                 (1, None), (False, False), (None, True), ("raise", "raise"), (True, True)],
+                         ids=str)
+def test_b8_d1_a_page_every_10_s_for_a_day_stays_at_the_backoff_bound(tmp_path, d, t):
+    clock = _Clock()
+    sink, tg = _mk_sinks(d, t)
+    svc = _svc2(tmp_path, sink, tg, clock)
+    s = _sched(svc)
+    for _ in range(8640):
+        run(s._alert("critical", _FTITLE, "same text", key=_FKEY))
+        run(_flush(svc))
+        clock.advance(10)
+    bound = 24 * 3600 // 900 + 10                    # the 15 min backoff cap (remind is longer)
+    assert len(sink.calls) <= bound and len(getattr(tg, "calls", [])) <= bound, \
+        (len(sink.calls), len(getattr(tg, "calls", [])))
+
+
+@pytest.mark.parametrize("where", ["discord", "telegram"])
+def test_b8_d3_ordinary_items_around_a_raising_family_item_all_go_and_stay_gone(tmp_path, where):
+    clock = _Clock()
+    if where == "discord":
+        sink, tg = _RaiseFor("family page"), _NoTg()
+    else:
+        class _TgRaiseFamily(_Tg):
+            async def send_message(self, html):
+                self.calls.append(html)
+                if "family page" in html:
+                    raise RuntimeError("synthetic telegram failure")
+                return True
+        sink, tg = _Sink([True]), _TgRaiseFamily([True])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    svc.alert("critical", "Ordinary A", "ordinary critical", key="ord-a")
+    run(_sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY))
+    svc.alert("critical", "Ordinary B", "ordinary critical two", key="ord-b")
+    svc.alert("warning", "Ordinary W", "ordinary warning", key="ord-w")
+    svc.alert("info", "Ordinary I", "ordinary info", key="ord-i")
+    run(_flush(svc))
+    ordinary = ["ordinary critical", "ordinary critical two", "ordinary warning", "ordinary info"]
+    for body in ordinary:
+        assert sink.calls.count(body) == 1, (body, sink.calls)
+    assert [it.event.body for it in svc.outbox] == ["family page"]
+    saved = json.loads((tmp_path / "outbox.json").read_text())
+    items = saved if isinstance(saved, list) else saved.get("outbox", saved.get("items", []))
+    assert len(items) == 1, saved                                    # the removals were persisted
+    for _ in range(3):
+        clock.advance(3600)
+        run(_flush(svc))
+    for body in ordinary:
+        assert sink.calls.count(body) == 1, (body, sink.calls)        # none re-sent
+
+
+@pytest.mark.parametrize("result", [True, False])
+def test_b8_d4_concurrent_flushes_send_once_for_true_and_false(tmp_path, result):
+    import asyncio
+    from stock_agent.discord_alerts import SendOutcome
+
+    class _G(_Gated):
+        async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+            self.calls.append(embeds[0]["description"])
+            await self.gate.wait()
+            return SendOutcome(ok=result)
+    clock, sink = _Clock(), _G()
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+
+    async def go():
+        sink.gate = asyncio.Event()
+        await _sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY)
+        t1, t2 = asyncio.ensure_future(svc.flush()), asyncio.ensure_future(svc.flush())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        sink.gate.set()
+        await asyncio.gather(t1, t2)
+    run(go())
+    assert sink.calls == ["one page"], sink.calls

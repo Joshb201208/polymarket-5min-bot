@@ -33,9 +33,9 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from stock_agent.config import Config, conviction_label, conviction_setting
-from stock_agent.discord_alerts import DiscordReporter
+from stock_agent.discord_alerts import DiscordReporter, SendOutcome
 from stock_agent.logging_setup import redact_text
-from stock_agent.probe_policy import PROBE_PAGE_KEY_PREFIXES, is_incident_page_key
+from stock_agent.probe_policy import PROBE_PAGE_KEY_PREFIXES, SCHEDULER_PAGE_KEYS, is_incident_page_key
 from stock_agent.telegram_alerts import TelegramReporter, _escape_html
 
 logger = logging.getLogger(__name__)
@@ -636,8 +636,8 @@ class AlertService:
         suppressed). An engine probe page needs the engine's own incident identity (ref,
         attempt, generation, epoch, typed cause, durable status, mark, facts); a session hold
         page is identified by its exact key, title and body."""
-        if incident is None and key.startswith(PROBE_PAGE_KEY_PREFIXES):
-            return None
+        if incident is None and (key.startswith(PROBE_PAGE_KEY_PREFIXES) or key in SCHEDULER_PAGE_KEYS):
+            return None                     # tester T1 on B7: the scheduler's pages carry no identity
         try:
             blob = json.dumps({"key": key, "severity": sev.value, "title": title, "body": body,
                                "incident": incident}, sort_keys=True, default=repr)
@@ -672,8 +672,10 @@ class AlertService:
         for it in self.outbox:
             if (it.event.key == key and not it.event.resolved and it.event.body == body
                     and it.event.title == title and it.event.severity == sev
-                    and it.incident_identity == ident):
-                return False                      # the same page is queued: it is delivered once
+                    and (it.incident_identity == ident or it.page_digest is None)):
+                # the same page is queued: it is delivered once (tester on B7: an item reloaded
+                # after a restart has no in-memory identity; the identical text coalesces with it)
+                return False
         if not self._make_room_for(sev):
             self._save()
             return False
@@ -773,6 +775,7 @@ class AlertService:
         indexed_due.sort(key=lambda pair: (_SEVERITY_RANK[pair[1].event.severity], pair[0]))
 
         remove_ids: set[str] = set()
+        deferred: Exception | None = None
 
         for _, item in indexed_due[:max_items]:
             now = self._clock()
@@ -781,6 +784,11 @@ class AlertService:
             ev = item.event
             # Skip if superseded/evicted during a previous await
             if not any(x.event.event_id == ev.event_id for x in self.outbox):
+                continue
+            # risk on B7 (D4): single-flight for an incident page: a concurrent flush never
+            # sends an item another flush is already delivering (checked BEFORE admission)
+            if (ev.event_id in self._in_flight_ids and ev.key and not ev.resolved
+                    and is_incident_page_key(ev.key)):
                 continue
 
             if ev.channel_key.startswith("options:"):
@@ -811,6 +819,14 @@ class AlertService:
                 continue
 
             self._in_flight_ids.add(ev.event_id)
+            # risk on B7 (D1-D3): an incident page (probe-stop / probe-hold / all-writes /
+            # interlock) counts a sink as done only on its raw result being exactly True, backs
+            # off on every not-True result on every sink combination, and a raising sink is
+            # handled per item (the rest still drains; housekeeping runs before any re-raise)
+            fam = bool(ev.key) and not ev.resolved and is_incident_page_key(ev.key)
+
+            def _tg(r: Any, fam: bool = fam) -> Any:
+                return r is True if fam else r
             try:
                 permanent_discord_failure = False
 
@@ -820,7 +836,7 @@ class AlertService:
                         item.next_attempt_at = self._discord_halted_until
                         changed = True
                         if want_telegram and not item.telegram_done:
-                            item.telegram_done = await self.telegram.send_message(self._build_telegram_html(ev))
+                            item.telegram_done = _tg(await self.telegram.send_message(self._build_telegram_html(ev)))
                         continue
 
                     is_crit = ev.severity == Severity.CRITICAL and not ev.resolved
@@ -830,14 +846,22 @@ class AlertService:
                         else (None, {"parse": []})
                     )
                     embeds = self._build_discord_embeds(ev, now)
-                    outcome = await self.discord.send_payload_once(
-                        ch_id,
-                        content=content,
-                        embeds=embeds,
-                        allowed_mentions=mentions,
-                    )
+                    try:
+                        outcome = await self.discord.send_payload_once(
+                            ch_id,
+                            content=content,
+                            embeds=embeds,
+                            allowed_mentions=mentions,
+                        )
+                    except Exception:
+                        if not fam:
+                            raise
+                        # risk on B7 (D1/D3): a raising Discord sink is a not-acked result for an
+                        # incident page: back off and still try the Telegram mirror
+                        logger.warning("Discord sink raised on incident page %s; backing off", ev.key)
+                        outcome = SendOutcome(ok=False, error="sink_raised")
 
-                    if outcome.ok:
+                    if (outcome.ok is True) if fam else outcome.ok:
                         item.discord_done = True
                         changed = True
                     elif outcome.status_code == 429:
@@ -851,7 +875,7 @@ class AlertService:
                                 embeds=embeds,
                                 allowed_mentions=mentions,
                             )
-                            if outcome2.ok:
+                            if (outcome2.ok is True) if fam else outcome2.ok:
                                 item.discord_done = True
                                 changed = True
                             else:
@@ -876,7 +900,7 @@ class AlertService:
                         item.next_attempt_at = self._discord_halted_until
                         changed = True
                         if want_telegram and not item.telegram_done:
-                            item.telegram_done = await self.telegram.send_message(self._build_telegram_html(ev))
+                            item.telegram_done = _tg(await self.telegram.send_message(self._build_telegram_html(ev)))
                         continue
                     elif outcome.permanent_error:
                         logger.error(
@@ -887,6 +911,17 @@ class AlertService:
                         permanent_discord_failure = True
                         item.last_error = redact_secrets_in_text(outcome.error)
                         changed = True
+                        if fam:
+                            # risk on B7 (D1): an incident page is never dropped unacked: kept,
+                            # backing off, the other sink still tried
+                            permanent_discord_failure = False
+                            item.attempts += 1
+                            item.next_attempt_at = self._clock() + timedelta(
+                                seconds=min(15 * (2 ** max(0, item.attempts - 1)), 900))
+                            if want_telegram and not item.telegram_done:
+                                item.telegram_done = _tg(await self.telegram.send_message(
+                                    self._build_telegram_html(ev)))
+                            continue
                     else:
                         item.attempts += 1
                         backoff = min(15 * (2 ** max(0, item.attempts - 1)), 900)
@@ -894,14 +929,22 @@ class AlertService:
                         item.next_attempt_at = self._clock() + timedelta(seconds=backoff)
                         changed = True
                         if want_telegram and not item.telegram_done:
-                            item.telegram_done = await self.telegram.send_message(self._build_telegram_html(ev))
+                            item.telegram_done = _tg(await self.telegram.send_message(self._build_telegram_html(ev)))
                         continue
 
                 # 2. Optional Telegram mirror
                 if want_telegram and not item.telegram_done:
-                    ok_tg = await self.telegram.send_message(self._build_telegram_html(ev))
+                    ok_tg = _tg(await self.telegram.send_message(self._build_telegram_html(ev)))
                     if ok_tg:
                         item.telegram_done = True
+                        changed = True
+                    elif fam:
+                        # risk on B7 (D1): a not-True mirror result advances the attempt count
+                        # and backs off (Telegram-only, or after Discord already succeeded)
+                        item.attempts += 1
+                        item.last_error = "telegram_not_acked"
+                        item.next_attempt_at = self._clock() + timedelta(
+                            seconds=min(15 * (2 ** max(0, item.attempts - 1)), 900))
                         changed = True
                     elif item.attempts >= 2:
                         changed = True
@@ -909,7 +952,22 @@ class AlertService:
                 discord_ok = item.discord_done if has_discord else False
                 telegram_ok = item.telegram_done if want_telegram else False
 
-                if permanent_discord_failure and not telegram_ok:
+                if fam:
+                    # risk on B7 (D1): delivered only with an exactly-True ack from EACH configured
+                    # sink; otherwise kept (the failing branch above set the backoff). The
+                    # incident identity is remembered only then.
+                    if ((not has_discord or item.discord_done is True)
+                            and (not want_telegram or item.telegram_done is True)):
+                        remove_ids.add(ev.event_id)
+                        self.outbox = [x for x in self.outbox if x.event.event_id != ev.event_id]
+                        delivered_count += 1
+                        changed = True
+                        if item.incident_identity is not None:
+                            self.__dict__.setdefault("_incident_acked", {})[ev.key] = item.incident_identity
+                        if item.page_digest is not None:
+                            self.__dict__.setdefault("_incident_page_sent", {})[ev.key] = (item.page_digest,
+                                                                                            self._clock())
+                elif permanent_discord_failure and not telegram_ok:
                     # Permanently rejected by Discord and not delivered elsewhere: drop without counting as delivered
                     remove_ids.add(ev.event_id)
                     if ev.key and not any(
@@ -924,25 +982,19 @@ class AlertService:
                         remove_ids.add(ev.event_id)
                         delivered_count += 1
                         changed = True
-                        # risk on B6 (4): an incident page's identity is remembered only
-                        # once a sink acknowledged it with exactly True
-                        acked_true = ((has_discord and item.discord_done is True)
-                                      or (want_telegram and item.telegram_done is True))
-                        if ev.key and acked_true and item.incident_identity is not None:
-                            self.__dict__.setdefault("_incident_acked", {})[ev.key] = item.incident_identity
-                        if ev.key and acked_true and item.page_digest is not None:
-                            self.__dict__.setdefault("_incident_page_sent", {})[ev.key] = (item.page_digest,
-                                                                                            self._clock())
-            except Exception:
-                # risk on B6 (4) / tester T3: a sink that RAISES on an incident page backs off
-                # like a False delivery (bounded, no tight loop); the error propagates as before
-                if is_incident_page_key(ev.key):
-                    item.attempts += 1
-                    item.last_error = "sink_raised"
-                    item.next_attempt_at = self._clock() + timedelta(
-                        seconds=min(15 * (2 ** max(0, item.attempts - 1)), 900))
-                    self._save()
-                raise
+            except Exception as e:
+                # risk on B6 (4) / B7 (D3): a sink that RAISES on an incident page backs off like
+                # a not-True delivery, per item; the rest of the pass still drains and the
+                # remove / persist housekeeping runs; the error is re-raised only after that.
+                # Other alerts: unchanged (immediate re-raise)
+                if not fam:
+                    raise
+                item.attempts += 1
+                item.last_error = "sink_raised"
+                item.next_attempt_at = self._clock() + timedelta(
+                    seconds=min(15 * (2 ** max(0, item.attempts - 1)), 900))
+                changed = True
+                deferred = deferred or e
             finally:
                 self._in_flight_ids.discard(ev.event_id)
 
@@ -954,6 +1006,8 @@ class AlertService:
 
         if changed:
             self._save()
+        if deferred is not None:
+            raise deferred
         return delivered_count
 
     async def alert_and_flush(

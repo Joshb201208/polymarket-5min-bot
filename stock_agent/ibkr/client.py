@@ -586,6 +586,7 @@ class IbkrClient:
         # risk on B6 (1): the probe BUY's own pre-transport journal line, exactly as this
         # process wrote it (recorded in memory only after the durable append)
         self._probe_buy_row: dict[str, Any] | None = None
+        self._post_probe_verified = False       # risk on B7: this process's post-probe HELD read-back
         self._probe_stop_attempt: str | None = None      # risk on 3721d2e (6): per lane opening
         self._probe_stop_entered = False     # unit P: the one initial stop entered the adapter
         self._probe_stop_grant: Decimal | None = None   # risk (6): the engine's exact stop price
@@ -1555,6 +1556,19 @@ class IbkrClient:
         """Risk R1: why every write is held after a post-probe connection loss (else None)."""
         self._post_probe_lost()
         return self._post_probe_hold
+
+    def post_probe_hold_page(self) -> str | None:
+        """Risk on B7 (scheduler monitor page): the post-probe hold with the strict tri-state
+        receipt: the verified text only on an exactly-True read-back by this process (the
+        post-probe HELD or the all-writes latch), else the UNVERIFIED text. None when no hold."""
+        why = self._post_probe_hold
+        if not why:
+            return None
+        try:
+            verified = self._post_probe_verified is True or self.durable_hold_verified() is True
+        except Exception:  # noqa: BLE001 - unknown = unverified
+            verified = False
+        return self._hold_receipt(_page_safe(why, _PAGE_REASON_MAX, default=_HELD_DEFAULT), verified)
 
     @property
     def post_probe_hold_reason(self) -> str | None:
@@ -2635,6 +2649,7 @@ class IbkrClient:
                 logger.exception("IBKR write interlock: post-probe HELD not saved")
         # an all-writes latch whose durable HOLD this process already read back also counts
         verified = verified or self.durable_hold_verified() is True
+        self._post_probe_verified = self._post_probe_verified or verified is True
         self._interlock_armed = False
         # lead ruling on B3: the staffed checklist only on a read-back-verified HELD; else the
         # reason and Risk's exact local-only text (no checklist, no stopped / flat / login)

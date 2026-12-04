@@ -86,13 +86,17 @@ PROBE_SETTLEMENT_ENABLED = False
 PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:")
 HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock"})
 SESSION_KEY_PREFIX = "ibkr:"          # the IBKR session prefixes its own page keys
+# tester T1 on B7: the scheduler's own probe-stop / hold pages (hyphenated keys, raised
+# every tick): the post-probe hold and the read-only probe-stop monitor / re-check pages
+SCHEDULER_PAGE_KEYS = frozenset({"ibkr-post-probe-held", "ibkr-probe-monitor-down", "ibkr-probe-monitor",
+                                 "ibkr-probe-recheck"})
 
 
 def is_incident_page_key(key: object) -> bool:
     """True for a probe-stop / probe-hold / all-writes-hold page key (engine or session form)."""
     if type(key) is not str:
         return False
-    if key.startswith(PROBE_PAGE_KEY_PREFIXES):
+    if key.startswith(PROBE_PAGE_KEY_PREFIXES) or key in SCHEDULER_PAGE_KEYS:
         return True
     return (key[len(SESSION_KEY_PREFIX):] if key.startswith(SESSION_KEY_PREFIX) else key) in HOLD_PAGE_KEYS
 

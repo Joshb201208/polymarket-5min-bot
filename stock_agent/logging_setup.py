@@ -199,14 +199,31 @@ def page_safe_text(text: Any, limit: int = 300) -> str:
 
 
 def _page_safe_text(text: Any, limit: int) -> str:
-    # S-B6-1: the working text is bounded to raw_cap + 512 (bounded time on any input); the
-    # secret (configured ones too) and money passes run on it BEFORE the whole-token cut at
-    # raw_cap, so an amount whose currency word straddles that cut is redacted whole
+    # S-B7-1 (lead B8 E2): the whole-token cut at raw_cap is made in UNSHRUNK coordinates
+    # first, so no character that starts at or beyond raw_cap can reach the working text
+    # whatever the redactions before it shrink; the cut is extended only to the exact end of
+    # a configured secret or a money match that STARTED before it (look-ahead slack
+    # max(512, longest configured secret + 64), so a long multi-line secret is matched whole)
     raw_cap = max(limit * 4, 4096)
-    work = str(text).replace("\x00", "")[:raw_cap + 512]
-    work = redact_text(work, [], include_config_secrets=True)
-    work = PAGE_MONEY_RE.sub("[amount]", work)
-    out = _cut_whole(work, raw_cap)
+    secrets = _normalize_secrets(configured_secret_values())
+    slack = max(512, (len(secrets[0]) if secrets else 0) + 64)
+    window = str(text).replace("\x00", "")[:raw_cap + slack]
+    end = len(_cut_whole(window, raw_cap))
+    if end < len(window):
+        ext = end
+        for secret in secrets:
+            i = window.find(secret, max(0, end - len(secret) + 1))
+            while 0 <= i < end:                       # started before the cut, ends after it
+                ext = max(ext, i + len(secret))
+                i = window.find(secret, i + 1)
+        for m in PAGE_MONEY_RE.finditer(window):
+            if m.start() >= end:
+                break
+            if m.end() > end:
+                ext = max(ext, m.end())
+        end = ext
+    work = redact_text(window[:end], [], include_config_secrets=True)
+    out = PAGE_MONEY_RE.sub("[amount]", work)
     out = PAGE_ID_FIELD_RE.sub(_page_id_sub, out)
     out = PAGE_EXEC_ID_RE.sub("[id]", out)
     out = PAGE_PATH_RE.sub("[path]", out)
