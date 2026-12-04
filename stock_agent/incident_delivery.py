@@ -1071,20 +1071,25 @@ class IncidentDelivery:
             wake.set()
 
     # ------------------------------------------------------------------ persistence
-    def _rate_entry(self, wait: float) -> tuple[dict[str, Any], float]:
-        """Lead N3: the exact per-sink entry for a valid Retry-After of ``wait`` seconds."""
-        now = self._mono()
+    def _rate_entry(self, wait: float, now: float | None = None,
+                    at: str | None = None) -> tuple[dict[str, Any], float]:
+        """Lead N3: the exact per-sink entry for a valid Retry-After of ``wait`` seconds. The
+        runtime 429 path reads its own clocks; lead R-N12 (1): the restore passes the claim's ONE
+        instant ``now`` and the persisted audit ``at`` (no clock read: the in-memory floor and
+        the persisted deadline come from the same instant)."""
+        now = self._mono() if now is None else now
         dl = int(round(now * 1e9)) + int(round(wait * 1e9))
         if not 0 <= dl <= 10 ** 18:
             dl = 0                                      # out of range: restored as the FULL wait
         entry = {"boot_id": self._boot_w, "mono_deadline_ns": dl, "wait_s": float(wait),
-                 "not_before_at": _iso(self.svc._clock() + timedelta(seconds=float(wait)))}
+                 "not_before_at": at if at is not None else _iso(self.svc._clock() + timedelta(seconds=float(wait)))}
         return entry, now + wait
 
     def _restore_rate(self, entry: dict[str, Any], now_mono: float) -> tuple[dict[str, Any], float]:
         """Lead N3 / M5: same boot and deadline - now <= wait + 1 s -> the remaining time by
         monotonic (0 once the deadline has passed: test 1, B11); anything else (reboot, boot id unknown / mismatched, inconsistent) -> the
-        FULL original wait from now (never early; not_before_at is audit only)."""
+        FULL original wait from the claim instant (never early; not_before_at is audit only and
+        carried forward unchanged). Lead R-N12 (1): reads NO clock."""
         wait = float(entry["wait_s"])
         now_ns = int(round(now_mono * 1e9))
         left_ns = entry["mono_deadline_ns"] - now_ns
@@ -1093,8 +1098,7 @@ class IncidentDelivery:
             # test 1 (B11): same boot, a deadline already passed -> no wait left (never the full
             # wait again); a future one -> exactly the remainder (never early)
             return entry, now_mono + max(0, left_ns) / 1e9
-        fresh, _at = self._rate_entry(wait)
-        return fresh, now_mono + wait
+        return self._rate_entry(wait, now_mono, entry["not_before_at"])
 
     def _route_names(self) -> tuple[str, ...]:
         """Lead R-N3: the configured route NAMES (aliases only: never an id or a derivative)."""
@@ -1183,13 +1187,16 @@ class IncidentDelivery:
                 raw += chunk
             if len(raw) > MAX_FILE_BYTES:
                 raise _Unsafe("size")
-            parsed = self._parse(raw, now)
+            result: tuple[Any, BaseException | None] = (self._parse(raw, now), None)
         except Exception as e:  # noqa: BLE001
+            result = (None, e)
+        try:                                            # lead R-N12 (2): closed ONCE, after the result
             os.close(fd)
+        except Exception as e:  # noqa: BLE001 - a close fault changes nothing
+            logger.error("Incident page store: closing the read descriptor failed (%s)", type(e).__name__)
+        if result[1] is not None:
             self._move_aside()
-            return None, e
-        os.close(fd)
-        return parsed, None
+        return result
 
     def _move_aside(self) -> None:
         """Kept for the operator, never silently destroyed: if it cannot be moved aside, nothing
