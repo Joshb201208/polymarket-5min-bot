@@ -627,6 +627,7 @@ class IncidentDelivery:
         # lead R-G3 (B11): explicit owner flag (default False), claimed at exactly two sites
         self._is_owner = False
         self._route_overflow = False
+        self._loaded = False                                  # lead R-N8 (1): no save before a completed load
         self._store_blocked = False                           # a rejected store could not be moved aside
         # lead R-G4 (B11): OPEN -> STOPPING -> SEALED, one way
         self._state = OPEN
@@ -649,22 +650,24 @@ class IncidentDelivery:
         (B12): the store is loaded HERE, synchronously, inside the claim; nothing loads lazily."""
         if self._is_owner:
             return
-        self._is_owner = True
         try:                                            # lead R-N7: the ONE snapshot of the route stamp
-            self._claim_stamp = self._stamp_now()
+            stamp = self._stamp_now()
         except Exception as e:  # noqa: BLE001 - None: every loaded page held, every new one refused
-            logger.error("Incident page delivery: alert routes unreadable at the owner claim (%s); every incident "
-                         "page is refused", type(e).__name__)
-            self._route_overflow = True                 # security S2 (iii): never sent under an unknown stamp
+            stamp = None
+            logger.error("Incident page delivery: alert routes unreadable at the owner claim (%s)", type(e).__name__)
+        # security S1: after the snapshot the route names come ONLY from the claim stamp. Security S2
+        # (iii) / R-N8 (3): an UNKNOWN stamp, or (lead R-N4) more routes than the closed sink set can
+        # persist: every page refused. Security on B15 (B): both flags set under the hand-over lock
+        refuse = stamp is None or sum(1 for n in stamp[0] if n.startswith("discord:")) > MAX_SINKS - 2
+        with self._count_lock:
+            self._claim_stamp, self._route_overflow, self._is_owner = stamp, refuse, True
+        if refuse:
+            logger.error("Incident page delivery: the alert route stamp is unknown or more than %d Discord alert "
+                         "routes are configured; every incident page is refused", MAX_SINKS - 2)
+        self._load()                                    # lead R-N8: owner, stamp, LOAD, then causes
+        self._loaded = True
+        if self._route_overflow:
             self._cause_on(DEGRADED_REFUSED)
-        # security S1: after the snapshot the route names come ONLY from the claim stamp
-        if sum(1 for n in self._claim_names() if n.startswith("discord:")) > MAX_SINKS - 2:
-            # lead R-N4: more routes than the closed sink set can persist: refused at config
-            self._route_overflow = True
-            logger.error("Incident page delivery: more than %d Discord alert routes configured; every "
-                         "incident page is refused", MAX_SINKS - 2)
-            self._cause_on(DEGRADED_REFUSED)
-        self._load()
 
     @property
     def is_owner(self) -> bool:
@@ -775,6 +778,8 @@ class IncidentDelivery:
                 cause = DEGRADED_NOT_OWNER
             elif self._state != OPEN:
                 cause = DEGRADED_STOPPED
+            elif entry[0] == "page" and self._route_overflow:   # security on B15 (B): never told QUEUED
+                cause = DEGRADED_REFUSED
             elif entry[0] == "page" and len(self._items) + self._q.qsize() >= self.cap:
                 cause = DEGRADED_FULL
             else:
@@ -808,11 +813,7 @@ class IncidentDelivery:
             n += 1
             try:
                 if entry[0] == "page":
-                    got = self._admit_now(*entry[1:], save=False, final=final)
-                    if got is Admission.REFUSED and self._is_owner and (self._state == OPEN or final):
-                        # risk on B12 (3): its caller was told QUEUED: counted, the seal not clean
-                        self._count(DEGRADED_FULL if len(self._items) >= self.cap else DEGRADED_REFUSED,
-                                    silent=False)
+                    self._admit_now(*entry[1:], save=False, final=final)   # risk on B15 (2): it counts
                 elif entry[0] == "reset":
                     self._episodes.pop(entry[1], None)
                 else:
@@ -835,7 +836,7 @@ class IncidentDelivery:
         new = cause not in self._causes
         self._causes.add(cause)
         if cause in NOTICE_TEXT and cause not in self._notices and cause not in self._noticed:
-            self._notices[cause] = self._notice_item(cause)
+            self._notices[cause] = self._notice_item(cause)    # never raises (lead R-N8 (2), _routes)
             self._dirty = True                          # B11 Risk 5: an owed notice is persisted
         if new:
             logger.error("Incident page delivery degraded: %s", cause)
@@ -929,6 +930,7 @@ class IncidentDelivery:
         except _Unsafe as e:
             logger.error("Incident page %s refused by the store rules (%s)", key, e)
             self._cause_on(DEGRADED_REFUSED)               # B11 Risk 4: never called FULL
+            self._count(DEGRADED_REFUSED, silent=False)
             return Admission.REFUSED
         req = self._routes(sev, route, mirror)
         rtag = _required_tag(route, req, mirror)
@@ -948,8 +950,9 @@ class IncidentDelivery:
             if item.reminder:
                 self._episodes[key] = item
             decided, rules = self._admit(item, journal)
-        if decided is Admission.REFUSED:
+        if decided is Admission.REFUSED:                # risk on B15 (2): every refusal counted ONCE
             self._cause_on(DEGRADED_REFUSED if rules else DEGRADED_FULL)
+            self._count(DEGRADED_REFUSED if rules else DEGRADED_FULL, silent=False)
         if dropped and decided is not Admission.REFUSED:
             self._cause_on(DEGRADED_UNSUPPORTED)
         for ev in journal:
@@ -1092,12 +1095,10 @@ class IncidentDelivery:
             names.append(TELEGRAM_ROUTE)
         return tuple(sorted(names))
 
-    def _claim_names(self) -> tuple[str, ...]:
-        return () if self._claim_stamp is None else self._claim_stamp[0]
-
-    def _stamp_now(self) -> tuple[tuple[str, ...], int]:
+    def _stamp_now(self) -> tuple[tuple[str, ...], int] | None:
+        """R-N8 (3): an invalid ALERT_ROUTE_EPOCH is UNKNOWN (None), never a matchable value."""
         ep = getattr(getattr(self.svc, "config", None), "ALERT_ROUTE_EPOCH", 0)
-        return self._route_names(), ep if type(ep) is int and 0 <= ep <= MAX_ROUTE_EPOCH else -1
+        return (self._route_names(), ep) if type(ep) is int and 0 <= ep <= MAX_ROUTE_EPOCH else None
 
     def _item_doc(self, it: IncidentItem) -> dict[str, Any]:
         stamp = it.stamp
@@ -1205,11 +1206,11 @@ class IncidentDelivery:
             return
         items, sinks, problems, notices = parsed
         for cause in notices:                           # B11 Risk 5: still owed after a restart
-            if cause not in self._notices:
-                self._notices[cause] = self._notice_item(cause)
+            self._notices.setdefault(cause, self._notice_item(cause))
         if problems:
             self._sink_problems(problems)
-        names = set(self._claim_names())
+        stamp = self._claim_stamp
+        names = set(() if stamp is None else stamp[0])
         folded = 0
         now = self._mono()
         for route in sorted(sinks):
@@ -1228,7 +1229,6 @@ class IncidentDelivery:
         if folded:                                      # never sliced: every floor still gates
             logger.warning("Incident store: %d Discord rate floor(s) of routes not configured now gate every "
                            "Discord route", folded)
-        stamp = self._claim_stamp
         kept = []
         for it in items:
             it.durable = True
@@ -1352,7 +1352,7 @@ class IncidentDelivery:
         O_EXCL|O_NOFOLLOW temp, fsync, atomic replace, dir fsync, then mark durable. This
         process is the only writer. Never re-entered (lead R-N1 item 2). Never raises."""
         final = self._final_saving
-        if final and self._state != STOPPING:
+        if (final and self._state != STOPPING) or not self._loaded:     # R-N8 (1): never erases a store
             return False
         if not final and not self._may_write():
             return False
@@ -1573,14 +1573,19 @@ class IncidentDelivery:
         """(the Discord route or None, Telegram wanted). Lead R-N1 item 4 (B12): the route is the
         immutable configured NAME the page is sent to (its own channel key, else ``risk``); no
         alias canonicalisation (any Discord floor gates every Discord route, R-N4). Lead N4a: an
-        explicit mirror flag is honoured exactly; None = Telegram for critical only."""
+        explicit mirror flag is honoured exactly; None = Telegram for critical only. Lead R-N8 (2) /
+        security on B15 (A): an unreadable route is NO destination (never a guess): a notice stays
+        owed (persisted by cause name) and is rebuilt at the next start; never raises."""
         from stock_agent.alerts import Severity
-        d = self.svc.discord
-        chans = getattr(d, "channels", {}) or {}
-        name = channel_key if str(chans.get(channel_key) or "") else ("risk" if str(chans.get("risk") or "") else None)
-        droute = f"discord:{name}" if d.token and name is not None and valid_channel_key(name) else None
-        tg = self.svc.telegram
-        want_tg = bool(tg.enabled) and (mirror if mirror is not None else sev == Severity.CRITICAL)
+        try:
+            d = self.svc.discord
+            chans = getattr(d, "channels", {}) or {}
+            name = channel_key if str(chans.get(channel_key) or "") else ("risk" if str(chans.get("risk") or "") else None)
+            droute = f"discord:{name}" if d.token and name is not None and valid_channel_key(name) else None
+            tg = self.svc.telegram
+            want_tg = bool(tg.enabled) and (mirror if mirror is not None else sev == Severity.CRITICAL)
+        except Exception:  # noqa: BLE001 - fail closed (the no-destination path raises its own cause)
+            return None, False
         return droute, want_tg
 
     @staticmethod
@@ -1591,10 +1596,13 @@ class IncidentDelivery:
 
     def _available(self, sink: str, route: str) -> bool:
         """B11 Risk 1: a required destination that is not configured now is never sent to and
-        never counted as done; the item stays owed (the no-sink cause)."""
-        if sink == "discord":
-            return bool(getattr(self.svc.discord, "token", None)) and bool(self._channel_id(route))
-        return bool(getattr(self.svc.telegram, "enabled", False))
+        never counted as done; the item stays owed (the no-sink cause). Unreadable = unavailable."""
+        try:
+            if sink == "discord":
+                return bool(getattr(self.svc.discord, "token", None)) and bool(self._channel_id(route))
+            return bool(getattr(self.svc.telegram, "enabled", False))
+        except Exception:  # noqa: BLE001 - security on B15 (A): fail closed
+            return False
 
     def _unavailable(self, it: IncidentItem) -> bool:
         return any(not self._available(s, r) for s, r in self._needs(it))

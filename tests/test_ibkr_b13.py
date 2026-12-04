@@ -190,8 +190,6 @@ def test_b13_r3_a_handed_over_page_refused_at_the_final_ingest_is_counted_and_no
     assert "queue was full" in _incident_problem(rep)
 
 
-# ================================================================ 4. the stamp at the choke point
-
 # ================================================================ Risk on B13 (3): the ONE seal on every path
 
 def _two_stops(inc):
