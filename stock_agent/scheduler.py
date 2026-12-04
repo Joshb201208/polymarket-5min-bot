@@ -23,7 +23,7 @@ from stock_agent.asset_registry import AssetRegistry, SymbolRenameEvent
 from stock_agent.broker_factory import make_broker
 from stock_agent.config import Config, pause_marker_present
 from stock_agent.execution import ExecutionEngine
-from stock_agent.probe_policy import is_incident_page_key
+from stock_agent.probe_policy import PROBE_STOP_UNVERIFIED, is_incident_page_key
 from stock_agent.fmp_plan import FmpPlanDetector
 from stock_agent.fundamentals_service import UNIVERSE_CATALOGUE, FundamentalsService
 from stock_agent.heartbeat import HeartbeatClient
@@ -1404,6 +1404,13 @@ class StockAgentScheduler:
 
     async def run(self):
         """Validate and recover before scheduling money work; exit promptly on SIGTERM."""
+        # risk on B8 / lead ruling (B9): the incident page drain is its own loop-owned task
+        start = getattr(self.alerts, "start_incident_delivery", None) if isinstance(self.alerts, AlertService) else None
+        if start is not None:
+            try:
+                start()
+            except Exception as exc:  # noqa: BLE001 - visible; ordinary alerts unaffected
+                logger.error("Incident page delivery did not start: %s", type(exc).__name__)
         try:
             await self.startup()
             while not self._shutdown:
@@ -1427,6 +1434,18 @@ class StockAgentScheduler:
             raise
         finally:
             await self._cleanup()
+
+    async def _cleanup_incident_delivery(self) -> None:
+        """Risk on B8 / lead ruling (B9): the incident drain stops (its in-flight item finalised
+        and persisted) before the sinks it uses are closed; a parent cancellation propagates."""
+        stop = getattr(self.alerts, "stop_incident_delivery", None) if isinstance(self.alerts, AlertService) else None
+        if stop is None:
+            return
+        try:
+            async with asyncio.timeout(2):
+                await stop()
+        except Exception as exc:  # noqa: BLE001 - pending pages stay persisted for the next start
+            logger.warning("Incident page delivery did not stop cleanly: %s", type(exc).__name__)
 
     def _schedule_notifications(self) -> None:
         if self._telemetry_task is not None:
@@ -2084,9 +2103,10 @@ class StockAgentScheduler:
             except Exception:  # noqa: BLE001 - unknown = page
                 n = 1
             if n:
+                # risk on B8 (4): the exact coverage sentence, no recovery / takeover prose
                 await self._alert("critical", "IBKR probe stop unverified: broker down",
                                   "IBKR is disconnected, so the filled probe's stop cannot be verified. New "
-                                  "entries are paused; no write is queued for the reconnect. Check IBKR now.",
+                                  f"entries are paused. {PROBE_STOP_UNVERIFIED}",
                                   key="ibkr-probe-monitor-down")
             return
         mark_fn = getattr(self.broker, "probe_event_mark", None)
@@ -2117,9 +2137,10 @@ class StockAgentScheduler:
                 self._probe_monitor_generation = None
                 self._probe_monitor_invalidate("the connection changed during the probe stop re-check")
         if failed is not None:
+            logger.warning("Probe stop re-check failed: %s", failed)
             await self._alert("critical", "IBKR probe stop re-check failed",
-                              f"The read-only stop check failed ({failed}); the probe stop is "
-                              "unverified. New entries are paused; check IBKR now.",
+                              "The read-only probe stop check did not complete. New entries are paused. "
+                              f"{PROBE_STOP_UNVERIFIED}",
                               key="ibkr-probe-monitor")
 
     def _probe_monitor_invalidate(self, why: str) -> None:
@@ -2476,8 +2497,11 @@ class StockAgentScheduler:
         try:      # risk (c): durable, every cycle and so every boot; never blocks exits
             await self.engine.recheck_probe_stops()
         except Exception as exc:  # noqa: BLE001 - the ledger state still blocks entries
-            await self._alert("critical", "IBKR probe stop check failed", _exc_text(exc),
-                              key="ibkr-probe-recheck")
+            # risk on B8 (4): the exact coverage sentence, never the bare exception text
+            logger.warning("Probe stop check failed: %s", type(exc).__name__)
+            await self._alert("critical", "IBKR probe stop check failed",
+                              f"The probe stop check did not complete. New entries stay blocked. "
+                              f"{PROBE_STOP_UNVERIFIED}", key="ibkr-probe-recheck")
         await self._maybe_send_probe()
         try:
             async with asyncio.timeout(8):
@@ -2502,6 +2526,20 @@ class StockAgentScheduler:
             got = await self.engine.run_ibkr_probe(book)
         except Exception as exc:  # noqa: BLE001 - reported, never retried blindly
             self._broker_protection_key = None     # risk (4): it may have reached IBKR; never "not sent"
+            # risk on B8 (4): only a positively pre-handoff failure (probe_handed() exactly False)
+            # keeps the ordinary key; a possible handoff is a family page with the coverage sentence
+            handed = getattr(self.broker, "probe_handed", None)
+            try:
+                pre_handoff = callable(handed) and handed() is False
+            except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
+                pre_handoff = False
+            if not pre_handoff:
+                logger.warning("Probe attempt failed after a possible handoff: %s", type(exc).__name__)
+                await self._alert("critical", "IBKR stage 1 probe outcome unknown",
+                                  "The probe attempt failed and may have reached IBKR. "
+                                  f"New entries stay frozen. {PROBE_STOP_UNVERIFIED}",
+                                  key="ibkr-probe-send-unknown")
+                return
             await self._alert("critical", "IBKR stage 1 probe attempt failed",
                               f"{_exc_text(exc)}. If it reached IBKR it is resolved every tick and "
                               "new entries stay frozen until its stop is proven; check IBKR.",
@@ -3467,6 +3505,7 @@ class StockAgentScheduler:
             for task in pending_alerts:
                 task.cancel()
 
+        await self._cleanup_incident_delivery()
         seen = set()
         dynamic = (
             "telegram", "discord", "macro", "alerts", "prices", "news", "llm", "broker",

@@ -347,7 +347,25 @@ def _svc(tmp_path, sink, clock):
     from stock_agent.config import Config
     cfg = Config()
     cfg.DATA_DIR = tmp_path
-    return AlertService(cfg, discord=sink, telegram=_NoTg(), outbox_path=tmp_path / "outbox.json", clock=clock)
+    return _mono_from(AlertService(cfg, discord=sink, telegram=_NoTg(), outbox_path=tmp_path / "outbox.json",
+                                   clock=clock), clock)
+
+
+def _inc(svc):
+    """B9: the dedicated incident path (None before B9, so the cells also run at the old head)."""
+    return getattr(svc, "incidents", None)
+
+
+def _all(svc):
+    """B9: the ordinary outbox plus the dedicated incident queue (both must agree)."""
+    return [*svc.outbox, *(_inc(svc).items if _inc(svc) is not None else [])]
+
+
+def _mono_from(svc, clock):
+    """B9: the incident path's monotonic timeline follows the test clock."""
+    if _inc(svc) is not None:
+        svc.incidents._mono = lambda: clock().timestamp()
+    return svc
 
 
 def _sched(svc):
@@ -360,10 +378,13 @@ def _sched(svc):
 
 
 async def _flush(svc):
+    """B9: the ordinary flush, then one pass of the dedicated incident drain."""
     try:
         await svc.flush()
     except RuntimeError:
         pass                                  # a raising sink: the item stays queued
+    if _inc(svc) is not None:
+        await svc.incidents.drain()
 
 
 def _probe_engine(world, tmp_path, monkeypatch, svc):
@@ -415,7 +436,7 @@ def test_b7_4_an_un_acked_identical_page_reaches_the_sink_again_but_bounded(worl
         clock.advance(1)
     assert len(sink.calls) >= 2, sink.calls             # reached the sink again
     assert len(sink.calls) <= 10, len(sink.calls)        # bounded (retry backoff), no tight loop
-    assert len([it for it in svc.outbox if (it.event.key or "").startswith("probe-hold:")]) == 1
+    assert len([it for it in _all(svc) if (it.event.key or "").startswith("probe-hold:")]) == 1
 
 
 def test_b7_4_an_identical_known_identity_after_a_true_ack_is_not_resent(world, tmp_path, monkeypatch):
@@ -438,7 +459,7 @@ def test_b7_4_the_scheduler_records_no_throttle_state_for_the_family(tmp_path):
         run(s._alert("critical", "t", "body one", key=key))
         run(s._alert("critical", "t", "body two", key=key))
         assert key not in s._last_issue
-        assert [it.event.body for it in svc.outbox if it.event.key == key] == ["body one", "body two"]
+        assert [it.event.body for it in _all(svc) if it.event.key == key] == ["body one", "body two"]
         assert key not in svc.active_keys
 
 
@@ -448,7 +469,7 @@ def test_b7_4_control_other_alerts_keep_their_throttle(tmp_path):
     s = _sched(svc)
     run(s._alert("critical", "Broker unavailable during monitoring", "one", key="monitor-broker"))
     run(s._alert("critical", "Broker unavailable during monitoring", "two", key="monitor-broker"))
-    assert [it.event.body for it in svc.outbox] == ["one"] and "monitor-broker" in s._last_issue
+    assert [it.event.body for it in _all(svc)] == ["one"] and "monitor-broker" in s._last_issue
 
 
 def test_b7_4_an_unknown_identity_identical_after_a_true_ack_is_bounded_by_the_remind_interval(tmp_path):
@@ -503,7 +524,7 @@ def test_b7_4_control_other_session_pages_stay_one_shot(tmp_path):
     ss = _session(_sched(svc))
     ss._say("critical", "IBKR orders DB", "one", "orders-db")
     ss._say("critical", "IBKR orders DB", "two", "orders-db")
-    assert [it.event.body for it in svc.outbox] == ["one"]
+    assert [it.event.body for it in _all(svc)] == ["one"]
 
 
 def test_b7_4_the_identity_handed_to_the_service_is_the_engine_s_full_identity(world, tmp_path, monkeypatch):
@@ -736,7 +757,8 @@ def _svc2(tmp_path, sink, tg, clock):
     from stock_agent.config import Config
     cfg = Config()
     cfg.DATA_DIR = tmp_path
-    return AlertService(cfg, discord=sink, telegram=tg, outbox_path=tmp_path / "outbox.json", clock=clock)
+    return _mono_from(AlertService(cfg, discord=sink, telegram=tg, outbox_path=tmp_path / "outbox.json",
+                                   clock=clock), clock)
 
 
 _FKEY = "probe-stop:sa-probe-000000000001"
@@ -780,8 +802,8 @@ def test_b8_d2_a_truthy_non_bool_discord_ok_is_not_an_ack(tmp_path):
     clock, sink = _Clock(), _Sink([1])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     _passes(svc, clock, n=1)
-    assert not svc.__dict__.get("_incident_acked") and not svc.__dict__.get("_incident_page_sent")
-    assert [it.event.key for it in svc.outbox] == [_FKEY]   # still queued: not delivered
+    assert not svc.incidents._acked and not svc.incidents._sent
+    assert [it.event.key for it in _all(svc)] == [_FKEY]   # still queued: not delivered
     clock.advance(3600)
     run(_flush(svc))
     assert len(sink.calls) == 2                            # it reaches the sink again
@@ -791,15 +813,15 @@ def test_b8_d2_a_truthy_non_bool_telegram_result_is_not_an_ack(tmp_path):
     clock, tg = _Clock(), _Tg([1])
     svc = _svc2(tmp_path, _NoDiscord([True]), tg, clock)
     _passes(svc, clock, n=1)
-    assert not svc.__dict__.get("_incident_page_sent")
-    assert [it.event.key for it in svc.outbox] == [_FKEY]
+    assert not svc.incidents._sent
+    assert [it.event.key for it in _all(svc)] == [_FKEY]
 
 
 def test_b8_d2_control_exactly_true_is_an_ack(tmp_path):
     clock, sink = _Clock(), _Sink([True])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     _passes(svc, clock, n=5)
-    assert len(sink.calls) == 1 and svc.outbox == []
+    assert len(sink.calls) == 1 and _all(svc) == []
 
 
 class _RaiseFor(_Sink):
@@ -826,9 +848,9 @@ def test_b8_d3_a_raising_family_page_does_not_stop_the_pass(tmp_path):
     run(s._alert("warning", "Something else", "third page", key="other-warning"))
     run(_flush(svc))                                       # never stops the pass
     assert "second page" in sink.calls and "third page" in sink.calls, sink.calls
-    left = [it.event.body for it in svc.outbox]
+    left = [it.event.body for it in _all(svc)]
     assert left == ["first page"], left                    # the delivered ones were removed
-    saved = json.loads((tmp_path / "outbox.json").read_text())
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
     items = saved if isinstance(saved, list) else saved.get("outbox", saved.get("items", []))
     assert len(items) == 1 and items[0].get("attempts") == 1, saved      # persisted with backoff
     run(_flush(svc))
@@ -840,14 +862,14 @@ def test_b8_d1_one_sink_acked_the_other_not_keeps_the_incident(tmp_path, bad):
     clock, sink, tg = _Clock(), _Sink([True]), _Tg([bad, bad, True])
     svc = _svc2(tmp_path, sink, tg, clock)
     _passes(svc, clock, n=5)
-    assert [it.event.key for it in svc.outbox] == [_FKEY]          # not discarded half-acked
-    assert not svc.__dict__.get("_incident_page_sent")
+    assert [it.event.key for it in _all(svc)] == [_FKEY]          # not discarded half-acked
+    assert not svc.incidents._sent
     assert len(tg.calls) == 1                                      # backing off
     for _ in range(2):                                             # False again, then exactly True
         clock.advance(3600)
         run(_flush(svc))
     assert len(tg.calls) == 3
-    assert svc.outbox == [] and svc.__dict__.get("_incident_page_sent")
+    assert _all(svc) == [] and svc.incidents._sent
     assert len(sink.calls) == 1                                    # Discord was not re-sent
 
 
@@ -861,7 +883,7 @@ def test_b8_d1_a_permanent_discord_rejection_never_drops_an_incident(tmp_path):
     clock, sink = _Clock(), _Perm([False])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     _passes(svc, clock)
-    assert [it.event.key for it in svc.outbox] == [_FKEY]
+    assert [it.event.key for it in _all(svc)] == [_FKEY]
     assert 2 <= len(sink.calls) <= 10, len(sink.calls)
 
 
@@ -870,7 +892,7 @@ def test_b8_d2_ordinary_alerts_keep_truthy_acks(tmp_path):
     svc = _svc2(tmp_path, sink, tg, clock)
     svc.alert("critical", "Ordinary", "legacy body", key="ordinary-key")
     run(_flush(svc))
-    assert svc.outbox == [] and len(sink.calls) == 1               # legacy truthiness unchanged
+    assert _all(svc) == [] and len(sink.calls) == 1               # legacy truthiness unchanged
 
 
 class _Gated(_Sink):
@@ -894,16 +916,16 @@ def test_b8_d4_two_concurrent_flushes_send_a_queued_incident_once(tmp_path):
     async def go():
         sink.gate = asyncio.Event()
         await _sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY)
-        t1 = asyncio.ensure_future(svc.flush())
-        t2 = asyncio.ensure_future(svc.flush())
+        t1 = asyncio.ensure_future(svc.incidents.drain())       # B9: the dedicated drain
+        t2 = asyncio.ensure_future(svc.incidents.drain())
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         sink.gate.set()
         await asyncio.gather(t1, t2)
-        await svc.flush()
+        await svc.incidents.drain()
     run(go())
     assert sink.calls == ["one page"], sink.calls
-    assert svc.outbox == []
+    assert _all(svc) == []
 
 
 # ================================================================ B8 T1 (tester on B7): key inventory
@@ -913,28 +935,32 @@ _CALLS = {"_alert", "alert", "_say", "_alert_once", "_queue_ledger_alert", "aler
 # reviewed: probe- / hold-looking page keys that are NOT probe-stop / probe-hold / all-writes /
 # interlock pages (a new key must be added to the family or here, with a reason)
 _NOT_FAMILY = {
-    "probe-failed:X": "engine probe lifecycle (ledger / submit failure), not a stop or hold page",
-    "probe-finish:X": "engine probe lifecycle",
+    "probe-failed:X": "known not sent (pre-handoff broker rejection); the ambiguous branch is probe-unknown",
     "probe-ledger:X": "engine probe lifecycle",
     "probe-missing:X": "engine probe lifecycle",
-    "probe-open:X": "engine probe lifecycle",
     "probe-late:X": "client: the probe was recorded but not sent (one-shot record)",
-    "sell-held:X": "client: one symbol's own SELL held (an entry block), not an all-writes hold",
-    "write-interlock-transport": "warning, not a critical hold page",
+    # risk scope ruling on B9: classified by transition / typed evidence, never by severity or "held"
+    "sell-held:X": ("the per-contract own-SELL reservation / entry block, not a Stage-1 probe incident or an "
+                    "all-writes latch"),
+    "write-interlock-transport": ("a positively typed pre-proof connection failure with no changed interlock "
+                                  "record and no new latch"),
     "ibkr-operator:hold-all-writes:X": "operator CLI confirmation: a unique timestamped key, never throttled",
     "opt-credit-probe-X": "options desk credit probe, not the IBKR stage-1 probe",
     "opt-credit-probe-unverified-X": "options desk credit probe",
     "ibkr-probe-filled:X": "info",
-    "ibkr-probe-send": "the probe SEND failed (the monitor pages its stop separately)",
+    "ibkr-probe-send": "positively pre-handoff send failure (probe_handed() is False)",
 }
 
 
 def _lit(n):
+    """Every literal a key expression can take (B9: both branches of a conditional key)."""
     import ast
     if isinstance(n, ast.Constant) and isinstance(n.value, str):
-        return n.value
+        return [n.value]
     if isinstance(n, ast.JoinedStr):
-        return "".join(v.value if isinstance(v, ast.Constant) else "X" for v in n.values)
+        return ["".join(v.value if isinstance(v, ast.Constant) else "X" for v in n.values)]
+    if isinstance(n, ast.IfExp):
+        return (_lit(n.body) or []) + (_lit(n.orelse) or [])
     return None
 
 
@@ -959,8 +985,8 @@ def _emitted_page_keys():
                     k = _lit(node.args[3])
                 if k is None and name in ("block_entries", "_alert_once") and node.args:
                     k = _lit(node.args[0])
-            if k:
-                out.setdefault(k, p.name)
+            for one in k or []:
+                out.setdefault(one, p.name)
     return out
 
 
@@ -1010,9 +1036,9 @@ def test_b8_a_reloaded_queued_hold_page_coalesces_with_an_identical_new_one(tmp_
     ss = _session(_sched(svc))
     ss._say("critical", "IBKR: every write held", "held body", "all-writes-held")
     svc2 = _svc2(tmp_path, sink, _NoTg(), clock)            # a restart reloads the outbox
-    assert len(svc2.outbox) == 1
+    assert len(_all(svc2)) == 1
     _session(_sched(svc2))._say("critical", "IBKR: every write held", "held body", "all-writes-held")
-    assert len(svc2.outbox) == 1
+    assert len(_all(svc2)) == 1
 
 
 _COMBOS = [("discord", b) for b in (False, None, "raise")] + [("telegram", b) for b in (False, None, "raise")] \
@@ -1032,7 +1058,7 @@ def test_b8_every_sink_combination_is_bounded_and_retried(tmp_path, combo, bad):
         if n is not None:
             assert n <= 10, (combo, bad, n_d, n_t)
     assert max(n for n in (n_d, n_t) if n is not None) >= 2, (combo, bad, n_d, n_t)
-    assert len(svc.outbox) == 1
+    assert len(_all(svc)) == 1
 
 
 @pytest.mark.parametrize("bad", [False, None, "raise"])
@@ -1042,10 +1068,11 @@ def test_b8_a_failing_discord_never_starves_the_telegram_mirror(tmp_path, bad):
     _passes(svc, clock)
     assert len(tg.calls) == 1, len(tg.calls)              # delivered there once (exactly True)
     assert 2 <= len(sink.calls) <= 10                     # Discord still retried, backing off
-    assert len(svc.outbox) == 1                           # not discarded without the Discord ack
+    assert len(_all(svc)) == 1                           # not discarded without the Discord ack
 
 
-def test_b8_d3_a_raising_telegram_family_page_is_surfaced_only_after_the_pass(tmp_path):
+def test_b8_d3_a_raising_telegram_family_page_backs_off_and_never_blocks_the_ordinary_page(tmp_path):
+    # B9 (lead ruling): the dedicated path logs a raising sink and backs off; nothing propagates
     clock, tg = _Clock(), _Tg(["raise"])
     sink = _NoDiscord([True])
     svc = _svc2(tmp_path, sink, tg, clock)
@@ -1053,12 +1080,13 @@ def test_b8_d3_a_raising_telegram_family_page_is_surfaced_only_after_the_pass(tm
     run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
     svc.alert("critical", "Ordinary", "ordinary page", key="ordinary-key", mirror_telegram=False)
     sink.token = "synthetic"                               # the ordinary page goes to Discord
-
-    with pytest.raises(RuntimeError, match="synthetic telegram failure"):
-        run(svc.flush())
-    assert "ordinary page" in sink.calls                   # the rest of the pass still drained
-    assert [it.event.body for it in svc.outbox] == ["first page"]
-    assert svc.outbox[0].attempts == 1                     # backing off, persisted
+    run(svc.flush())
+    run(svc.incidents.drain())
+    assert "ordinary page" in sink.calls                   # the ordinary path is untouched
+    assert [it.event.body for it in _all(svc)] == ["first page"]
+    assert svc.incidents.items[0].attempts == 1            # backing off, persisted
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
+    assert saved["items"][0]["attempts"] == 1
 
 
 # ================================================================ B8 (risk scoping): the monitor's hold page body
@@ -1088,7 +1116,7 @@ def test_b8_the_monitor_hold_page_without_a_receipt_is_unverified_never_the_bare
     if page is not None:
         broker.post_probe_hold_page = page
     run(_monitor_holder(svc, broker)._monitor_probe_stops())
-    body = [it.event.body for it in svc.outbox if it.event.key == "ibkr-post-probe-held"]
+    body = [it.event.body for it in _all(svc) if it.event.key == "ibkr-post-probe-held"]
     assert len(body) == 1 and body[0].endswith(LATCH_UNVERIFIED_TEXT), body
     assert LATCH_RECEIPT_LABEL not in body[0]
 
@@ -1215,9 +1243,9 @@ def test_b8_d1_the_full_matrix_is_bounded_per_sink(tmp_path, d, t):
     _passes(svc, clock)
     assert len(sink.calls) <= 10 and len(getattr(tg, "calls", [])) <= 10, (len(sink.calls), tg.__dict__)
     if (d is True or d == "off") and (t is True or t == "off"):     # 1 is not True
-        assert svc.outbox == []                                     # every configured sink acked
+        assert _all(svc) == []                                     # every configured sink acked
     else:
-        assert [it.event.key for it in svc.outbox] == [_FKEY]       # never discarded half-acked
+        assert [it.event.key for it in _all(svc)] == [_FKEY]       # never discarded half-acked
 
 
 @pytest.mark.parametrize("d,t", [("off", False), ("off", None), ("off", 1), (True, False), (True, None),
@@ -1260,8 +1288,8 @@ def test_b8_d3_ordinary_items_around_a_raising_family_item_all_go_and_stay_gone(
     ordinary = ["ordinary critical", "ordinary critical two", "ordinary warning", "ordinary info"]
     for body in ordinary:
         assert sink.calls.count(body) == 1, (body, sink.calls)
-    assert [it.event.body for it in svc.outbox] == ["family page"]
-    saved = json.loads((tmp_path / "outbox.json").read_text())
+    assert [it.event.body for it in _all(svc)] == ["family page"]
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
     items = saved if isinstance(saved, list) else saved.get("outbox", saved.get("items", []))
     assert len(items) == 1, saved                                    # the removals were persisted
     for _ in range(3):
@@ -1287,10 +1315,1010 @@ def test_b8_d4_concurrent_flushes_send_once_for_true_and_false(tmp_path, result)
     async def go():
         sink.gate = asyncio.Event()
         await _sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY)
-        t1, t2 = asyncio.ensure_future(svc.flush()), asyncio.ensure_future(svc.flush())
+        t1, t2 = asyncio.ensure_future(svc.incidents.drain()), asyncio.ensure_future(svc.incidents.drain())
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         sink.gate.set()
         await asyncio.gather(t1, t2)
     run(go())
     assert sink.calls == ["one page"], sink.calls
+
+
+# ================================================================ B9 (lead ruling): the dedicated incident path
+
+class _Hang(_Sink):
+    """A black-hole Discord sink: never answers."""
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        import asyncio
+        self.calls.append(embeds[0]["description"])
+        await asyncio.Event().wait()
+
+
+class _HangTg(_Tg):
+    async def send_message(self, html):
+        import asyncio
+        self.calls.append(html)
+        await asyncio.Event().wait()
+
+
+class _Out(_Sink):
+    """Discord returning a scripted SendOutcome (protocol errors, 429)."""
+
+    def __init__(self, **outcome):
+        super().__init__([False])
+        self.outcome = outcome
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        from stock_agent.discord_alerts import SendOutcome
+        self.calls.append(embeds[0]["description"])
+        return SendOutcome(**self.outcome)
+
+
+async def _scheduler_pass(svc):
+    """The real scheduler alert step (asyncio.timeout(8) around flush(max_budget_sec=7)), then
+    one pass of the incident drain (its own task in production)."""
+    import asyncio
+    try:
+        async with asyncio.timeout(8):
+            await svc.flush(max_budget_sec=7)
+    except Exception:  # noqa: BLE001 - as the scheduler: deferred
+        pass
+    if _inc(svc) is not None:
+        await svc.incidents.drain()
+
+
+@pytest.mark.parametrize("retry_after", [1.0, 0.5])
+def test_b9_a_discord_429_backs_off_and_still_tries_telegram(tmp_path, retry_after):
+    clock, tg = _Clock(), _Tg([True])
+    sink = _Out(ok=False, status_code=429, retry_after_sec=retry_after, error="rate_limited")
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    assert len(sink.calls) <= 10, len(sink.calls)                  # no fast-retry loop
+    assert len(tg.calls) == 1                                      # the healthy sink was tried (True)
+    assert [it.event.key for it in _all(svc)] == [_FKEY]           # not discarded without Discord
+
+
+def test_b9_a_429_retry_after_is_a_floor_for_the_backoff(tmp_path):
+    clock = _Clock()
+    sink = _Out(ok=False, status_code=429, retry_after_sec=600.0, error="rate_limited")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    _passes(svc, clock, n=1)                              # the pass advanced the clock 1 s
+    clock.advance(590)
+    run(_flush(svc))
+    assert len(sink.calls) == 1, sink.calls               # 591 s < the 600 s retry-after floor
+    clock.advance(10)
+    run(_flush(svc))
+    assert len(sink.calls) == 2
+
+
+@pytest.mark.parametrize("which", ["discord", "telegram"])
+def test_b9_a_hanging_sink_under_the_real_budget_is_a_failed_attempt_and_the_other_sink_is_tried(tmp_path, which):
+    import time as _t
+    clock = _Clock()
+    sink, tg = (_Hang([True]), _Tg([True])) if which == "discord" else (_Sink([True]), _HangTg([True]))
+    svc = _svc2(tmp_path, sink, tg, clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    t0 = _t.monotonic()
+    run(_scheduler_pass(svc))
+    assert _t.monotonic() - t0 < 8.0                              # inside the scheduler's real budget
+    assert len(sink.calls) == 1 and len(tg.calls) == 1, (sink.calls, tg.calls)
+    item = [it for it in _all(svc) if it.event.key == _FKEY]
+    assert len(item) == 1 and item[0].attempts == 1               # counted, backing off
+    run(_scheduler_pass(svc))                                      # not due again yet
+    assert len(sink.calls) == 1 and len(tg.calls) == 1
+
+
+def test_b9_a_hanging_item_never_starves_the_next_incident(tmp_path):
+    clock = _Clock()
+
+    class _HangFirst(_Hang):
+        async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+            if embeds[0]["description"] == "first page":
+                return await super().send_payload_once(ch, content=content, embeds=embeds,
+                                                       allowed_mentions=allowed_mentions)
+            from stock_agent.discord_alerts import SendOutcome
+            self.calls.append(embeds[0]["description"])
+            return SendOutcome(ok=True)
+    sink = _HangFirst([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    s = _sched(svc)
+    run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
+    run(s._alert("critical", "IBKR: every write held", "second page", key="ibkr:all-writes-held"))
+    for _ in range(2):
+        run(_scheduler_pass(svc))
+        clock.advance(1)
+    assert sink.calls.count("second page") == 1, sink.calls
+    assert [it.event.body for it in _all(svc)] == ["first page"]
+
+
+def test_b9_an_external_cancellation_is_honoured_after_the_housekeeping(tmp_path):
+    import asyncio
+    clock, sink = _Clock(), _Hang([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+
+    async def go():
+        task = asyncio.ensure_future(svc.incidents.drain())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    run(go())
+    inc = svc.incidents
+    assert inc.items[0].attempts == 1 and inc.items[0].last_error and "cancelled" in inc.items[0].last_error
+    assert not inc._in_flight and inc._draining is False
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
+    assert saved["items"][0]["attempts"] == 1                      # persisted before propagating
+
+
+def test_b9_stale_due_snapshot_two_concurrent_passes_send_the_second_item_once(tmp_path):
+    import asyncio
+    from stock_agent.discord_alerts import SendOutcome
+
+    class _GateFirst(_Gated):
+        async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+            body = embeds[0]["description"]
+            self.calls.append(body)
+            if body == "first page":
+                await self.gate.wait()
+                return SendOutcome(ok=True)
+            return SendOutcome(ok=False, error="synthetic")
+    clock, sink = _Clock(), _GateFirst()
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+
+    async def one():
+        await svc.flush()
+        if _inc(svc) is not None:
+            await svc.incidents.drain()
+
+    async def go():
+        sink.gate = asyncio.Event()
+        s = _sched(svc)
+        await s._alert("critical", _FTITLE, "first page", key=_FKEY)
+        await s._alert("critical", "IBKR: every write held", "second page", key="ibkr:all-writes-held")
+        a = asyncio.ensure_future(one())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        b = asyncio.ensure_future(one())
+        await asyncio.sleep(0.05)
+        sink.gate.set()
+        await asyncio.gather(a, b)
+    run(go())
+    assert sink.calls.count("second page") == 1, sink.calls
+    second = [it for it in _all(svc) if it.event.body == "second page"]
+    assert len(second) == 1 and second[0].attempts == 1
+
+
+def test_b9_overflow_rejects_the_newest_visibly_with_one_notice_and_no_ack(tmp_path):
+    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_NOTICE_KEY
+    clock = _Clock()
+    sink = _Out(ok=False, status_code=400, permanent_error=True, error="bad")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    svc.incidents.cap = 1
+    s = _sched(svc)
+    run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
+    run(_flush(svc))
+    for i in range(3):
+        run(s._alert("critical", _FTITLE, f"newer page {i}", key=_FKEY))
+    assert [it.event.body for it in svc.incidents.items] == ["first page"]   # the newest rejected
+    assert svc.incidents.state() == {"pending": 1, "degraded": DEGRADED_FULL}
+    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    assert len(notices) == 1, svc.outbox                                     # ONE fixed notice
+    assert not svc.incidents._acked and not svc.incidents._sent             # never an ack
+
+
+def test_b9_ordinary_pressure_never_evicts_a_pending_incident(tmp_path):
+    clock = _Clock()
+    sink = _Out(ok=False, status_code=400, permanent_error=True, error="bad")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    svc.config.ALERT_OUTBOX_MAX_ITEMS = 1
+    run(_sched(svc)._alert("critical", _FTITLE, "strict page", key=_FKEY))
+    run(_flush(svc))
+    for i in range(5):
+        svc.alert("critical", f"Ordinary {i}", f"ordinary body {i}", key=f"ordinary-{i}")
+    run(_flush(svc))
+    assert [it.event.body for it in svc.incidents.items] == ["strict page"]
+    assert not svc.incidents._acked and not svc.incidents._sent
+
+
+def test_b9_no_sink_configured_is_visible_and_never_an_ack(tmp_path):
+    from stock_agent.incident_delivery import DEGRADED_NO_SINK
+    clock = _Clock()
+    svc = _svc2(tmp_path, _NoDiscord([True]), _NoTg(), clock)
+    _passes(svc, clock, n=5)
+    assert [it.event.key for it in svc.incidents.items] == [_FKEY]
+    assert svc.incidents.degraded == DEGRADED_NO_SINK
+    assert not svc.incidents._acked and not svc.incidents._sent
+
+
+def test_b9_after_a_restart_a_partial_ack_is_kept_and_only_the_missing_sink_is_sent(tmp_path):
+    clock, sink, tg = _Clock(), _Sink([True]), _Tg([False])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    run(_flush(svc))
+    assert len(sink.calls) == 1 and len(tg.calls) == 1
+    sink2, tg2 = _Sink([True]), _Tg([True])
+    svc2 = _svc2(tmp_path, sink2, tg2, clock)                       # restart: same data dir
+    assert [it.event.body for it in svc2.incidents.items] == ["one page"]
+    assert svc2.incidents.items[0].discord_done is True and not svc2.incidents._acked
+    run(svc2.incidents.drain())                                     # the persisted backoff (15 s) holds
+    assert sink2.calls == [] and tg2.calls == []
+    clock.advance(16)
+    run(svc2.incidents.drain())
+    assert sink2.calls == [] and len(tg2.calls) == 1                # the exactly-True Discord not re-sent
+    assert svc2.incidents.items == []
+    # changed evidence after a restart is a new page; the identical one coalesces
+    run(_sched(svc2)._alert("critical", _FTITLE, "changed page", key=_FKEY))
+    assert [it.event.body for it in svc2.incidents.items] == ["changed page"]
+
+
+def test_b9_reload_clamps_the_persisted_due_time_to_900_s(tmp_path):
+    clock = _Clock()
+    svc = _svc2(tmp_path, _Out(ok=False, status_code=429, retry_after_sec=86400.0, error="x"), _NoTg(), clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    run(_flush(svc))
+    now = clock().timestamp()
+    it = svc.incidents.items[0]
+    assert it.due - now <= 900 and it.discord_not_before == now + 86400   # re-evaluated, not sent early
+    path = tmp_path / "alert_incidents.json"
+    raw = json.loads(path.read_text())
+    raw["items"][0]["next_due_at"] = "2026-12-31T00:00:00+00:00"           # far ahead: clamped on load
+    _write_store(path, json.dumps(raw))
+    svc2 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
+    assert 0 <= svc2.incidents.items[0].due - now <= 900
+    assert svc2.incidents.items[0].discord_not_before == now + 86400       # the Retry-After survives
+    raw["items"][0]["next_due_at"] = "2026-01-01T00:00:00+00:00"           # in the past: due now
+    _write_store(path, json.dumps(raw))
+    svc3 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
+    assert svc3.incidents.items[0].due == clock().timestamp()
+
+
+def test_b9_the_fixed_sentences_survive_a_save_and_load_unclipped(tmp_path):
+    from stock_agent.incident_delivery import MAX_PERSISTED_TEXT
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.probe_policy import LATCH_RECEIPT_LABEL, LATCH_UNVERIFIED_TEXT
+    POST_PROBE_HANDOFF = IbkrClient.POST_PROBE_HANDOFF
+    clock = _Clock()
+    bodies = [f"every write held after the probe. {LATCH_UNVERIFIED_TEXT}",
+              f"held; durable HOLD verified by read-back. {LATCH_RECEIPT_LABEL} {POST_PROBE_HANDOFF}"]
+    assert all(len(b) <= MAX_PERSISTED_TEXT for b in bodies)
+    svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), clock)
+    for i, b in enumerate(bodies):
+        run(_sched(svc)._alert("critical", _FTITLE, b, key=f"probe-hold:sa-probe-00000000000{i}:0"))
+    svc2 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
+    assert [it.event.body for it in svc2.incidents.items] == bodies
+
+
+def _write_store(path, text):
+    import os
+    path.write_text(text)
+    os.chmod(path, 0o600)
+
+
+def _good_item(**over):
+    from stock_agent.incident_delivery import page_digest
+    d = {"id": "alrt-0000000000000001", "key": _FKEY, "severity": "critical", "title": _FTITLE,
+         "body": "one page", "channel_key": "risk", "discord_done": False, "telegram_done": False,
+         "attempts": 0, "created_at": "2026-12-04T15:00:00+00:00", "next_due_at": "2026-12-04T15:00:00+00:00",
+         "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "discord_not_before_at": None}
+    d.update(over)
+    return d
+
+
+def test_b9_a_well_formed_store_loads(tmp_path):
+    _write_store(tmp_path / "alert_incidents.json", json.dumps({"version": 1, "items": [_good_item()]}))
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    assert [it.event.body for it in svc.incidents.items] == ["one page"] and svc.incidents.degraded is None
+    assert svc.incidents.items[0].identity is None and not svc.incidents._acked and not svc.incidents._sent
+
+
+_BAD_ITEMS = [dict(id="alrt-1"), dict(key="ordinary-key"), dict(key="probe-stop:\u00e9"), dict(severity="info"),
+              dict(title="two\nlines"), dict(title=""), dict(body="   "), dict(body="x" * 1201),
+              dict(channel_key=""), dict(discord_done=1), dict(telegram_done=None), dict(attempts=-1),
+              dict(attempts=True), dict(attempts=1_000_001), dict(created_at="2026-12-04T15:00:00"),
+              dict(next_due_at="2025-12-31T23:59:59+00:00"), dict(next_due_at=1.0),
+              dict(created_at="2026-12-04T15:00:00+08:00"), dict(page_digest="ab"),
+              dict(discord_not_before_at="2026-12-05T15:00:02+00:00"), dict(discord_not_before_at=0),
+              dict(discord_not_before_at="2026-12-04T15:00:00"), dict(extra=1)]
+
+
+@pytest.mark.parametrize("text", [
+    '{"version": 1, "items": [], "x": 1}', '{"version": 2, "items": []}', '{"version": true, "items": []}',
+    "[]", "not json", '{"version": 1, "version": 1, "items": []}', '{"version": 1, "items": [NaN]}',
+    "BIG", "DUPITEM", "TOOMANY", *[f"ITEM{i}" for i in range(len(_BAD_ITEMS))]])
+def test_b9_the_store_is_parsed_strictly_and_a_bad_one_is_dropped_visibly(tmp_path, text):
+    from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY, DEGRADED_STORE, MAX_FILE_BYTES
+    if text == "BIG":
+        text = json.dumps({"version": 1, "items": [_good_item()]}) + " " * MAX_FILE_BYTES
+    elif text == "DUPITEM":
+        text = json.dumps({"version": 1, "items": [_good_item(), _good_item()]})
+    elif text == "TOOMANY":
+        text = json.dumps({"version": 1, "items": [_good_item(id=f"alrt-{i:016x}") for i in range(33)]})
+    elif text.startswith("ITEM"):
+        over = _BAD_ITEMS[int(text[4:])]
+        item = _good_item(**{k: v for k, v in over.items() if k != "extra"})
+        if "extra" in over:
+            item["extra"] = 1
+        text = json.dumps({"version": 1, "items": [item]})
+    _write_store(tmp_path / "alert_incidents.json", text)
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    assert svc.incidents.items == [] and svc.incidents.degraded == DEGRADED_STORE
+    assert len([it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]) == 1
+    assert not svc.incidents._acked and not svc.incidents._sent
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "mode", "hardlink", "dir_mode"])
+def test_b9_an_untrusted_store_file_is_never_followed_or_blocked_on(tmp_path, kind):
+    import os
+    from stock_agent.incident_delivery import DEGRADED_STORE
+    path = tmp_path / "alert_incidents.json"
+    good = json.dumps({"version": 1, "items": [_good_item()]})
+    if kind == "symlink":
+        _write_store(tmp_path / "elsewhere.json", good)
+        os.symlink(tmp_path / "elsewhere.json", path)
+    elif kind == "fifo":
+        os.mkfifo(path, 0o600)
+    elif kind == "mode":
+        _write_store(path, good)
+        os.chmod(path, 0o640)
+    elif kind == "hardlink":
+        _write_store(path, good)
+        os.link(path, tmp_path / "second-link")
+    else:
+        _write_store(path, good)
+        os.chmod(tmp_path, 0o770)
+    try:
+        svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+        assert svc.incidents.items == [] and svc.incidents.degraded == DEGRADED_STORE
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+
+def test_b9_a_planted_non_regular_target_is_never_replaced(tmp_path):
+    import os
+    from stock_agent.incident_delivery import DEGRADED_WRITE
+    path = tmp_path / "alert_incidents.json"
+    os.mkdir(path)
+    svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    assert path.is_dir() and svc.incidents.degraded == DEGRADED_WRITE
+    assert [it.event.body for it in svc.incidents.items] == ["one page"]      # kept in memory
+    assert not list(tmp_path.glob(".alert_incidents.*"))                    # no orphaned temp
+
+
+def test_b9_persisted_text_is_re_sanitised_on_load(tmp_path, monkeypatch):
+    from stock_agent.config import Config
+    from stock_agent.incident_delivery import page_digest
+    secret = _synth("SYNTHROT", 24)
+    body = f"held ({secret}) DU0000001"
+    _write_store(tmp_path / "alert_incidents.json", json.dumps({"version": 1, "items": [
+        _good_item(body=body, page_digest=page_digest(_FKEY, "critical", _FTITLE, body))]}))
+    monkeypatch.setattr(Config, "secret_values", classmethod(lambda cls: (secret,)))   # rotated in later
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    it = svc.incidents.items[0]
+    assert secret not in it.event.body and "DU0000001" not in it.event.body, it.event.body
+    assert it.digest == page_digest(_FKEY, "critical", _FTITLE, it.event.body)        # recomputed
+
+
+def test_b9_a_corrupt_store_sends_one_fixed_notice(tmp_path):
+    from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY, DEGRADED_STORE_TEXT
+    _write_store(tmp_path / "alert_incidents.json", "{broken")
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    assert svc.incidents.items == []
+    notices = [it.event.body for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    assert notices == [DEGRADED_STORE_TEXT]
+
+
+def test_b9_the_store_is_owner_only_and_atomic(tmp_path):
+    import stat
+    svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    mode = stat.S_IMODE((tmp_path / "alert_incidents.json").stat().st_mode)
+    assert mode == 0o600, oct(mode)
+    assert not list(tmp_path.glob(".alert_incidents.*"))
+
+
+def test_b9_a_session_worker_page_is_handed_to_the_loop_thread(tmp_path):
+    import asyncio
+    import threading
+    clock, sink = _Clock(), _Sink([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    s = _sched(svc)
+    seen = []
+    real = svc.incidents._enqueue_now
+
+    def spy(*a):
+        seen.append(threading.get_ident())
+        return real(*a)
+    svc.incidents._enqueue_now = spy
+
+    async def go():
+        svc.start_incident_delivery()
+        loop_thread = threading.get_ident()
+        th = threading.Thread(target=lambda: s._queue_ledger_alert(
+            "critical", "IBKR: every write held", "held", key="ibkr:all-writes-held"))
+        th.start()
+        th.join()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if sink.calls:
+                break
+        await svc.stop_incident_delivery()
+        return loop_thread
+    loop_thread = run(go())
+    assert seen == [loop_thread], (seen, loop_thread)              # queued on the loop thread
+    assert sink.calls == ["held"] and svc.incidents.items == []
+
+
+def test_b9_the_family_never_delays_the_ordinary_flush(tmp_path):
+    import time as _t
+
+    class _HangFamily(_Hang):
+        async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+            if embeds[0]["description"] == "family page":
+                return await super().send_payload_once(ch, content=content, embeds=embeds,
+                                                       allowed_mentions=allowed_mentions)
+            from stock_agent.discord_alerts import SendOutcome
+            self.calls.append(embeds[0]["description"])
+            return SendOutcome(ok=True)
+    clock, sink = _Clock(), _HangFamily([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY))
+    for sev in ("critical", "warning", "info"):
+        svc.alert(sev, f"Ordinary {sev}", f"ordinary {sev}", key=f"ord-{sev}")
+    t0 = _t.monotonic()
+    run(svc.flush())
+    assert _t.monotonic() - t0 < 1.0
+    assert sorted(sink.calls) == ["ordinary critical", "ordinary info", "ordinary warning"], sink.calls
+    assert svc.outbox == [] and [it.event.body for it in svc.incidents.items] == ["family page"]
+
+
+def test_b9_the_real_scheduler_starts_and_stops_the_drain(tmp_path):
+    import asyncio
+    from stock_agent.scheduler import StockAgentScheduler
+    clock, sink = _Clock(), _Hang([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    state = {}
+
+    async def startup():
+        state["running"] = svc.incidents._task is not None and not svc.incidents._task.done()
+        await _sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY)
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if sink.calls:
+                break
+        raise RuntimeError("synthetic startup stop")
+
+    async def report(*a, **k):
+        return None
+    holder = types.SimpleNamespace(alerts=svc, startup=startup, _report_exception=report, _shutdown=False)
+
+    async def cleanup():
+        await StockAgentScheduler._cleanup_incident_delivery(holder)
+    holder._cleanup = cleanup
+    with pytest.raises(RuntimeError, match="synthetic startup stop"):
+        run(StockAgentScheduler.run(holder))
+    assert state["running"] is True and sink.calls == ["one page"]
+    assert svc.incidents._task is None
+    item = svc.incidents.items[0]
+    assert item.attempts == 1 and "cancelled" in (item.last_error or "")   # finalised on stop
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
+    assert saved["items"][0]["attempts"] == 1
+
+
+# ================================================================ B9: security S-B8-1 / S-B8-2
+
+def _sb81_prefix():
+    return "?key=" + "a" * 4069 + " "
+
+
+@pytest.mark.parametrize("first,second", [("password=firstline", "SECOND_LINE_CFG_SECRET_XYZ"),
+                                          ("Bearer tok12345", "SECOND_LINE_BEARER_TAIL_XYZ")])
+def test_b9_s_b8_1_a_multi_line_secret_across_the_cap_is_redacted_whole(monkeypatch, first, second):
+    from stock_agent.logging_setup import page_safe_text
+    secret = first + "\n" + second
+    _e2_secrets(monkeypatch, secret)
+    text = _sb81_prefix() + secret
+    assert text.index("\n") < 4096 < text.index("\n") + 1 + len(second)
+    out = page_safe_text(text, 300)
+    assert "SECOND_LINE" not in out and "firstline" not in out and "tok12345" not in out, out
+
+
+def test_b9_s_b8_1_a_composite_account_shaped_secret_never_leaks_its_suffix(monkeypatch):
+    from stock_agent.logging_setup import page_safe_text, redact_text
+    secret = "D" + "U0000001:" + _synth("SuperSecret", 6)
+    _e2_secrets(monkeypatch, secret)
+    for out in (page_safe_text("login " + secret, 300), redact_text("login " + secret, include_config_secrets=True)):
+        assert "SuperSecret" not in out and "U0000001" not in out, out
+
+
+def test_b9_s_b8_1_a_usd_newline_amount_straddling_the_cap_after_api_key_never_leaks():
+    from stock_agent.logging_setup import page_safe_text
+    text = "?key=" + "a" * 4077 + " api_key=USD\n900.50"
+    assert text.index("\n") < 4096 < text.index("900.50") + 6
+    out = page_safe_text(text, 300)
+    assert "900.50" not in out and "900" not in out, out
+
+
+_D9 = ["off", True, False, 1, "auth_err", "perm_err", "raise", "429_short", "429_long", "429_tiny"]
+_T7 = ["off", True, False, None, 1, "ok", "raise"]
+
+
+def _d_sink(mode):
+    if mode == "off":
+        return _NoDiscord([True])
+    if mode in (True, False, 1, "raise"):
+        return _Sink([mode])
+    return {"auth_err": lambda: _Out(ok=False, status_code=401, auth_error=True, error="auth"),
+            "perm_err": lambda: _Out(ok=False, status_code=400, permanent_error=True, error="bad"),
+            "429_short": lambda: _Out(ok=False, status_code=429, retry_after_sec=0.1, error="rate_limited"),
+            "429_tiny": lambda: _Out(ok=False, status_code=429, retry_after_sec=0.05, error="rate_limited"),
+            "429_long": lambda: _Out(ok=False, status_code=429, retry_after_sec=30.0, error="rate_limited")}[mode]()
+
+
+@pytest.mark.parametrize("d", _D9, ids=str)
+@pytest.mark.parametrize("t", _T7, ids=str)
+def test_b9_s_b8_2_the_9_by_7_matrix_is_bounded_per_sink_and_telegram_is_never_starved(tmp_path, d, t):
+    if d == "off" and t == "off":
+        pytest.skip("no sink configured")
+    clock = _Clock()
+    sink, tg = _d_sink(d), (_NoTg() if t == "off" else _Tg([t]))
+    svc = _svc2(tmp_path, sink, tg, clock)
+    _passes(svc, clock)
+    n_t = len(getattr(tg, "calls", []))
+    assert len(sink.calls) <= 10 and n_t <= 10, (len(sink.calls), n_t)
+    if t != "off":
+        assert n_t >= 1                                              # attempted in every cell
+    if str(d).startswith("429") and t != "off":
+        assert n_t >= 1, "Telegram starved behind a Discord 429"
+
+
+# ================================================================ B9: producer keys / bodies (risk on B8 (4))
+
+def _keyed_alerts(eng, monkeypatch):
+    got = []
+
+    async def alert(sev, title, body, key=None):
+        got.append((sev, title, body, key))
+        return True
+    monkeypatch.setattr(eng, "alert", alert)
+    monkeypatch.setattr(eng, "_hold_all_writes", lambda *a, **k: None, raising=False)
+    return got
+
+
+@pytest.mark.parametrize("handed,kind,want", [
+    (lambda: True, "network", "probe-unknown:"), (lambda: 1 / 0, "network", "probe-unknown:"),
+    (lambda: False, "network", "probe-unknown:"), (lambda: False, "rejected", "probe-failed:")],
+    ids=["handed", "handed_raises", "uncertain_pre_handoff", "known_rejected"])
+def test_b9_only_a_known_not_sent_probe_failure_stays_outside_the_family(world, tmp_path, monkeypatch,
+                                                                         handed, kind, want):
+    from stock_agent.broker import BrokerError
+    from stock_agent.probe_policy import PROBE_STOP_UNVERIFIED, is_incident_page_key
+    from tests.test_ibkr_b4 import _eng, _fake_intent
+    eng = _eng(world, tmp_path, monkeypatch)
+    monkeypatch.setattr(eng.ledger, "get_intent", lambda iid: None)
+    monkeypatch.setattr(eng.broker, "probe_handed", handed, raising=False)
+    got = _keyed_alerts(eng, monkeypatch)
+    run(eng._probe_failed(_fake_intent(), BrokerError(kind, "synthetic", uncertain=kind != "rejected")))
+    assert len(got) == 1 and got[0][3].startswith(want), got
+    assert is_incident_page_key(got[0][3]) is (want == "probe-unknown:")
+    body = got[0][2]
+    if want == "probe-failed:":
+        assert "Nothing is at IBKR" in body
+    elif "frame was handed" in body:                   # the ratified q7b receipt (risk on df08ece (6))
+        assert body == eng._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
+                                     observed="buy_failed_after_handoff"), body
+    else:
+        assert body.endswith(PROBE_STOP_UNVERIFIED), body
+
+
+def _send_sched(handed, boom):
+    from types import SimpleNamespace
+    from stock_agent.scheduler import StockAgentScheduler as Scheduler
+    pages = []
+
+    async def alert(sev, title, body, *, key=None):
+        pages.append((sev, title, body, key))
+
+    async def probe_book(symbol, *, max_age_s=60):
+        return None
+
+    async def run_ibkr_probe(quote):
+        raise boom
+    broker = SimpleNamespace(prepare_probe=lambda **kw: None)
+    if handed is not None:
+        broker.probe_handed = handed
+    s = SimpleNamespace(broker=broker, prices=SimpleNamespace(probe_book=probe_book), _alert=alert,
+                        engine=SimpleNamespace(run_ibkr_probe=run_ibkr_probe), _session_broker=lambda: True,
+                        _entries_enabled=lambda: True, _broker_protection_key=(1, None))
+    return (lambda: Scheduler._maybe_send_probe(s)), pages
+
+
+@pytest.mark.parametrize("handed,want", [(lambda: False, "ibkr-probe-send"), (lambda: True, "ibkr-probe-send-unknown"),
+                                         (lambda: 1 / 0, "ibkr-probe-send-unknown"), (lambda: None, "ibkr-probe-send-unknown"),
+                                         (None, "ibkr-probe-send-unknown")],
+                         ids=["pre_handoff", "handed", "raises", "not_bool", "missing"])
+def test_b9_a_probe_send_failure_that_may_have_reached_ibkr_is_a_family_page(handed, want):
+    from stock_agent.probe_policy import PROBE_STOP_UNVERIFIED, is_incident_page_key
+    secret_detail = "detail-" + "0000"
+    go, pages = _send_sched(handed, RuntimeError(secret_detail))
+    run(go())
+    assert [p[3] for p in pages] == [want], pages
+    assert is_incident_page_key(want) is (want != "ibkr-probe-send")
+    if want != "ibkr-probe-send":
+        assert pages[0][2].endswith(PROBE_STOP_UNVERIFIED) and secret_detail not in pages[0][2], pages[0][2]
+        assert "heck IBKR" not in pages[0][2]
+
+
+def test_b9_the_monitor_coverage_bodies_carry_the_exact_sentence_and_no_detail():
+    import inspect
+    from stock_agent.probe_policy import PROBE_STOP_UNVERIFIED
+    from stock_agent.scheduler import StockAgentScheduler as Scheduler
+    assert PROBE_STOP_UNVERIFIED == "Status or coverage unverified."
+    src = inspect.getsource(Scheduler)
+    for key in ("ibkr-probe-monitor-down", "ibkr-probe-monitor", "ibkr-probe-recheck"):
+        i = src.index(f'key="{key}"')
+        call = src[src.rindex("await self._alert(", 0, i):i]
+        assert "{PROBE_STOP_UNVERIFIED}" in call and "heck IBKR" not in call, (key, call)
+        assert "{failed}" not in call and "_exc_text" not in call, (key, call)
+
+
+def test_b9_each_degraded_cause_gets_its_own_single_notice(tmp_path):
+    from stock_agent.incident_delivery import DEGRADED_FULL_TEXT, DEGRADED_NOTICE_KEY, DEGRADED_STORE_TEXT
+    _write_store(tmp_path / "alert_incidents.json", "{broken")
+    svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
+    svc.incidents.cap = 1
+    s = _sched(svc)
+    for i in range(3):
+        run(s._alert("critical", _FTITLE, f"page {i}", key=f"probe-stop:sa-probe-00000000000{i}"))
+    notes = [it.event.body for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    assert notes == [DEGRADED_STORE_TEXT, DEGRADED_FULL_TEXT], notes
+
+
+# ================================================================ B9: risk on B9 (b) Retry-After
+
+class _Timed429(_Sink):
+    """Discord that always answers 429 with a scripted Retry-After; records the send times."""
+
+    def __init__(self, clock, retry_after):
+        super().__init__([False])
+        self.clock, self.retry_after, self.at = clock, retry_after, []
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        from stock_agent.discord_alerts import SendOutcome
+        self.calls.append(embeds[0]["description"])
+        self.at.append(self.clock().timestamp())
+        return SendOutcome(ok=False, status_code=429, retry_after_sec=self.retry_after, error="rate_limited")
+
+
+class _TimedTg(_Tg):
+    def __init__(self, clock, results):
+        super().__init__(results)
+        self.clock, self.at = clock, []
+
+    async def send_message(self, html):
+        self.at.append(self.clock().timestamp())
+        return await super().send_message(html)
+
+
+@pytest.mark.parametrize("ra", [0.1, 30.0, 2000.0, 1e9, -5.0, float("nan"), "soon"], ids=str)
+def test_b9_risk_b_a_retry_after_is_honoured_per_sink_and_never_silences_the_item(tmp_path, ra):
+    from stock_agent.incident_delivery import DEGRADED_RATE, MAX_REEVAL_S, valid_retry_after
+    clock = _Clock()
+    sink, tg = _Timed429(clock, ra), _TimedTg(clock, [False])
+    svc = _svc2(tmp_path, sink, tg, clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    t0, horizon, step = clock().timestamp(), 3000, 5
+    degraded_seen = []
+    while clock().timestamp() - t0 <= horizon:
+        run(svc.incidents.drain())
+        it = svc.incidents.items[0]
+        now = clock().timestamp()
+        assert it.due - now <= MAX_REEVAL_S, (it.due - now)              # re-evaluated within 900 s
+        degraded_seen.append(svc.incidents.degraded == DEGRADED_RATE)
+        clock.advance(step)
+    valid = valid_retry_after(ra)
+    assert len(sink.at) <= horizon / 900 + 10 and len(tg.at) <= horizon / 900 + 10, (len(sink.at), len(tg.at))
+    if valid is not None:                                            # never sent to before its not-before
+        assert all(b - a >= valid for a, b in zip(sink.at, sink.at[1:])), sink.at
+    assert len(sink.at) >= 2 if (valid or 0) < horizon / 2 else len(sink.at) >= 1
+    gaps = [b - a for a, b in zip([t0] + tg.at, tg.at + [t0 + horizon])]
+    assert tg.at and max(gaps) <= MAX_REEVAL_S + step, gaps        # Telegram attempted throughout
+    assert any(degraded_seen) is (valid is not None and valid > MAX_REEVAL_S), degraded_seen
+    assert svc.incidents.items and not svc.incidents._acked           # never an ack
+
+
+# ================================================================ B9: risk on B9 (a) byte-identical reload
+
+class _Wire(_Sink):
+    """Discord recording the exact wire payload; never acks (the page stays queued)."""
+
+    def __init__(self):
+        super().__init__([False])
+        self.wire = []
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        from stock_agent.discord_alerts import SendOutcome
+        self.calls.append(embeds[0]["description"])
+        self.wire.append(json.dumps([ch, content, embeds, allowed_mentions], sort_keys=True))
+        return SendOutcome(ok=False, status_code=500, error="x")
+
+
+class _WireTg(_Tg):
+    def __init__(self):
+        super().__init__([False])
+
+
+def _family_producer_keys():
+    from stock_agent.probe_policy import is_incident_page_key
+    keys = sorted(k.replace("X", "sa-probe-000000000001") for k in _emitted_page_keys()
+                  if is_incident_page_key(k) or is_incident_page_key("ibkr:" + k))
+    return keys + ["ibkr:" + k for k in ("all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock")]
+
+
+def _producer_bodies():
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT, PROBE_STOP_UNVERIFIED, probe_q7b_page
+    return [probe_q7b_page(durable_verified=False, buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
+                           observed="buy_failed_after_handoff"),
+            probe_q7b_page(durable_verified=True, buy_verified=True, stop=PROBE_STOP_UNVERIFIED),
+            f"every write held after the probe. {LATCH_UNVERIFIED_TEXT}", IbkrClient.POST_PROBE_HANDOFF,
+            f"The read-only probe stop check did not complete. New entries are paused. {PROBE_STOP_UNVERIFIED}",
+            "held: $900.00 cash, orderId 4321, acct " + "DU" + "0000001\n\tline two \u00e9",
+            "x " * 900]
+
+
+@pytest.mark.parametrize("key", _family_producer_keys())
+def test_b9_risk_a_a_reloaded_page_is_byte_identical_on_every_sink(tmp_path, key):
+    from types import SimpleNamespace
+    from stock_agent.scheduler import StockAgentScheduler as Scheduler
+    n = 0
+    for entry in ("scheduler", "session"):
+        for d_on, t_on in ((True, False), (False, True), (True, True)):
+            for body in _producer_bodies():
+                n += 1
+                d = tmp_path / f"c{n}"
+                d.mkdir(mode=0o700)
+                clock = _Clock()
+
+                def sinks():
+                    return (_Wire() if d_on else _NoDiscord([True])), (_WireTg() if t_on else _NoTg())
+                da, ta = sinks()
+                a = _svc2(d, da, ta, clock)
+                if entry == "scheduler":
+                    run(_sched(a)._alert("critical", _FTITLE, body, key=key))
+                else:
+                    Scheduler._queue_ledger_alert(SimpleNamespace(alerts=a), "critical", _FTITLE, body, key=key)
+                assert len(a.incidents.items) == 1 and a.outbox == [], (entry, key)
+                run(a.incidents.drain())
+                clock.advance(200)                                   # past the delayed-delivery note
+                db, tb = sinks()
+                b = _svc2(d, db, tb, clock)                          # the restart
+                assert len(b.incidents.items) == 1
+                run(a.incidents.drain())
+                run(b.incidents.drain())
+                if d_on:
+                    assert len(da.wire) == 2 and db.wire == da.wire[1:], (key, entry, body[:40])
+                if t_on:
+                    assert len(ta.calls) == 2 and tb.calls == ta.calls[1:], (key, entry, body[:40])
+                ea, eb = a.incidents.items[0].event, b.incidents.items[0].event
+                assert (ea.severity, ea.channel_key, ea.category, ea.fields, ea.embeds, ea.mirror_telegram) == \
+                       (eb.severity, eb.channel_key, eb.category, eb.fields, eb.embeds, eb.mirror_telegram)
+
+
+def test_b9_risk_a_e_every_family_producer_sends_critical_with_default_attributes():
+    """Static: every call site in stock_agent whose literal key is a family key passes a
+    critical / warning severity and none of category / fields / embeds / mirror_telegram /
+    resolved; the two AlertService entry points for computed keys pass none for the family."""
+    import ast
+    import pathlib
+    from stock_agent.probe_policy import is_incident_page_key
+    root = pathlib.Path(__file__).resolve().parent.parent / "stock_agent"
+    extras = {"category", "fields", "embeds", "mirror_telegram", "resolved"}
+    seen, bad = 0, []
+    for p in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(p.read_text())):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Attribute, ast.Name)):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+            if name not in _CALLS:
+                continue
+            keys = None
+            for kw in node.keywords:
+                if kw.arg == "key":
+                    keys = _lit(kw.value)
+            if keys is None and name == "_say" and len(node.args) >= 4:
+                keys = _lit(node.args[3])
+            if not keys or not any(is_incident_page_key(k) or is_incident_page_key("ibkr:" + k) for k in keys):
+                continue
+            seen += 1
+            sev = _lit(node.args[0]) if node.args else None
+            if sev is None or not set(sev) <= {"critical", "warning"} \
+                    or {kw.arg for kw in node.keywords} & extras or any(kw.arg is None for kw in node.keywords):
+                bad.append((p.name, node.lineno, sev))
+    assert seen >= 15 and bad == [], (seen, bad)
+    import inspect
+    from stock_agent.scheduler import StockAgentScheduler as Scheduler
+    assert "self.alerts.alert(severity, title, body, key=key)" in inspect.getsource(Scheduler._queue_ledger_alert)
+    src = inspect.getsource(Scheduler._alert)
+    assert "self.alerts.alert(severity, title, body, key=key, **routing)" in src
+    assert 'routing["incident"] = incident' in src and "mirror" not in src and "fields" not in src
+
+
+@pytest.mark.parametrize("extra", [dict(severity="info"), dict(fields=[("a", "b", False)]),
+                                   dict(embeds=[{"title": "t"}]), dict(mirror_telegram=True),
+                                   dict(mirror_telegram=False), dict(category="RISK")], ids=str)
+def test_b9_risk_e_an_unsupported_family_page_is_refused_by_the_incident_path(tmp_path, extra, caplog):
+    from stock_agent.alerts import AlertCategory
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    kw = dict(extra)
+    sev = kw.pop("severity", "critical")
+    if "category" in kw:
+        kw["category"] = next(c for c in AlertCategory if c != AlertCategory.GENERAL)
+    with caplog.at_level("ERROR"):
+        svc.alert(sev, _FTITLE, "one page", key=_FKEY, **kw)
+    assert svc.incidents.items == [] and [it.event.key for it in svc.outbox] == [_FKEY]
+    assert any("refused by the incident path" in r.getMessage() for r in caplog.records)
+    assert not (tmp_path / "alert_incidents.json").exists()
+
+
+def test_b9_risk_b_the_degraded_causes_are_a_fixed_set():
+    import stock_agent.incident_delivery as m
+    assert m.DEGRADED_CAUSES == {m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_STORE, m.DEGRADED_WRITE,
+                                 m.DEGRADED_RATE}
+    src = open(m.__file__).read()
+    assert src.count("self._notice(") == 4                 # FULL, STORE, WRITE, RATE texts only
+
+
+def test_b9_risk_a_enqueue_filtering_leaves_every_real_producer_body_unchanged(tmp_path):
+    """The enqueue-time page filter (that makes a reload byte-identical) is a no-op for every
+    fixed producer text: the rendered page is what B8 rendered."""
+    for i, body in enumerate(_producer_bodies()[:5]):
+        sink = _Wire()
+        d = tmp_path / f"r{i}"
+        d.mkdir(mode=0o700)
+        svc = _svc2(d, sink, _NoTg(), _Clock())
+        run(_sched(svc)._alert("critical", _FTITLE, body, key=_FKEY))
+        run(svc.incidents.drain())
+        ch, content, embeds, mentions = json.loads(sink.wire[0])
+        assert embeds[0]["description"] == body and embeds[0]["title"].endswith(_FTITLE), body
+
+
+# ================================================================ B9: test T2-T5 + risk scope pins
+
+class _RaiseOrdinary(_Sink):
+    """Discord raising on every ordinary alert, exactly True for the family page."""
+
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        from stock_agent.discord_alerts import SendOutcome
+        body = embeds[0]["description"]
+        self.calls.append(body)
+        if body.startswith("ordinary"):
+            raise RuntimeError("synthetic ordinary sink failure")
+        return SendOutcome(ok=True)
+
+
+class _HangOrdinary(_Sink):
+    async def send_payload_once(self, ch, *, content=None, embeds=None, allowed_mentions=None):
+        import asyncio
+        from stock_agent.discord_alerts import SendOutcome
+        body = embeds[0]["description"]
+        self.calls.append(body)
+        if body.startswith("ordinary"):
+            await asyncio.Event().wait()
+        return SendOutcome(ok=True)
+
+
+async def _wait_for(pred, n=200):
+    import asyncio
+    for _ in range(n):
+        if pred():
+            return True
+        await asyncio.sleep(0.01)
+    return pred()
+
+
+def test_b9_t2_an_ordinary_alert_raising_every_pass_never_blocks_the_family_page(tmp_path):
+    import asyncio
+    clock, sink = _Clock(), _RaiseOrdinary([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+
+    async def go():
+        svc.start_incident_delivery()
+        try:
+            svc.alert("critical", "Ordinary critical", "ordinary critical", key="ord-crit")   # sorted first
+            await _sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY)
+            for _ in range(3):                                      # every ordinary pass raises
+                with pytest.raises(RuntimeError, match="synthetic ordinary sink failure"):
+                    await svc.flush()
+                clock.advance(1)
+            assert await _wait_for(lambda: "family page" in sink.calls), sink.calls
+        finally:
+            await svc.stop_incident_delivery()
+    run(go())
+    assert sink.calls.count("family page") == 1 and svc.incidents.items == []
+    assert any(it.event.body == "ordinary critical" for it in svc.outbox)
+
+
+def test_b9_t2_the_incident_path_never_raises_into_the_ordinary_flush(tmp_path):
+    clock, sink = _Clock(), _RaiseFor("family page")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    run(_sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY))
+    svc.alert("critical", "Ordinary", "ordinary page", key="ord-1")
+    run(svc.incidents.drain())                                     # the family sink raised: absorbed
+    assert run(svc.flush()) == 1 and svc.outbox == []
+    assert [it.event.body for it in svc.incidents.items] == ["family page"]
+    assert svc.incidents.items[0].attempts == 1
+
+
+@pytest.mark.parametrize("ordinary_cap,queued", [(5, 3), (3, 3)], ids=["room", "ordinary_full"])
+def test_b9_t3_fifty_family_pages_never_evict_an_ordinary_alert(tmp_path, ordinary_cap, queued, caplog):
+    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_NOTICE_KEY, MAX_ITEMS
+    clock = _Clock()
+    sink = _Out(ok=False, status_code=500, error="x")
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    svc.config.ALERT_OUTBOX_MAX_ITEMS = ordinary_cap
+    for i in range(queued):
+        svc.alert("warning", f"Ordinary {i}", f"ordinary {i}", key=f"ord-{i}")
+    s = _sched(svc)
+    with caplog.at_level("ERROR"):
+        for i in range(50):
+            run(s._alert("critical", _FTITLE, f"family page {i:02d}", key=f"probe-stop:sa-probe-{i:012d}"))
+    ordinary = [it.event.body for it in svc.outbox if not (it.event.key or "").startswith(DEGRADED_NOTICE_KEY)]
+    assert ordinary == [f"ordinary {i}" for i in range(queued)]               # none evicted
+    assert [it.event.body for it in svc.incidents.items] == [f"family page {i:02d}" for i in range(MAX_ITEMS)]
+    assert svc.incidents.degraded == DEGRADED_FULL and not svc.incidents._acked
+    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    assert len(notices) == (1 if queued < ordinary_cap else 0)
+    assert any("degraded" in r.getMessage() for r in caplog.records)
+
+
+def test_b9_t4_later_ordinary_criticals_never_evict_and_the_family_page_is_delivered(tmp_path):
+    clock, sink = _Clock(), _Sink([False])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+    svc.config.ALERT_OUTBOX_MAX_ITEMS = 2
+    run(_sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY))
+    run(svc.incidents.drain())
+    for i in range(40):
+        svc.alert("critical", f"Ordinary {i}", f"ordinary {i}", key=f"ord-{i}")
+    assert [it.event.body for it in svc.incidents.items] == ["family page"]
+    sink.results = [True]
+    clock.advance(16)
+    run(svc.incidents.drain())
+    assert svc.incidents.items == [] and sink.calls.count("family page") == 2
+
+
+def test_b9_t5_a_hanging_ordinary_sink_never_delays_the_incident_drain(tmp_path):
+    import asyncio
+    import time as _t
+    clock, sink = _Clock(), _HangOrdinary([True])
+    svc = _svc2(tmp_path, sink, _NoTg(), clock)
+
+    async def go():
+        svc.start_incident_delivery()
+        try:
+            svc.alert("critical", "Ordinary", "ordinary page", key="ord-1")
+            flush = asyncio.ensure_future(svc.flush())              # hangs on the ordinary send
+            await asyncio.sleep(0.05)
+            t0 = _t.monotonic()
+            await _sched(svc)._alert("critical", _FTITLE, "family page", key=_FKEY)
+            assert await _wait_for(lambda: svc.incidents.items == [], n=100)
+            assert _t.monotonic() - t0 < 1.0
+            assert not flush.done()                                 # the ordinary hang is unchanged
+            flush.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await flush
+        finally:
+            await svc.stop_incident_delivery()
+    run(go())
+    assert sink.calls.count("family page") == 1
+
+
+@pytest.mark.parametrize("key", ["sell-held:sa-0000000000000001", "write-interlock-transport"])
+def test_b9_risk_scope_pinned_negatives_stay_on_the_ordinary_path(tmp_path, key):
+    from stock_agent.probe_policy import is_incident_page_key
+    assert is_incident_page_key(key) is False and is_incident_page_key("ibkr:" + key) is False
+    svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
+    svc.alert("critical", "Ordinary page", "ordinary body", key=key)
+    assert svc.incidents.items == [] and [it.event.key for it in svc.outbox] == [key]

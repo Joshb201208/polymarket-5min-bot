@@ -91,6 +91,12 @@ def redact_text(
     """Unified scrubber for query/path secrets, S3 presigned params, headers, and config literals."""
     if not text:
         return text
+    combined_secrets: Iterable[str] = secrets
+    if include_config_secrets or config is not None:
+        combined_secrets = (*configured_secret_values(config), *secrets)
+    # security S-B8-1: literal (configured) secrets, longest first, BEFORE any heuristic
+    # regex, so a heuristic match can never split a literal secret and leave part of it
+    text = _replace_literal_secrets(text, combined_secrets)
     if mask_bot_id:
         cleaned = _TELEGRAM_BOT_MASK_ID_RE.sub("/bot[REDACTED]", text)
         cleaned = _HEADER_SCHEME_KV_RE.sub(r"\1[REDACTED]", cleaned)
@@ -102,14 +108,14 @@ def redact_text(
     cleaned = _BARE_KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _IBKR_ACCOUNT_ID_RE.sub("[REDACTED]", cleaned)
+    return _replace_literal_secrets(cleaned, combined_secrets)
 
-    combined_secrets: Iterable[str] = secrets
-    if include_config_secrets or config is not None:
-        combined_secrets = (*configured_secret_values(config), *secrets)
-    for secret in _normalize_secrets(combined_secrets):
-        if secret in cleaned:
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-    return cleaned
+
+def _replace_literal_secrets(text: str, secrets: Iterable[str]) -> str:
+    for secret in _normalize_secrets(secrets):
+        if secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 # security S-B2-1 / S-B3-1: the page-safety filter shared by the IBKR client and the
@@ -222,8 +228,10 @@ def _page_safe_text(text: Any, limit: int) -> str:
             if m.end() > end:
                 ext = max(ext, m.end())
         end = ext
-    work = redact_text(window[:end], [], include_config_secrets=True)
-    out = PAGE_MONEY_RE.sub("[amount]", work)
+    # security S-B8-1: literal secrets first, then money, then the remaining heuristics
+    work = _replace_literal_secrets(window[:end], secrets)
+    work = PAGE_MONEY_RE.sub("[amount]", work)
+    out = redact_text(work, [], include_config_secrets=True)
     out = PAGE_ID_FIELD_RE.sub(_page_id_sub, out)
     out = PAGE_EXEC_ID_RE.sub("[id]", out)
     out = PAGE_PATH_RE.sub("[path]", out)

@@ -83,13 +83,19 @@ PROBE_SETTLEMENT_ENABLED = False
 # For these keys ONLY, no layer suppresses by key: the alert service suppresses a page only
 # when the same full identity was earlier DELIVERED with an exactly-True ack, and no
 # throttle state is recorded before that ack. Every other alert keeps its own throttle.
-PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:")
+# risk on B8 (4): also the recovery "not terminal" page (probe-open), the sticky "sent, booking
+# failed" page (probe-finish) and every post-handoff / ambiguous probe outcome (probe-unknown);
+# only a positively pre-handoff / known-not-sent outcome stays outside (probe-failed, probe-ledger)
+PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:", "probe-open:", "probe-finish:",
+                           "probe-unknown:")
 HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock"})
 SESSION_KEY_PREFIX = "ibkr:"          # the IBKR session prefixes its own page keys
 # tester T1 on B7: the scheduler's own probe-stop / hold pages (hyphenated keys, raised
 # every tick): the post-probe hold and the read-only probe-stop monitor / re-check pages
+# risk on B8 (4): plus the probe-send failure that may have been handed to IBKR (only a
+# positively pre-handoff failure keeps the ordinary "ibkr-probe-send" key)
 SCHEDULER_PAGE_KEYS = frozenset({"ibkr-post-probe-held", "ibkr-probe-monitor-down", "ibkr-probe-monitor",
-                                 "ibkr-probe-recheck"})
+                                 "ibkr-probe-recheck", "ibkr-probe-send-unknown"})
 
 
 def is_incident_page_key(key: object) -> bool:

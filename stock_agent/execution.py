@@ -1292,7 +1292,7 @@ class ExecutionEngine:
             await self.alert("critical", "IBKR stage 1 probe outcome unknown",
                              self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
                                             observed="buy_failed_after_handoff"),
-                             key=f"probe-failed:{intent.client_order_id}")
+                             key=f"probe-unknown:{intent.client_order_id}")    # risk on B8 (4): family
             return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
         if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED) \
                 and isinstance(e, BrokerError):
@@ -1305,8 +1305,10 @@ class ExecutionEngine:
         await self.alert("critical", "IBKR stage 1 probe not sent" if known else "IBKR stage 1 probe outcome unknown",
                          f"Probe {intent.client_order_id}: {_page_reason(e)}. " + (
                              "Nothing is at IBKR; a new probe needs a new operator approval." if known else
-                             "Not resent; it is resolved against IBKR every tick."),
-                         key=f"probe-failed:{intent.client_order_id}")
+                             f"Not resent; it is resolved against IBKR every tick. {PROBE_STOP_UNVERIFIED}"),
+                         # risk on B8 (4): only a known not-sent outcome stays outside the family
+                         key=(f"probe-failed:{intent.client_order_id}" if known
+                              else f"probe-unknown:{intent.client_order_id}"))
         return ExecResult(intent.intent_id, intent.symbol, status, reason=str(e),
                           code="broker_rejected" if known else "")
 
