@@ -837,6 +837,9 @@ class Settings(BaseModel):
     ALERT_WARNING_COOLDOWN_SEC: int = Field(default=14400, ge=0)
     ALERT_INFO_COOLDOWN_SEC: int = Field(default=3600, ge=0)
     ALERT_OUTBOX_MAX_ITEMS: int = Field(default=200, ge=1)
+    # lead R-N3 (B12): non-secret, operator-bumped whenever an alert route's TARGET changes
+    # under an unchanged name; pending incident pages queued under another epoch are held
+    ALERT_ROUTE_EPOCH: int = Field(default=0, ge=0, le=9999)
 
     # ── Risk limits (owned by risk_limits / security_config) ───────────────────────
     MAX_POSITION_PCT: float = Field(default=0.15, gt=0.0, le=1.0)

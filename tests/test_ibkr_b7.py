@@ -766,6 +766,14 @@ class _NoDiscord(_Sink):
     token = ""
 
 
+def _svc_unclaimed(tmp_path, sink, tg, clock):
+    from stock_agent.alerts import AlertService
+    from stock_agent.config import Config
+    cfg = Config()
+    cfg.DATA_DIR = tmp_path
+    return AlertService(cfg, discord=sink, telegram=tg, outbox_path=tmp_path / "outbox.json", clock=clock)
+
+
 def _svc2(tmp_path, sink, tg, clock):
     from stock_agent.alerts import AlertService
     from stock_agent.config import Config
@@ -816,7 +824,7 @@ def test_b8_d2_a_truthy_non_bool_discord_ok_is_not_an_ack(tmp_path):
     clock, sink = _Clock(), _Sink([1])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     _passes(svc, clock, n=1)
-    assert not svc.incidents._acked and not svc.incidents._sent
+    assert not svc.incidents._acked
     assert [it.event.key for it in _all(svc)] == [_FKEY]   # still queued: not delivered
     clock.advance(3600)
     run(_flush(svc))
@@ -827,8 +835,7 @@ def test_b8_d2_a_truthy_non_bool_telegram_result_is_not_an_ack(tmp_path):
     clock, tg = _Clock(), _Tg([1])
     svc = _svc2(tmp_path, _NoDiscord([True]), tg, clock)
     _passes(svc, clock, n=1)
-    assert not svc.incidents._sent
-    assert [it.event.key for it in _all(svc)] == [_FKEY]
+    assert [it.event.key for it in _all(svc)] == [_FKEY]   # B12: still pending = never retired (was _sent)
 
 
 def test_b8_d2_control_exactly_true_is_an_ack(tmp_path):
@@ -885,13 +892,12 @@ def test_b8_d1_one_sink_acked_the_other_not_keeps_the_incident(tmp_path, bad):
     svc = _svc2(tmp_path, sink, tg, clock)
     _passes(svc, clock, n=5)
     assert [it.event.key for it in _all(svc)] == [_FKEY]          # not discarded half-acked
-    assert not svc.incidents._sent
     assert len(tg.calls) == 1                                      # backing off
     for _ in range(2):                                             # False again, then exactly True
         clock.advance(3600)
         run(_flush(svc))
     assert len(tg.calls) == 3
-    assert _all(svc) == [] and svc.incidents._sent
+    assert _all(svc) == []                   # B12: retired (only an exactly-True ack retires)
     assert len(sink.calls) == 1                                    # Discord was not re-sent
 
 
@@ -1533,10 +1539,8 @@ def test_b9_overflow_rejects_the_newest_visibly_with_one_notice_and_no_ack(tmp_p
     # attached in this test, so NOT_RUNNING outranks FULL)
     assert svc.incidents.state() == {"pending": 1, "not_durable": 0, "degraded": DEGRADED_NOT_RUNNING}
     assert DEGRADED_FULL in svc.incidents.causes
-    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")
-               and it.event.body == DEGRADED_FULL_TEXT]
-    assert len(notices) == 1, svc.outbox                                     # ONE fixed notice
-    assert not svc.incidents._acked and not svc.incidents._sent             # never an ack
+    assert _owed(svc) == [DEGRADED_FULL_TEXT]                                # ONE fixed notice (B12: slot)
+    assert not svc.incidents._acked             # never an ack
 
 
 def test_b9_ordinary_pressure_never_evicts_a_pending_incident(tmp_path):
@@ -1550,7 +1554,7 @@ def test_b9_ordinary_pressure_never_evicts_a_pending_incident(tmp_path):
         svc.alert("critical", f"Ordinary {i}", f"ordinary body {i}", key=f"ordinary-{i}")
     run(_flush(svc))
     assert [it.event.body for it in svc.incidents.items] == ["strict page"]
-    assert not svc.incidents._acked and not svc.incidents._sent
+    assert not svc.incidents._acked
 
 
 def test_b9_no_sink_configured_is_visible_and_never_an_ack(tmp_path):
@@ -1560,7 +1564,7 @@ def test_b9_no_sink_configured_is_visible_and_never_an_ack(tmp_path):
     _passes(svc, clock, n=5)
     assert [it.event.key for it in svc.incidents.items] == [_FKEY]
     assert DEGRADED_NO_SINK in svc.incidents.causes        # B10 N7: a set (NOT_RUNNING outranks it here)
-    assert not svc.incidents._acked and not svc.incidents._sent
+    assert not svc.incidents._acked
 
 
 def test_b9_after_a_restart_a_partial_ack_is_kept_and_only_the_missing_sink_is_sent(tmp_path):
@@ -1598,9 +1602,12 @@ def test_b9_reload_clamps_the_persisted_due_time_to_900_s(tmp_path):
         return clock().timestamp() - base + 1000.0
 
     def mk(sink, boot_id=boot):
-        s = _svc2(tmp_path, sink, _NoTg(), clock)
+        # B12 lead R-N1 item 2: the store is loaded inside the owner claim, so the test's
+        # monotonic clock and boot id are set BEFORE it
+        s = _svc_unclaimed(tmp_path, sink, _NoTg(), clock)
         s.incidents._mono = mono
         s.incidents._boot = s.incidents._boot_w = boot_id
+        s.claim_incident_owner()
         return s
     svc = mk(_Out(ok=False, status_code=429, retry_after_sec=86400.0, error="x"))
     run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
@@ -1645,6 +1652,14 @@ def test_b9_the_fixed_sentences_survive_a_save_and_load_unclipped(tmp_path):
     assert [it.event.body for it in svc2.incidents.items] == bodies
 
 
+def _owed(svc):
+    """B12 lead R-N1 item 3: the owed degraded notices travel ONLY on the incident path (one
+    fixed slot per cause); none ever enters the ordinary outbox."""
+    from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY
+    assert not [o for o in svc.outbox if (o.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    return [it.event.body for it in svc.incidents._notices.values()]
+
+
 def _write_store(path, text):
     import os
     path.write_text(text)
@@ -1665,7 +1680,9 @@ def _good_item(**over):
          "body": "one page", "channel_key": "risk", "telegram_mirror": None, "discord_done": False,
          "telegram_done": False, "created_at": "2026-12-04T15:00:00+00:00",
          "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "identity": None,
-         "required": None}         # B11 Risk 1: None = no destination was configured at admission
+         "required": None,         # B11 Risk 1: None = no destination was configured at admission
+         # B12 lead R-N3: the route names + ALERT_ROUTE_EPOCH at admission (== _Sink + _NoTg, Config())
+         "route_names": ["discord:announcements", "discord:risk"], "route_epoch": 0}
     d.update(over)
     return d
 
@@ -1674,7 +1691,7 @@ def test_b9_a_well_formed_store_loads(tmp_path):
     _write_store(tmp_path / "alert_incidents.json", _doc([_good_item()]))
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     assert [it.event.body for it in svc.incidents.items] == ["one page"] and svc.incidents.degraded is None
-    assert svc.incidents.items[0].identity is None and not svc.incidents._acked and not svc.incidents._sent
+    assert svc.incidents.items[0].identity is None and not svc.incidents._acked
 
 
 # B10: the per-item backoff fields are gone (lead P2; a stray one is an unknown key) and
@@ -1702,7 +1719,7 @@ _BAD_ITEMS = [dict(id="alrt-1"), dict(key="ordinary-key"), dict(key="probe-stop:
     '{"version": 2, "items": [NaN], "sinks": {}}',
     "BIG", "DUPITEM", "TOOMANY", *[f"ITEM{i}" for i in range(len(_BAD_ITEMS))]])
 def test_b9_the_store_is_parsed_strictly_and_a_bad_one_is_dropped_visibly(tmp_path, text):
-    from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY, DEGRADED_STORE, MAX_FILE_BYTES
+    from stock_agent.incident_delivery import DEGRADED_STORE, DEGRADED_STORE_TEXT, MAX_FILE_BYTES
     if text == "BIG":
         text = _doc([_good_item()]) + " " * MAX_FILE_BYTES
     elif text == "DUPITEM":
@@ -1718,8 +1735,8 @@ def test_b9_the_store_is_parsed_strictly_and_a_bad_one_is_dropped_visibly(tmp_pa
     _write_store(tmp_path / "alert_incidents.json", text)
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     assert svc.incidents.items == [] and svc.incidents.degraded == DEGRADED_STORE
-    assert len([it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]) == 1
-    assert not svc.incidents._acked and not svc.incidents._sent
+    assert _owed(svc) == [DEGRADED_STORE_TEXT] and svc.incidents.load_refused is True   # B12: slot; reported
+    assert not svc.incidents._acked
 
 
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "mode", "hardlink", "dir_mode"])
@@ -1778,12 +1795,11 @@ def test_b9_persisted_text_is_re_sanitised_on_load(tmp_path, monkeypatch):
 
 
 def test_b9_a_corrupt_store_sends_one_fixed_notice(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY, DEGRADED_STORE_TEXT
+    from stock_agent.incident_delivery import DEGRADED_STORE_TEXT
     _write_store(tmp_path / "alert_incidents.json", "{broken")
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     assert svc.incidents.items == []
-    notices = [it.event.body for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
-    assert notices == [DEGRADED_STORE_TEXT]
+    assert _owed(svc) == [DEGRADED_STORE_TEXT]
 
 
 def test_b9_the_store_is_owner_only_and_atomic(tmp_path):
@@ -2059,14 +2075,14 @@ def test_b9_the_monitor_coverage_bodies_carry_the_exact_sentence_and_no_detail()
 
 
 def test_b9_each_degraded_cause_gets_its_own_single_notice(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_FULL_TEXT, DEGRADED_NOTICE_KEY, DEGRADED_STORE_TEXT
+    from stock_agent.incident_delivery import DEGRADED_FULL_TEXT, DEGRADED_STORE_TEXT
     _write_store(tmp_path / "alert_incidents.json", "{broken")
     svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
     svc.incidents.cap = 1
     s = _sched(svc)
     for i in range(3):
         run(s._alert("critical", _FTITLE, f"page {i}", key=f"probe-stop:sa-probe-00000000000{i}"))
-    notes = [it.event.body for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    notes = _owed(svc)
     assert notes == [DEGRADED_STORE_TEXT, DEGRADED_FULL_TEXT], notes
 
 
@@ -2264,9 +2280,8 @@ def test_b9_risk_e_an_unsupported_family_page_is_admitted_by_the_incident_path(t
         kw["category"] = next(c for c in AlertCategory if c != AlertCategory.GENERAL)
     with caplog.at_level("ERROR"):
         res = svc.alert(sev, _FTITLE, "one page", key=_FKEY, **kw)
-    notices = [o.event.body for o in svc.outbox if (o.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
-    assert res and len(svc.outbox) == len(notices)                              # never the ordinary path
-    assert all(k.startswith(DEGRADED_NOTICE_KEY + ":") for k in svc.active_keys), svc.active_keys
+    notices = _owed(svc)
+    assert res and svc.outbox == [] and not svc.active_keys                     # never the ordinary path
     [it] = svc.incidents.items
     display = {"fields", "embeds", "category"} & set(kw)
     assert notices == ([DEGRADED_UNSUPPORTED_TEXT] if display else [])          # one fixed notice
@@ -2284,13 +2299,15 @@ def test_b9_risk_e_an_unsupported_family_page_is_admitted_by_the_incident_path(t
 def test_b9_risk_b_the_degraded_causes_are_a_fixed_set():
     import stock_agent.incident_delivery as m
     # B10 lead N7 / P3: the closed set and its display priority (test-pinned)
-    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_WRITE,
+    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_ROUTE,
+                             m.DEGRADED_WRITE,
                              m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_REFUSED,
                              m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
-    # B11: + NOT_OWNER / STOPPED (lead R-G3 / R-G4) and REFUSED (Risk 4) = 11
-    assert m.DEGRADED_CAUSES == set(m.CAUSE_ORDER) and len(m.CAUSE_ORDER) == 11
+    # B11: + NOT_OWNER / STOPPED (lead R-G3 / R-G4) and REFUSED (Risk 4) = 11; B12: + ROUTE (R-N3)
+    assert m.DEGRADED_CAUSES == set(m.CAUSE_ORDER) and len(m.CAUSE_ORDER) == 12
     assert set(m.NOTICE_TEXT) == {m.DEGRADED_FULL, m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_RATE,
-                                  m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_REFUSED}  # fixed texts only
+                                  m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_REFUSED,
+                                  m.DEGRADED_ROUTE}  # fixed texts only
 
 
 def test_b9_risk_a_enqueue_filtering_leaves_every_real_producer_body_unchanged(tmp_path):
@@ -2376,7 +2393,7 @@ def test_b9_t2_the_incident_path_never_raises_into_the_ordinary_flush(tmp_path):
 
 @pytest.mark.parametrize("ordinary_cap,queued", [(5, 3), (3, 3)], ids=["room", "ordinary_full"])
 def test_b9_t3_fifty_family_pages_never_evict_an_ordinary_alert(tmp_path, ordinary_cap, queued, caplog):
-    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_NOTICE_KEY, MAX_ITEMS
+    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_FULL_TEXT, DEGRADED_NOTICE_KEY, MAX_ITEMS
     clock = _Clock()
     sink = _Out(ok=False, status_code=500, error="x")
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
@@ -2391,10 +2408,9 @@ def test_b9_t3_fifty_family_pages_never_evict_an_ordinary_alert(tmp_path, ordina
     assert ordinary == [f"ordinary {i}" for i in range(queued)]               # none evicted
     assert [it.event.body for it in svc.incidents.items] == [f"family page {i:02d}" for i in range(MAX_ITEMS)]
     assert DEGRADED_FULL in svc.incidents.causes and not svc.incidents._acked      # B10 N7: a set
-    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
-    assert len(notices) == (1 if queued < ordinary_cap else 0)
-    # Test T-a: never withheld: with the ordinary queue full this path's own sinks carry it
-    assert len(svc.incidents._notice_items) == (0 if queued < ordinary_cap else 1)
+    # Test T-a / B12 R-N1 item 3: never withheld and never dependent on the ordinary queue:
+    # this path's own fixed slot carries it, whatever the ordinary queue holds
+    assert _owed(svc) == [DEGRADED_FULL_TEXT]
     assert any("degraded" in r.getMessage() for r in caplog.records)
 
 

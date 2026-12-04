@@ -22,7 +22,7 @@ import httpx
 import pytest
 
 from tests.test_ibkr_b7 import (_FKEY, _FTITLE, _Clock, _flush, _NoDiscord, _NoTg, _Out, _persist, _sched,
-                                _Sink, _svc2, _Tg)
+                                _Sink, _svc2, _svc_unclaimed, _Tg)
 from tests.test_ibkr_equity import run
 
 
@@ -89,10 +89,10 @@ def test_b10_ta_both_queues_full_then_capacity_returns_the_full_notice_goes_exac
                for i in range(3)]
     assert results == [m.Admission.REFUSED] * 3                       # REFUSED(FULL), visibly
     assert m.DEGRADED_FULL in svc.incidents.causes
-    assert len(svc.incidents._notice_items) == 1                     # owed: PENDING, not withheld
+    assert [it.event.body for it in svc.incidents._notices.values()] == [m.DEGRADED_FULL_TEXT]  # owed
     assert not [it for it in svc.outbox if it.event.body == m.DEGRADED_FULL_TEXT]
     run(svc.incidents.drain())                                       # the incident sink is down
-    assert len(svc.incidents._notice_items) == 1                     # still owed after a failed send
+    assert [it.event.body for it in svc.incidents._notices.values()] == [m.DEGRADED_FULL_TEXT]  # still owed
     failed = sink.calls.count(m.DEGRADED_FULL_TEXT)                  # the attempt that was not acked
     sink.results = [True]                                            # capacity / health returns
     run(svc.flush())                                                 # the ordinary queue drains
@@ -102,8 +102,9 @@ def test_b10_ta_both_queues_full_then_capacity_returns_the_full_notice_goes_exac
         run(_flush(svc))
     sent = sink.calls.count(m.DEGRADED_FULL_TEXT) - failed
     queued = [it for it in svc.outbox if it.event.body == m.DEGRADED_FULL_TEXT]
-    assert sent + len(queued) == 1, (sent, queued)                   # exactly once, end to end
-    assert svc.incidents._notice_items == {}
+    # B12 lead R-N1 item 3: only ever on the incident path: exactly once, never the ordinary queue
+    assert sent == 1 and queued == [], (sent, queued)
+    assert svc.incidents._notices == {}
 
 
 def test_b10_ta_the_owed_notice_never_depends_on_ordinary_capacity(tmp_path):
@@ -125,24 +126,18 @@ def test_b10_tb_a_worker_page_handed_over_after_the_final_iteration_is_persisted
     m = _inc_mod()
     clock, sink = _Clock(), _Sink([False])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
-    inc = svc.incidents
-    real = inc._run_deferred
     got = []
-
-    def boundary():
-        # the drain task has already been cancelled (its final iteration returned); a session
-        # worker hands one page over before the cleanup save
-        if not got:
-            th = threading.Thread(target=lambda: got.append(svc.alert(
-                "critical", "IBKR: every write held", "held at the boundary", key="ibkr:all-writes-held")))
-            th.start()
-            th.join()
-        return real()
-    inc._run_deferred = boundary
 
     async def go():
         svc.start_incident_delivery()
         await asyncio.sleep(0)
+        # B12 lead R-N1 item 5: a session worker hands one page over while OPEN and the stop
+        # begins before the loop ingests it: the final ingest + final save persist it
+        th = threading.Thread(target=lambda: got.append(svc.alert(
+            "critical", "IBKR: every write held", "held at the boundary", key="ibkr:all-writes-held")))
+        th.start()
+        th.join()
+        assert svc.incidents._q.qsize() == 1 and svc.incidents.items == []
         await svc.stop_incident_delivery()
     run(go())
     assert got == [m.Admission.QUEUED_NOT_DURABLE] and bool(got[0]) is True and got[0].durable is False
@@ -300,14 +295,24 @@ def test_b10_n5b_a_late_durable_save_raises_the_write_cause(tmp_path):
 
     async def go():
         svc.start_incident_delivery()
-        svc.incidents._save = lambda: False                       # the loop cannot save
-        th = threading.Thread(target=lambda: svc.alert("critical", "IBKR: every write held", "w",
-                                                       key="ibkr:all-writes-held"))
-        th.start()
-        th.join()
-        clock.advance(m.WAKE_DURABLE_BOUND_S + 0.5)
-        svc.incidents._check_durable_lag()
+        # B12 lead R-N2: the worker does no I/O and no timer watches it; the owner loop ingests
+        # the hand-over and its save fails: the WRITE cause, the page kept not durable
+        real_replace = m.os.replace
+
+        def no_replace(*a, **k):
+            raise OSError("synthetic")
+        m.os.replace = no_replace
+        try:
+            th = threading.Thread(target=lambda: svc.alert("critical", "IBKR: every write held", "w",
+                                                           key="ibkr:all-writes-held"))
+            th.start()
+            th.join()
+            for _ in range(5):
+                await asyncio.sleep(0)
+        finally:
+            m.os.replace = real_replace
         assert m.DEGRADED_WRITE in svc.incidents.causes
+        assert [it.durable for it in svc.incidents.items] == [False]
         svc.incidents._task.cancel()
         svc.incidents._task = None
     run(go())
@@ -325,8 +330,11 @@ def test_b10_n5c_a_worker_thread_never_mutates_alert_service_state(tmp_path):
     th.start()
     th.join()
     assert calls == [] and (list(svc.outbox), dict(svc.active_keys)) == before   # deferred
-    assert [it.event.key for it in svc.incidents.items] == ["ibkr:all-writes-held"]
+    # B12 lead R-N1 item 5: the worker only put_nowait()s into the ONE bounded hand-over; it
+    # mutates no incident state either (admission happens on the owner thread)
+    assert svc.incidents.items == [] and svc.incidents._q.qsize() == 1
     run(svc.incidents.drain())                                  # the owner runs the deferred work
+    assert [it.event.key for it in svc.incidents.items] == ["ibkr:all-writes-held"]
     assert calls and set(calls) == {threading.get_ident()}
     assert not [k for k in svc.active_keys if k.startswith(("ibkr:", "probe-stop:"))]
 
@@ -511,10 +519,12 @@ def test_b10_s1_save_load_save_is_byte_identical(tmp_path):
     run(svc.incidents.drain())
     svc.incidents._save()
     one = (tmp_path / "alert_incidents.json").read_bytes()
-    again = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)
+    # B12 lead R-N3: the SAME route configuration (a changed name set holds every record) and
+    # lead R-N1 item 2: the store is loaded inside the owner claim, after the clock seam is set
+    again = _svc_unclaimed(tmp_path, _Sink([False]), _Tg([False]), clock)
     again.incidents._boot = svc.incidents._boot
     again.incidents._mono = svc.incidents._mono
-    again.incidents.items                                       # load
+    again.claim_incident_owner()                                # load
     again.incidents._dirty = True
     again.incidents._save()
     assert (tmp_path / "alert_incidents.json").read_bytes() == one
@@ -556,16 +566,18 @@ def _rate_svc(tmp_path, *, boot, wall_shift_s, wait=600.0, dl_left_s=None, own_b
     from stock_agent.incident_delivery import _iso
     from tests.test_ibkr_b7 import _doc, _good_item
     clock = _Clock()
-    svc = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)
     t0 = clock().timestamp()
-    svc.incidents._mono = lambda: _MONO0 + clock().timestamp() - t0
-    svc.incidents._boot = own_boot
     left = dl_left_s if dl_left_s is not None else wait
     entry = {"boot_id": boot, "mono_deadline_ns": int(round((_MONO0 + left) * 1e9)), "wait_s": wait,
              "not_before_at": _iso(clock() + timedelta(seconds=wait + wall_shift_s))}
     p = tmp_path / "alert_incidents.json"
     p.write_text(_doc([_good_item()], {"discord:risk": entry}))
     os.chmod(p, 0o600)
+    # B12 lead R-N1 item 2: the store is loaded inside the owner claim (the seam set first)
+    svc = _svc_unclaimed(tmp_path, _Sink([False]), _NoTg(), clock)
+    svc.incidents._mono = lambda: _MONO0 + clock().timestamp() - t0
+    svc.incidents._boot = own_boot
+    svc.claim_incident_owner()
     return svc
 
 
@@ -606,13 +618,14 @@ def test_b10_merge_never_extends_this_processes_own_rate_wait(tmp_path):
 
 
 @pytest.mark.parametrize("n", [17, 40])
-def test_b10_p1b_more_than_max_sinks_are_ignored_with_a_count_only_log(tmp_path, n, caplog):
+def test_b10_p1b_more_than_max_sinks_are_never_sliced_and_logged_by_count_only(tmp_path, n, caplog):
     m = _inc_mod()
     from tests.test_ibkr_b7 import _doc, _good_item
     from stock_agent.incident_delivery import _iso
     clock = _Clock()
     entry = {"boot_id": "0000ffff-0000", "mono_deadline_ns": 1, "wait_s": 60.0, "not_before_at": _iso(clock())}
     sinks = {f"discord:c{i:02d}": dict(entry) for i in range(n)}
+    sinks[f"discord:c{n - 1:02d}"]["wait_s"] = 900.0           # the LAST (sorted) one is the longest
     sinks["unknown route!"] = dict(entry)
     p = tmp_path / "alert_incidents.json"
     p.write_text(_doc([_good_item()], sinks))
@@ -620,9 +633,12 @@ def test_b10_p1b_more_than_max_sinks_are_ignored_with_a_count_only_log(tmp_path,
     with caplog.at_level("ERROR"):
         svc = _svc2(tmp_path, _Sink([False]), _NoTg(), clock)
         assert len(svc.incidents.items) == 1
-    assert len(svc.incidents._sinks_state) == m.MAX_SINKS
+    # B12 lead R-N1 item 2 / R-N4: never sliced: no configured route has these names, so every
+    # one of their floors gates ALL Discord routes (the longest wins); only the bad name dropped
+    assert set(svc.incidents._sinks_state) == {m.DISCORD_GLOBAL}
+    assert svc.incidents._sinks_state[m.DISCORD_GLOBAL].rate_at == pytest.approx(clock().timestamp() + 900.0)
     text = " ".join(r.getMessage() for r in caplog.records)
-    assert f"{n - m.MAX_SINKS + 1} unknown or excess sink entries ignored" in text and "c16" not in text
+    assert "1 unknown sink entry ignored" in text and "c16" not in text and "c00" not in text
     assert m.DEGRADED_STORE not in svc.incidents.causes
 
 
@@ -975,9 +991,11 @@ def test_b10_m4c_a_raising_reset_never_raises_into_the_engine(tmp_path, monkeypa
 
     def boom(key):
         raise RuntimeError("synthetic")
+    svc.incidents._episodes["probe-stop:state"] = object()       # an open episode
     svc.incidents.reset_episode = boom
     eng._incident_episode_reset("probe-stop:state")
-    assert "probe-stop:state" in svc.incidents._force_break and m.DEGRADED_RESET in svc.incidents.causes
+    # B12 (one record table): the broken reset ends the episode itself (the next raise pages in full)
+    assert "probe-stop:state" not in svc.incidents._episodes and m.DEGRADED_RESET in svc.incidents.causes
 
 
 # ================================================================ N4 / P5 / S-B9-3 / Risk 6: partition
@@ -1031,7 +1049,11 @@ def test_b10_risk6_a_stopped_loop_never_reports_an_installed_page_as_durable(tmp
         th.start()
         th.join()
         assert out == [m.Admission.QUEUED_NOT_DURABLE] and out[0].durable is False
-        assert svc.incidents.state()["pending"] == 1 and m.DEGRADED_NOT_RUNNING in svc.incidents.causes
+        assert svc.incidents.state()["pending"] == 1
+        # B12 lead R-N2: the worker sets no cause (that logs); the owner thread's ingest does
+        svc.incidents._ingest()
+        assert m.DEGRADED_NOT_RUNNING in svc.incidents.causes
+        assert [it.durable for it in svc.incidents.items] == [False]
         loop.run_until_complete(svc.stop_incident_delivery())
     finally:
         loop.close()
@@ -1058,7 +1080,8 @@ def test_b10_s5_rate_stays_active_while_full_clears(tmp_path):
 
 def test_b10_p3_the_cause_priority_is_pinned():
     m = _inc_mod()
-    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_WRITE,
+    assert m.CAUSE_ORDER == (m.DEGRADED_NOT_OWNER, m.DEGRADED_STOPPED, m.DEGRADED_STORE, m.DEGRADED_ROUTE,
+                             m.DEGRADED_WRITE,
                              m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_REFUSED,
                              m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
 
@@ -1072,7 +1095,9 @@ def test_b10_store_cause_is_sticky_and_a_rejected_store_keeps_early_pages(tmp_pa
     th = threading.Thread(target=lambda: svc.alert("critical", "IBKR: every write held", "early",
                                                    key="ibkr:all-writes-held"))
     th.start()
-    th.join()                                          # a worker admission before the first load
+    th.join()                                          # a worker hand-over after the claim's load
+    assert svc.incidents.items == [] and svc.incidents.load_refused is True   # B12: loaded at the claim
+    svc.incidents._ingest()                            # the owner thread admits it
     assert [it.event.body for it in svc.incidents.items] == ["early"]
     assert m.DEGRADED_STORE in svc.incidents.causes
     run(svc.incidents.drain())
@@ -1082,7 +1107,7 @@ def test_b10_store_cause_is_sticky_and_a_rejected_store_keeps_early_pages(tmp_pa
 
 # ================================================================ P1 canonical destination
 
-def test_b10_p1_two_channel_keys_on_one_destination_share_one_route_state(tmp_path):
+def test_b10_p1_two_channel_keys_on_one_destination_share_one_floor(tmp_path):
     clock = _Clock()
     sink = _Out(ok=False, status_code=429, retry_after_sec=600.0, error="rate_limited")
     sink.channels = {"risk": "1", "zz-alias": "1", "announcements": "2"}
@@ -1090,10 +1115,12 @@ def test_b10_p1_two_channel_keys_on_one_destination_share_one_route_state(tmp_pa
     svc.alert("critical", _FTITLE, "a", key=_FKEY, channel_key="zz-alias")
     svc.alert("critical", _FTITLE, "b", key="probe-stop:sa-probe-000000000002", channel_key="risk")
     run(svc.incidents.drain())
-    assert len(sink.calls) == 1 and "discord:risk" in svc.incidents._sinks_state
-    assert "discord:zz-alias" not in svc.incidents._sinks_state
+    # B12 lead R-N1 item 4 / R-N4: no alias remap; the state is keyed by the configured NAME and
+    # ANY Discord floor gates ALL Discord routes, so the second alias is never sent either
+    assert len(sink.calls) == 1 and set(svc.incidents._sinks_state) == {"discord:zz-alias"}
+    assert [it.event.body for it in svc.incidents.items] == ["a", "b"]
     _persist(svc)
-    assert set(_store(tmp_path)["sinks"]) == {"discord:risk"}
+    assert set(_store(tmp_path)["sinks"]) == {"discord:zz-alias"}
 
 
 # ================================================================ N6 / S-B9-4b: the operator CLI
@@ -1213,7 +1240,9 @@ def test_b10_m4c_a_raising_scheduler_reset_force_breaks_and_never_raises(tmp_pat
 
     def boom(key):
         raise RuntimeError("synthetic")
+    svc.incidents._episodes["ibkr-probe-monitor"] = object()     # an open episode
     svc.incidents.reset_episode = boom
     _incident_episode_reset(svc, "ibkr-probe-monitor")
     _incident_episode_reset(object(), "ibkr-probe-monitor")          # not an AlertService: no-op
-    assert "ibkr-probe-monitor" in svc.incidents._force_break and m.DEGRADED_RESET in svc.incidents.causes
+    # B12 (one record table): the broken reset ends the episode itself (the next raise pages in full)
+    assert "ibkr-probe-monitor" not in svc.incidents._episodes and m.DEGRADED_RESET in svc.incidents.causes

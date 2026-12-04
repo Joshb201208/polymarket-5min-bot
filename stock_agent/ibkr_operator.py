@@ -596,6 +596,7 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
         delivery: dict[str, Any] = {"overall": "unverified", "discord": "unknown", "telegram": "unknown"}
         try:
             alerts = alert_factory(config)
+            raw = record_raw(alerts)
             key = f"ibkr-operator:hold-all-writes:{datetime.now(timezone.utc).isoformat()}"
             alerts.alert("critical", "IBKR operator action", red.text(line), key=key, mirror_telegram=True)
             # risk T5 / lead (B11): per-EVENT evidence from this command's own outbox item (the
@@ -612,7 +613,7 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
                 finally:
                     await _close_sinks(alerts)
             asyncio.run(flush())
-            delivery = hold_receipt(alerts, item)
+            delivery = hold_receipt(alerts, item, raw)
         except Exception as e:  # noqa: BLE001 - the hold is durable and verified either way
             logger.warning("IBKR operator hold-all-writes alert failed (%s)", type(e).__name__)
         alerted = delivery["overall"] == "delivered"
@@ -658,17 +659,65 @@ def ordinary_intended_sinks(alerts: Any, ev: Any) -> tuple[bool, bool]:
     return has_discord, want_telegram
 
 
-def hold_receipt(alerts: Any, item: Any) -> dict[str, Any]:
-    """Risk T5: per-sink results from this command's OWN outbox item after the flush."""
+def record_raw(alerts: Any) -> dict[str, dict[str, Any]]:
+    """Risk T5 / lead R-N1 item 7 (B12): an OPERATOR-SCOPED recording proxy on this command's
+    own AlertService (its sink objects and builders; alerts.py is unchanged): the RAW result of
+    every ordinary send, per event id (the builder called just before each send names the
+    event). A sink that cannot be wrapped records nothing (= unverified)."""
+    raw: dict[str, dict[str, Any]] = {}
+    cur: list[Any] = [None]
+    for name in ("_build_discord_embeds", "_build_telegram_html"):
+        orig = getattr(alerts, name, None)
+        if not callable(orig):
+            continue
+
+        def build(*a: Any, _orig: Any = orig, **k: Any) -> Any:
+            cur[0] = getattr(a[0] if a else k.get("ev"), "event_id", None)
+            return _orig(*a, **k)
+        try:
+            setattr(alerts, name, build)
+        except Exception:  # noqa: BLE001 - nothing recorded: unverified
+            pass
+    for sink, meth in (("discord", "send_payload_once"), ("telegram", "send_message")):
+        target = getattr(alerts, sink, None)
+        orig = getattr(target, meth, None)
+        if not callable(orig):
+            continue
+
+        async def send(*a: Any, _orig: Any = orig, _sink: str = sink, **k: Any) -> Any:
+            ev_id, out = cur[0], None
+            try:
+                out = await _orig(*a, **k)
+                return out
+            finally:
+                if ev_id is not None:
+                    raw.setdefault(ev_id, {})[_sink] = out
+        try:
+            setattr(target, meth, send)
+        except Exception:  # noqa: BLE001 - nothing recorded: unverified
+            pass
+    return raw
+
+
+def _raw_ok(sink: str, v: Any) -> bool:
+    """Exactly True only (a Telegram 1 or a truthy object is never delivered)."""
+    return v is True if sink == "telegram" else (v is True or getattr(v, "ok", None) is True)
+
+
+def hold_receipt(alerts: Any, item: Any, raw: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Risk T5: per-sink results from this command's OWN outbox item after the flush; a sink
+    is delivered only when its flag AND the RAW result recorded for this event are exactly
+    True (lead R-N1 item 7: no recorded raw result = not delivered)."""
     if item is None:
         return {"overall": "unverified", "discord": "unknown", "telegram": "unknown",
                 "why": "the alert was not queued"}
     want = dict(zip(("discord", "telegram"), ordinary_intended_sinks(alerts, item.event)))
+    got = (raw or {}).get(getattr(item.event, "event_id", None)) or {}
     out: dict[str, Any] = {}
     for sink, intended in want.items():
         if not intended:
             out[sink] = "not intended"
-        elif getattr(item, f"{sink}_done", None) is True:
+        elif getattr(item, f"{sink}_done", None) is True and sink in got and _raw_ok(sink, got[sink]):
             out[sink] = "delivered"
         else:
             out[sink] = "not delivered"
@@ -784,6 +833,17 @@ def _incident_problem(rep: Any) -> str | None:
     if refused.get("incident page refused: delivery stopped"):
         parts.append(f"{refused['incident page refused: delivery stopped']} incident page(s) refused after the "
                      "incident delivery stopped (STOPPED); not delivered")
+    if refused.get("incident queue full"):
+        parts.append(f"{refused['incident queue full']} incident page(s) refused: the incident queue was full; "
+                     "not delivered")
+    if rep.get("load_refused"):
+        parts.append("the incident store on disk was rejected at load and kept aside: its pending incident pages "
+                     "(count unknown) were not loaded or sent")
+    if rep.get("held"):
+        parts.append(f"{rep['held']} incident page(s) held unresolved: the alert route configuration changed; "
+                     "not sent")
+    if rep.get("abandoned"):
+        parts.append("the incident delivery task was abandoned at stop (delivery unverified)")
     if rep.get("owner") and rep.get("final_save") is not True:
         parts.append("the final incident store save FAILED: pending incident pages are not durable")
     if rep.get("not_recorded_durably"):
@@ -793,54 +853,77 @@ def _incident_problem(rep: Any) -> str | None:
     return "; ".join(parts) or None
 
 
+async def _step(what: str, fn: Callable[[], Any], failed: list[str]) -> Any:
+    """One guarded cleanup step: a raise is named in the result and never skips the next one."""
+    try:
+        return await fn()
+    except Exception as e:  # noqa: BLE001 - reported in the facts below
+        failed.append(what)
+        logger.warning("IBKR operator cleanup step %s failed (%s)", what, type(e).__name__)
+        return None
+
+
 async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say: Callable[..., None],
                alerts: Any, box: dict[str, Any]) -> tuple[int, Any]:
+    """Lead R-N1 item 2 (B12): ONE try/finally. Every cleanup step is guarded (a client close
+    that raises never skips the flush, the incident pass, the seal or the sink closes), and the
+    result always states three SEPARATE facts (state change / notification / durability) plus
+    whether anything was abandoned; never a claim that delivery is quiescent."""
     from datetime import datetime, timezone
 
+    raw = record_raw(alerts)
+    state: dict[str, Any] = {"code": None, "key": None}
     try:
         code, result = await _act(client, args, by, account, say)
+        state["code"] = code
         line = _summary(args.action, args, result) if code == 0 else None
         if line is not None:
             box["alert"] = f"IBKR operator ({by}): {line}"
-            say("warning", "IBKR operator action", box["alert"],
-                f"ibkr-operator:{args.action}:{datetime.now(timezone.utc).isoformat()}", mirror_telegram=True)
+            state["key"] = f"ibkr-operator:{args.action}:{datetime.now(timezone.utc).isoformat()}"
+            say("warning", "IBKR operator action", box["alert"], state["key"], mirror_telegram=True)
         return code, result
     finally:
+        failed: list[str] = []
         if args.action not in OFFLINE:
-            await client.aclose()
+            await _step("client close", client.aclose, failed)
+        notification = "none"
         if "alert" in box:          # only a done state change flushes; a refusal or no-op never does
+            item = next((x for x in list(getattr(alerts, "outbox", []) or [])
+                         if getattr(getattr(x, "event", None), "key", None) == state["key"]), None)
+            await _step("alert flush", alerts.flush, failed)
             try:
-                await alerts.flush()
-            except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
-                logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
+                notification = hold_receipt(alerts, item, raw)["overall"]
+            except Exception:  # noqa: BLE001 - never a claim of delivery; the rest still runs
+                notification = "unverified"
+                failed.append("receipt")
         incidents = getattr(alerts, "incidents", None) if hasattr(type(alerts), "incidents") else None
         pending_incidents: int | None = 0
+        durability = "no incident delivery"
+        rep: dict[str, Any] | None = None
         if incidents is not None and args.action in CONNECTING:
             # lead N6 / N5b (4) (B10) / R-G4 (B11): one bounded incident pass when no drain task
             # is running, then the seal (the one owned final save) before agent.lock is released
-            try:
+            async def scoped() -> None:
                 async with asyncio.timeout(8):
                     await incidents.drain_scoped()
-            except Exception as e:  # noqa: BLE001 - the seal below reports what is left
-                logger.warning("IBKR operator incident pass failed (%s); delivery unverified", type(e).__name__)
-            try:
-                rep = await incidents.stop()
-            except Exception as e:  # noqa: BLE001 - never reported as kept
-                logger.error("IBKR operator incident seal failed (%s)", type(e).__name__)
+            await _step("incident pass", scoped, failed)
+            rep = await _step("incident seal", incidents.stop, failed)
+            if not isinstance(rep, dict):
                 rep = {"owner": True, "final_save": False, "pending": None}
             box["incident_delivery"] = rep
             pending_incidents = rep.get("pending") if isinstance(rep.get("pending"), int) else None
+            durability = ("incident store saved" if rep.get("final_save") is True and not rep.get("load_refused")
+                          else "incident store NOT saved durably")
         elif incidents is not None:
             box["incident_delivery"] = {"owner": False, "refused": {k: v for k, v in incidents.refused.items() if v}}
+            durability = "not the incident delivery owner"
         box["alerts_pending"] = (None if pending_incidents is None
                                  else len(getattr(alerts, "outbox", []) or []) + pending_incidents)
-        for name in ("discord", "telegram"):         # flush opened their HTTP clients
-            closer = getattr(getattr(alerts, name, None), "close", None)
-            if closer is not None:
-                try:
-                    await closer()
-                except Exception:  # noqa: BLE001 - shutdown only
-                    pass
+        await _step("sink close", lambda: _close_sinks(alerts), failed)
+        box["facts"] = {"state_change": {0: "done"}.get(state["code"], "not done" if state["code"] is not None
+                                                       else "unknown"),
+                        "notification": notification, "durability": durability,
+                        "abandoned": bool(rep and rep.get("abandoned")), "cleanup_failed": failed}
 
 
 if __name__ == "__main__":  # pragma: no cover

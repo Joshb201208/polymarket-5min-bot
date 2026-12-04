@@ -61,6 +61,9 @@ def test_s_b4_1_broker_unavailable_during_monitoring_pages_only_the_controlled_r
 def test_s_b4_1_ensure_protection_non_probe_branch_pages_only_the_controlled_reason(world, tmp_path,
                                                                                     monkeypatch):
     eng = _engine(world, tmp_path, monkeypatch)
+    # B12 R-H: on a probe-capable broker a MISSING probe_handed hook is unknown = locked; the
+    # real adapter always answers (False before any hand-off), so the stub does too
+    eng.broker.probe_handed = lambda: False
     assert not eng._probe_epoch_locked()
     pos = SimpleNamespace(symbol="SPYX", is_option=False, is_long=True, is_short=False, qty=1)
 

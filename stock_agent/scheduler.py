@@ -2568,6 +2568,12 @@ class StockAgentScheduler:
             except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
                 pre_handoff = False
             if not pre_handoff:
+                # R-H (B12): the same all-writes latch FIRST (hold only), then the page
+                try:
+                    self.engine.hold_for_unknown_probe(f"the probe attempt failed after a possible handoff "
+                                                       f"({type(exc).__name__})")
+                except Exception:  # noqa: BLE001 - the page below still goes; logged
+                    logger.exception("all-writes hold request after a probe failure failed")
                 logger.warning("Probe attempt failed after a possible handoff: %s", type(exc).__name__)
                 await self._alert("critical", "IBKR stage 1 probe outcome unknown",
                                   "The probe attempt failed and may have reached IBKR. "

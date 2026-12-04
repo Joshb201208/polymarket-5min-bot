@@ -251,6 +251,7 @@ class ExecutionEngine:
         self._now = now
         self._draining = False
         self._in_flight: set[str] = set()
+        self._probe_submitted: set[str] = set()   # R-H (B12): probe refs whose submit returned (local proof)
         self._busy = 0  # whole order workflows (submit -> fill -> stop) still running; drain waits on these
         self._last_atr: dict[str, tuple[Any, Any]] = {}
 
@@ -557,6 +558,8 @@ class ExecutionEngine:
         self._in_flight.add(req.client_order_id)
         try:
             order = await self.broker.submit_order(req)
+            if probe_ref is not None:
+                self._probe_submitted.add(probe_ref)     # R-H (B12): before any fallible ledger write
             self._mark_accepted(req.client_order_id, order.id)
             final = await self.broker.wait_terminal(order.id, timeout_s=wait_s or self.s.fill_wait_seconds,
                                                     poll_s=self.s.fill_poll_seconds)
@@ -1298,7 +1301,7 @@ class ExecutionEngine:
             return await self._probe_failed(intent, e)
 
     async def _probe_failed(self, intent: OrderIntent, e: Exception) -> ExecResult:
-        cur = self.ledger.get_intent(intent.intent_id)
+        ref = intent.client_order_id
         # lead M10 / Risk 7 (B11): the hook LOOKUP and the call are both inside the guard; a
         # raising accessor or callable, None, a non-bool or no hook are all unknown
         try:
@@ -1306,25 +1309,41 @@ class ExecutionEngine:
             h = handed() if callable(handed) else None
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
             h = None
-        # Risk 7 (B11): an accepted ledger (the broker answered the submit) is itself proof of the
-        # handoff: never the generic accepted-order failure path (no cancel / protect / retry)
-        accepted = cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED)
-        if accepted or h is not False:
-            # risk on Addendum 1 (a): the BUY reached (or may have reached) the SDK: never
-            # "nothing is at IBKR"; the conservative latch, worded by its evidence
-            if accepted:
+        # R-H (B12): the LOCAL positive submit result is acceptance proof that needs no ledger read
+        submitted = ref in self._probe_submitted
+        if submitted or h is not False:
+            # R-H (B12): the conservative latch FIRST, before any fallible ledger / page work;
+            # worded by the evidence in hand (never "nothing is at IBKR")
+            if submitted:
                 observed, why = "buy_failed_after_acceptance", "the probe BUY failed after it was accepted"
             elif h is True:
                 observed, why = "buy_failed_after_handoff", "the probe BUY failed after its handoff"
             else:
                 observed, why = "buy_failed_after_possible_handoff", "the probe BUY failed after a possible handoff"
-            self._hold_all_writes(intent.client_order_id, f"{why} ({type(e).__name__})")
-            if cur is not None and cur.status == IntentStatus.SUBMITTING:
-                self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
+            self._hold_all_writes(ref, f"{why} ({type(e).__name__})")
+            try:
+                cur = self.ledger.get_intent(intent.intent_id)
+                if cur is not None and cur.status == IntentStatus.SUBMITTING:
+                    self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
+            except Exception:  # noqa: BLE001 - the latch above holds; the resolver re-reads IBKR
+                logger.exception("probe %s: ledger update after a possible handoff failed", ref)
             _reason_of(e)                       # the raw detail: server-only log
+            try:
+                await self.alert("critical", "IBKR stage 1 probe outcome unknown",
+                                 self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED, observed=observed),
+                                 key=f"probe-unknown:{ref}")    # risk on B8 (4): family
+            except Exception:  # noqa: BLE001 - the latch above holds
+                logger.exception("probe %s: outcome-unknown page failed", ref)
+            return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
+        cur = self.ledger.get_intent(intent.intent_id)
+        if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED):
+            # Risk 7 (B11): an accepted ledger is proof of the handoff even when the hook says False
+            self._hold_all_writes(ref, f"the probe BUY failed after it was accepted ({type(e).__name__})")
+            _reason_of(e)
             await self.alert("critical", "IBKR stage 1 probe outcome unknown",
-                             self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED, observed=observed),
-                             key=f"probe-unknown:{intent.client_order_id}")    # risk on B8 (4): family
+                             self._q7b_page(buy_verified=False, stop=PROBE_STOP_UNVERIFIED,
+                                            observed="buy_failed_after_acceptance"),
+                             key=f"probe-unknown:{ref}")
             return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
         # lead M10 (B10): "nothing is at IBKR" needs probe_handed() exactly False AND the
         # positive known-rejection proof; None / a non-bool / no hook = unknown (family page)
@@ -1466,11 +1485,20 @@ class ExecutionEngine:
         initial stop pass (their call sites exempt them). Unknown = locked."""
         try:
             handed = getattr(self.broker, "probe_handed", None)    # Risk 7 (B11): lookup guarded too
-            if callable(handed) and handed():
+            h = handed() if callable(handed) else None
+            if h is not False and h is not None and bool(h):
+                return True
+            # R-H (B12): on a probe-capable broker a missing / None / non-bool hook is unknown = locked
+            if h is not False and callable(getattr(self.broker, "prepare_probe", None)):
                 return True
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
             return True
         return bool(self.filled_probes())
+
+    def hold_for_unknown_probe(self, why: str) -> None:
+        """R-H (B12): the scheduler's escaped probe-failure path requests the SAME all-writes
+        latch (hold only: it grants nothing and sends nothing)."""
+        self._hold_all_writes("send", why)
 
     def _probe_ref_for(self, symbol: str) -> str:
         try:

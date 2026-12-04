@@ -250,7 +250,7 @@ def test_b11_risk1_a_removed_required_discord_route_never_retires_the_item(tmp_p
 
 @pytest.mark.parametrize("change", ["telegram_off", "discord_off"])
 def test_b11_risk1_a_restart_with_changed_routes_keeps_the_owed_destination(tmp_path, change):
-    from stock_agent.incident_delivery import DEGRADED_NO_SINK
+    from stock_agent.incident_delivery import DEGRADED_ROUTE
     from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Clock, _NoDiscord, _NoTg, _persist, _Sink, _Tg
     clock = _Clock()
     d, tg = _Sink([True] if change == "telegram_off" else [False]), _Tg([False] if change == "telegram_off" else [True])
@@ -266,27 +266,37 @@ def test_b11_risk1_a_restart_with_changed_routes_keeps_the_owed_destination(tmp_
     again = _r1_svc(tmp_path, d2, tg2, clock)
     assert len(again.incidents.items) == 1 and again.incidents.items[0].required == ("discord:risk", True)
     _drain(again)
-    assert len(again.incidents.items) == 1 and DEGRADED_NO_SINK in again.incidents.causes
-    assert d2.calls == []                               # the done destination is never re-sent
+    # B12 lead R-N3: the route NAME set changed: HELD (never sent anywhere, never retired), paged plainly
+    assert len(again.incidents.items) == 1 and again.incidents.items[0].held is True
+    assert DEGRADED_ROUTE in again.incidents.causes
+    assert "body" not in d2.calls + getattr(tg2, "calls", [])         # nothing re-sent, nothing sent
     # the owed destination back: delivered there, then retired
     third = _r1_svc(tmp_path, _Sink([True]), _Tg([True]), clock)
     _drain(third)
     assert third.incidents.items == []
 
 
-def test_b11_risk1_an_item_admitted_with_no_destination_is_fixed_at_the_first_configured_pass(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_NO_SINK
-    from tests.test_ibkr_b7 import _FKEY, _FTITLE, _NoDiscord, _NoTg
+def test_b11_risk1_an_item_admitted_with_no_destination_is_owed_and_held_after_a_route_change(tmp_path):
+    """B12 lead R-N3 (supersedes the B11 late fix of ``required``): an item admitted with no
+    destination stays owed (never retired, never sent); after a restart with routes configured
+    its route stamp differs, so it is HELD and paged plainly, never sent and never retired."""
+    from stock_agent.incident_delivery import DEGRADED_NO_SINK, DEGRADED_ROUTE
+    from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Clock, _NoDiscord, _NoTg, _persist, _Sink
+    clock = _Clock()
     d, tg = _NoDiscord([True]), _NoTg()
-    svc = _r1_svc(tmp_path, d, tg)
+    svc = _r1_svc(tmp_path, d, tg, clock)
     assert svc.alert("critical", _FTITLE, "body", key=_FKEY)
     [it] = svc.incidents.items
     assert it.required is None
     _drain(svc, 1)
     assert DEGRADED_NO_SINK in svc.incidents.causes and svc.incidents.items == [it]
-    d.token = "synthetic"
-    _drain(svc)
-    assert svc.incidents.items == [] and d.calls == ["body"]
+    _persist(svc)
+    d2 = _Sink([True])
+    again = _r1_svc(tmp_path, d2, _NoTg(), clock)
+    _drain(again)
+    [held] = again.incidents.items
+    assert held.held is True and DEGRADED_ROUTE in again.incidents.causes
+    assert "body" not in d2.calls
 
 
 def test_b11_risk1_the_required_set_round_trips_byte_identically(tmp_path):
@@ -322,12 +332,14 @@ class _Mono:
 def _own(tmp_path, d=None, tg=None, clock=None, *, mono=None, boot=_BOOT):
     """An OWNER instance (the fixture process is the bot) with a pinned boot id and an optional
     independent monotonic clock."""
-    from tests.test_ibkr_b7 import _Clock, _NoTg, _Sink, _svc2
-    svc = _svc2(tmp_path, d or _Sink([True]), tg or _NoTg(), clock or _Clock())
-    if mono is not None:
-        svc.incidents._mono = mono
+    from tests.test_ibkr_b7 import _Clock, _NoTg, _Sink, _svc_unclaimed
+    clock = clock or _Clock()
+    svc = _svc_unclaimed(tmp_path, d or _Sink([True]), tg or _NoTg(), clock)
+    # B12 lead R-N1 item 2: the store is loaded inside the owner claim, so the seams come first
+    svc.incidents._mono = mono if mono is not None else (lambda: clock().timestamp())
     svc.incidents._boot = boot
     svc.incidents._boot_w = boot if boot is not None else svc.incidents._boot_w
+    svc.claim_incident_owner()
     return svc
 
 
@@ -386,39 +398,36 @@ def test_b11_risk4_a_worker_burst_of_500_raises_is_bounded_and_coalesced(tmp_pat
             svc.alert("critical", _FTITLE, "held", key="ibkr-post-probe-held")
             svc.alert("critical", _FTITLE, f"page {i}", key=f"probe-stop:sa-probe-{i:012d}")
     th = threading.Thread(target=burst)
-    th.start()
-    th.join()
-    assert len(inc._deferred) <= 8, list(inc._deferred)                     # each action once
-    assert len(inc._journal_q) <= m.DEFER_JOURNAL_MAX and len(inc._sup_q) <= m.DEFER_JOURNAL_MAX
-    with caplog.at_level("WARNING"):
-        inc._run_deferred()                                                 # owner thread
-    assert not inc._deferred and not inc._journal_q and not inc._sup_q
-    assert m.DEGRADED_FULL in inc.causes and len(inc.items) == m.MAX_ITEMS   # capacity, visibly
-    assert any("hand-over full" in r.getMessage() or "suppressed raises" in r.getMessage()
-               for r in caplog.records), [r.getMessage() for r in caplog.records]
+    with caplog.at_level("DEBUG"):
+        th.start()
+        th.join()
+    # B12 lead R-N1 item 5 / R-N2: the worker only put_nowait()s into ONE bounded queue: no I/O,
+    # no log, no state; every entry over the bound is a REFUSED(FULL) counter
+    assert not [r for r in caplog.records if r.thread == th.ident], [r.getMessage() for r in caplog.records]
+    assert len(inc.items) == 1 and inc._q.qsize() == inc.cap - 1 <= m.MAX_ITEMS
+    assert inc.refused[m.DEGRADED_FULL] == 1000 - (inc.cap - 1)
+    inc._ingest()                                                           # owner thread
+    assert inc._q.qsize() == 0 and m.DEGRADED_FULL in inc.causes            # capacity, visibly
+    assert len(inc.items) <= m.MAX_ITEMS
+    assert inc._report(final_save=None, abandoned=False)["refused"][m.DEGRADED_FULL] == 1000 - (inc.cap - 1)
 
 
-def test_b11_risk4_the_ordinary_notice_admission_never_runs_under_the_incident_mutex(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_FULL
+def test_b11_risk4_the_owed_notice_never_uses_the_ordinary_admission(tmp_path):
+    """B12 lead R-N1 items 3 / 5: there is no incident mutex any more, and an owed notice never
+    enters the ordinary path: it sits in its fixed incident slot."""
+    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_FULL_TEXT, DEGRADED_WRITE
     from tests.test_ibkr_b7 import _FTITLE, _Sink
     svc = _own(tmp_path, _Sink([False]))
     inc = svc.incidents
     inc.cap = 1
-    held = []
-    real = svc.admit_notice_without_eviction
-
-    def spy(*a, **k):
-        held.append(inc._lock.held())
-        return real(*a, **k)
-    svc.admit_notice_without_eviction = spy
+    used = []
+    svc.admit_notice_without_eviction = lambda *a, **k: used.append(a)
     svc.alert("critical", _FTITLE, "first", key="probe-stop:sa-probe-000000000001")
     assert not svc.alert("critical", _FTITLE, "second", key="probe-stop:sa-probe-000000000002")
-    assert DEGRADED_FULL in inc.causes and held and not any(held), held
-    with inc._lock:                                   # a cause raised while the mutex is held
-        inc._cause_on("incident store not writable")
-    assert held.count(False) == len(held)             # never inline under the mutex
-    inc._run_deferred()
-    assert not any(held) and len(held) >= 2
+    inc._cause_on(DEGRADED_WRITE)
+    assert DEGRADED_FULL in inc.causes and used == [] and svc.outbox == []
+    assert inc._notices[DEGRADED_FULL].event.body == DEGRADED_FULL_TEXT and DEGRADED_WRITE in inc._notices
+    assert not hasattr(inc, "_lock") and not hasattr(inc, "_run_deferred")
 
 
 @pytest.mark.parametrize("bad", ["schema", "bytes"])
@@ -434,8 +443,7 @@ def test_b11_risk4_a_store_rule_refusal_has_its_own_sticky_cause_never_full(tmp_
     r = svc.alert("critical", _FTITLE, "body", key=_FKEY)
     assert r is m.Admission.REFUSED
     assert m.DEGRADED_REFUSED in inc.causes and m.DEGRADED_FULL not in inc.causes
-    assert inc._notice_pending.get(m.DEGRADED_REFUSED_TEXT) == m.DEGRADED_REFUSED or \
-        m.DEGRADED_REFUSED_TEXT in inc._notice_sent or m.DEGRADED_REFUSED_TEXT in inc._notice_items
+    assert inc._notices[m.DEGRADED_REFUSED].event.body == m.DEGRADED_REFUSED_TEXT      # owed (B12 slot)
     inc._cause_off(m.DEGRADED_REFUSED)
     assert m.DEGRADED_REFUSED in inc.causes                                 # sticky
 
@@ -461,32 +469,26 @@ def test_b11_risk5_an_owed_full_notice_survives_process_turnover(tmp_path):
     inc = svc.incidents
     inc.cap = 1
 
-    def no_room(*a, **k):
-        raise RuntimeError("synthetic: ordinary queue busy")
-    svc.admit_notice_without_eviction = no_room
     svc.alert("critical", _FTITLE, "first", key="probe-stop:sa-probe-000000000001")
     assert not svc.alert("critical", _FTITLE, "second", key="probe-stop:sa-probe-000000000002")
-    assert m.DEGRADED_FULL_TEXT in inc._notice_pending
+    assert m.DEGRADED_FULL in inc._notices
+    run(inc.drain())                                                        # not acked: still owed
+    assert m.DEGRADED_FULL in inc._notices
     _persist(svc)
     assert _raw(tmp_path)["notices"] == [m.DEGRADED_FULL]                   # owed, on disk
-    # the process dies; the next one owes the SAME notice and delivers it once
-    again = _own(tmp_path, _Sink([False]))
-    seen = []
-    real = again.admit_notice_without_eviction
-
-    def spy(*a, **k):
-        seen.append(a[2])
-        return real(*a, **k)
-    again.admit_notice_without_eviction = spy
-    again.incidents.items                                                   # the first load
+    # the process dies; the next one owes the SAME notice and delivers it once, on the incident
+    # path only (B12 lead R-N1 item 3), retired only by an exactly-True ack
+    d2 = _Sink([True])
+    again = _own(tmp_path, d2)                                              # the load (in the claim)
+    assert m.DEGRADED_FULL in again.incidents._notices
     run(again.incidents.drain())
     run(again.incidents.drain())
-    assert seen == [m.DEGRADED_FULL_TEXT] and not again.incidents._notice_pending     # admitted once
-    assert sum(1 for e in again.outbox if e.event.body == m.DEGRADED_FULL_TEXT) == 1
+    assert d2.calls.count(m.DEGRADED_FULL_TEXT) == 1 and not again.incidents._notices   # once
+    assert not [e for e in again.outbox if e.event.body == m.DEGRADED_FULL_TEXT]
     _persist(again)
     assert _raw(tmp_path)["notices"] == []                                  # no longer owed
     third = _own(tmp_path, _Sink([False]))
-    assert m.DEGRADED_FULL_TEXT not in third.incidents._notice_pending      # never doubled
+    assert m.DEGRADED_FULL not in third.incidents._notices                  # never doubled
 
 
 def test_b11_risk5_a_store_with_an_unknown_notice_is_rejected(tmp_path):
@@ -522,7 +524,8 @@ def test_b11_rg4_the_seal_fences_every_stale_save_and_send(tmp_path):
         inc._dirty = True
         assert inc._save() is False
         inc._save_if_dirty()
-        inc._run_deferred()
+        inc._on_handover()                                                  # B12: a stale wake-up
+        inc._ingest()
         assert await inc.drain() == 0 and await inc.drain_scoped() == 0
         inc.start()
         assert inc._task is None and inc.sealed
@@ -536,8 +539,10 @@ def test_b11_rg4_the_seal_fences_every_stale_save_and_send(tmp_path):
     assert m.DEGRADED_STOPPED not in inc.causes                              # nothing was refused yet
 
 
-def test_b11_rg4_worker_pages_before_the_seal_are_saved_and_after_it_refused_loudly(tmp_path, caplog):
+def test_b11_rg4_worker_pages_before_the_seal_are_saved_and_after_it_refused_and_counted(tmp_path, caplog, capsys,
+                                                                                         monkeypatch):
     import threading
+    import weakref
 
     import stock_agent.incident_delivery as m
     from tests.test_ibkr_b7 import _FTITLE, _Sink
@@ -556,17 +561,23 @@ def test_b11_rg4_worker_pages_before_the_seal_are_saved_and_after_it_refused_lou
     assert res["before"] and rep["pending"] == 1 and rep["not_durable"] == 0
     assert [d["body"] for d in _raw(tmp_path)["items"]] == ["worker before"]
     before = _store_path(tmp_path).read_bytes()
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("DEBUG"):
         th = threading.Thread(target=lambda: res.__setitem__("after", svc.alert(
             "critical", _FTITLE, "worker after", key="probe-stop:sa-probe-000000000002")))
         th.start()
         th.join()
     assert res["after"] is m.Admission.REFUSED and not res["after"]
-    assert inc.refused[m.DEGRADED_STOPPED] == 1 and m.DEGRADED_STOPPED in inc.causes
-    assert _store_path(tmp_path).read_bytes() == before and not inc._deferred
-    msgs = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
-    assert msgs and all("delivered" not in x.replace("not delivered", "") for x in msgs), msgs
-    assert all("recoverable" not in x or "not recoverable" in x for x in msgs)
+    # B12 lead R-N2: the worker does NO I/O: a counter only (never a log line from the worker,
+    # never a state change); visible on the ONE fixed exit line (a hard kill prints nothing)
+    assert inc.refused[m.DEGRADED_STOPPED] == 1 and inc._silent == 1
+    assert not [r for r in caplog.records if r.thread == th.ident]
+    assert _store_path(tmp_path).read_bytes() == before and inc._q.qsize() == 0
+    monkeypatch.setattr(m, "_INSTANCES", weakref.WeakSet([inc]))
+    capsys.readouterr()
+    m._exit_line()
+    err = capsys.readouterr().err
+    assert err == m.EXIT_LINE.format(n=1) + "\n", err
+    assert "delivered" not in err.replace("not delivered", "") and "worker after" not in err
 
 
 @pytest.mark.parametrize("key,title", [("all-writes-held", "IBKR: every write held"),
@@ -740,28 +751,34 @@ def test_b11_rg5_under_write_a_known_floor_is_not_shortened_and_the_send_is_repo
     _unwritable(monkeypatch)                                            # the store is not writable
     with caplog.at_level("ERROR"):
         run(inc.drain())
-    assert sink.calls == ["page"]                                       # WRITE still sends from memory
+    # B12 lead R-N1 item 3: the owed WRITE notice travels on this path, ahead of the page (the
+    # pinned notice-first order); it takes the 429 and the floor then gates the page too (R-N4)
+    assert sink.calls == [m.DEGRADED_WRITE_TEXT]                        # WRITE still sends from memory
+    assert [it.event.body for it in inc.items] == ["page"]
     assert inc._sinks_state["discord:risk"].rate_at == pytest.approx(mono.t + 3600, abs=0.01)
     assert inc._sink_docs()["discord:risk"]["wait_s"] == 3600.0         # never the 300 s hold
     assert "discord:risk" in inc.marker_unsaved
     assert any("not recorded durably" in r.getMessage() for r in caplog.records)
     run(inc.drain())
-    assert sink.calls == ["page"]                                       # the floor holds in memory
+    assert sink.calls == [m.DEGRADED_WRITE_TEXT]                        # the floor holds in memory
     rep = _stopped(svc)
     assert rep["not_recorded_durably"] == ["discord:risk"] and rep["final_save"] is False
     assert m.DEGRADED_WRITE in inc.causes
 
 
 def test_b11_rg5_an_unsaved_marker_is_named_in_the_stop_report_and_the_log(tmp_path, monkeypatch, caplog):
+    import stock_agent.incident_delivery as m
     from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Sink
     svc = _own(tmp_path, _Sink([True]))
     inc = svc.incidents
     svc.alert("critical", _FTITLE, "page", key=_FKEY)
     inc.items
     sink = svc.discord
-    _unwritable(monkeypatch, when=lambda: not sink.calls)               # only the marker save fails
+    _unwritable(monkeypatch, when=lambda: "page" not in sink.calls)     # only the marker save fails
     run(inc.drain())
-    assert sink.calls == ["page"] and "discord:risk" in inc.marker_unsaved
+    # B12 lead R-N1 item 3: the owed WRITE notice (this path, first) then the page
+    assert sink.calls[-1] == "page" and "discord:risk" in inc.marker_unsaved
+    assert sink.calls[:-1] in ([], [m.DEGRADED_WRITE_TEXT])
     with caplog.at_level("ERROR"):
         rep = _stopped(svc)
     assert rep["not_recorded_durably"] == ["discord:risk"] and rep["final_save"] is True
@@ -1047,7 +1064,7 @@ def test_b11_t5_the_operators_intended_sinks_equal_the_ordinary_flush(tmp_path, 
 @pytest.mark.parametrize("d_ok,tg_res,overall", [
     (True, True, "delivered"), (True, False, "partial"), (False, True, "partial"),
     (False, None, "unverified"), ("halt", True, "partial"), ("halt", False, "unverified"),
-    (None, True, "delivered"), (None, "on-off", "unverified")])
+    (None, True, "delivered"), (None, "on-off", "unverified"), (True, 1, "partial"), (None, 1, "unverified")])
 def test_b11_t5_the_hold_receipt_matrix(tmp_path, d_ok, tg_res, overall):
     from stock_agent import ibkr_operator as op
     token = "" if d_ok is None else "t"
@@ -1058,16 +1075,18 @@ def test_b11_t5_the_hold_receipt_matrix(tmp_path, d_ok, tg_res, overall):
     svc = _ordinary_svc(tmp_path, d, tg)
     svc.alert("critical", "IBKR operator action", "line", key="ibkr-operator:hold-all-writes:1", mirror_telegram=True)
     [item] = list(svc.outbox)
+    raw = op.record_raw(svc)                     # B12 lead R-N1 item 7: the operator-scoped recorder
     run(svc.flush())
-    got = op.hold_receipt(svc, item)
+    got = op.hold_receipt(svc, item, raw)
     assert got["overall"] == overall, got
+    assert op.hold_receipt(svc, item)["overall"] == "unverified"         # no raw recorded: never delivered
     if overall == "partial":
         assert "not delivered" in (got["discord"], got["telegram"])     # the missing sink is named
     assert op.hold_receipt(svc, None)["overall"] == "unverified"
     if overall == "delivered" and d_ok is True:
         item.telegram_done = 1                                          # exactly True only
-        assert op.hold_receipt(svc, item)["telegram"] == "not delivered"
-        assert op.hold_receipt(svc, item)["overall"] == "partial"
+        assert op.hold_receipt(svc, item, raw)["telegram"] == "not delivered"
+        assert op.hold_receipt(svc, item, raw)["overall"] == "partial"
 
 
 def test_b11_t5_hold_all_writes_reports_per_event_and_closes_the_http_clients(tmp_path):
@@ -1099,32 +1118,36 @@ def test_b11_t5_hold_all_writes_reports_per_event_and_closes_the_http_clients(tm
     assert d.closed == 1 and tg.closed == 1
 
 
+# Test note (a): pinned at the B11 parent 9a924f157230c67f71e9d6304003dee4e4601cb4, so this runs
+# (never skips) from an archive with no repository: sha256 over every module/class-level function
+# of stock_agent/alerts.py except the two incident-owner entry points, NUL-joined as "name, newline,
+# source" in sorted name order, with the one approved S3 insertion removed from AlertService.alert.
+_ORDINARY_ALERTS_DIGEST = "f400700be18a2428d41ec6ce58843eaabd77a0916fc40c6075acb15534bac559"
+_ORDINARY_ALERTS_FUNCS = 86            # functions at the parent (claim_incident_owner is new in B11)
+
+
 def test_b11_t5_the_ordinary_alert_functions_are_byte_identical_to_the_parent():
     import ast
+    import hashlib
     import pathlib
-    import subprocess
     root = pathlib.Path(__file__).parents[1]
-    old_src = subprocess.run(["git", "show", "9a924f157230c67f71e9d6304003dee4e4601cb4:stock_agent/alerts.py"],
-                             capture_output=True, text=True, cwd=str(root))
-    if old_src.returncode != 0:
-        pytest.skip("parent commit not available")
-    new_src = (root / "stock_agent" / "alerts.py").read_text()
-
-    def funcs(src):
-        tree, lines = ast.parse(src), src.splitlines()
-        return {f"{c.name}.{f.name}" if c is not None else f.name: "\n".join(lines[f.lineno - 1:f.end_lineno])
-                for c in [None, *[n for n in tree.body if isinstance(n, ast.ClassDef)]]
-                for f in (tree.body if c is None else c.body)
-                if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    old, new = funcs(old_src.stdout), funcs(new_src)
-    changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-    assert changed == ["AlertService.alert", "AlertService.claim_incident_owner",
-                       "AlertService.stop_incident_delivery"], changed
+    src = (root / "stock_agent" / "alerts.py").read_text()
+    tree, lines = ast.parse(src), src.splitlines()
+    new = {f"{c.name}.{f.name}" if c is not None else f.name: "\n".join(lines[f.lineno - 1:f.end_lineno])
+           for c in [None, *[n for n in tree.body if isinstance(n, ast.ClassDef)]]
+           for f in (tree.body if c is None else c.body)
+           if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
     added = ("            # security S3 (B11): account ids redacted and the key sanitised BEFORE any log\n"
              "            dedup_key = incident_safe_key(dedup_key)\n")
     assert new["AlertService.alert"].count(added) == 1                   # only inside the incident branch
-    assert new["AlertService.alert"].replace(added, "") == old["AlertService.alert"]
     assert new["AlertService.alert"].index(added) > new["AlertService.alert"].index("is_incident_page_key(dedup_key)")
+    new["AlertService.alert"] = new["AlertService.alert"].replace(added, "")
+    assert "AlertService.claim_incident_owner" in new and "AlertService.stop_incident_delivery" in new
+    keep = {k: v for k, v in new.items()
+            if k not in ("AlertService.claim_incident_owner", "AlertService.stop_incident_delivery")}
+    assert len(keep) == _ORDINARY_ALERTS_FUNCS - 1, sorted(keep)
+    got = hashlib.sha256("\0".join(f"{k}\n{keep[k]}" for k in sorted(keep)).encode()).hexdigest()
+    assert got == _ORDINARY_ALERTS_DIGEST
 
 
 # ================================================================ I. Security S1 / S2 / S3
@@ -1237,10 +1260,12 @@ def test_b11_k_a_cancellation_during_the_broker_close_still_stops_and_seals(tmp_
     assert [d["body"] for d in _raw(tmp_path)["items"]] == ["last page"]
 
 
-def test_b11_k_a_late_worker_page_after_a_broker_close_timeout_is_refused_loudly(tmp_path, caplog):
+def test_b11_k_a_late_worker_page_after_a_broker_close_timeout_is_refused_and_counted(tmp_path, caplog, capsys,
+                                                                                     monkeypatch):
     import asyncio
     import logging
     import threading
+    import weakref
 
     import stock_agent.incident_delivery as m
     from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT
@@ -1269,8 +1294,14 @@ def test_b11_k_a_late_worker_page_after_a_broker_close_timeout_is_refused_loudly
         go_on.set()
         th.join(10)
     assert res["r"] is m.Admission.REFUSED and svc.incidents.refused[m.DEGRADED_STOPPED] == 1
-    crit = [r for r in caplog.records if r.levelno == logging.CRITICAL and "refused" in r.getMessage()]
-    assert crit and LATCH_UNVERIFIED_TEXT in crit[0].getMessage()
+    # B12 lead R-N2: the worker does no I/O (no log line from it); the ONE fixed exit line
+    # carries the count and, for a local-only receipt key, the pinned latch sentence
+    assert not [r for r in caplog.records if r.thread == th.ident]
+    monkeypatch.setattr(m, "_INSTANCES", weakref.WeakSet([svc.incidents]))
+    capsys.readouterr()
+    m._exit_line()
+    err = capsys.readouterr().err
+    assert err == m.EXIT_LINE.format(n=1) + f" {LATCH_UNVERIFIED_TEXT}\n", err
 
 
 # ================================================================ L. two-hour reminders

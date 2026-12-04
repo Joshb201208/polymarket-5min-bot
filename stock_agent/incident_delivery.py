@@ -49,11 +49,31 @@ sends from memory under the WRITE cause and is reported as "unresolved destinati
 durably". These recovery windows are UNVERIFIED: an unsaved marker plus a repeated restart can
 repeat an early re-send, and even a saved marker cannot recover a longer or global Retry-After
 whose outcome was not durable before a crash.
+
+B12 (lead R-N1..R-N5): deletion first. ONE thread owns all state (the loop thread while a loop is
+attached, else the constructing thread); any other thread only ``put_nowait``s into ONE bounded
+hand-over queue and wakes the loop (a full queue / a refusal is a counter: no I/O, no log, no
+mutex). The store is loaded once, inside ``claim_owner``; capacity refuses (never slices); a
+rejected store is kept aside and reported as ``load_refused``. Each page is ONE record (its
+episode included); each degraded cause has ONE fixed notice slot carried only by this path. The
+route is the configured channel NAME; every record stores the route names and
+ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) on reload when
+either differs; any Discord floor gates every Discord route. The send fence is ONE check in the
+child, in the same synchronous step as the transport call.
+
+The freeze (Risk on R-N3): a record's destination set (route + Telegram mirror) is fixed at
+admission; the route NAME set covers which aliases resolve and whether Telegram is enabled. A
+changed channel id or chat under an unchanged name set and an unchanged ALERT_ROUTE_EPOCH is
+NOT detected: that window is UNVERIFIED (bump the epoch on every destination change). Rate
+floors are stored per route independently of the records and of the epoch: an epoch change or
+an empty queue never shortens one, and a Discord floor whose route is no longer configured gates
+every Discord route until it expires.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import dataclasses
 import enum
 import hashlib
@@ -62,21 +82,18 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import stat
+import sys
 import threading
 import time
 import uuid
-from collections import deque
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX
-    fcntl = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:  # pragma: no cover
     from stock_agent.alerts import AlertEvent, AlertService
@@ -84,7 +101,9 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 STORE_NAME = "alert_incidents.json"
-STORE_VERSION = 3                       # B11 Risk 1: items carry their required destination set
+STORE_VERSION = 4                       # B12 R-N3: items carry the route names + ALERT_ROUTE_EPOCH
+STORE_VERSION_B11 = 3                   # read only: its records have no route stamp (held)
+MAX_ROUTE_EPOCH = 9999                  # Security B12 (2): small, non-secret, under 5 digits
 MAX_FILE_BYTES = 524_288                # lead N1 / security re-ruling: 512 KiB; admission by encoded bytes
 SINK_RESERVE_BYTES = 8_192              # room kept for the sink section when admitting an item
 MAX_ITEMS = 32
@@ -117,13 +136,7 @@ CLEANUP_RESERVE_S = 1.0
 PASS_BUDGET_S = DISCORD_SLICE_S + TELEGRAM_SLICE_S + CLEANUP_RESERVE_S
 STOP_BOUND_S = CLEANUP_RESERVE_S        # M3: stop() never waits longer for the drain task
 IDLE_WAKE_S = 5.0
-# lead N5b (2): an off-loop admission is durable within this bound of its enqueue (one loop
-# wake + the 0.5 s loop flock bound + the fsyncs); past it the WRITE cause is raised
-WAKE_DURABLE_BOUND_S = 2.0
 SLICES = {"discord": DISCORD_SLICE_S, "telegram": TELEGRAM_SLICE_S}
-# B11 Risk 4: the bounded hand-over of deferred work to the loop / owner thread
-DEFER_JOURNAL_MAX = 64                  # journal entries (and suppressed keys) held per hand-over
-DEFER_ROUNDS = 4                        # one _run_deferred pass re-runs work queued meanwhile, bounded
 SINKS = ("discord", "telegram")
 DISCORD_GLOBAL = "discord-global"       # lead P1 (never "discord:*": a channel key could be "*")
 TELEGRAM_ROUTE = "telegram"
@@ -148,6 +161,7 @@ DEGRADED_RESET = "incident episode reset failed"
 DEGRADED_REFUSED = "incident page refused by the store rules"
 DEGRADED_NOT_OWNER = "incident page refused: not the delivery owner"
 DEGRADED_STOPPED = "incident page refused: delivery stopped"
+DEGRADED_ROUTE = "incident route configuration changed"
 DEGRADED_FULL_TEXT = ("The incident page queue is full; the newest incident page was not queued. "
                       "Incident delivery is degraded.")
 DEGRADED_STORE_TEXT = ("The incident page store could not be read; its pending incident pages were dropped. "
@@ -162,30 +176,39 @@ DEGRADED_UNSUPPORTED_TEXT = ("An incident page carried details the incident path
 # own cause, sticky for the process lifetime (never cleared by the item count)
 DEGRADED_REFUSED_TEXT = ("An incident page was refused by the incident store rules and was not queued; see the "
                          "server log. Incident delivery is degraded.")
+# lead R-N3 (B12): sticky; the held records are never sent and never retired
+DEGRADED_ROUTE_TEXT = ("The alert route names or ALERT_ROUTE_EPOCH changed while incident pages were pending; "
+                       "those pages are held unresolved and were not sent. Check IBKR directly. Incident "
+                       "delivery is degraded.")
 DEGRADED_RESET_TEXT = ("An incident page episode could not be reset; its next page is sent in full. "
                        "Incident delivery is degraded.")
 # the fixed, enumerated set of degraded causes; a cause with a text has ONE notice per episode
 NOTICE_TEXT = {DEGRADED_FULL: DEGRADED_FULL_TEXT,
                DEGRADED_STORE: DEGRADED_STORE_TEXT, DEGRADED_WRITE: DEGRADED_WRITE_TEXT,
                DEGRADED_RATE: DEGRADED_RATE_TEXT, DEGRADED_UNSUPPORTED: DEGRADED_UNSUPPORTED_TEXT,
-               DEGRADED_RESET: DEGRADED_RESET_TEXT, DEGRADED_REFUSED: DEGRADED_REFUSED_TEXT}
+               DEGRADED_RESET: DEGRADED_RESET_TEXT, DEGRADED_REFUSED: DEGRADED_REFUSED_TEXT,
+               DEGRADED_ROUTE: DEGRADED_ROUTE_TEXT}
 # lead N7 / P3: the display priority (closed set; STORE is sticky for the process lifetime)
-CAUSE_ORDER = (DEGRADED_NOT_OWNER, DEGRADED_STOPPED, DEGRADED_STORE, DEGRADED_WRITE, DEGRADED_NOT_RUNNING,
+CAUSE_ORDER = (DEGRADED_NOT_OWNER, DEGRADED_STOPPED, DEGRADED_STORE, DEGRADED_ROUTE, DEGRADED_WRITE, DEGRADED_NOT_RUNNING,
                DEGRADED_NO_SINK, DEGRADED_FULL, DEGRADED_REFUSED, DEGRADED_UNSUPPORTED, DEGRADED_RESET,
                DEGRADED_RATE)
-STICKY_CAUSES = frozenset({DEGRADED_STORE, DEGRADED_REFUSED, DEGRADED_NOT_OWNER, DEGRADED_STOPPED})
+STICKY_CAUSES = frozenset({DEGRADED_STORE, DEGRADED_ROUTE, DEGRADED_REFUSED, DEGRADED_NOT_OWNER, DEGRADED_STOPPED})
 # lead R-G4 (4): the local-only held receipts; refused under STOPPED they still emit the pinned
 # local fallback sentence in scrubbed critical output
 LOCAL_ONLY_KEYS = frozenset({"ibkr:all-writes-held", "ibkr:post-probe-held"})
 DEGRADED_CAUSES = frozenset(CAUSE_ORDER)
 # M3: the fixed page-safe text sent when a page cannot be rendered for a sink
 FALLBACK_TITLE = "IBKR incident page"
+# lead R-N2 (B12): the ONE fixed exit line (count only)
+EXIT_LINE = ("IBKR incident pages refused or not admitted off the event loop and not in any stop report: {n}; "
+             "not delivered. The durable all-writes latch is the safety; check IBKR directly.")
 FALLBACK_TEXT = ("An IBKR incident page could not be formatted for this channel; see the server log. "
                  "Status or coverage unverified.")
 
 _DOC_KEYS = frozenset({"version", "items", "sinks", "notices"})   # B11 Risk 5: owed notices
-_ITEM_KEYS = frozenset({"id", "key", "severity", "title", "body", "channel_key", "telegram_mirror", "discord_done",
-                        "telegram_done", "created_at", "page_digest", "identity", "required"})
+_ITEM_KEYS_B11 = frozenset({"id", "key", "severity", "title", "body", "channel_key", "telegram_mirror",
+                            "discord_done", "telegram_done", "created_at", "page_digest", "identity", "required"})
+_ITEM_KEYS = _ITEM_KEYS_B11 | {"route_names", "route_epoch"}
 _SINK_ENTRY_KEYS = frozenset({"boot_id", "mono_deadline_ns", "wait_s", "not_before_at"})   # lead N3 (exact)
 _ID_RE = re.compile(r"alrt-[0-9a-f]{16}")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -368,38 +391,6 @@ def valid_channel_key(ch: Any) -> bool:
     return type(ch) is str and _CHKEY_RE.fullmatch(ch) is not None
 
 
-class _OwnedRLock:
-    """B11 Risk 4: a re-entrant mutex that can say whether the CALLING thread holds it, so no
-    deferred action (journal, ordinary notice admission, a save) ever runs under it."""
-
-    def __init__(self) -> None:
-        self._l = threading.RLock()
-        self._who: int | None = None
-        self._depth = 0
-
-    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-        ok = self._l.acquire(blocking, timeout)
-        if ok:
-            self._who = threading.get_ident()
-            self._depth += 1
-        return ok
-
-    def release(self) -> None:
-        self._depth -= 1
-        if self._depth == 0:
-            self._who = None
-        self._l.release()
-
-    def __enter__(self) -> bool:
-        return self.acquire()
-
-    def __exit__(self, *exc: Any) -> None:
-        self.release()
-
-    def held(self) -> bool:
-        return self._who == threading.get_ident()
-
-
 def safe_log_key(key: Any) -> str:
     """Security S3 (B11): a family key as it may appear in a log line or the store: account
     ids and configured secrets redacted FIRST, then sanitised to printable ASCII <= 128."""
@@ -493,12 +484,23 @@ def _merge_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _stamp_from(names: Any, epoch: Any) -> tuple[tuple[str, ...], int]:
+    """Lead R-N3: a record's route stamp (sorted unique route names + ALERT_ROUTE_EPOCH)."""
+    if type(names) is not list or len(names) > MAX_SINKS or names != sorted(set(names)) \
+            or any(type(n) is not str or not _ROUTE_RE.fullmatch(n) for n in names) \
+            or type(epoch) is not int or not -1 <= epoch <= MAX_ROUTE_EPOCH:
+        raise _Unsafe("route stamp")
+    return tuple(names), epoch
+
+
 def page_digest(key: str, sev: str, title: str, body: str) -> str:
     return hashlib.sha256(json.dumps([key, sev, title, body]).encode("utf-8")).hexdigest()
 
 
 @dataclass(eq=False)
 class IncidentItem:
+    """ONE bounded record per page (B12): delivery state, the required destination set and the
+    reminder episode all live here; nothing about a page is kept anywhere else."""
     event: AlertEvent
     route: str = "risk"                          # the effective channel key
     identity: str | None = None                  # typed evidence identity (None = untyped)
@@ -506,9 +508,12 @@ class IncidentItem:
     reloaded: bool = False
     telegram_mirror: bool | None = None          # lead N4a: explicit routing control (None = default)
     # B11 Risk 1: the REQUIRED destination set (Discord route or None, Telegram wanted), fixed
-    # at admission and persisted; None only while no destination was configured (fixed at the
-    # first pass that sees one). Retirement needs an exact-True ack from every member.
+    # at admission and persisted; None = no destination was configured (owed, never retired).
     required: tuple[str | None, bool] | None = None
+    # lead R-N3 (B12): the configured route NAMES and ALERT_ROUTE_EPOCH at admission (None = a
+    # pre-B12 record: unknown). A mismatch on reload HOLDS the record (never sent, never retired)
+    stamp: tuple[tuple[str, ...], int] | None = None
+    held: bool = False
     discord_done: bool = False                   # exactly True only
     telegram_done: bool = False                  # exactly True only
     done_at: dict[str, float] = field(default_factory=dict)
@@ -517,8 +522,11 @@ class IncidentItem:
     durable: bool = False                        # lead N5b: on disk (set only after the save)
     last_error: str | None = None
     tried: int = -1                              # in-process attempt order (never persisted)
-    queued_at: float | None = None               # monotonic admission time (N5b durable bound)
     deferred: bool = False                       # once deferred behind a newer same-key ack
+    ep_tag: str | None = None                    # M4b: the episode's routing tag (in process)
+    last_raise: float = 0.0                      # M4b: the episode's last raise (monotonic)
+    suppressed_total: int = 0
+    notice: str | None = None                    # the cause of a fixed degraded-notice slot
 
 
 @dataclass(eq=False)
@@ -538,18 +546,6 @@ class SinkState:
     marker_done: bool = False
 
 
-@dataclass(eq=False)
-class Episode:
-    """M4b / M4d: one in-process episode of an inventoried reminder page."""
-    item: IncidentItem
-    digest: str
-    route: str
-    last_raise: float
-    first_suppressed: float | None = None
-    last_suppressed: float | None = None
-    suppressed_total: int = 0
-
-
 def in_reminder_inventory(key: str, ident: str | None) -> bool:
     """Lead M4c-A / M4d (1): the closed inventory: the scheduler keys, ``probe-stop:state`` and
     ``probe-stop:<ref>`` ONLY while its identity is None (typed = exact identity only)."""
@@ -557,6 +553,30 @@ def in_reminder_inventory(key: str, ident: str | None) -> bool:
 
 
 OPEN, STOPPING, SEALED = "open", "stopping", "sealed"
+_INSTANCES: weakref.WeakSet[IncidentDelivery] = weakref.WeakSet()
+
+
+def _exit_line() -> None:
+    """Lead R-N2 (B12): at interpreter exit (main thread, outside any order fence) ONE fixed-text
+    line with the count of family pages refused or left un-admitted off the owner thread and not
+    covered by a stop report. A hard kill prints nothing: the durable latch is the safety."""
+    try:
+        n, local = 0, False
+        for inst in list(_INSTANCES):
+            n += inst._silent + (inst._q.qsize() if inst._is_owner else 0)
+            local = local or inst._silent_local
+        if n:
+            from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT
+            sys.stderr.write(EXIT_LINE.format(n=n) + (f" {LATCH_UNVERIFIED_TEXT}" if local else "") + "\n")
+    except Exception:  # noqa: BLE001 - exit only
+        pass
+
+
+atexit.register(_exit_line)
+
+
+class _Fenced(Exception):
+    """The child found delivery no longer OPEN at its transport admission: nothing was sent."""
 
 
 class IncidentDelivery:
@@ -574,52 +594,61 @@ class IncidentDelivery:
             else str(uuid.uuid4())
         self._items: list[IncidentItem] = []
         self._sinks_state: dict[str, SinkState] = {}
-        self._loaded = False
         self._acked: dict[str, str] = {}                      # key -> typed identity delivered
-        self._sent: dict[str, tuple[str, float]] = {}         # key -> (digest, mono) delivered (record)
-        self._episodes: dict[str, Episode] = {}
-        self._force_break: set[str] = set()
-        self._lock = _OwnedRLock()                            # N5b: never held across disk I/O
-        self._save_lock = threading.Lock()                    # one writer in this process
+        self._episodes: dict[str, IncidentItem] = {}          # key -> its record (an index only)
+        # lead R-N1 item 5 (B12): the ONE bounded hand-over from any other thread; a worker only
+        # put_nowait()s and wakes the loop. Never logs, never saves, never takes a page mutex.
+        self._q: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=MAX_ITEMS)
+        # counters + the OPEN check-and-put of a hand-over (and the OPEN -> STOPPING step), so an
+        # accepted entry is always seen by the final ingest; never held across I/O or a callback
+        self._count_lock = threading.Lock()
+        self._handover_full = False
         self._dirty = False
-        self._seq = 0
+        self._saving = False
         self._draining = False
         self._owner = threading.get_ident()                   # the constructing thread
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: int | None = None
         self._task: asyncio.Task[None] | None = None
         self._wake: asyncio.Event | None = None
-        # B11 Risk 4: the hand-over to the loop / owner is BOUNDED and coalesced: each deferred
-        # action is queued at most once; journal entries are capped (DEFER_JOURNAL_MAX), a
-        # suppressed raise coalesces per key with its count, and any overflow is counted + logged
-        self._deferred: dict[Callable[[], None], None] = {}
-        self._journal_q: list[Any] = []
-        self._sup_q: dict[str, list[Any]] = {}               # key -> [suppressed event, count]
-        self._journal_over = 0
-        self._deferred_scheduled = False
         self._orphans: set[asyncio.Future[Any]] = set()
         self._causes: set[str] = set()
-        self._notice_pending: dict[str, str] = {}            # text -> cause, until admitted
-        self._notice_sent: set[str] = set()
-        # Test T-a: a notice the ordinary queue cannot take is carried by THIS path's own sinks
-        # (in memory, outside the cap; at most one per fixed notice text)
-        self._notice_items: dict[str, IncidentItem] = {}
+        # lead R-N1 item 3 (B12): ONE fixed notice slot per cause (outside the cap, never
+        # refused), carried only by this path and kept (and stored) until an exactly-True ack
+        self._notices: dict[str, IncidentItem] = {}
+        self._noticed: set[str] = set()                       # delivered in this episode of the cause
         self._try_seq = 0
         # lead R-G3 (B11): explicit owner flag (default False), claimed at exactly two sites
         self._is_owner = False
-        # lead R-G4 (B11): OPEN -> STOPPING -> SEALED, one way; changed under the mutex only
+        self._route_overflow = False
+        self._store_blocked = False                           # a rejected store could not be moved aside
+        # lead R-G4 (B11): OPEN -> STOPPING -> SEALED, one way
         self._state = OPEN
         self._final_saving = False                           # the ONE owned final-save path
-        self.refused: dict[str, int] = {DEGRADED_NOT_OWNER: 0, DEGRADED_STOPPED: 0}
+        self.refused: dict[str, int] = {DEGRADED_NOT_OWNER: 0, DEGRADED_STOPPED: 0, DEGRADED_FULL: 0}
+        self._silent = 0                                     # off-thread refusals not yet reported
+        self._silent_local = False
+        self.load_refused = False                            # the store on disk was rejected (count unknown)
         self.marker_unsaved: set[str] = set()                # routes sent with no durable marker
         self.stop_report: dict[str, Any] | None = None
         self.last_save_ok: bool | None = None
+        _INSTANCES.add(self)
 
     # ------------------------------------------------------------------ owner / seal
     def claim_owner(self) -> None:
         """Lead R-G3: called ONLY by the bot scheduler and the operator's connecting verbs, each
-        under the exclusive agent.lock (a test pins the two call sites)."""
+        under the exclusive agent.lock (a test pins the two call sites). Lead R-N1 item 2
+        (B12): the store is loaded HERE, synchronously, inside the claim; nothing loads lazily."""
+        if self._is_owner:
+            return
         self._is_owner = True
+        if sum(1 for n in self._route_names() if n.startswith("discord:")) > MAX_SINKS - 2:
+            # lead R-N4: more routes than the closed sink set can persist: refused at config
+            self._route_overflow = True
+            logger.error("Incident page delivery: more than %d Discord alert routes configured; every "
+                         "incident page is refused", MAX_SINKS - 2)
+            self._cause_on(DEGRADED_REFUSED)
+        self._load()
 
     @property
     def is_owner(self) -> bool:
@@ -634,17 +663,23 @@ class IncidentDelivery:
 
     def _may_write(self) -> bool:
         """Lead R-G4 (1): STOPPING / SEALED fence every save except the owned final save."""
-        if not self._is_owner:
+        if not self._is_owner or self._store_blocked:
             return False
         return self._state == OPEN or (self._state == STOPPING and self._final_saving)
 
-    def _refuse(self, cause: str, key: str, body: str) -> Admission:
-        """Lead R-G3 / R-G4: a family page this instance may not take: an error log with the
-        scrubbed key, a counter and a sticky cause; never the deferred list, never silent."""
-        from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT
-        with self._lock:
+    def _count(self, cause: str, *, silent: bool, local: bool = False) -> None:
+        with self._count_lock:
             self.refused[cause] = self.refused.get(cause, 0) + 1
-            self._causes.add(cause)
+            if silent:
+                self._silent += 1
+                self._silent_local = self._silent_local or local
+
+    def _refuse(self, cause: str, key: str) -> Admission:
+        """Lead R-G3 / R-G4: a family page this instance may not take, on the owner thread: an
+        error log with the scrubbed key, a counter and a sticky cause; never silent."""
+        from stock_agent.probe_policy import LATCH_UNVERIFIED_TEXT
+        self._count(cause, silent=False)
+        self._causes.add(cause)
         if cause == DEGRADED_STOPPED and key in LOCAL_ONLY_KEYS:     # R-G4: whatever the body says
             logger.critical("Incident page %s refused (%s); not delivered and not recoverable from the "
                             "ledger. %s", key, cause, LATCH_UNVERIFIED_TEXT)
@@ -655,39 +690,15 @@ class IncidentDelivery:
     # ------------------------------------------------------------------ state
     @property
     def items(self) -> list[IncidentItem]:
-        """The pending items (a snapshot under the lock; the store is read on first use; a
-        non-owner never opens it)."""
-        self._ensure_loaded()
-        with self._lock:
-            return list(self._items)
+        return list(self._items)
 
     @items.setter
     def items(self, value: list[IncidentItem]) -> None:
-        with self._lock:
-            self._loaded = True
-            self._items = list(value)
+        self._items = list(value)
 
     @property
     def sinks(self) -> dict[str, SinkState]:
-        self._ensure_loaded()
         return self._sinks_state
-
-    def _ensure_loaded(self) -> None:
-        if self._loaded or not self._is_owner or self._state == SEALED:
-            return
-        if not self._on_loop_or_unattached_owner():
-            self._defer(self._ensure_loaded)            # N5b: never disk I/O off the loop
-            return
-        raw, err = self._read_disk()                            # disk I/O outside the mutex
-        with self._lock:
-            if self._loaded:
-                return
-            self._loaded = True
-            self._apply_load(raw, err)
-        if self._dirty and self._on_loop_or_unattached_owner():
-            self._save()
-        if self._inline_ok():
-            self._run_deferred()                        # B11 Risk 4: the notice queued under the mutex
 
     @property
     def degraded(self) -> str | None:
@@ -704,10 +715,9 @@ class IncidentDelivery:
         return t is not None and not t.done() and loop is not None and loop.is_running() and not loop.is_closed()
 
     def state(self) -> dict[str, Any]:
-        items = self.items
-        with self._lock:
-            return {"pending": len(items), "not_durable": sum(1 for it in items if not it.durable),
-                    "degraded": self.degraded}
+        items = list(self._items)
+        return {"pending": len(items) + self._q.qsize(), "not_durable": sum(1 for it in items if not it.durable),
+                "degraded": self.degraded}
 
     # ------------------------------------------------------------------ threads
     def _attached(self) -> bool:
@@ -717,175 +727,127 @@ class IncidentDelivery:
     def _on_loop(self) -> bool:
         return self._attached() and threading.get_ident() == self._thread
 
-    def _on_loop_or_unattached_owner(self) -> bool:
+    def _here(self) -> bool:
+        """The ONE thread that owns this instance's state: the loop thread while a loop is
+        attached, else the constructing thread. Every other thread only hands over."""
         if self._attached():
             return threading.get_ident() == self._thread
         return threading.get_ident() == self._owner
 
-    def _inline_ok(self) -> bool:
-        """B11 Risk 4: deferred work runs inline only on the loop / owner thread and NEVER while
-        that thread holds the incident mutex (ordinary notice admission and its persistence,
-        the journal and every save run outside it)."""
-        return self._on_loop_or_unattached_owner() and not self._lock.held()
+    def _wake_loop(self) -> None:
+        loop = self._loop
+        if loop is None:
+            return                                      # start / a scoped pass / stop ingests it
+        try:
+            loop.call_soon_threadsafe(self._on_handover)
+        except RuntimeError:                            # closing: the final ingest or the exit line
+            pass
 
-    def _defer(self, fn: Callable[[], None]) -> None:
-        """Lead N5: journal / notice / wake run on the loop thread (or the owner thread when no
-        loop is attached); from any other thread (or under the mutex) they are queued for it,
-        each action at most once (B11 Risk 4)."""
-        if self._inline_ok():
-            fn()
-            return
-        with self._lock:
-            self._deferred.setdefault(fn, None)
-            schedule = self._schedule_locked()
-        self._schedule(schedule)
+    def _on_handover(self) -> None:
+        if not self._here() or self._state != OPEN:
+            return                                      # STOPPING: the final ingest admits them
+        self._ingest()
+        self._save_if_dirty()
+        self._poke()
 
-    def _defer_journal(self, ev: Any) -> None:
-        """B11 Risk 4: bounded. A suppressed raise coalesces per key (one journal entry with its
-        count); an admitted page's entry is kept up to DEFER_JOURNAL_MAX; beyond that the
-        overflow is counted and logged, never silently lost."""
-        if self._inline_ok():
-            self._journal(ev)
-            return
-        with self._lock:
-            if isinstance(ev, tuple):
-                k = ev[1].key or ""
-                cur = self._sup_q.get(k)
-                if cur is not None:
-                    cur[0], cur[1] = ev, cur[1] + 1
-                elif len(self._sup_q) < DEFER_JOURNAL_MAX:
-                    self._sup_q[k] = [ev, 1]
-                else:
-                    self._journal_over += 1
-            elif len(self._journal_q) < DEFER_JOURNAL_MAX:
-                self._journal_q.append(ev)
+    def _handover(self, entry: tuple[Any, ...], key: Any) -> Admission:
+        """Lead R-N1 item 5 / R-N2 (B12): any thread but the owner's. NO I/O of any kind: a
+        refusal is a counter (reported by the stop report, or the one exit line)."""
+        cause: str | None = None
+        with self._count_lock:                          # atomic with stop()'s OPEN -> STOPPING step
+            if not self._is_owner:
+                cause = DEGRADED_NOT_OWNER
+            elif self._state != OPEN:
+                cause = DEGRADED_STOPPED
+            elif entry[0] == "page" and len(self._items) + self._q.qsize() >= self.cap:
+                cause = DEGRADED_FULL
             else:
-                self._journal_over += 1
-            schedule = self._schedule_locked()
-        self._schedule(schedule)
-
-    def _schedule_locked(self) -> bool:
-        schedule = not self._deferred_scheduled and self._attached()
-        if schedule:
-            self._deferred_scheduled = True
-        return schedule
-
-    def _schedule(self, schedule: bool) -> None:
-        if schedule:
-            try:
-                self._loop.call_soon_threadsafe(self._run_deferred)   # type: ignore[union-attr]
-            except RuntimeError:                      # closing: run at the next start / drain
-                with self._lock:
-                    self._deferred_scheduled = False
-
-    def _run_deferred(self) -> None:
-        if self._lock.held():                         # B11 Risk 4: never under the mutex
-            with self._lock:
-                schedule = self._schedule_locked()
-            self._schedule(schedule)
-            return
-        for _round in range(DEFER_ROUNDS):
-            with self._lock:
-                self._deferred_scheduled = False
-                todo = list(self._deferred)
-                self._deferred.clear()
-                journal, self._journal_q = self._journal_q, []
-                sup, self._sup_q = self._sup_q, {}
-                over, self._journal_over = self._journal_over, 0
-            if not (todo or journal or sup or over):
-                break
-            for ev in journal:
-                self._journal(ev)
-            for k, (ev, n) in sup.items():
-                self._journal(ev)
-                if n > 1:
-                    logger.warning("Incident page %s: %d suppressed raises handed over; journalled once",
-                                   safe_log_key(k), n)
-            if over:
-                logger.error("Incident page journal hand-over full: %d entries not journalled", over)
-            for fn in todo:
                 try:
-                    fn()
-                except Exception:  # noqa: BLE001 - one deferred action never stops the rest
-                    logger.exception("incident deferred action failed")
-        if self._dirty and self._on_loop_or_unattached_owner() and self._attached():
-            self._save()
+                    self._q.put_nowait(entry)
+                except queue.Full:
+                    cause = DEGRADED_FULL
+        if cause is not None:
+            if entry[0] != "page":                      # a reset that could not be handed over
+                self._handover_full = True
+                self._wake_loop()
+                return Admission.REFUSED
+            self._count(cause, silent=True, local=cause == DEGRADED_STOPPED and key in LOCAL_ONLY_KEYS)
+            if cause == DEGRADED_FULL:
+                self._handover_full = True
+                self._wake_loop()
+            return Admission.REFUSED
+        self._wake_loop()
+        return Admission.QUEUED_NOT_DURABLE
+
+    def _ingest(self, *, final: bool = False) -> int:
+        """Owner thread: every handed-over entry, in call order (``final``: the entries
+        accepted while OPEN are admitted during the seal)."""
+        if self._handover_full:
+            self._handover_full = False
+            self._cause_on(DEGRADED_FULL)
+        n = 0
+        while True:
+            try:
+                entry = self._q.get_nowait()
+            except queue.Empty:
+                return n
+            n += 1
+            try:
+                if entry[0] == "page":
+                    self._admit_now(*entry[1:], save=False, final=final)
+                elif entry[0] == "reset":
+                    self._episodes.pop(entry[1], None)
+                else:
+                    self.reset_failed(entry[1])
+            except Exception:  # noqa: BLE001 - one bad entry never stops the rest
+                logger.exception("incident hand-over entry failed")
 
     # ------------------------------------------------------------------ causes
     def _cause_on(self, cause: str) -> None:
-        with self._lock:
-            new = cause not in self._causes
-            self._causes.add(cause)
-            text = NOTICE_TEXT.get(cause)
-            if text is not None and text not in self._notice_sent and text not in self._notice_items:
-                if text not in self._notice_pending:
-                    self._dirty = True                  # B11 Risk 5: an owed notice is persisted
-                self._notice_pending[text] = cause      # Test T-a: an owed notice is never doubled
+        new = cause not in self._causes
+        self._causes.add(cause)
+        if cause in NOTICE_TEXT and cause not in self._notices and cause not in self._noticed:
+            self._notices[cause] = self._notice_item(cause)
+            self._dirty = True                          # B11 Risk 5: an owed notice is persisted
         if new:
             logger.error("Incident page delivery degraded: %s", cause)
-        if NOTICE_TEXT.get(cause) is not None:
-            self._defer(self._flush_notices)
 
     def _cause_off(self, cause: str) -> None:
         if cause in STICKY_CAUSES:
             return                                   # lead N7 / B11 Risk 4: sticky for the process lifetime
-        with self._lock:
-            had = cause in self._causes
-            self._causes.discard(cause)
-            text = NOTICE_TEXT.get(cause)
-            if text is not None:
-                # Test T-a: a notice already owed stays pending until delivered (never withheld
-                # because the cause cleared first); the next episode of the cause notifies again
-                self._notice_sent.discard(text)
+        had = cause in self._causes
+        self._causes.discard(cause)
+        # Test T-a: a notice already owed stays owed until delivered; the next episode of the
+        # cause notifies again
+        self._noticed.discard(cause)
         if had:
             logger.warning("Incident page delivery no longer degraded: %s", cause)
 
-    def _flush_notices(self) -> None:
-        """M9: each cause's ONE fixed ordinary notice is pending until the ordinary queue
-        admits it without evicting anything (atomic with ordinary writers); retried on every
-        pass as room appears; marked sent only after admission. Owner / loop thread only."""
-        with self._lock:
-            pending = list(self._notice_pending)
-        for text in pending:
-            try:
-                key = f"{DEGRADED_NOTICE_KEY}:{hashlib.sha256(text.encode()).hexdigest()[:8]}"
-                admitted = self.svc.admit_notice_without_eviction("critical", DEGRADED_NOTICE_TITLE, text, key=key)
-            except Exception as e:  # noqa: BLE001 - stays pending; the cause is still logged
-                logger.error("Incident degraded notice not queued (%s); retried", type(e).__name__)
-                continue
-            if admitted is None:
-                # Test T-a: never dependent on ordinary capacity: this path's sinks carry it
-                with self._lock:
-                    self._notice_pending.pop(text, None)
-                    if text not in self._notice_items:
-                        self._notice_items[text] = self._notice_item(key, text)
-                logger.error("Incident degraded notice: the ordinary alert queue is full; sent on the incident path")
-                continue
-            with self._lock:
-                self._notice_pending.pop(text, None)
-                self._notice_sent.add(text)
-                self._dirty = True                      # B11 Risk 5: no longer owed on disk
-
-    def _notice_item(self, key: str, text: str) -> IncidentItem:
+    def _notice_item(self, cause: str) -> IncidentItem:
         from stock_agent.alerts import AlertEvent, Severity
+        text = NOTICE_TEXT[cause]
+        key = f"{DEGRADED_NOTICE_KEY}:{hashlib.sha256(text.encode()).hexdigest()[:8]}"
         ev = AlertEvent(event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=self.svc._clock(),
                         severity=Severity.CRITICAL, title=DEGRADED_NOTICE_TITLE, body=text, key=key)
-        return IncidentItem(event=ev, durable=False)
+        req = self._routes(Severity.CRITICAL, "risk", None)
+        return IncidentItem(event=ev, required=None if req == (None, False) else req, notice=cause)
 
     # ------------------------------------------------------------------ episodes
     def reset_episode(self, key: str) -> None:
         """M4c / M4d: the producer observed its condition clear: that key's episode ends now
         (in call order with raises; a key without an episode is a no-op)."""
-        with self._lock:
-            self._episodes.pop(key, None)
-            self._force_break.discard(key)
+        if not self._here():
+            self._handover(("reset", key), key)
+            return
+        self._episodes.pop(key, None)
 
     def reset_failed(self, key: str) -> None:
-        """M4c (ii): a reset that could not be applied is never silent: the episode is force-
-        broken (the next raise pages in full) and a fixed degraded cause is set."""
-        self._force_break.add(key)                      # first, even if the lock is the fault
-        with self._lock:
-            self._episodes.pop(key, None)
+        """M4c (ii): a reset that could not be applied is never silent: the episode is broken
+        (the next raise pages in full) and a fixed degraded cause is set."""
+        if not self._here():
+            self._handover(("reset_failed", key), key)
+            return
+        self._episodes.pop(key, None)
         self._cause_on(DEGRADED_RESET)
 
     # ------------------------------------------------------------------ enqueue
@@ -908,18 +870,25 @@ class IncidentDelivery:
     def enqueue(self, sev: Any, title: str, body: str, key: str, incident: Any, *,
                 channel_key: str | None = None, mirror: bool | None = None,
                 dropped: dict[str, int] | None = None, **_ignored: Any) -> Admission:
-        """Queue without network I/O (lead N5b). Validation, capacity, the episode / identity
-        decision and the in-memory admission happen synchronously under the in-memory mutex,
-        in call order, on any thread; the mutex is never held across disk I/O. On the loop
-        thread the atomic save runs before returning (STORED only after it); on any other
-        thread, or with no loop attached, there is no disk I/O here (QUEUED_NOT_DURABLE; the
-        loop saves on its next wake / at start)."""
+        """Queue without network I/O (lead N5b). On the owner thread: validation, capacity, the
+        episode / identity decision and the admission, then (on the loop) the atomic save before
+        returning (STORED only after it). From any other thread: the bounded hand-over only."""
+        if not self._here():
+            return self._handover(("page", sev, title, body, key, incident, channel_key, mirror, dropped), key)
+        return self._admit_now(sev, title, body, key, incident, channel_key, mirror, dropped)
+
+    def _admit_now(self, sev: Any, title: str, body: str, key: str, incident: Any, channel_key: str | None,
+                   mirror: bool | None, dropped: dict[str, int] | None, *, save: bool = True,
+                   final: bool = False) -> Admission:
         from stock_agent.alerts import AlertEvent, Severity
         key = safe_log_key(key)                         # security S3: scrubbed before any log
         if not self._is_owner:                          # lead R-G3: never the store, never a send
-            return self._refuse(DEGRADED_NOT_OWNER, key, str(body))
-        if self._state != OPEN:                         # lead R-G4: never the deferred list
-            return self._refuse(DEGRADED_STOPPED, key, str(body))
+            return self._refuse(DEGRADED_NOT_OWNER, key)
+        if self._state != OPEN and not (final and self._state == STOPPING):
+            return self._refuse(DEGRADED_STOPPED, key)
+        if self._route_overflow:
+            logger.error("Incident page %s refused: too many alert routes configured", key)
+            return Admission.REFUSED
         if dropped:
             # lead N4a: attribute NAMES and counts only, never the raw values
             logger.error("Incident page %s: unsupported details dropped (%s); sent without them", key,
@@ -934,77 +903,41 @@ class IncidentDelivery:
             logger.error("Incident page %s refused by the store rules (%s)", key, e)
             self._cause_on(DEGRADED_REFUSED)               # B11 Risk 4: never called FULL
             return Admission.REFUSED
-        req = self._routes_for(sev, route, mirror)
+        req = self._routes(sev, route, mirror)
         rtag = _required_tag(route, req, mirror)
         ident = incident_identity(sev_v, title, body, key, incident, rtag)
         digest = page_digest(key, sev_v, title, body)
-        self._ensure_loaded()
-        self._check_durable_lag()
-        journal: list[AlertEvent] = []
-        admitted_item: IncidentItem | None = None
-        with self._lock:
-            # lead R-G4 (1): admission and the seal share this gate: a page taken here is in the
-            # final snapshot; once STOPPING is set no page is taken
-            stopped = self._state != OPEN
-            decided: Admission | None = None
-            rules = False
-            if not stopped:
-                now = self._mono()
-                decided = self._decide(key, sev, title, body, route, ident, digest, now, journal, rtag)
-                if decided is None:
-                    event = AlertEvent(event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=self.svc._clock(),
-                                       severity=sev, title=title, body=body, key=key, channel_key=route)
-                    item = IncidentItem(event=event, route=route, identity=ident, digest=digest,
-                                        telegram_mirror=mirror, reminder=in_reminder_inventory(key, ident),
-                                        queued_at=now, required=None if req == (None, False) else req)
-                    if item.reminder:
-                        self._episodes[key] = Episode(item=item, digest=digest, route=rtag, last_raise=now)
-                    decided = self._admit(item, journal)
-                    rules = self._refused_rules           # read under the same mutex hold
-                    admitted_item = item if decided else None
-                else:
-                    admitted_item = self._reinstalled
-                    self._reinstalled = None
-        if stopped:
-            return self._refuse(DEGRADED_STOPPED, key, body)
+        now = self._mono()
+        journal: list[Any] = []
+        decided, item = self._decide(key, sev, title, body, route, ident, digest, now, journal, rtag)
+        rules = False
+        if decided is None:
+            event = AlertEvent(event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=self.svc._clock(),
+                               severity=sev, title=title, body=body, key=key, channel_key=route)
+            item = IncidentItem(event=event, route=route, identity=ident, digest=digest,
+                                telegram_mirror=mirror, reminder=in_reminder_inventory(key, ident),
+                                required=None if req == (None, False) else req, stamp=self._stamp_now(),
+                                ep_tag=rtag, last_raise=now)
+            if item.reminder:
+                self._episodes[key] = item
+            decided, rules = self._admit(item, journal)
         if decided is Admission.REFUSED:
             self._cause_on(DEGRADED_REFUSED if rules else DEGRADED_FULL)
         if dropped and decided is not Admission.REFUSED:
             self._cause_on(DEGRADED_UNSUPPORTED)
         for ev in journal:
-            self._defer_journal(ev)
-        if decided is Admission.SUPPRESSED or admitted_item is None:
+            self._journal(ev)
+        if decided is Admission.SUPPRESSED or not decided or item is None:
             return decided
         if not self._attached():
             self._cause_on(DEGRADED_NOT_RUNNING)
-        if self._on_loop():
+        if save and self._on_loop():
             self._save()                                # N5b (3): STORED only after the save
-            decided = Admission.STORED if admitted_item.durable else Admission.QUEUED_NOT_DURABLE
+            decided = Admission.STORED if item.durable else Admission.QUEUED_NOT_DURABLE
         else:
-            decided = Admission.QUEUED_NOT_DURABLE
-            if self._attached():
-                self._defer(self._save_if_dirty)        # N5b (2): the loop saves on this wake
-            # N5b (4): no loop attached: memory only (start / a scoped drain / cleanup saves it)
+            decided = Admission.QUEUED_NOT_DURABLE      # N5b (4): start / a scoped pass / stop saves it
         self._poke()
-        if self._inline_ok():
-            self._run_deferred()                        # B11 Risk 4: anything queued under the mutex
         return decided
-
-    _reinstalled: IncidentItem | None = None
-    _refused_rules = False
-
-    def _check_durable_lag(self) -> None:
-        """N5b (2): any thread, memory only. With a loop attached, a page still not durable
-        WAKE_DURABLE_BOUND_S after its admission raises the WRITE cause (cleared by the next
-        successful save). Without a loop the NOT_RUNNING cause already says it."""
-        if not self._attached():
-            return
-        with self._lock:
-            now = self._mono()
-            late = any(not it.durable and it.queued_at is not None and now - it.queued_at > WAKE_DURABLE_BOUND_S
-                       for it in self._items)
-        if late:
-            self._cause_on(DEGRADED_WRITE)
 
     def _journal(self, ev: Any, suppressed: bool = False) -> None:
         if isinstance(ev, tuple):
@@ -1021,32 +954,25 @@ class IncidentDelivery:
         return any(x is item for x in self._items)
 
     def _decide(self, key: str, sev: Any, title: str, body: str, route: str, ident: str | None,
-                digest: str, now: float, journal: list[Any], rtag: str | None = None) -> Admission | None:
-        """None = a new item. M4b/M4d episode model for the inventory; exact typed identity for
-        the rest; untyped pages outside the inventory are always new items. Under the lock."""
-        self._reinstalled = None
+                digest: str, now: float, journal: list[Any],
+                rtag: str) -> tuple[Admission | None, IncidentItem | None]:
+        """(None, None) = a new item. M4b/M4d episode model for the inventory; exact typed
+        identity for the rest; untyped pages outside the inventory are always new items."""
         if not in_reminder_inventory(key, ident):
             if self._episodes.pop(key, None) is not None:       # M4d (2): identity-state change
                 logger.info("Incident page %s: identity state changed; episode broken", key)
-            self._force_break.discard(key)
             if ident is None:
-                return None
+                return None, None
             if self._acked.get(key) == ident or any(
                     it.identity == ident and not it.reloaded for it in self._items):
                 journal.append(self._sup_event(key, sev, title, body, route))
-                return Admission.SUPPRESSED
-            return None
-        ep = self._episodes.get(key)
-        broken = (ep is None or key in self._force_break or ep.digest != digest
-                  or ep.route != (route if rtag is None else rtag)
-                  or now - ep.last_raise > EPISODE_GAP_S)
-        self._force_break.discard(key)
-        if broken:
+                return Admission.SUPPRESSED, None
+            return None, None
+        it = self._episodes.get(key)
+        if it is None or it.digest != digest or it.ep_tag != rtag or now - it.last_raise > EPISODE_GAP_S:
             self._episodes.pop(key, None)
-            return None
-        assert ep is not None
-        ep.last_raise = now
-        it = ep.item
+            return None, None
+        it.last_raise = now
         remind = float(self.svc.critical_remind_sec)
         due: list[str] = []
         for s in SINKS:
@@ -1056,17 +982,14 @@ class IncidentDelivery:
         for s in due:
             setattr(it, f"{s}_done", False)          # the reminder for that sink
         if not self._pending(it) and self._needs(it):
-            res = self._admit(it, journal)            # a reminder (or a retry of a refused one)
+            res, _rules = self._admit(it, journal)    # a reminder (or a retry of a refused one)
             if res:
-                self._reinstalled = it
-                return res
-        ep.suppressed_total += 1
-        ep.first_suppressed = now if ep.first_suppressed is None else ep.first_suppressed
-        ep.last_suppressed = now
+                return res, it
+        it.suppressed_total += 1
         logger.info("Incident page %s: identical raise attached to its episode (%d so far)", key,
-                    ep.suppressed_total)
+                    it.suppressed_total)
         journal.append(self._sup_event(key, sev, title, body, route))
-        return Admission.SUPPRESSED
+        return Admission.SUPPRESSED, None
 
     def _sup_event(self, key: str, sev: Any, title: str, body: str, route: str) -> Any:
         from stock_agent.alerts import AlertEvent
@@ -1074,24 +997,21 @@ class IncidentDelivery:
                         title=title, body=body, key=key, channel_key=route)
         return ("suppressed", ev)
 
-    def _admit(self, item: IncidentItem, journal: list[Any]) -> Admission:
-        """In memory, under the lock (no I/O)."""
+    def _admit(self, item: IncidentItem, journal: list[Any]) -> tuple[Admission, bool]:
+        """(admission, refused by the store rules). Lead R-N1 item 2: at capacity REFUSED,
+        never an eviction or a slice."""
         if self._pending(item):
-            return Admission.QUEUED_NOT_DURABLE
-        self._refused_rules = False
-        if len(self._items) < self.cap and not self._fits(item):
-            self._refused_rules = True                  # B11 Risk 4: its own cause, not FULL
-        if len(self._items) >= self.cap or self._refused_rules:
-            for k, ep in list(self._episodes.items()):
-                if ep.item is item:
-                    self._episodes.pop(k, None)
-            return Admission.REFUSED
+            return Admission.QUEUED_NOT_DURABLE, False
+        rules = len(self._items) < self.cap and not self._fits(item)   # B11 Risk 4: its own cause
+        if len(self._items) >= self.cap or rules:
+            if self._episodes.get(item.event.key or "") is item:
+                self._episodes.pop(item.event.key or "", None)
+            return Admission.REFUSED, rules
         item.durable = False
         self._items.append(item)
         self._dirty = True
-        self._seq += 1
         journal.append(item.event)
-        return Admission.QUEUED_NOT_DURABLE
+        return Admission.QUEUED_NOT_DURABLE, False
 
     def _fits(self, item: IncidentItem) -> bool:
         """M6 / N1: admission by ENCODED bytes, the item validated by the reader's rules."""
@@ -1105,16 +1025,9 @@ class IncidentDelivery:
         return len(raw) <= MAX_FILE_BYTES - SINK_RESERVE_BYTES
 
     def _poke(self) -> None:
-        wake, loop = self._wake, self._loop
-        if wake is None or loop is None:
-            return
-        if threading.get_ident() == self._thread:
+        wake = self._wake
+        if wake is not None and self._on_loop():
             wake.set()
-        else:
-            try:
-                loop.call_soon_threadsafe(wake.set)
-            except RuntimeError:
-                pass
 
     # ------------------------------------------------------------------ persistence
     def _rate_entry(self, wait: float) -> tuple[dict[str, Any], float]:
@@ -1142,7 +1055,22 @@ class IncidentDelivery:
         fresh, _at = self._rate_entry(wait)
         return fresh, now_mono + wait
 
+    def _route_names(self) -> tuple[str, ...]:
+        """Lead R-N3: the configured route NAMES (aliases only: never an id or a derivative)."""
+        d = self.svc.discord
+        chans = getattr(d, "channels", {}) or {}
+        names = [f"discord:{k}" for k, v in chans.items()
+                 if getattr(d, "token", None) and str(v or "") and valid_channel_key(str(k))]
+        if getattr(self.svc.telegram, "enabled", False):
+            names.append(TELEGRAM_ROUTE)
+        return tuple(sorted(names))
+
+    def _stamp_now(self) -> tuple[tuple[str, ...], int]:
+        ep = getattr(getattr(self.svc, "config", None), "ALERT_ROUTE_EPOCH", 0)
+        return self._route_names(), ep if type(ep) is int and 0 <= ep <= MAX_ROUTE_EPOCH else -1
+
     def _item_doc(self, it: IncidentItem) -> dict[str, Any]:
+        stamp = it.stamp
         return {"id": it.event.event_id, "key": it.event.key, "severity": it.event.severity.value,
                 "title": it.event.title, "body": it.event.body, "channel_key": it.route,
                 "telegram_mirror": it.telegram_mirror,
@@ -1151,18 +1079,21 @@ class IncidentDelivery:
                 "page_digest": page_digest(it.event.key or "", it.event.severity.value, it.event.title,
                                            it.event.body),
                 "identity": it.identity,
-                "required": None if it.required is None else [it.required[0], it.required[1] is True]}
+                "required": None if it.required is None else [it.required[0], it.required[1] is True],
+                "route_names": None if stamp is None else list(stamp[0]),
+                "route_epoch": None if stamp is None else stamp[1]}
 
     def _sink_docs(self) -> dict[str, Any]:
         """Each route's persisted wait: a real floor still running and / or the in-flight marker
         whose outcome is not yet durable, MERGED (the later deadline and the longer wait), so
-        the provisional hold never shortens a real floor (Risk on R-G5 (1))."""
+        the provisional hold never shortens a real floor (Risk on R-G5 (1)). Lead R-N4: the
+        routes are bounded at config (never silently dropped here)."""
         now = self._mono()
         out: dict[str, Any] = {}
         for r in sorted(self._sinks_state):
             st = self._sinks_state[r]
-            if not _ROUTE_RE.fullmatch(r) or len(out) >= MAX_SINKS:
-                continue
+            if not _ROUTE_RE.fullmatch(r):
+                raise _Unsafe("route name")
             entries = []
             if st.rate_at is not None and st.rate_at > now and st.rate_entry is not None:
                 entries.append(st.rate_entry)
@@ -1170,13 +1101,13 @@ class IncidentDelivery:
                 entries.append(st.marker)
             if entries:
                 out[r] = _merge_entries(entries)
+        if len(out) > MAX_SINKS:
+            raise _Unsafe("more sink entries than the store holds")
         return out
 
     def _notice_docs(self) -> list[str]:
-        """B11 Risk 5: the causes whose ONE notice is still owed (pending admission to the
-        ordinary queue, or carried on this path and not yet delivered), in CAUSE_ORDER."""
-        owed = set(self._notice_pending) | set(self._notice_items)
-        return [c for c in CAUSE_ORDER if NOTICE_TEXT.get(c) in owed]
+        """B11 Risk 5: the causes whose ONE notice is still owed, in CAUSE_ORDER."""
+        return [c for c in CAUSE_ORDER if c in self._notices]
 
     @staticmethod
     def _encode_docs(items: list[dict[str, Any]], sinks: dict[str, Any], notices: list[str] | None = None) -> bytes:
@@ -1186,7 +1117,7 @@ class IncidentDelivery:
     def _read_disk(self) -> tuple[Any, BaseException | None]:
         """Security B9 Part 3: O_NOFOLLOW|O_NONBLOCK, fstat regular / one link / owner / mode /
         size, strict parse. Returns (parsed or None when missing, error). A rejected file is
-        moved aside (never silently destroyed). Disk I/O only: never under the mutex."""
+        moved aside (never silently destroyed)."""
         try:
             _ensure_safe_dir(self.path.parent, create=False)
             fd = os.open(str(self.path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -1218,47 +1149,78 @@ class IncidentDelivery:
         return parsed, None
 
     def _move_aside(self) -> None:
-        try:                                   # kept for the operator, never silently destroyed
+        """Kept for the operator, never silently destroyed: if it cannot be moved aside, nothing
+        replaces it (every save then fails visibly)."""
+        try:
             if stat.S_ISREG(os.lstat(self.path).st_mode):
                 os.replace(self.path, self.path.with_name(self.path.name + ".rejected"))
-        except Exception:  # noqa: BLE001 - the next save replaces it
+        except FileNotFoundError:
             pass
+        except Exception:  # noqa: BLE001
+            self._store_blocked = True
 
-    def _apply_load(self, parsed: Any, err: BaseException | None) -> None:
-        """Under the mutex: the first load. Items whose configured sinks are all done are
-        retired (no ack is minted)."""
+    def _load(self) -> None:
+        """Lead R-N1 item 2 (B12): the ONE load, inside the owner claim. A rejected store is
+        moved aside and reported as ``load_refused`` (its count unknown); a valid one above the
+        cap is rejected by the parser (never sliced). Items whose configured sinks are all done
+        are retired (no ack is minted); a record whose route stamp differs is HELD (R-N3)."""
+        parsed, err = self._read_disk()
         if err is not None:
-            self._reject(err)
+            self.load_refused = True
+            logger.error("Incident page store rejected (%s); kept aside as %s.rejected; its pending incident "
+                         "pages (count unknown) were not loaded", type(err).__name__, self.path.name)
+            self._cause_on(DEGRADED_STORE)
             return
         if parsed is None:
             return
         items, sinks, problems, notices = parsed
         for cause in notices:                           # B11 Risk 5: still owed after a restart
-            text = NOTICE_TEXT[cause]
-            if text not in self._notice_sent and text not in self._notice_items:
-                self._notice_pending.setdefault(text, cause)
+            if cause not in self._notices:
+                self._notices[cause] = self._notice_item(cause)
         if problems:
             self._sink_problems(problems)
-        for route, st in sinks.items():
-            self._sinks_state.setdefault(route, st)
+        names = set(self._route_names())
+        folded = 0
+        for route in sorted(sinks):
+            st = sinks[route]
+            if route.startswith("discord:") and route not in names:
+                folded += 1
+                # lead R-N4: a floor on a route no longer configured still gates every Discord
+                # route: kept (the longer one) under the global route
+                g = self._sinks_state.get(DISCORD_GLOBAL)
+                if g is None or (st.rate_at or 0.0) > (g.rate_at or 0.0):
+                    st.route = DISCORD_GLOBAL
+                    self._sinks_state[DISCORD_GLOBAL] = st
+                continue
+            if route == DISCORD_GLOBAL and route in self._sinks_state \
+                    and (self._sinks_state[route].rate_at or 0.0) >= (st.rate_at or 0.0):
+                continue
+            self._sinks_state[route] = st
+        if folded:                                      # never sliced: every floor still gates
+            logger.warning("Incident store: %d Discord rate floor(s) of routes not configured now gate every "
+                           "Discord route", folded)
+        stamp = self._stamp_now()
+        kept = []
         for it in items:
             it.durable = True
-        kept = [it for it in items if not self._finished(it)]
-        # N5b: a page admitted in memory before the first load (a worker thread never reads the
-        # disk) is kept after the loaded ones; the next save persists it
-        ids = {it.event.event_id for it in kept}
-        early = [it for it in self._items if it.event.event_id not in ids]
-        self._items = kept + early
-        if early:
-            self._dirty = True
+            if self._finished(it):
+                continue
+            it.held = it.stamp != stamp
+            kept.append(it)
+        self._items = kept
         if len(kept) != len(items):
             logger.warning("Incident store: %d fully delivered item(s) retired on load (no new ack)",
                            len(items) - len(kept))
             self._dirty = True
+        held = sum(1 for it in kept if it.held)
+        if held:
+            logger.error("Incident store: %d pending incident page(s) HELD unresolved: the alert route names or "
+                         "ALERT_ROUTE_EPOCH changed since they were queued; not sent", held)
+            self._cause_on(DEGRADED_ROUTE)
 
     def _sink_problems(self, problems: dict[str, int]) -> None:
         if problems.get("ignored"):
-            logger.error("Incident store: %d unknown or excess sink entr%s ignored", problems["ignored"],
+            logger.error("Incident store: %d unknown sink entr%s ignored", problems["ignored"],
                          "y" if problems["ignored"] == 1 else "ies")
         if problems.get("malformed"):
             logger.error("Incident store: %d malformed sink entr%s ignored", problems["malformed"],
@@ -1269,11 +1231,11 @@ class IncidentDelivery:
                dry_run: bool = False) -> tuple[list[IncidentItem], dict[str, SinkState], dict[str, int], list[str]]:
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_keys, parse_constant=_no_nan)
         if type(doc) is not dict or set(doc) != _DOC_KEYS \
-                or type(doc["version"]) is not int or doc["version"] != STORE_VERSION \
+                or type(doc["version"]) is not int or doc["version"] not in (STORE_VERSION, STORE_VERSION_B11) \
                 or type(doc["items"]) is not list or len(doc["items"]) > MAX_ITEMS:
             raise _Unsafe("shape")
         seen: set[str] = set()
-        items = [self._item_from(d, seen, dry_run=dry_run) for d in doc["items"]]
+        items = [self._item_from(d, seen, dry_run=dry_run, version=doc["version"]) for d in doc["items"]]
         problems = {"ignored": 0, "malformed": 0}
         sinks: dict[str, SinkState] = {}
         sd_all = doc.get("sinks", {})
@@ -1282,7 +1244,7 @@ class IncidentDelivery:
             sd_all = {}
         for route in sorted(sd_all):                    # lead P1b: deterministic order
             sd = sd_all[route]
-            if not _ROUTE_RE.fullmatch(route) or len(sinks) >= MAX_SINKS:
+            if not _ROUTE_RE.fullmatch(route):          # never a name this writer produces
                 problems["ignored"] += 1
                 continue
             if sd is None:
@@ -1316,10 +1278,12 @@ class IncidentDelivery:
         except Exception:  # noqa: BLE001
             return False
 
-    def _item_from(self, d: Any, seen: set[str], *, dry_run: bool = False) -> IncidentItem:
+    def _item_from(self, d: Any, seen: set[str], *, dry_run: bool = False,
+                   version: int = STORE_VERSION) -> IncidentItem:
         from stock_agent.alerts import AlertEvent, Severity
         from stock_agent.logging_setup import PAGE_WITHHELD, page_safe_text
-        if type(d) is not dict or set(d) != _ITEM_KEYS:
+        keys = _ITEM_KEYS if version == STORE_VERSION else _ITEM_KEYS_B11
+        if type(d) is not dict or set(d) != keys:
             raise _Unsafe("item keys")
         sid, key, title, body, ch = d["id"], d["key"], d["title"], d["body"], d["channel_key"]
         if type(sid) is not str or not _ID_RE.fullmatch(sid) or sid in seen:
@@ -1335,6 +1299,7 @@ class IncidentDelivery:
         if ident is not None and (type(ident) is not str or not _DIGEST_RE.fullmatch(ident)):
             raise _Unsafe("identity")
         req = _required_from(d["required"])
+        stamp = _stamp_from(d.get("route_names"), d.get("route_epoch")) if version == STORE_VERSION else None
         if dry_run:
             return IncidentItem(event=None)  # type: ignore[arg-type]
         title = page_safe_text(title, MAX_TITLE).replace("\n", " ").strip() or PAGE_WITHHELD
@@ -1344,61 +1309,48 @@ class IncidentDelivery:
                         channel_key=ch)
         return IncidentItem(event=ev, route=ch, identity=ident, digest=page_digest(key, sev.value, title, body),
                             reloaded=True, telegram_mirror=d["telegram_mirror"], discord_done=d["discord_done"],
-                            telegram_done=d["telegram_done"], durable=True, required=req)
-
-    def _reject(self, e: BaseException) -> None:
-        # only the DISK contents are dropped: a page admitted in memory before the first load
-        # (and this process's own sink state) is kept; the next save persists it
-        if self._items:
-            self._dirty = True
-        logger.error("Incident page store rejected (%s); its contents were dropped", type(e).__name__)
-        self._cause_on(DEGRADED_STORE)
+                            telegram_done=d["telegram_done"], durable=True, required=req, stamp=stamp)
 
     def _save_if_dirty(self) -> None:
         if self._dirty:
             self._save()
 
     def _save(self) -> bool:
-        """Lead N5b / N1 / R-G3 / R-G4. Loop thread (or the owner with no loop attached) only;
-        from any other thread the save is deferred to the loop. Never by a non-owner; never once
-        STOPPING is set except the ONE owned final save (``_final_saving``, set only by stop() on
-        the loop thread around that call) and never after the seal.
-        Snapshot under the mutex, release; encode, size-check BEFORE the temp file, re-validate
-        with the READER, 0600 O_EXCL|O_NOFOLLOW temp, fsync, atomic replace, dir fsync; re-take
-        the mutex to mark durable. This process is the only writer (no merge). Never raises."""
+        """Lead N5b / N1 / R-G3 / R-G4. Owner thread only (a worker never saves). Never by a
+        non-owner; never once STOPPING is set except the ONE owned final save
+        (``_final_saving``, set only by stop() around that call) and never after the seal.
+        Encode, size-check BEFORE the temp file, re-validate with the READER, 0600
+        O_EXCL|O_NOFOLLOW temp, fsync, atomic replace, dir fsync, then mark durable. This
+        process is the only writer. Never re-entered (lead R-N1 item 2). Never raises."""
         final = self._final_saving
         if final and self._state != STOPPING:
             return False
         if not final and not self._may_write():
             return False
-        if not self._on_loop_or_unattached_owner():
-            self._defer(self._save_if_dirty)
+        if self._store_blocked or not self._here() or self._saving:
+            self._dirty = True
+            if self._store_blocked:
+                self._cause_on(DEGRADED_WRITE)
             return False
-        if not self._loaded:
-            self._ensure_loaded()                        # never replace a store not yet read
-            if not self._loaded:
-                return False
-        if not self._save_lock.acquire(blocking=False):
-            self._dirty = True                           # the running save picks it up next
-            return False
+        self._saving = True
         try:
             ok = self._save_locked()
             self.last_save_ok = ok
             return ok
         finally:
-            self._save_lock.release()
+            self._saving = False
 
     def _save_locked(self) -> bool:
         tmp: str | None = None
         try:
-            with self._lock:
-                self._dirty = False
-                snapshot = list(self._items)
-                keep = snapshot[:MAX_ITEMS]
-                docs = [self._item_doc(it) for it in keep]
-                sinks = self._sink_docs()
-                notices = self._notice_docs()
-                cleared = [st for st in self._sinks_state.values() if st.marker is not None and st.marker_done]
+            self._dirty = False
+            snapshot = list(self._items)
+            if len(snapshot) > MAX_ITEMS:
+                raise _Unsafe("more items than the store holds")     # admission refuses first
+            docs = [self._item_doc(it) for it in snapshot]
+            sinks = self._sink_docs()
+            notices = self._notice_docs()
+            cleared = [st for st in self._sinks_state.values() if st.marker is not None and st.marker_done]
             data = self._encode_docs(docs, sinks, notices)
             if len(data) > MAX_FILE_BYTES:
                 raise _Unsafe("encoded store over the size bound")
@@ -1429,21 +1381,16 @@ class IncidentDelivery:
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
-            with self._lock:
-                for it in keep:
-                    it.durable = True
-                for sst in cleared:                     # Risk on R-G5 (2): cleared only by the
-                    if sst.marker_done:                 # SUCCESSFUL save that records the outcome
-                        sst.marker, sst.marker_done = None, False
-                over = len(snapshot) > MAX_ITEMS
-            if over:
-                self._cause_on(DEGRADED_FULL)
+            for it in snapshot:
+                it.durable = True
+            for sst in cleared:                         # Risk on R-G5 (2): cleared only by the
+                if sst.marker_done:                     # SUCCESSFUL save that records the outcome
+                    sst.marker, sst.marker_done = None, False
             self._cause_off(DEGRADED_WRITE)
             return True
         except Exception as e:  # noqa: BLE001 - delivery goes on from memory; visible
             logger.error("Could not persist incident pages (%s)", type(e).__name__)
-            with self._lock:
-                self._dirty = True
+            self._dirty = True
             self._cause_on(DEGRADED_WRITE)
             return False
         finally:
@@ -1455,9 +1402,9 @@ class IncidentDelivery:
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
-        """Start the loop-owned drain task (idempotent); call on the event loop. Every
-        not-yet-durable item is saved first (lead N5b (4)). Owner only; never after the seal
-        (one way, lead R-G4)."""
+        """Start the loop-owned drain task (idempotent); call on the event loop. Every handed-
+        over and not-yet-durable item is saved first (lead N5b (4)). Owner only; never after
+        the seal (one way, lead R-G4)."""
         if not self._is_owner:
             logger.error("Incident page delivery not started: this process is not the delivery owner")
             return
@@ -1468,21 +1415,18 @@ class IncidentDelivery:
         self._loop = asyncio.get_running_loop()
         self._thread = threading.get_ident()
         self._wake = asyncio.Event()
-        self._ensure_loaded()
-        self._run_deferred()
-        with self._lock:
-            undurable = any(not it.durable for it in self._items)
-        if undurable or self._dirty:
+        self._ingest()
+        if self._dirty or any(not it.durable for it in self._items):
             self._save()
         self._task = self._loop.create_task(self._run(), name="stock-agent:incident-delivery")
         self._cause_off(DEGRADED_NOT_RUNNING)
 
     async def stop(self) -> dict[str, Any]:
-        """M3 / M8 / N5b / lead R-G4: bounded, then SEALED (one way). STOPPING is set first
-        under the admission gate: from here no page is admitted, no send is started and no save
-        runs except the ONE owned final save below (a cancelled or abandoned task's finally is
-        fenced). The drain task is cancelled and waited for at most STOP_BOUND_S (abandoned
-        otherwise); deferred work runs; the final save records every pending item and every
+        """M3 / M8 / N5b / lead R-G4: bounded, then SEALED (one way). STOPPING is set first: from
+        here no page is admitted and no save runs except the ONE owned final save below; a send
+        is fenced in the child at its transport admission (lead R-N1 item 1). The drain task is
+        cancelled and waited for at most STOP_BOUND_S (abandoned otherwise); the pages handed
+        over while OPEN are admitted; the final save records every pending item and every
         destination whose send is unresolved (its in-flight marker); then the seal. Returns
         (and keeps as ``stop_report``) an honest outcome. A cancellation of the caller
         propagates after the seal."""
@@ -1490,7 +1434,7 @@ class IncidentDelivery:
             if self.stop_report is None:
                 self.stop_report = self._report(final_save=None, abandoned=False)
             return self.stop_report
-        with self._lock:
+        with self._count_lock:                          # no hand-over is accepted after this
             self._state = STOPPING
         task, self._task = self._task, None
         abandoned = False
@@ -1503,36 +1447,41 @@ class IncidentDelivery:
                     abandoned = True
                     self._abandon(task)
         finally:
-            self._run_deferred()
+            ok = False
             self._final_saving = True
             try:
+                self._ingest(final=True)
                 ok = self._save()
             finally:
                 self._final_saving = False
-                with self._lock:
-                    self._state = SEALED
+                self._state = SEALED
                 self._loop = self._thread = self._wake = None
                 self._owner = threading.get_ident()
             report = self.stop_report = self._report(final_save=ok, abandoned=abandoned)
-            clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned
+            clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned \
+                and not report["held"] and not report["load_refused"]
             (logger.info if clean else logger.error)(
-                "Incident page delivery sealed: final save %s; %d pending (%d not durable); unresolved "
-                "destinations %s; unresolved destination not recorded durably %s%s",
-                "ok" if ok else "FAILED", report["pending"], report["not_durable"], report["unresolved"] or "none",
-                report["not_recorded_durably"] or "none", "; the drain task was abandoned" if abandoned else "")
+                "Incident page delivery sealed: final save %s; %d pending (%d not durable, %d held); unresolved "
+                "destinations %s; unresolved destination not recorded durably %s%s%s",
+                "ok" if ok else "FAILED", report["pending"], report["not_durable"], report["held"],
+                report["unresolved"] or "none", report["not_recorded_durably"] or "none",
+                "; the drain task was abandoned" if abandoned else "",
+                "; the store on disk was rejected at load (count unknown)" if report["load_refused"] else "")
         return report
 
     def _report(self, *, final_save: bool | None, abandoned: bool) -> dict[str, Any]:
-        with self._lock:
-            unresolved = sorted(r for r, st in self._sinks_state.items()
-                                if (st.marker is not None and not st.marker_done)
-                                or (st.child is not None and not st.child.done()))
-            return {"owner": self._is_owner, "sealed": self._state == SEALED, "final_save": final_save,
-                    "abandoned": abandoned, "pending": len(self._items),
-                    "not_durable": sum(1 for it in self._items if not it.durable),
-                    "unresolved": unresolved, "not_recorded_durably": sorted(self.marker_unsaved),
-                    "refused": {k: v for k, v in self.refused.items() if v},
-                    "owed_notices": self._notice_docs()}
+        unresolved = sorted(r for r, st in self._sinks_state.items()
+                            if (st.marker is not None and not st.marker_done)
+                            or (st.child is not None and not st.child.done()))
+        with self._count_lock:
+            refused = {k: v for k, v in self.refused.items() if v}
+            self._silent, self._silent_local = 0, False           # reported here (lead R-N2 (a))
+        return {"owner": self._is_owner, "sealed": self._state == SEALED, "final_save": final_save,
+                "abandoned": abandoned, "pending": len(self._items),
+                "not_durable": sum(1 for it in self._items if not it.durable),
+                "held": sum(1 for it in self._items if it.held), "load_refused": self.load_refused,
+                "unresolved": unresolved, "not_recorded_durably": sorted(self.marker_unsaved),
+                "refused": refused, "owed_notices": self._notice_docs()}
 
     def _abandon(self, fut: asyncio.Future[Any]) -> None:
         """Cancel and never await; keep it referenced until done; its result is discarded."""
@@ -1573,40 +1522,25 @@ class IncidentDelivery:
         return await self.drain()
 
     # ------------------------------------------------------------------ routing
-    def _routes(self, ev: AlertEvent, mirror: bool | None = None) -> tuple[str | None, bool]:
-        """(the Discord route or None, Telegram wanted). Lead P1: one state per DESTINATION:
-        routes resolving to the same channel share the lexicographically smallest channel
-        key (in memory; no URL / id / derivative persisted). Lead N4a: an explicit mirror flag
-        is honoured exactly; None = Telegram for critical only."""
+    def _routes(self, sev: Any, channel_key: str, mirror: bool | None = None) -> tuple[str | None, bool]:
+        """(the Discord route or None, Telegram wanted). Lead R-N1 item 4 (B12): the route is the
+        immutable configured NAME the page is sent to (its own channel key, else ``risk``); no
+        alias canonicalisation (any Discord floor gates every Discord route, R-N4). Lead N4a: an
+        explicit mirror flag is honoured exactly; None = Telegram for critical only."""
         from stock_agent.alerts import Severity
         d = self.svc.discord
         chans = getattr(d, "channels", {}) or {}
-        ch_id = str(chans.get(ev.channel_key) or chans.get("risk", "") or "")
-        droute = None
-        if d.token and ch_id:
-            # security S2: only names the persisted route grammar can carry name the state
-            names = sorted(str(k) for k, v in chans.items() if str(v or "") == ch_id and valid_channel_key(str(k)))
-            droute = f"discord:{names[0]}" if names else "discord:risk"
+        name = channel_key if str(chans.get(channel_key) or "") else ("risk" if str(chans.get("risk") or "") else None)
+        droute = f"discord:{name}" if d.token and name is not None and valid_channel_key(name) else None
         tg = self.svc.telegram
-        want_tg = bool(tg.enabled) and (mirror if mirror is not None else ev.severity == Severity.CRITICAL)
+        want_tg = bool(tg.enabled) and (mirror if mirror is not None else sev == Severity.CRITICAL)
         return droute, want_tg
 
-    def _routes_for(self, sev: Any, channel_key: str, mirror: bool | None) -> tuple[str | None, bool]:
-        from types import SimpleNamespace
-        return self._routes(SimpleNamespace(channel_key=channel_key, severity=sev), mirror)  # type: ignore[arg-type]
-
-    def _item_routes(self, it: IncidentItem) -> tuple[str | None, bool]:
+    @staticmethod
+    def _item_routes(it: IncidentItem) -> tuple[str | None, bool]:
         """B11 Risk 1: the item's REQUIRED destination set, fixed at admission; never today's
-        enabled flags or channel map (an item admitted with no destination is fixed at the
-        first pass that sees one)."""
-        if it.required is not None:
-            return it.required
-        cur = self._routes(it.event, it.telegram_mirror)
-        if cur != (None, False):
-            it.required = cur
-            if any(x is it for x in self._items):
-                self._dirty = True
-        return cur
+        enabled flags or channel map (None: no destination then: owed, never retired)."""
+        return it.required if it.required is not None else (None, False)
 
     def _available(self, sink: str, route: str) -> bool:
         """B11 Risk 1: a required destination that is not configured now is never sent to and
@@ -1644,7 +1578,9 @@ class IncidentDelivery:
         return st
 
     def _blocked_until(self, route: str) -> float:
-        """The earliest monotonic time the route may be sent to (inf while quarantined)."""
+        """The earliest monotonic time the route may be sent to (inf while quarantined). Lead
+        R-N4: ANY Discord rate floor (a route's or the global one) gates EVERY Discord route;
+        Telegram is unaffected."""
         st = self._sinks_state.get(route)
         t = 0.0
         if st is not None:
@@ -1652,19 +1588,18 @@ class IncidentDelivery:
                 return math.inf
             t = max(t, st.next_at or 0.0, st.rate_at or 0.0)
         if route.startswith("discord:"):
-            g = self._sinks_state.get(DISCORD_GLOBAL)
-            if g is not None:
-                t = max(t, g.rate_at or 0.0)
+            for r, other in self._sinks_state.items():
+                if r == DISCORD_GLOBAL or r.startswith("discord:"):
+                    t = max(t, other.rate_at or 0.0)
         return t
 
     def _eligible(self, route: str) -> bool:
         return self._blocked_until(route) <= self._mono()
 
     def _next_wake(self) -> float:
-        with self._lock:
-            now = self._mono()
-            owed = list(self._notice_items.values())
-            ts = [self._blocked_until(r) for it in [*owed, *self._items] for _s, r in self._needs(it)]
+        now = self._mono()
+        live = [*self._notices.values(), *(it for it in self._items if not it.held)]
+        ts = [self._blocked_until(r) for it in live for _s, r in self._needs(it)]
         finite = [t for t in ts if t != math.inf]
         if not finite:
             return IDLE_WAKE_S
@@ -1682,52 +1617,46 @@ class IncidentDelivery:
         delivered = 0
         sent = False
         try:
-            self._ensure_loaded()
-            self._check_durable_lag()
-            if self._on_loop_or_unattached_owner():
-                self._run_deferred()
-                self._save_if_dirty()
-            self._flush_notices()
-            with self._lock:
-                # no head-of-line poison: the least recently attempted item goes first
-                # (FIFO among the untried), so one always-failing page never starves the route;
-                # owed degraded notices (Test T-a) go first
-                order = list(self._notice_items.values()) + sorted(self._items, key=lambda x: x.tried)
-                rank = {id(x): i for i, x in enumerate(self._items)}       # admission order
+            self._ingest()
+            self._save_if_dirty()
+            # no head-of-line poison: the least recently attempted item goes first (FIFO among
+            # the untried), so one always-failing page never starves the route; owed degraded
+            # notices (Test T-a) go first; a HELD record (R-N3) is never sent
+            order = list(self._notices.values()) + sorted((x for x in self._items if not x.held),
+                                                          key=lambda x: x.tried)
+            rank = {id(x): i for i, x in enumerate(self._items)}       # admission order
             # a pass never ENDS on a superseded body: once a NEWER item of the same key was
             # acked on a sink in this pass, an older same-key retry on that sink waits for the
             # next pass, ONCE per item (still retried, nothing dropped, never starved)
             acked: dict[tuple[str, str], int] = {}
             for item in order:
-                with self._lock:
-                    if not self._live(item):
+                if not self._live(item):
+                    continue
+                droute, want_t = self._item_routes(item)
+                if droute is None and not want_t:
+                    self._cause_on(DEGRADED_NO_SINK)
+                    continue
+                k = item.event.key or ""
+                todo = []
+                for s, r in self._needs(item):
+                    if not self._available(s, r):
+                        self._cause_on(DEGRADED_NO_SINK)     # B11 Risk 1: owed, not sent
                         continue
-                    droute, want_t = self._item_routes(item)
-                    if droute is None and not want_t:
-                        self._cause_on(DEGRADED_NO_SINK)
+                    if not self._eligible(r):
                         continue
-                    k = item.event.key or ""
-                    todo = []
-                    for s, r in self._needs(item):
-                        if not self._available(s, r):
-                            self._cause_on(DEGRADED_NO_SINK)     # B11 Risk 1: owed, not sent
-                            continue
-                        if not self._eligible(r):
-                            continue
-                        if acked.get((k, s), -1) > rank.get(id(item), -1) and not item.deferred:
-                            item.deferred = True
-                            continue
-                        todo.append((s, r))
+                    if acked.get((k, s), -1) > rank.get(id(item), -1) and not item.deferred:
+                        item.deferred = True
+                        continue
+                    todo.append((s, r))
                 if todo:
                     need = sum(SLICES[s] for s, _ in todo) + CLEANUP_RESERVE_S
                     if sent and loop.time() - t0 + need > budget:
                         break                           # no room for its sinks + cleanup: next pass
                     for i, (sink, route) in enumerate(todo):
                         if not self._open():
-                            break                       # lead R-G4: STOPPING fences every send
-                        with self._lock:
-                            if not self._eligible(route):
-                                continue
+                            break                       # the pass ends (the fence is in the child)
+                        if not self._eligible(route):
+                            continue
                         later = sum(SLICES[s] for s, _ in todo[i + 1:])
                         left = budget - (loop.time() - t0) - CLEANUP_RESERVE_S - later
                         sent = True
@@ -1735,54 +1664,42 @@ class IncidentDelivery:
                         self._save_if_dirty()                # each sink outcome persisted at once
                         if getattr(item, f"{sink}_done") is True:
                             acked[(k, sink)] = max(acked.get((k, sink), -1), rank.get(id(item), -1))
-                with self._lock:
-                    done = self._live(item) and self._finished(item)
-                    if done:
-                        self._retire(item)
-                        delivered += 1
-                if done:
+                if self._live(item) and self._finished(item):
+                    self._retire(item)
+                    delivered += 1
                     self._save_if_dirty()
         finally:
             self._draining = False
             self._after_pass()
-            if self._on_loop_or_unattached_owner():
+            if self._here():
                 self._save_if_dirty()          # also on cancellation: persisted before propagating
         return delivered
 
     def _live(self, item: IncidentItem) -> bool:
-        return any(x is item for x in self._items) or any(x is item for x in self._notice_items.values())
+        if item.notice is not None:
+            return self._notices.get(item.notice) is item
+        return any(x is item for x in self._items) and not item.held
 
     def _retire(self, item: IncidentItem) -> None:
-        for text, x in list(self._notice_items.items()):
-            if x is item:                              # an owed notice: delivered
-                del self._notice_items[text]
-                self._notice_sent.add(text)
-                self._dirty = True                     # B11 Risk 5: no longer owed on disk
-                return
-        self._items = [x for x in self._items if x is not item]
         self._dirty = True
-        key = item.event.key or ""
+        if item.notice is not None:                    # an owed notice: delivered (B11 Risk 5)
+            self._notices.pop(item.notice, None)
+            self._noticed.add(item.notice)
+            return
+        self._items = [x for x in self._items if x is not item]
         if item.identity is not None and not item.reloaded:
-            self._acked[key] = item.identity
-        if item.digest is not None:
-            self._sent[key] = (item.digest, self._mono())
+            self._acked[item.event.key or ""] = item.identity
 
     def _after_pass(self) -> None:
-        with self._lock:
-            self._after_pass_locked()
-        if self._inline_ok():
-            self._run_deferred()                        # B11 Risk 4: queued under the mutex
-        self._flush_notices()
-
-    def _after_pass_locked(self) -> None:
         now = self._mono()
-        if not any(self._item_routes(it) == (None, False) or self._unavailable(it) for it in self._items):
+        live = [it for it in self._items if not it.held]
+        if not any(self._item_routes(it) == (None, False) or self._unavailable(it) for it in live):
             self._cause_off(DEGRADED_NO_SINK)
         if not self._items:
             self._cause_off(DEGRADED_NOT_RUNNING)
         if len(self._items) < self.cap:
             self._cause_off(DEGRADED_FULL)
-        needed = {r for it in self._items for _s, r in self._needs(it)}
+        needed = {r for it in live for _s, r in self._needs(it)}
         long_wait = any(self._blocked_until(r) - now > MAX_REEVAL_S and self._blocked_until(r) != math.inf
                         for r in needed)
         if long_wait:
@@ -1843,45 +1760,51 @@ class IncidentDelivery:
             logger.error("Incident page %s could not be rendered for %s (%s); fallback text sent",
                          item.event.key, sink, type(e).__name__)
             rendered = self._fallback(sink)
-        if not self._open():
-            return                                      # lead R-G4: no send after STOPPING
         # lead R-G5: the destination's in-flight marker is saved BEFORE the transport admission;
         # a failed save still sends from memory (WRITE cause) and is reported
-        with self._lock:
-            st.marker, _at = self._rate_entry(UNRESOLVED_HOLD_S)
-            st.marker_done = False
-            self._dirty = True
+        st.marker, _at = self._rate_entry(UNRESOLVED_HOLD_S)
+        st.marker_done = False
+        self._dirty = True
         if self._save():
             self.marker_unsaved.discard(route)
         else:
             self.marker_unsaved.add(route)
             logger.error("Incident page sink %s: unresolved destination not recorded durably; sent from memory",
                          route)
-        if not self._open():
-            return                                      # STOPPING while saving: the marker stays
         try:
             coro = self._construct(sink, route, rendered)
         except Exception as e:  # noqa: BLE001
             logger.warning("Incident page sink %s could not start a send (%s)", sink, type(e).__name__)
             self._record(item, sink, st, None, "sink_construct")
-            with self._lock:
-                st.marker_done = True                   # nothing was handed to the transport
+            st.marker_done = True                       # nothing was handed to the transport
             return
         try:
             out, err = await self._send(coro, slice_s, st)
         except asyncio.CancelledError:
             self._record(item, sink, st, None, "cancelled")
             raise
+        if err == "fenced":
+            st.marker_done = True                       # lead R-N1 item 1: nothing was sent
+            self.marker_unsaved.discard(route)
+            return
         try:
             self._record(item, sink, st, out, err)
             if err not in ("sink_timeout", "sink_cancelled"):
-                with self._lock:
-                    st.marker_done = True               # outcome known: the next good save drops it
+                st.marker_done = True                   # outcome known: the next good save drops it
         except Exception as e:  # noqa: BLE001 - never an ack; this sink backs off
             logger.error("Incident page outcome not recorded (%s)", type(e).__name__)
-            with self._lock:
-                setattr(item, f"{sink}_done", False)
-                self._fail(st, None, "record_failed")
+            setattr(item, f"{sink}_done", False)
+            self._fail(st, None, "record_failed")
+
+    async def _fenced(self, coro: Any) -> Any:
+        """Lead R-N1 item 1 (B12): THE fence: the state check and the transport call are one
+        synchronous step of the child (no await between them). A send already past this step
+        is on the wire: reported as unresolved / abandoned, never as fenced."""
+        if not self._open():
+            if inspect.iscoroutine(coro):
+                coro.close()
+            raise _Fenced
+        return await coro
 
     async def _send(self, coro: Any, slice_s: float, st: SinkState) -> tuple[Any, str | None]:
         """(raw result, error tag). M3: a REAL bound. At the deadline the child is cancelled
@@ -1889,11 +1812,11 @@ class IncidentDelivery:
         is accepted only if the child finished no later than the deadline. A raise is a
         result; a cancellation of the drain itself abandons the child and propagates."""
         if not inspect.isawaitable(coro):
-            return coro, None
+            return coro, None                           # a synchronous sink: sent in this same step
         loop = asyncio.get_running_loop()
         budget = max(0.05, slice_s)
         deadline = loop.time() + budget
-        child = asyncio.ensure_future(coro)
+        child = asyncio.ensure_future(self._fenced(coro))
         finished: list[float] = []
         child.add_done_callback(lambda _f: finished.append(loop.time()))
         try:
@@ -1907,6 +1830,8 @@ class IncidentDelivery:
         if child.cancelled():
             return None, "sink_cancelled"
         e = child.exception()
+        if isinstance(e, _Fenced):
+            return None, "fenced"
         if e is not None:
             logger.warning("Incident page sink raised (%s)", type(e).__name__)
             return None, "sink_raised"
@@ -1918,16 +1843,15 @@ class IncidentDelivery:
         st.child = child
 
         def _ended(f: asyncio.Future[Any]) -> None:
-            with self._lock:
-                if st.child is f:
-                    st.child = None
+            if st.child is f:
+                st.child = None
             self._poke()
         child.add_done_callback(_ended)
         self._abandon(child)
 
     @staticmethod
     def _typed(out: Any) -> tuple[bool, int | None, tuple[Any, ...], str | None, bool]:
-        """(ok, status, stated retry-afters, scope, auth) of any sink result."""
+        """(ok, status, stated retry-afters, scope, auth) of any sink result (ok: exactly True)."""
         if out is True or out is False or out is None:
             return out is True, None, (), None, False
         ok = getattr(out, "ok", None) is True
@@ -1938,17 +1862,16 @@ class IncidentDelivery:
         return ok, status, stated, getattr(out, "scope", None), getattr(out, "auth_error", False) is True
 
     def _record(self, item: IncidentItem, sink: str, st: SinkState, out: Any, err: str | None) -> None:
-        with self._lock:
-            ok, status, stated, scope, auth = self._typed(out) if err is None else (False, None, (), None, False)
-            if ok:
-                setattr(item, f"{sink}_done", True)
-                item.done_at[sink] = self._mono()
-                item.suppressed[sink] = 0
-                st.attempts, st.next_at, st.last_error = 0, None, None
-            else:
-                item.last_error = err or f"{sink}_not_acked"
-                self._fail(st, status, item.last_error, stated=stated, scope=scope, auth=auth)
-            self._dirty = True                          # saved by the caller, outside the mutex
+        ok, status, stated, scope, auth = self._typed(out) if err is None else (False, None, (), None, False)
+        if ok:
+            setattr(item, f"{sink}_done", True)
+            item.done_at[sink] = self._mono()
+            item.suppressed[sink] = 0
+            st.attempts, st.next_at, st.last_error = 0, None, None
+        else:
+            item.last_error = err or f"{sink}_not_acked"
+            self._fail(st, status, item.last_error, stated=stated, scope=scope, auth=auth)
+        self._dirty = True                              # saved by the caller
 
     def _fail(self, st: SinkState, status: int | None, why: str, *, stated: tuple[Any, ...] = (),
               scope: str | None = None, auth: bool = False) -> None:
