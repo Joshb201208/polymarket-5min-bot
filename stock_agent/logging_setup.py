@@ -112,6 +112,30 @@ def redact_text(
     return cleaned
 
 
+# security S-B2-1 / S-B3-1: the page-safety filter shared by the IBKR client and the
+# broker-agnostic engine: secrets and account ids redacted, numbers of 5+ digits
+# (balances, order / perm ids) masked, filesystem paths and permId / orderId / execId
+# tokens removed.
+PAGE_LONG_NUMBER_RE = re.compile(r"\d[\d,]{4,}(?:\.\d+)?")
+PAGE_PATH_RE = re.compile(r"(?:~|\.{1,2})?(?:/[^\s'\"()\[\]{}<>,;:]+){2,}/?")
+PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution id)s?\b\s*[=:#]?\s*[\w.\-]+")
+PAGE_EXEC_ID_RE = re.compile(r"\b[0-9a-f]{4,}(?:\.[0-9a-f]+){2,}\b", re.I)
+# security S-B3-1c: a dollar / currency amount (a balance) never reaches a record or a
+# page (policy P2); stripped before every other filter
+PAGE_MONEY_RE = re.compile(r"(?i)(?:US)?\$\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)?|"
+                           r"-?\d[\d,]*(?:\.\d+)?\s*(?:usd|dollars?)\b")
+
+
+def page_safe_text(text: Any, limit: int = 300) -> str:
+    """Operator / exception text before it reaches a chat page, a status line or a record.
+    ``limit`` bounds the REASON only (callers wrap it in their fixed template)."""
+    out = PAGE_MONEY_RE.sub("[amount]", redact_text(str(text), [], include_config_secrets=True))[:limit]
+    out = PAGE_LONG_NUMBER_RE.sub("[n]", redact_text(out))
+    out = PAGE_PATH_RE.sub("[path]", out)
+    out = PAGE_ID_FIELD_RE.sub(lambda m: f"{m.group(1)} [id]", out)
+    return PAGE_EXEC_ID_RE.sub("[id]", out)
+
+
 class SecretRedactingFilter(logging.Filter):
     """Filter that scrubs rendered log messages (including Exception args) in place."""
 

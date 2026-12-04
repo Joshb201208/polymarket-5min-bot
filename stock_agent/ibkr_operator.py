@@ -558,6 +558,10 @@ def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factor
         if not reason.strip():
             print(json.dumps({"ok": False, "action": "hold-all-writes", "error": "--reason is required"}), file=out)
             return 2
+        # security S-B3-1c: --by / --reason through the pinned-account redactor, then the
+        # page filter with currency amounts stripped, BEFORE anything is persisted (the
+        # record's reason is paged on the next connect)
+        by, reason = wil.operator_safe(red.text(by), 80), wil.operator_safe(red.text(reason))
         path = data / (ORDER_DB + ".write-interlock")
         try:
             rec = wil.hold_all_writes(path, by=by, reason=reason)

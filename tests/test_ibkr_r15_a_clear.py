@@ -389,7 +389,12 @@ def test_d2_an_execution_without_a_usable_conid_that_may_be_the_probe_is_unprove
         if restart:
             c = await _restarted(ib, c)
         why = await c.verify_probe_stop("SPYX", 27)
-        if case in ("con0_other_symbol", "other_conid_same_symbol", "con0_other_account"):
+        if restart:
+            # risk ruling on B4 (a): a restarted process has no independently bound exact
+            # probe ref, so the working stop is never proven at Stage 1 (held), whatever the row
+            assert why is not None, why
+            assert "7000001" not in why and "7000002" not in why
+        elif case in ("con0_other_symbol", "other_conid_same_symbol", "con0_other_account"):
             assert why is None, why
         else:
             assert why is not None and "conId" in why, why

@@ -306,7 +306,7 @@ def test_b3_4_first_creation_of_the_journal_fsyncs_its_directory(tmp_path, monke
     assert synced == ["file", "dir"], synced
     synced.clear()
     wil.record_handed(p, {"kind": "order", "ref": "sa-0002"})
-    assert synced == ["file"], synced                  # an existing entry needs no dir sync
+    assert synced == ["file", "dir"], synced           # B4 (risk on 3721d2e (2)): every append
 
 
 def test_b3_4_a_failed_directory_fsync_raises_so_nothing_is_sent(tmp_path, monkeypatch):
@@ -738,7 +738,7 @@ def _close_joins_worker(tmp_path, monkeypatch, where):
         release.set()
         proc.join(20)
         await asyncio.sleep(0.05)
-        real_read, real_cas = cl.wil.read_record, cl.wil.cas
+        real_read = cl.wil.read_record
         worker = {"cas": 0}
         reads = {"n": 0}
         inside = threading.Event()
@@ -754,13 +754,17 @@ def _close_joins_worker(tmp_path, monkeypatch, where):
                     time.sleep(0.05)
             return real_read(p, *a, **k)
 
-        def cas(*a, **k):
-            if threading.current_thread().name == "b3-retry-worker":
+        real_replace = cl.wil.os.replace
+
+        def replace(src, dst, *a, **k):
+            # B4 (risk on 3721d2e (1)): the publication is the atomic replace onto the
+            # interlock path, whichever helper performs it (count it, not the CAS helper)
+            if threading.current_thread().name == "b3-retry-worker" and str(dst) == str(path):
                 worker["cas"] += 1
                 worker["after_close"] = getattr(c, "_closing", False)
-            return real_cas(*a, **k)
+            return real_replace(src, dst, *a, **k)
         monkeypatch.setattr(cl.wil, "read_record", read_record)
-        monkeypatch.setattr(cl.wil, "cas", cas)
+        monkeypatch.setattr(cl.wil.os, "replace", replace)
         th = threading.Thread(target=c._retry_durable_hold, name="b3-retry-worker", daemon=True)
         th.start()
         assert inside.wait(5), "the worker never entered the attempt"
@@ -958,6 +962,16 @@ def _adapter_c(tmp_path, how, tamper=None):
     async def go():
         ib, c = await _probe(tmp_path)
         try:
+            # B4 (risk on 3721d2e (6)): a known probe epoch is required; this fixture's
+            # fence snapshot has none, so give it the synthetic one the fence would carry
+            ip = wil.interlock_path(c.orders)
+            r0 = wil.read_record(ip)[0]
+            if not r0.get("epoch_id"):
+                r1 = wil.cas(ip, r0["nonce"], r0["state"], expect=r0["state"], epoch_id="0000000000000001")
+                if c._interlock_nonce == r0["nonce"]:
+                    c._interlock_nonce = r1["nonce"]
+            c._fence_rec = wil.read_record(ip)[0]
+            c._probe_epoch = c._fence_rec["epoch_id"]      # the epoch the probe BUY's fence read
             ev, b = _binding(c)
             n = len(ib.placed)
             # the probe BUY's own possibly-handed line, as the fence writes it (this fixture
@@ -1025,13 +1039,51 @@ def test_c_an_earlier_possibly_handed_stop_line_is_never_overridden(tmp_path, ho
     assert _adapter_c(tmp_path, how, possibly)["nh"] is False
 
 
-def _c_engine(world, tmp_path, monkeypatch, case, *, not_handed=None, upgrade=False, reproof=None):
+_ATT = "0000000000000001"
+
+
+def _snl(text, **kw):
+    """The typed "stop not listed" result (fallback for an older head without the type: a
+    plain str subclass with the same fields, so the older head fails on behaviour)."""
+    from stock_agent import probe_policy as pp
+    cls = getattr(pp, "StopNotListed", None)
+    if cls is not None:
+        return cls(text, **kw)
+
+    class _Old(str):
+        pass
+    o = _Old(text)
+    for k, v in kw.items():
+        setattr(o, k, v)
+    return o
+
+
+def _c_engine(world, tmp_path, monkeypatch, case, *, not_handed=None, upgrade=False, reproof=None,
+              dedupe=False, ack=True, proof=None):
+    """B4 (risk on 3721d2e (5)): ``dedupe`` models the ONE suppressible case: the adapter's
+    attributable non-handoff incident (ref, attempt, generation), a typed StopNotListed
+    re-proof on that attempt / generation, and an alert sink that acknowledges delivery
+    (``ack``: True, False or "raise"). ``proof`` overrides the re-proof's result."""
     import contextlib
 
     from tests.test_ibkr_hold_all_writes import _engine
-    from tests.test_ibkr_probe_lifecycle import _book
+    from tests.test_ibkr_probe_lifecycle import REF, _book
 
     eng, calls = _engine(world, tmp_path, monkeypatch)
+    if dedupe:
+        not_handed = True if not_handed is None else not_handed
+        eng.broker.probe_stop_incident = (lambda ref: {"ref": ref, "attempt": _ATT, "gen": 0}
+                                          if eng.broker.probe_stop_not_handed(ref) is True else None)
+        calls["proof"] = proof if proof is not None else _snl(
+            "0 working SELL order(s) of SPYX, not exactly one own stop", ref=REF, attempt=_ATT, gen=0)
+        sink = eng._alert_fn
+
+        def acking(sev, title, body, key=None):
+            sink(sev, title, body, key=key)
+            if ack == "raise":
+                raise RuntimeError("synthetic alert delivery failure")
+            return ack
+        eng._alert_fn = acking
     if not_handed is not None:
         eng.broker.probe_stop_not_handed = lambda ref: not_handed
     if case == "lane":
@@ -1048,8 +1100,9 @@ def _c_engine(world, tmp_path, monkeypatch, case, *, not_handed=None, upgrade=Fa
         real = eng.alert
 
         async def alert(sev, title, body, **kw):
-            await real(sev, title, body, **kw)
+            ok = await real(sev, title, body, **kw)
             state["v"] = True
+            return ok
         eng.alert = alert
     if reproof is not None:
         monkeypatch.setattr(type(eng), "_verify_probe_stop", reproof)
@@ -1060,22 +1113,74 @@ def _c_engine(world, tmp_path, monkeypatch, case, *, not_handed=None, upgrade=Fa
     return eng, calls, [(t, b) for s, t, b in eng.alerts if s == "critical"]
 
 
-def test_c_2_the_lane_refusal_pages_once_not_again_on_the_re_proof(world, tmp_path, monkeypatch):
-    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane")
-    assert calls["held"] and calls["stop_cids"] == []
+@pytest.mark.parametrize("case", ["lane", "sink"])
+def test_c_2_the_lane_refusal_pages_once_not_again_on_the_re_proof(world, tmp_path, monkeypatch, case):
+    """Positive control for the b4_5 negatives, for both causes (lane and sink)."""
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, case, dedupe=True)
+    # lane: nothing reaches submit; sink: the submit runs and the sink refuses inside it
+    assert calls["held"] and (calls["stop_cids"] == [] if case == "lane" else True)
     assert len(crit) == 1, [t for t, _b in crit]
 
 
 def test_c_2_a_real_durable_read_back_update_still_pages(world, tmp_path, monkeypatch):
-    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane", upgrade=True)
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane", upgrade=True, dedupe=True)
     assert len(crit) == 2, [t for t, _b in crit]
 
 
 def test_c_2_a_later_monitor_recheck_is_not_deduped(world, tmp_path, monkeypatch):
     from tests.test_ibkr_probe_lifecycle import REF
-    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane")
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane", dedupe=True)
+    assert len(crit) == 1, [t for t, _b in crit]
     run(eng._verify_probe_stop("SPYX", REF))
     assert len([a for a in eng.alerts if a[0] == "critical"]) == 2
+
+
+def _b4_5_proof(kind):
+    from tests.test_ibkr_probe_lifecycle import REF
+    return {"other_attempt": _snl("0 listed", ref=REF, attempt="0000000000000002", gen=0),
+            "new_generation": _snl("0 listed", ref=REF, attempt=_ATT, gen=1),
+            "other_ref": _snl("0 listed", ref="sa-probe-000000000009", attempt=_ATT, gen=0),
+            "untyped": "0 working SELL order(s) of SPYX, not exactly one own stop",
+            "another_cause": "the stop price 26.5 is not the recorded 27.0"}[kind]
+
+
+@pytest.mark.parametrize("case", ["lane", "sink"])
+@pytest.mark.parametrize("kind", ["other_attempt", "new_generation", "other_ref", "untyped", "another_cause"])
+def test_b4_5_a_re_proof_failure_that_is_not_the_same_typed_incident_still_pages(world, tmp_path, monkeypatch,
+                                                                                kind, case):
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, case, dedupe=True, proof=_b4_5_proof(kind))
+    assert len(crit) == 2, (kind, [t for t, _b in crit])
+
+
+@pytest.mark.parametrize("case", ["lane", "sink"])
+@pytest.mark.parametrize("ack", [False, None, "raise"])
+def test_b4_5_an_unacknowledged_first_page_stores_nothing_and_the_re_proof_pages(world, tmp_path, monkeypatch,
+                                                                                 ack, case):
+    """Risk ruling on B4 (b): None (the production Scheduler._alert contract) is "no
+    acknowledgement": the re-proof pages again; production never dedupes without delivery
+    evidence."""
+    from tests.test_ibkr_probe_lifecycle import REF
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, case, dedupe=True, ack=ack)
+    assert len(crit) == 2, (ack, [t for t, _b in crit])
+    assert REF not in eng.__dict__.get("_probe_incident_paged", {})
+
+
+def test_b4_5_a_not_attributable_refusal_is_never_deduped(world, tmp_path, monkeypatch):
+    eng, calls, crit = _c_engine(world, tmp_path, monkeypatch, "lane", dedupe=True, not_handed=False)
+    assert len(crit) == 2, [t for t, _b in crit]
+
+
+def test_b4_5_alert_reports_acknowledged_delivery_only(world, tmp_path, monkeypatch):
+    from tests.test_ibkr_hold_all_writes import _engine
+    eng, _calls = _engine(world, tmp_path, monkeypatch)
+    for ret, want in ((True, True), (None, False), (False, False), (1, False)):
+        eng._alert_fn = lambda *a, _r=ret, **k: _r
+        assert run(eng.alert("critical", "t", "b")) is want, ret
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic")
+    eng._alert_fn = boom
+    assert run(eng.alert("critical", "t", "b")) is False
 
 
 @pytest.mark.parametrize("mode", ["raises", "never_runs"])
@@ -1131,6 +1236,15 @@ def test_c_the_real_socket_sink_refusal_records_no_handoff_only_when_durable(tmp
             ref = "sa-probe-000000000001"
             c._probe_ref, c._probe_sent, c._probe_wire_left, c._probe_budget = ref, True, 1, 1
             path = wil.interlock_path(c.orders)
+            # B4 (risk on 3721d2e (6)): a known epoch and the lane opening's attempt, as the
+            # fence and probe_stop_lane would carry them (this test calls _send_fenced directly)
+            r0 = wil.read_record(path)[0]
+            if not r0.get("epoch_id"):
+                r1 = wil.cas(path, r0["nonce"], r0["state"], expect=r0["state"], epoch_id="0000000000000001")
+                if c._interlock_nonce == r0["nonce"]:
+                    c._interlock_nonce = r1["nonce"]
+            c._fence_rec = wil.read_record(path)[0]
+            c._probe_stop_attempt = "0000000000000001"
             buy = {"kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 1,
                    "op": "submit", "ref": ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
                    "gen": c.session.connection_generation, "pid": 1, "at": "2026-12-07T15:00:00+00:00"}

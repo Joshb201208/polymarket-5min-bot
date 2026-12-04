@@ -54,7 +54,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 V = 2
 CLEAN, RUNNING, FAULT = "clean", "running", "fault"
@@ -163,14 +163,14 @@ def hold_all_writes(path: Path, *, by: str, reason: str, writer: str = "operator
                 out = rec
             else:
                 target = rec["state"] if rec["state"] in (HELD, FAULT) else HELD
-                hold = {"by": clean_text(by, 80), "at": datetime.now(timezone.utc).isoformat(),
-                        "reason": clean_text(reason), "writer": writer, "writer_pid": os.getpid(),
+                hold = {"by": operator_safe(by, 80), "at": datetime.now(timezone.utc).isoformat(),
+                        "reason": operator_safe(reason), "writer": writer, "writer_pid": os.getpid(),
                         "writer_uid": os.getuid() if hasattr(os, "getuid") else None}
                 held_from = {k: rec.get(k) for k in ("state", "nonce", "pid", "at", "why")}
                 out = cas(path, rec["nonce"], target, expect=rec["state"], all_writes=True,
                           **({"post_probe": True} if ever_bound(rec) else {}),
                           operator_hold=hold, held_from=held_from, prior=rec["state"],
-                          why=f"hold-all-writes ({writer}): {clean_text(reason, 200)}")
+                          why=f"hold-all-writes ({writer}): {operator_safe(reason, 200)}")
             back = path.read_bytes()
     except HoldUnsafe:
         raise
@@ -197,9 +197,9 @@ def handed_path(path: Path) -> Path:
 
 
 def record_handed(path: Path, entry: dict[str, Any]) -> None:
-    """Append one "possibly handed" line (O_APPEND|O_NOFOLLOW, 0600, fsync; on first
-    creation also the directory). Called under the mutex; a failure raises and the caller
-    does not send."""
+    """Append one "possibly handed" line (O_APPEND|O_NOFOLLOW, 0600, fsync, then the
+    directory fsync on EVERY append). Called under the mutex; a failure raises and the
+    caller does not send."""
     line = (json.dumps({k: clean_text(v, 128) if isinstance(v, str) else v for k, v in entry.items()},
                        sort_keys=True) + "\n").encode("utf-8")
     if len(line) > HANDED_MAX_LINE:
@@ -208,9 +208,9 @@ def record_handed(path: Path, entry: dict[str, Any]) -> None:
     flags = (os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
              | getattr(os, "O_NONBLOCK", 0))     # security S-B2-4: a FIFO never blocks under the flock
     try:
-        fd, created = os.open(str(hp), flags | os.O_CREAT | os.O_EXCL, 0o600), True
+        fd = os.open(str(hp), flags | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        fd, created = os.open(str(hp), flags), False
+        fd = os.open(str(hp), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -222,14 +222,15 @@ def record_handed(path: Path, entry: dict[str, Any]) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-    if created:
-        # risk on df08ece (4): a newly created journal is crash-durable only once its
-        # directory entry is: fsync the directory; a failure raises (the caller does not send)
-        dfd = os.open(str(hp.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+    # risk on df08ece (4) / 3721d2e (2): the journal is crash-durable only once its directory
+    # entry is. A name left by a first creation whose file or directory fsync failed is not
+    # known durable, so the directory is fsynced after EVERY append; a failure raises (the
+    # caller does not send)
+    dfd = os.open(str(hp.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]], str | None]:
@@ -305,6 +306,20 @@ def clean_text(text: Any, limit: int = 300) -> str:
     from stock_agent.logging_setup import redact_text
 
     return redact_text(str(text), [], include_config_secrets=True)[:limit]
+
+
+OPERATOR_REDACTED = "[redacted]"
+
+
+def operator_safe(text: Any, limit: int = 300) -> str:
+    """Security S-B3-1c: operator free text before it is persisted (and later paged):
+    currency amounts stripped, then the page filter (secrets, account ids, 5+ digit
+    numbers, filesystem paths, permId / orderId / execId tokens)."""
+    from stock_agent.logging_setup import page_safe_text
+
+    out = page_safe_text(text, limit)
+    # security on B4: a field the filter emptied is never persisted, paged or printed blank
+    return out if out.strip() else OPERATOR_REDACTED
 
 
 def _parse_at(v: Any) -> datetime | None:
@@ -410,6 +425,12 @@ def _cas_locked(path: Path, nonce: str, state: str, *, expect: str | tuple[str, 
     want = (expect,) if isinstance(expect, str) else tuple(expect)
     if rec is None or rec["nonce"] != nonce or rec["state"] not in want:
         raise RuntimeError(f"the write interlock changed ({why or 'another record or state'})")
+    return write_state(path, state, **_cas_fields(rec, state, extra))
+
+
+def _cas_fields(rec: dict[str, Any], state: str, extra: dict[str, Any]) -> dict[str, Any]:
+    """The CAS rules (carried epoch / provenance, sticky subtypes, immutables) applied to
+    ``rec``; the fields of the record that replaces it."""
     carried = {k: rec[k] for k in CARRY if k in rec}
     if rec.get("proof_started") is not None:     # security S-E1: never laundered back to a clear
         if state in (CLEAN, CLEARED):
@@ -432,7 +453,64 @@ def _cas_locked(path: Path, nonce: str, state: str, *, expect: str | tuple[str, 
             raise RuntimeError(f"the interlock {k} is immutable within an epoch")
     if carried.get("init_complete") is True and extra.get("init_complete", True) is not True:
         raise RuntimeError("init completion cannot be undone")
-    return write_state(path, state, **{**carried, **extra})
+    return {**carried, **extra}
+
+
+def prepare_cas(path: Path, basis: dict[str, Any], state: str, **extra: Any) -> dict[str, Any]:
+    """Risk on 3721d2e (1): the slow half of a CAS, OUTSIDE any gate or flock: the record
+    that would replace exactly ``basis`` (same CAS rules) is written to a unique temp file
+    and fsynced. Nothing is published here; ``publish_prepared_locked`` is the only
+    linearisation point and ``discard_prepared`` removes an unpublished temp."""
+    if state not in KNOWN:
+        raise ValueError(f"unknown interlock state {state!r}")
+    fields = {k: clean_text(v) if k in ("by", "proof", "why") else v for k, v in _cas_fields(basis, state, extra).items()}
+    rec = {**fields, "v": V, "state": state, "at": datetime.now(timezone.utc).isoformat(),
+           "nonce": secrets.token_hex(8), "pid": os.getpid()}
+    data = json.dumps(rec, sort_keys=True).encode("utf-8")
+    tmp = path.with_name(f"{path.name}.tmp-{secrets.token_hex(8)}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return {"tmp": tmp, "rec": rec, "basis": dict(basis)}
+
+
+def publish_prepared_locked(path: Path, prep: dict[str, Any], check: Callable[[], bool]) -> dict[str, Any] | None:
+    """Caller holds the interlock flock (and its own publication gate). The file must
+    still be exactly the prepared basis, and ``check()`` (the caller's epoch / close /
+    absolute monotonic bound test) must pass IMMEDIATELY before the atomic replace, which
+    is the linearisation point; then the directory fsync. None = not published."""
+    rec, _ = read_record(path)
+    if rec is None or rec != prep["basis"] or prep.get("tmp") is None:
+        return None
+    if not check():
+        return None
+    os.replace(prep["tmp"], path)
+    prep["tmp"] = None
+    dfd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return prep["rec"]
+
+
+def discard_prepared(prep: dict[str, Any] | None) -> None:
+    tmp = (prep or {}).get("tmp")
+    if tmp is not None:
+        prep["tmp"] = None
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def ticket_sha256(ticket: Any) -> str:

@@ -122,9 +122,12 @@ def test_a_stop_that_cannot_be_placed_pages_and_freezes_entries(world, tmp_path,
     eng.broker.submit_order = submit
     res = run(eng.run_ibkr_probe(_book))
     assert res.status == IntentStatus.FILLED
-    assert any("stop not in place" in t for t in _crit(eng))
+    # risk ruling 1 (3:16 PM): the stop may still exist; no absence claim, the strict incident page
+    assert any("IBKR probe incident" in t for t in _crit(eng))
+    assert not any("not in place" in t or "could not be placed" in b for _s, t, b in eng.alerts)
     assert any("probe filled, stop not verified" in t for t in _crit(eng))
-    assert [k for k, _ in calls["freeze"]] == ["probe_stop"]
+    # F-q2: the strict-incident helper also freezes (same idempotent key); only probe_stop, at least once
+    assert calls["freeze"] and {k for k, _ in calls["freeze"]} == {"probe_stop"}
     assert [it.client_order_id for it in eng.unproven_probes()] == [REF]      # durable: entries stay frozen
 
 

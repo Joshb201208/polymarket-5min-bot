@@ -84,3 +84,20 @@ def probe_stop_cid(ref: str) -> str:
     """Unit P: the one client order id the probe's bound fill-protection lane may use for
     its single initial protective stop; the client admits the stop slot only for it."""
     return f"{ref}-ps"
+
+
+class StopNotListed(str):
+    """Risk on 3721d2e (5): a stop-proof reason that is ONLY "the probe's stop is not listed
+    at IBKR", typed with the probe ref, the lane attempt and the connection generation the
+    proof read on. The engine suppresses a re-proof page for it only when all of these equal
+    the delivered first page's incident; anything else pages."""
+
+    ref: str | None = None
+    attempt: str | None = None
+    gen: int | None = None
+
+    def __new__(cls, text: str, *, ref: str | None = None, attempt: str | None = None,
+                gen: int | None = None) -> "StopNotListed":
+        o = super().__new__(cls, text)
+        o.ref, o.attempt, o.gen = ref, attempt, gen
+        return o

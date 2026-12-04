@@ -43,6 +43,7 @@ from stock_agent.trial_metrics import primary_evidence_flags
 from stock_agent.probe_policy import (
     PROBE_STOP_NOT_EXECUTED,
     PROBE_STOP_UNVERIFIED,
+    StopNotListed,
     probe_q7b_page,
     probe_stop_cid,
 )
@@ -136,6 +137,14 @@ def _reason_of(e: BaseException) -> str:
         return str(e)
     logger.error("probe failure detail (server-only): %s: %s", type(e).__name__, e)
     return type(e).__name__
+
+
+def _page_reason(e: BaseException) -> str:
+    """Security S-B3-1d: the only exception text an alert page interpolates: _reason_of
+    (controlled text or the type name; raw detail to the server-only log), then the page
+    filter (paths, orderId / permId / execId tokens, 5+ digit numbers, account ids)."""
+    from stock_agent.logging_setup import page_safe_text
+    return page_safe_text(_reason_of(e))
 
 
 class _ProbeFillContradiction(ExecutionError):
@@ -236,17 +245,21 @@ class ExecutionEngine:
     def session_date(self) -> date:
         return self.now().astimezone(ET).date()
 
-    async def alert(self, severity: str, title: str, body: str, key: str | None = None) -> None:
+    async def alert(self, severity: str, title: str, body: str, key: str | None = None) -> bool:
+        """True ONLY when the alert sink acknowledged delivery by returning (or resolving to)
+        exactly True (risk on 3721d2e (5)); None, False, a raise or no sink = not acknowledged."""
         logger.log(logging.ERROR if severity == "critical" else logging.WARNING if severity == "warning"
                    else logging.INFO, "%s: %s", title, body)
         if self._alert_fn is None:
-            return
+            return False
         try:
             r = self._alert_fn(severity, title, body, key=key)
             if inspect.isawaitable(r):
-                await r
+                r = await r
         except Exception:  # an alert failure must not stop order handling
             logger.exception("alert delivery failed")
+            return False
+        return r is True
 
     def _kv_get(self, key: str, default: Any = None) -> Any:
         return self.ledger.store.kv_get(key, default)
@@ -442,8 +455,9 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - the latch already holds every write
             logger.exception("probe stop handoff audit not written")
 
-    def _paged_incidents(self) -> dict[str, bool]:
-        """ref -> the durable status when its stop-refusal incident paged (in memory)."""
+    def _paged_incidents(self) -> dict[str, dict[str, Any]]:
+        """ref -> the ACKNOWLEDGED stop-refusal incident (in memory): cause, durable status,
+        lane attempt and connection generation (risk on 3721d2e (5))."""
         return self.__dict__.setdefault("_probe_incident_paged", {})
 
     def _probe_stop_observed(self, ref: str) -> str:
@@ -539,7 +553,7 @@ class ExecutionEngine:
                 if await self._notify_owner_stock_uncertainty(it):
                     continue
                 await self.alert("critical", f"{it.symbol}: order still unresolved",
-                                 f"Order {it.client_order_id} could not be resolved ({e}); retrying next tick.",
+                                 f"Order {it.client_order_id} could not be resolved ({_page_reason(e)}); retrying next tick.",
                                  key=f"pending-{it.intent_id}")
         return done
 
@@ -549,7 +563,7 @@ class ExecutionEngine:
         try:
             self.ledger.mark_submitting_ambiguous()
         except Exception as e:
-            await self.alert("critical", "Order recovery failed", f"Could not read the intent queue: {e}")
+            await self.alert("critical", "Order recovery failed", f"Could not read the intent queue: {_page_reason(e)}")
             return
         await self._bind_recovery_order_ids()
         for it in self.ledger.list_intents([IntentStatus.AMBIGUOUS, IntentStatus.SUBMITTED,
@@ -560,7 +574,7 @@ class ExecutionEngine:
                 if await self._notify_owner_stock_uncertainty(it):
                     continue
                 await self.alert("critical", f"{it.symbol}: order state unknown",
-                                 f"Could not look up order {it.client_order_id} at the broker ({e}). "
+                                 f"Could not look up order {it.client_order_id} at the broker ({_page_reason(e)}). "
                                  "No new order for this intent until it is resolved.",
                                  key=f"resume-{it.intent_id}")
 
@@ -843,7 +857,7 @@ class ExecutionEngine:
                 except Exception as e:  # one lane's bug must not stop the other intents or protection
                     logger.exception("intent %s crashed", it.intent_id)
                     await self.alert("critical", f"{it.symbol}: order step crashed",
-                                     f"{it.side} {it.symbol}: {type(e).__name__}: {e}",
+                                     f"{it.side} {it.symbol}: {_page_reason(e)}",
                                      key=f"crash-{it.intent_id}")
                     try:
                         await self._protect_symbol(it.symbol)
@@ -1233,7 +1247,7 @@ class ExecutionEngine:
                 raise LedgerError("the probe intent does not carry the probe ref")
         except Exception as e:  # noqa: BLE001 - not booked = not sent
             await self.alert("critical", "IBKR stage 1 probe not sent",
-                             f"The ledger could not record probe {ref} ({type(e).__name__}: {e}); nothing was "
+                             f"The ledger could not record probe {ref} ({_page_reason(e)}); nothing was "
                              "sent and the ticket is unchanged.", key=f"probe-ledger:{ref}")
             return None
         try:
@@ -1267,7 +1281,7 @@ class ExecutionEngine:
             self.ledger.ack_intent(intent.intent_id, status, error=str(e),
                                    meta=self._code_meta("broker_rejected", str(e)) if known else None)
         await self.alert("critical", "IBKR stage 1 probe not sent" if known else "IBKR stage 1 probe outcome unknown",
-                         f"Probe {intent.client_order_id}: {type(e).__name__}: {e}. " + (
+                         f"Probe {intent.client_order_id}: {_page_reason(e)}. " + (
                              "Nothing is at IBKR; a new probe needs a new operator approval." if known else
                              "Not resent; it is resolved against IBKR every tick."),
                          key=f"probe-failed:{intent.client_order_id}")
@@ -1307,13 +1321,41 @@ class ExecutionEngine:
         ref = str(it.client_order_id)
         verified = (not isinstance(exc, _ProbeFillContradiction) and self._probe_buy_verified(ref))
         self._audit_stop_handoff(ref, cause)
-        # risk on scenario C: one outward incident per ref + cause; the immediate strict
-        # re-proof of the same cause does not page again unless the durable status changed
-        self._paged_incidents()[ref] = self._durable_verified()
-        await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
-                         self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED,
-                                        observed=self._probe_stop_observed(ref)),
-                         key=f"probe-lane:{ref}")
+        # risk on scenario C / 3721d2e (5): the incident is remembered ONLY when it is the
+        # attributable lane/sink non-handoff (positive evidence, a known attempt and
+        # generation) AND the page's delivery was acknowledged; anything else pages again
+        self._paged_incidents().pop(ref, None)
+        inc = self._stop_incident(ref, cause)
+        ok = await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
+                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED,
+                                             observed=self._probe_stop_observed(ref)),
+                              key=f"probe-lane:{ref}")
+        if ok and inc is not None:
+            self._paged_incidents()[ref] = inc
+
+    def _stop_incident(self, ref: str, cause: str) -> dict[str, Any] | None:
+        """The same-cause identity of a lane/sink non-handoff, or None (not attributable)."""
+        if cause not in ("lane", "sink") or not self._stop_not_handed(ref):
+            return None
+        try:
+            fn = getattr(self.broker, "probe_stop_incident", None)
+            ev = fn(ref) if fn is not None else None
+            if not isinstance(ev, dict) or ev.get("ref") != ref or not ev.get("attempt") or ev.get("gen") is None:
+                return None
+            return {"cause": cause, "durable": self._durable_verified(), "ref": ref,
+                    "attempt": ev["attempt"], "gen": ev["gen"]}
+        except Exception:  # noqa: BLE001 - unknown = not attributable
+            return None
+
+    def _same_incident(self, ref: str, why: Any, prior: dict[str, Any] | None) -> bool:
+        """Risk on 3721d2e (5): suppress a re-proof page only for the same ref AND attempt,
+        an unchanged generation and durable status, a typed "stop not listed" result read on
+        that generation, and an acknowledged first page."""
+        if not isinstance(prior, dict) or not isinstance(why, StopNotListed):
+            return False
+        now = self._stop_incident(ref, prior.get("cause", ""))
+        return (now is not None and now == prior and why.ref == ref
+                and why.attempt == prior["attempt"] and why.gen == prior["gen"])
 
     def _probe_epoch_locked(self) -> bool:
         """Risk q7b oracle (B2): from the moment a probe BUY frame may have been handed (the
@@ -1355,9 +1397,58 @@ class ExecutionEngine:
             self._freeze_probe(ref, f"probe {ref}: {why}")
         except Exception:  # noqa: BLE001 - every write is already held
             logger.exception("probe entry freeze not saved")
-        await self._alert_once(f"probe-hold:{ref}:{what}", "critical", f"{symbol}: IBKR probe incident",
-                               self._q7b_page(buy_verified=self._probe_buy_verified(ref), stop=stop_text,
-                                              observed="write_refused"))
+        await self._probe_hold_page(ref, symbol, what, stop_text, "write_refused")
+
+    async def _probe_stop_unverified(self, symbol: str, what: str, detail: BaseException | None = None,
+                                     observed: str | None = None) -> None:
+        """Risk rulings on the 3721d2e replay (F-q2, item 7): on the Stage 1 path (the epoch
+        is probe-locked) a protective-stop problem never pages the generic "stop not in
+        place / could not be placed" (an absence claim: the stop may still exist, e.g.
+        PendingSubmit) nor "will be re-placed" (no automatic repair in Stage 1). Latch FIRST,
+        then the entry freeze, then the strict incident body with "Status or coverage
+        unverified." (or the exact local-only warning). Raw detail: server-only log."""
+        if detail is not None:
+            _reason_of(detail)                    # the raw detail: server-only log
+        ref = self._probe_ref_for(symbol)
+        why = f"Stage 1 after the probe: the protective stop of {symbol} is unverified ({what})"
+        self._hold_all_writes(ref, why)
+        try:
+            self._freeze_probe(ref, f"probe {ref}: {why}")
+        except Exception:  # noqa: BLE001 - every write is already held
+            logger.exception("probe entry freeze not saved")
+        await self._probe_hold_page(ref, symbol, f"stop {what}", PROBE_STOP_UNVERIFIED, observed)
+
+    async def _probe_hold_page(self, ref: str, symbol: str, cause: str, stop: str, observed: str | None) -> None:
+        """Risk item 5 (3:41 PM, lead): a probe-path incident page is suppressed ONLY for the
+        same outward incident: the same ref and typed cause, the same lane attempt and
+        connection generation / epoch (``probe_page_identity``, all known), unchanged durable
+        status, buy evidence and broker event mark, the same body, AND an acknowledged
+        (exactly True) earlier page. Anything unknown, changed or unacknowledged pages again."""
+        buy = self._probe_buy_verified(ref)
+        body = self._q7b_page(buy_verified=buy, stop=stop, observed=observed)
+        key = f"probe-hold:{ref}:{cause}"
+        ident: dict[str, Any] | None = None
+        try:
+            fn = getattr(self.broker, "probe_page_identity", None)
+            ev = fn(ref) if callable(fn) else None
+            if (isinstance(ev, dict) and ev.get("ref") == ref and ev.get("attempt")
+                    and ev.get("gen") is not None and ev.get("epoch")):
+                mark = self._probe_mark()
+                if mark is not None:
+                    ident = {"ref": ref, "cause": cause, "attempt": ev["attempt"], "gen": ev["gen"],
+                             "epoch": ev["epoch"], "durable": self._durable_verified(), "buy": buy,
+                             "mark": mark, "body": body}
+        except Exception:  # noqa: BLE001 - unknown identity = not the same incident
+            ident = None
+        paged = self.__dict__.setdefault("_probe_hold_paged", {})
+        prior = paged.pop(key, None)
+        if ident is not None and prior == ident:
+            paged[key] = prior
+            logger.critical("IBKR probe %s: %s; the same acknowledged incident was already paged", ref, cause)
+            return
+        ok = await self.alert("critical", f"{symbol}: IBKR probe incident", body, key=key)
+        if ok and ident is not None:
+            paged[key] = ident
 
     def _q7b_page(self, *, buy_verified: bool, stop: str, observed: str | None = None) -> str:
         """Risk on df08ece (6): every q7b alert consults the broker's durable status at page
@@ -1437,9 +1528,9 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - every write is already latched; the page still goes
             logger.exception("probe entry freeze not saved")
         prior = self._paged_incidents().pop(ref, None)
-        if prior is not None and prior == self._durable_verified():
-            # risk on scenario C: the same incident (ref + cause) already paged at the stop
-            # refusal with the same durable status: not a second outward page
+        if self._same_incident(ref, why, prior):
+            # risk on scenario C / 3721d2e (5): the same acknowledged incident (ref, attempt,
+            # generation, cause, durable status) already paged: not a second outward page
             logger.critical("IBKR probe %s: re-proof failed (%s); same incident already paged", ref, why)
             return False
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
@@ -2357,14 +2448,23 @@ class ExecutionEngine:
                 await self._protect_position(pos, [o for o in orders if o.symbol == pos.symbol], rep)
                 await self._gap_check(pos, [o for o in orders if o.symbol == pos.symbol], rep)
             except (BrokerError, ExecutionError) as e:
-                rep.errors.append(f"{pos.symbol}: {e}")
+                rep.errors.append(f"{pos.symbol}: {_page_reason(e)}")
+                if self._probe_epoch_locked():    # F-q2: no absence claim on the Stage 1 path
+                    await self._probe_stop_unverified(pos.symbol, "protection check failed", e)
+                    continue
                 await self.alert("critical", f"{pos.symbol}: stop not in place", f"Could not place or check the "
                                  f"protective stop: {e}", key=f"protect-{pos.symbol}")
         await self._read_only_protection_notice(rep)
         return rep
 
     async def _read_only_protection_notice(self, rep: ProtectionReport) -> None:
-        """I19: while writes are off, protection is verify-only and says so once."""
+        """I19: while writes are off, protection is verify-only and says so once. Stage 1
+        (probe-locked): never "changes are made once writes are allowed again" (no repair
+        promise); each due symbol is the strict unverified incident instead."""
+        if rep.needs_write and self._probe_epoch_locked():
+            for sym in sorted(set(rep.needs_write)):
+                await self._probe_stop_unverified(sym, "stop change due while held")
+            return
         if rep.needs_write:
             await self._alert_once(
                 "protect-read-only", "warning", "Stops cannot be changed right now",
@@ -2453,6 +2553,10 @@ class ExecutionEngine:
                 await self._alert_once(f"stop-proof-{sym}", "warning", f"{sym}: stop not yet re-confirmed",
                                        f"{why}; it is checked again on the next pass.")
                 continue
+            if self._probe_epoch_locked():
+                # F-q2 / ruling 2: no automatic repair in Stage 1 and no text promising one
+                await self._probe_stop_unverified(sym, "stop not proven", observed="stop_proof_failed")
+                continue
             try:
                 pos = await self.broker.get_position(sym)
                 if pos is not None and pos.is_long:
@@ -2476,6 +2580,9 @@ class ExecutionEngine:
         try:
             await self._protect_position(pos, await self._open_orders(symbol), rep, fill_price=fill_price)
         except (BrokerError, ExecutionError) as e:
+            if self._probe_epoch_locked():        # F-q2: the stop may still exist (e.g. PendingSubmit)
+                await self._probe_stop_unverified(symbol, "protective stop not confirmed", e)
+                return
             await self.alert("critical", f"{symbol}: stop not in place",
                              f"Filled, but the protective stop could not be placed: {e}", key=f"protect-{symbol}")
 
