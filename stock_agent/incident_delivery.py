@@ -57,17 +57,17 @@ mutex). The store is loaded once, inside ``claim_owner``; capacity refuses (neve
 rejected store is kept aside and reported as ``load_refused``. Each page is ONE record (its
 episode included); each degraded cause has ONE fixed notice slot carried only by this path. The
 route is the configured channel NAME; every record stores the route names and
-ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) when either
-differs, checked at ONE choke point (``_live``) before every transport and every retirement
-(Risk on B12 (4)); any Discord floor gates every Discord route. The send fence is ONE check in the
-child, in the same synchronous step as the transport call.
+ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) on reload when
+either differs; any Discord floor gates every Discord route. The send fence is ONE check in the
+child, in the same synchronous step as the transport call. Lead R-N6 (B13): the route
+configuration is PROCESS-IMMUTABLE: the owner snapshots its stamp ONCE at the claim, and that
+same child check compares it with the live stamp; a mismatch is LATCHED until a restart (a
+revert never resumes) and nothing more is sent by this process, pages and owed notices alike.
 
 The freeze (Risk on R-N3): a record's destination set (route + Telegram mirror) is fixed at
 admission; the route NAME set covers which aliases resolve and whether Telegram is enabled. The
-freeze covers PAGES only: an owed degraded notice is never stamped and goes to the current
-routes by design. A held page resumes only once its exact original names and epoch are current
-again AND its destinations are configured; that never clears the sticky ROUTE cause and never
-verifies the destination. A changed channel id or chat under an unchanged name set and an unchanged
+freeze covers PAGES only: an owed degraded notice is never stamped and goes to the routes of the
+next process start by design. A changed channel id or chat under an unchanged name set and an unchanged
 ALERT_ROUTE_EPOCH is NOT detected: that window is UNVERIFIED (bump the epoch on every destination
 change). Rate floors are stored per route independently of the records and of the epoch: an
 epoch change or an empty queue never shortens one, and a Discord floor whose route is no longer
@@ -275,10 +275,6 @@ def _parse_utc(v: Any) -> datetime:
     if t.tzinfo is None or t.utcoffset() != timedelta(0):
         raise _Unsafe("timestamp")
     return t
-
-
-def _finite(v: Any) -> bool:
-    return type(v) in (int, float) and math.isfinite(float(v))
 
 
 def _ensure_safe_dir(d: Path, *, create: bool = True) -> None:
@@ -607,6 +603,8 @@ class IncidentDelivery:
         # lead on Test 7 (B13): a reset refused at the hand-over (set under _count_lock): the owner's
         # next ingest clears EVERY episode (a duplicate page, never a suppressed one)
         self._reset_lost = False
+        self._claim_stamp: tuple[tuple[str, ...], int] | None = None
+        self._route_changed = False                         # lead R-N6: LATCHED until a restart
         self._dirty = False
         self._saving = False
         self._draining = False
@@ -648,6 +646,10 @@ class IncidentDelivery:
         if self._is_owner:
             return
         self._is_owner = True
+        try:                                            # lead R-N6: the ONE snapshot of the route stamp
+            self._claim_stamp = self._stamp_now()
+        except Exception as e:  # noqa: BLE001 - None: every loaded page held; the first send trips
+            logger.error("Incident page delivery: alert routes unreadable at the owner claim (%s)", type(e).__name__)
         if sum(1 for n in self._route_names() if n.startswith("discord:")) > MAX_SINKS - 2:
             # lead R-N4: more routes than the closed sink set can persist: refused at config
             self._route_overflow = True
@@ -772,13 +774,13 @@ class IncidentDelivery:
                     self._q.put_nowait(entry)
                 except queue.Full:
                     cause = DEGRADED_FULL
-            if cause is not None and entry[0] != "page":
-                self._reset_lost = True
+            if cause is not None:                       # both flags under the lock the ingest swaps
+                self._reset_lost |= entry[0] != "page"
+                self._handover_full |= cause == DEGRADED_FULL
         if cause is not None:
             if entry[0] == "page":
                 self._count(cause, silent=True, local=cause == DEGRADED_STOPPED and key in LOCAL_ONLY_KEYS)
             if entry[0] != "page" or cause == DEGRADED_FULL:   # (or a reset that could not be handed over)
-                self._handover_full = self._handover_full or cause == DEGRADED_FULL
                 self._wake_loop()
             return Admission.REFUSED
         self._wake_loop()
@@ -787,20 +789,14 @@ class IncidentDelivery:
     def _ingest(self, *, final: bool = False) -> int:
         """Owner thread: every handed-over entry, in call order (``final``: the entries
         accepted while OPEN are admitted during the seal)."""
-        if self._handover_full:
-            self._handover_full = False
-            self._cause_on(DEGRADED_FULL)
-        with self._count_lock:
-            lost, self._reset_lost = self._reset_lost, False
-        if lost:                                        # Test 7: which key is unknown: every episode
-            self._episodes.clear()
-            self._cause_on(DEGRADED_RESET)
         n = 0
         while True:
-            try:
-                entry = self._q.get_nowait()
-            except queue.Empty:
-                return n
+            with self._count_lock:                      # Test on B13 (5): the flags swap only AFTER the
+                try:                                    # last entry (atomic with a hand-over's put)
+                    entry = self._q.get_nowait()
+                except queue.Empty:
+                    hf, rl, self._handover_full, self._reset_lost = self._handover_full, self._reset_lost, False, False
+                    break
             n += 1
             try:
                 if entry[0] == "page":
@@ -817,6 +813,14 @@ class IncidentDelivery:
                 logger.exception("incident hand-over entry failed")
                 if entry[0] == "page":
                     self._count(DEGRADED_REFUSED, silent=False)
+        if rl:                                          # Test 7: which key is unknown: every episode
+            self._episodes.clear()
+        for cause in [DEGRADED_FULL] * hf + [DEGRADED_RESET] * rl:
+            try:                                        # risk on B13 (3): after the queue is consumed
+                self._cause_on(cause)
+            except Exception:  # noqa: BLE001 - a notice never stops the ingest
+                logger.exception("incident degraded cause could not be raised")
+        return n
 
     # ------------------------------------------------------------------ causes
     def _cause_on(self, cause: str) -> None:
@@ -1214,7 +1218,7 @@ class IncidentDelivery:
         if folded:                                      # never sliced: every floor still gates
             logger.warning("Incident store: %d Discord rate floor(s) of routes not configured now gate every "
                            "Discord route", folded)
-        stamp = self._stamp_now()
+        stamp = self._claim_stamp
         kept = []
         for it in items:
             it.durable = True
@@ -1462,34 +1466,44 @@ class IncidentDelivery:
                 task.cancel()
                 await asyncio.wait({task}, timeout=STOP_BOUND_S)
         finally:
-            abandoned = task is not None and not task.done()
-            if abandoned:
-                logger.error("Incident page delivery did not stop within %.0f s; abandoned", STOP_BOUND_S)
-                self._abandon(task)
-            ok = False
-            self._final_saving = True
+            # risk on B13 (3): EVERY path out of here seals and completes the ONE report and the future;
+            # a seal that raised reports final_save False, abandoned and pending unknown (None)
+            report: dict[str, Any] = {"owner": True, "sealed": True, "final_save": False, "abandoned": None}
             try:
-                self._ingest(final=True)
-                ok = self._save()
-            finally:
-                self._final_saving = False
-                self._state = SEALED
-                self._loop = self._thread = self._wake = None
-                self._owner = threading.get_ident()
-            report: dict[str, Any] = {"owner": True, "sealed": True, "final_save": False}
-            try:
-                report = self.stop_report = self._report(final_save=ok, abandoned=abandoned)
+                try:
+                    abandoned = task is not None and not task.done()
+                    if abandoned:
+                        logger.error("Incident page delivery did not stop within %.0f s; abandoned", STOP_BOUND_S)
+                        self._abandon(task)
+                    self._final_saving = True
+                    ingested = None
+                    try:
+                        ingested = self._ingest(final=True)
+                    except Exception:  # noqa: BLE001 - what is still handed over is reported (unadmitted)
+                        logger.exception("Incident final hand-over ingest failed")
+                    ok = self._save() is True and ingested is not None   # a failed final ingest: not ok
+                finally:
+                    self._final_saving = False
+                    self._state = SEALED
+                    self._loop = self._thread = self._wake = None
+                    self._owner = threading.get_ident()
+                report = self._report(final_save=ok, abandoned=abandoned)
+                clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned \
+                    and not report["held"] and not report["load_refused"] and not report["refused"] \
+                    and not report["route_changed"] and not report["unadmitted"]
+                (logger.info if clean else logger.error)(
+                    "Incident page delivery sealed: final save %s; %d pending (%d not durable, %d held); unresolved "
+                    "destinations %s; unresolved destination not recorded durably %s%s%s",
+                    "ok" if ok else "FAILED", report["pending"], report["not_durable"], report["held"],
+                    report["unresolved"] or "none", report["not_recorded_durably"] or "none",
+                    "; the drain task was abandoned" if abandoned else "",
+                    "; the store on disk was rejected at load (count unknown)" if report["load_refused"] else "")
+            except Exception:  # noqa: BLE001 - sealed; the report says final_save False / unknown
+                logger.exception("Incident page delivery sealed; the seal did not complete cleanly")
             finally:                                    # a waiter never waits forever
-                sealing.set_result(report)
-            clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned \
-                and not report["held"] and not report["load_refused"] and not report["refused"]
-            (logger.info if clean else logger.error)(
-                "Incident page delivery sealed: final save %s; %d pending (%d not durable, %d held); unresolved "
-                "destinations %s; unresolved destination not recorded durably %s%s%s",
-                "ok" if ok else "FAILED", report["pending"], report["not_durable"], report["held"],
-                report["unresolved"] or "none", report["not_recorded_durably"] or "none",
-                "; the drain task was abandoned" if abandoned else "",
-                "; the store on disk was rejected at load (count unknown)" if report["load_refused"] else "")
+                self.stop_report = report
+                if not sealing.done():
+                    sealing.set_result(report)
         return report
 
     def _report(self, *, final_save: bool | None, abandoned: bool) -> dict[str, Any]:
@@ -1500,11 +1514,11 @@ class IncidentDelivery:
             refused = {k: v for k, v in self.refused.items() if v}
             self._silent, self._silent_local = 0, False           # reported here (lead R-N2 (a))
         return {"owner": self._is_owner, "sealed": self._state == SEALED, "final_save": final_save,
-                "abandoned": abandoned, "pending": len(self._items),
+                "abandoned": abandoned, "pending": len(self._items), "unadmitted": self._q.qsize(),
                 "not_durable": sum(1 for it in self._items if not it.durable),
                 "held": sum(1 for it in self._items if it.held), "load_refused": self.load_refused,
                 "unresolved": unresolved, "not_recorded_durably": sorted(self.marker_unsaved),
-                "refused": refused, "owed_notices": self._notice_docs()}
+                "refused": refused, "owed_notices": self._notice_docs(), "route_changed": self._route_changed}
 
     def _abandon(self, fut: asyncio.Future[Any]) -> None:
         """Cancel and never await; keep it referenced until done; its result is discarded."""
@@ -1675,7 +1689,7 @@ class IncidentDelivery:
                     if sent and loop.time() - t0 + need > budget:
                         break                           # no room for its sinks + cleanup: next pass
                     for i, (sink, route) in enumerate(todo):
-                        if not self._open() or not self._live(item):
+                        if not self._open() or self._route_changed or not self._live(item):
                             break                       # the pass ends (the fence is in the child)
                         if not self._eligible(route):
                             continue
@@ -1698,24 +1712,26 @@ class IncidentDelivery:
         return delivered
 
     def _live(self, item: IncidentItem) -> bool:
-        """THE choke point before every transport and retirement: a page's stamp vs the current
-        names + epoch (Risk on B12 (4)); a match again resumes it (the ROUTE cause stays). An
-        owed notice is a fixed-text diagnostic that goes to the current routes by design (never
-        stamped)."""
         if item.notice is not None:
             return self._notices.get(item.notice) is item
-        if not any(x is item for x in self._items):
-            return False
-        try:
-            held = item.stamp != self._stamp_now()
-        except Exception:  # noqa: BLE001 - the routes cannot be read: unknown = held
-            held = True
-        if held and not item.held:
-            logger.error("Incident page %s HELD unresolved: the alert route names or ALERT_ROUTE_EPOCH changed "
-                         "since it was queued; not sent", item.event.key)
-            self._cause_on(DEGRADED_ROUTE)
-        item.held = held
-        return not held
+        return any(x is item for x in self._items) and not item.held
+
+    def _wire_ok(self) -> bool:
+        """Lead R-N6 (Risk on B13 (1)/(2)): route configuration is PROCESS-IMMUTABLE. THE one
+        compare of the claim-time stamp with the live stamp, at the child's transport admission
+        only; a mismatch is LATCHED (a revert never resumes): nothing more is sent by this
+        process, pages and owed notices alike (no ACK, no retirement, all pending), until a
+        restart re-checks every page at load and owed notices take that start's routes."""
+        if not self._route_changed:
+            try:
+                self._route_changed = self._stamp_now() != self._claim_stamp
+            except Exception:  # noqa: BLE001 - unreadable = changed
+                self._route_changed = True
+            if self._route_changed:
+                logger.error("Incident page delivery: the alert route names or ALERT_ROUTE_EPOCH changed in this "
+                             "process; nothing more is sent: a restart is required")
+                self._cause_on(DEGRADED_ROUTE)
+        return not self._route_changed
 
     def _retire(self, item: IncidentItem) -> None:
         self._dirty = True
@@ -1837,7 +1853,7 @@ class IncidentDelivery:
         """Lead R-N1 item 1 (B12): THE fence: the state check and the transport call are one
         synchronous step of the child (no await between them). A send already past this step
         is on the wire: reported as unresolved / abandoned, never as fenced."""
-        if not self._open():
+        if not self._open() or not self._wire_ok():
             if inspect.iscoroutine(coro):
                 coro.close()
             raise _Fenced

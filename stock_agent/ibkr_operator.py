@@ -853,6 +853,13 @@ def _incident_problem(rep: Any) -> str | None:
                      "not sent")
     if rep.get("abandoned"):
         parts.append("the incident delivery task was abandoned at stop (delivery unverified)")
+    elif rep.get("owner") and rep.get("abandoned") is None:
+        parts.append("whether the incident delivery task was abandoned at stop is unknown (delivery unverified)")
+    if rep.get("route_changed"):
+        parts.append("the alert route configuration changed in this process: nothing more was sent; a restart "
+                     "is required")
+    if rep.get("unadmitted"):
+        parts.append(f"{rep['unadmitted']} handed-over incident entr(ies) not admitted at stop; not delivered")
     if rep.get("owner") and rep.get("final_save") is not True:
         parts.append("the final incident store save FAILED: pending incident pages are not durable")
     if rep.get("not_recorded_durably"):
@@ -929,8 +936,10 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
                     await incidents.drain_scoped()
             await _step("incident pass", scoped, failed, cut)
             rep = await _step("incident seal", lambda: incidents.stop(), failed, cut)
+            if not isinstance(rep, dict):       # risk on B13 (4): a seal that ran keeps ITS one report
+                rep = await _step("incident report", lambda: incidents.stop_report, failed, cut)
             if not isinstance(rep, dict):
-                rep = {"owner": True, "final_save": False, "pending": None}
+                rep = {"owner": True, "final_save": False, "pending": None, "abandoned": None}
             box["incident_delivery"] = rep
             # risk on B12 (1): a store rejected at load = the count is unknown (None), never a number
             pending_incidents = rep.get("pending") if isinstance(rep.get("pending"), int) \
@@ -945,10 +954,13 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
         box["alerts_pending"] = (None if pending_incidents is None or not isinstance(outbox, int)
                                  else outbox + pending_incidents)
         await _step("sink close", lambda: _close_sinks(alerts), failed, cut)
+        abandoned = None if "incident lookup" in failed else False      # unknown is None, never False
+        if rep is not None:
+            abandoned = rep.get("abandoned") if isinstance(rep.get("abandoned"), bool) else None
         box["facts"] = {"state_change": {0: "done"}.get(state["code"], "not done" if state["code"] is not None
                                                        else "unknown"),
                         "notification": notification, "durability": durability,
-                        "abandoned": bool(rep and rep.get("abandoned")), "cleanup_failed": failed}
+                        "abandoned": abandoned, "cleanup_failed": failed}
         if cut:
             raise asyncio.CancelledError()      # risk on B12 (1): propagated AFTER the seal and report
 

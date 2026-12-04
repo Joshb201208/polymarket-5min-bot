@@ -214,7 +214,7 @@ def test_b11_risk1_the_same_page_with_a_different_mirror_flag_is_never_suppresse
 
 
 def test_b11_risk1_a_disabled_required_telegram_never_retires_the_item(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_NO_SINK, DEGRADED_ROUTE
+    from stock_agent.incident_delivery import DEGRADED_NO_SINK
     from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Clock, _Sink, _Tg
     d, tg, clock = _Sink([True]), _Tg([False]), _Clock()
     svc = _r1_svc(tmp_path, d, tg, clock)
@@ -226,8 +226,7 @@ def test_b11_risk1_a_disabled_required_telegram_never_retires_the_item(tmp_path)
     n = len(tg.calls)
     _drain(svc)
     assert svc.incidents.items == [it] and len(tg.calls) == n      # owed, never sent, never retired
-    # risk on B12 (4): the in-process route change is caught at the choke point: HELD
-    assert it.held is True and DEGRADED_ROUTE in svc.incidents.causes
+    assert DEGRADED_NO_SINK in svc.incidents.causes
     tg.enabled, tg.results = True, [True]
     clock.advance(16)                                   # past the route's 15 s backoff
     _drain(svc)
@@ -236,7 +235,7 @@ def test_b11_risk1_a_disabled_required_telegram_never_retires_the_item(tmp_path)
 
 
 def test_b11_risk1_a_removed_required_discord_route_never_retires_the_item(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_ROUTE
+    from stock_agent.incident_delivery import DEGRADED_NO_SINK
     from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Sink, _Tg
     d, tg = _Sink([False]), _Tg([True])
     svc = _r1_svc(tmp_path, d, tg)
@@ -247,9 +246,7 @@ def test_b11_risk1_a_removed_required_discord_route_never_retires_the_item(tmp_p
     n = len(d.calls)
     d.token = ""                                       # Discord unconfigured after the failure
     _drain(svc)
-    # risk on B12 (4): the in-process route change is caught at the choke point: HELD, never sent
-    assert svc.incidents.items == [it] and it.held is True and len(d.calls) == n
-    assert DEGRADED_ROUTE in svc.incidents.causes
+    assert svc.incidents.items == [it] and len(d.calls) == n and DEGRADED_NO_SINK in svc.incidents.causes
 
 
 @pytest.mark.parametrize("change", ["telegram_off", "discord_off"])
