@@ -252,13 +252,19 @@ def _safe_reason(why: str) -> str:
     return _LONG_NUMBER_RE.sub("[n]", redact_text(str(why)))
 
 
-def _page_safe(why: str, limit: int = 300) -> str:
+_PAGE_REDACTED = "[redacted]"
+_HELD_DEFAULT = "the write interlock is held"
+
+
+def _page_safe(why: str, limit: int = 300, default: str = _PAGE_REDACTED) -> str:
     """Security S-B2-1: defence in depth for the latch text (pages, status, the record):
     _safe_reason plus filesystem paths and permId / orderId / execId tokens removed.
     Security S-B3-1a: applied to the REASON, never the whole multi-sentence template
-    (``limit`` bounds the reason only)."""
-    from stock_agent.logging_setup import page_safe_text
-    return page_safe_text(why, limit)
+    (``limit`` bounds the reason only). Risk 3 / S-B6-3 on B6: never blank: a reason the
+    filter empties (or an empty one) is the site's controlled ``default``."""
+    from stock_agent.logging_setup import PAGE_WITHHELD, page_safe_text
+    out = page_safe_text(why, limit)
+    return out if out.strip() and out != PAGE_WITHHELD else default
 
 
 # security S-B3-1a: a composed hold reason (the original hold + the post-probe hold) may
@@ -577,6 +583,9 @@ class IbkrClient:
         # probe's one stop (lane entry refused, or the stop sink refused with its durable
         # sink_refused line written); never inferred from a missing journal line
         self._probe_stop_no_handoff: dict[str, Any] | None = None
+        # risk on B6 (1): the probe BUY's own pre-transport journal line, exactly as this
+        # process wrote it (recorded in memory only after the durable append)
+        self._probe_buy_row: dict[str, Any] | None = None
         self._probe_stop_attempt: str | None = None      # risk on 3721d2e (6): per lane opening
         self._probe_stop_entered = False     # unit P: the one initial stop entered the adapter
         self._probe_stop_grant: Decimal | None = None   # risk (6): the engine's exact stop price
@@ -698,14 +707,14 @@ class IbkrClient:
         rec, why = wil.read_record(path)
         # security S-B3-1a: the record's error / stored hold text is disk-sourced: page-safe
         # before it reaches the in-process hold, a page or a provisioned record
-        why = None if why is None else _page_safe(why)
+        why = None if why is None else _page_safe(why, default=_HELD_DEFAULT)
         post_probe = self._durable_post_probe(rec)       # risk on 335cbf1 (1): survives a restart
         held_now = False
         if post_probe is not None:
             held_now = True
             if rec is not None:                  # the original hold reason, kept in the page
                 why = None if rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING) else \
-                    _page_safe(wil.read_state(path)[1] or "the write interlock is held")
+                    _page_safe(wil.read_state(path)[1] or _HELD_DEFAULT, default=_HELD_DEFAULT)
             try:
                 if rec is None:                  # risk on 3179d2b (7): a provisioned record carries it too
                     wil.provision_held(path, why=f"{why}; {post_probe}"[:300], post_probe=True)
@@ -732,10 +741,12 @@ class IbkrClient:
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
         elif rec["state"] in (wil.CLEAN, wil.CLEARED) and (rec.get("proof_started") is not None
                                                             or self._hooks_missing):
-            why = (self._hooks_missing if rec.get("proof_started") is None else
-                   f"an earlier start proof began at {rec.get('proof_started')} and never finished "
-                   "(hard stop): not retryable")
-            why = _page_safe(why)               # security S-B5-2: proof_started is disk-sourced
+            # S-B6-3 (a): the disk-sourced variable is filtered and bounded BEFORE the fixed
+            # template, so a long value can never push the fixed wording out of the cut
+            started = _page_safe(str(rec.get("proof_started")), 40, default="an unreadable time")
+            why = (_page_safe(self._hooks_missing, default="the write hooks are missing")
+                   if rec.get("proof_started") is None else
+                   f"an earlier start proof began at {started} and never finished (hard stop): not retryable")
             try:
                 wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
             except Exception as e:  # noqa: BLE001 - still held in-process; a changed record is never overwritten
@@ -748,7 +759,7 @@ class IbkrClient:
             self._proof_rec = None
             why = "this process re-proves the account and the epoch before any write"
         else:
-            why = _page_safe(wil.read_state(path)[1] or "the write interlock is held")
+            why = _page_safe(wil.read_state(path)[1] or _HELD_DEFAULT, default=_HELD_DEFAULT)
         if self._post_probe_hold is not None:
             why = self._post_probe_hold if why in (None, self._post_probe_hold) else f"{why}; {self._post_probe_hold}"
         if why is not None:
@@ -762,7 +773,7 @@ class IbkrClient:
             frozen = {"entry_freeze_unreadable": f"the entry freeze file is unreadable ({type(e).__name__})"}
         for key, raw in frozen.items():
             # security S-B3-1b: the freeze file may hold ids on disk; status and pages may not
-            reason = _page_safe(raw)
+            reason = _page_safe(raw, default="the durable entry freeze is set")
             self.session.block_entries(key, reason, "IBKR new trades paused (durable freeze)",
                                        f"{reason}. Kept across restarts; an operator clears it with "
                                        "clear-entry-freeze --proof after reconciling.")
@@ -776,7 +787,7 @@ class IbkrClient:
         if isinstance(rec, dict) and rec.get("post_probe"):
             # B2: the record's hold first; the orders-DB evidence (rollback / probe used) is
             # still read and named too, so a post-probe close never hides it
-            out = (f"a durable all-writes hold ({_page_safe(str(rec.get('why') or 'post-probe'), 200)}): every "
+            out = (f"a durable all-writes hold ({_page_safe(str(rec.get('why') or 'post-probe'), 200, default='post-probe')}): every "
                    "write held, own cancels too, for the staffed broker route")
             return out if fence is None else f"{out}; {fence}"
         return fence
@@ -826,7 +837,7 @@ class IbkrClient:
     def _page_interlock(self, why: str) -> None:
         # security S-B3-1a: the reason is page-safe at every caller (paths, ids, amounts);
         # sanitise first, then the post-probe receipt rule
-        why = _page_safe(why, _PAGE_REASON_MAX)
+        why = _page_safe(why, _PAGE_REASON_MAX, default=_HELD_DEFAULT)
         consumed = self._probe_consumed()
         if consumed is not False:
             # lead ruling on B4: once the probe was (or may have been) consumed, only the
@@ -1195,7 +1206,7 @@ class IbkrClient:
     def _hold_after_dispatch(self, why: str) -> None:
         """Risk da1 (1): a cancelled or closed admission after the proof began: durable HELD
         now, synchronously, by CAS on the proof-in-progress record (never a foreign one)."""
-        why = _page_safe(why)                    # security S-B4-3: the record and the hold are page-safe
+        why = _page_safe(why, default="the admission ended after the proof began")  # security S-B4-3
         rec = self._proof_rec or self._bootstrap_pending
         self._bootstrap_pending = None
         self._interlock_armed = False
@@ -1250,12 +1261,12 @@ class IbkrClient:
                 logger.warning("IBKR write interlock: %s re-proved by this process; writes armed", rec["state"])
                 return
             self._interlock_armed = False
-            why = _page_safe(why)                # security S-B4-3: the record and the hold are page-safe
+            why = _page_safe(why, default="admission re-proved")     # security S-B4-3: page-safe
             wil.cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300], prior=rec["state"])
         except Exception as e:  # noqa: BLE001 - stays held
             why = f"{why or 'admission re-proved'}; the interlock write failed or changed ({type(e).__name__})"
             self._interlock_armed = False          # never overwrites a changed / foreign record
-        self._interlock_hold = _page_safe(str(why))
+        self._interlock_hold = _page_safe(str(why), default=_HELD_DEFAULT)
         self._page_interlock(str(why))
 
     async def _admission_transport_failure(self) -> None:
@@ -1268,7 +1279,7 @@ class IbkrClient:
         if rec is None:
             return
         s = self.session
-        reason = _page_safe(str(s.status_reason or ""))     # security S-B3-1a: record, status and page
+        reason = _page_safe(str(s.status_reason or ""), default="not reconciled")     # security S-B3-1a: record, status and page
         # risk da1 (3): positive, typed and phase-tagged only: the session's connect phase
         # raised a known refusal / timeout (connect_failure == "transport") before any
         # evidence. Any other exception, or "returned without a live socket", is not.
@@ -1302,7 +1313,7 @@ class IbkrClient:
                           "stays until a reviewed Stage 2 clear with broker proof")
 
     def _interlock_fault(self, why: str) -> None:
-        why = _page_safe(why)                    # security S3 / S-B3-1a: no ids / paths / amounts on disk or in status
+        why = _page_safe(why, default="the write interlock faulted")  # security S3 / S-B3-1a: no ids / paths / amounts
         self._interlock_hold = self._interlock_hold or why
         path = wil.interlock_path(self.orders)
         if path is None:
@@ -1894,14 +1905,16 @@ class IbkrClient:
                     if why is None and path is not None:
                         # lead on 39a8d78 (A): durable, before the bytes can leave, so an
                         # operator hold can report every frame that may be at IBKR
+                        row = {"kind": "order", "status": "possibly handed (pre-transport; not confirmed)",
+                               "msg": int(mid or 0), "op": cur["op"], "ref": cur.get("ref") or "",
+                               "epoch": (self._fence_rec or {}).get("epoch_id"), "gen": cur["gen"],
+                               "pid": os.getpid(), "at": datetime.now(timezone.utc).isoformat()}
                         try:
-                            wil.record_handed(path, {
-                                "kind": "order", "status": "possibly handed (pre-transport; not confirmed)",
-                                "msg": int(mid or 0), "op": cur["op"], "ref": cur.get("ref") or "",
-                                "epoch": (self._fence_rec or {}).get("epoch_id"), "gen": cur["gen"],
-                                "pid": os.getpid(), "at": datetime.now(timezone.utc).isoformat()})
+                            wil.record_handed(path, row)
                         except Exception as e:  # noqa: BLE001 - not recorded = not sent
                             why = f"the handed-frame journal could not be written ({type(e).__name__})"
+                        else:
+                            self._note_probe_buy_row(cur, row)
                     fin = getattr(cur.get("sink"), "final", None) if why is None else None
                     if fin is not None:
                         # risk on df08ece (1): the pure final clock / generation / mark / age
@@ -2152,7 +2165,7 @@ class IbkrClient:
         all-writes HELD (post_probe when a ticket was ever bound or a probe went out), then
         the page. A failed durable write or a failed page never un-latches."""
         first = self._all_writes_latch is None
-        why = _page_safe(why)                    # security S-B2-1: before it is stored or paged
+        why = _page_safe(why, default="every write latched")   # security S-B2-1: before it is stored or paged
         if first:
             self._all_writes_latch = f"{why}: every write held, own cancels too, for the staffed broker route"
             self._latch_durable = False
@@ -2297,10 +2310,11 @@ class IbkrClient:
     _WITNESS_STAGES = {"lane": ("lane_refused", (0, "submit")), "sink_before_call": ("sink_refused", (0, "submit")),
                        "sink": ("sink_refused", (3, "submit"))}
 
-    # risk on B5 (1): a journal timestamp is possible only after this floor and at most this
-    # far past the wall clock now (a skew allowance); else the line is impossible
+    # risk on B5 (1) / B6 (1): a journal timestamp must be a tz-aware ISO time on or after
+    # this fixed floor. A REJECTION check only, and it reads no clock: evaluating the proof
+    # never depends on when it runs (no wall-clock step can flip it either way). Freshness
+    # and chronology come from the exact rows bound in memory (``_probe_stop_not_handed``).
     _HANDED_AT_FLOOR = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    _HANDED_AT_SKEW = timedelta(minutes=5)
 
     @classmethod
     def _handed_at_ok(cls, v: Any) -> bool:
@@ -2308,11 +2322,17 @@ class IbkrClient:
             return False
         try:
             t = datetime.fromisoformat(v)
-            if t.tzinfo is None:
-                return False
-            return cls._HANDED_AT_FLOOR <= t <= datetime.now(timezone.utc) + cls._HANDED_AT_SKEW
+            return t.tzinfo is not None and t.utcoffset() is not None and t >= cls._HANDED_AT_FLOOR
         except (ValueError, OverflowError, TypeError):
             return False
+
+    def _note_probe_buy_row(self, cur: dict[str, Any], row: dict[str, Any]) -> None:
+        """Risk on B6 (1): keep the probe BUY's own durable line (exact copy) once, after its
+        append succeeded: the placeOrder submit of this process's admitted probe ref."""
+        if (self._probe_buy_row is None and self._probe_sent and cur.get("probe")
+                and self._probe_ref is not None and row.get("ref") == self._probe_ref
+                and (row.get("msg"), row.get("op")) == (3, "submit")):
+            self._probe_buy_row = dict(row)
 
     @classmethod
     def _handed_row_kind(cls, e: Any) -> str | None:
@@ -2379,7 +2399,9 @@ class IbkrClient:
         if self._probe_stop_no_handoff is None and isinstance(row, dict):
             self._probe_stop_no_handoff = {"ref": ref, "stage": stage, "gen": row.get("gen"),
                                            "epoch": row.get("epoch"), "pid": row.get("pid"),
-                                           "attempt": row.get("attempt"), "kind": row.get("kind")}
+                                           "attempt": row.get("attempt"), "kind": row.get("kind"),
+                                           # risk on B6 (1): the exact durable row (its written 'at')
+                                           "row": dict(row)}
 
     def probe_stop_not_handed(self, ref: str) -> bool:
         """Risk on scenario C / 3721d2e (6), B4 (3), B5 (1): True ONLY with a known probe
@@ -2422,22 +2444,40 @@ class IbkrClient:
         st = self._WITNESS_STAGES.get(stage) if type(stage) is str else None
         if st is None or ev.get("kind") != st[0]:
             return False                          # the in-memory evidence's own stage / kind disagree
-        mine = [e for k, e in zip(kinds, entries) if k == "witness" and e["ref"] == stop and e.get("epoch") == epoch]
+        mine = [i for i, (k, e) in enumerate(zip(kinds, entries))
+                if k == "witness" and e["ref"] == stop and e.get("epoch") == epoch]
         if len(mine) != 1:
             return False                          # risk on B5 (1): exactly one, unambiguous
-        w = mine[0]
+        w = entries[mine[0]]
         if not (w["kind"] == st[0] and w["stage"] == stage and w["gen"] == gen and w["pid"] == pid
                 and w["attempt"] == att):
             return False
-        orders = [e for k, e in zip(kinds, entries)
+        # risk on B6 (1): the witness is EXACTLY the row this process appended (its written
+        # timestamp included), not a row that merely fits a window
+        if not isinstance(ev.get("row"), dict) or w != ev["row"]:
+            return False
+        orders = [i for i, (k, e) in enumerate(zip(kinds, entries))
                   if k == "order" and (e.get("epoch") is None or e.get("epoch") == epoch)]
         # risk on B4 (3) / B5 (1): the ONLY relevant order line is the ONE exact own probe
         # BUY: this ref, a place-order submit, this epoch, the probe's generation, this pid
         if len(orders) != 1:
             return False
-        b = orders[0]
-        return (b["ref"] == ref and (b["msg"], b["op"]) == (3, "submit") and b.get("epoch") == epoch
-                and b["gen"] == self._probe_gen and b["pid"] == os.getpid())
+        b = entries[orders[0]]
+        if not (b["ref"] == ref and (b["msg"], b["op"]) == (3, "submit") and b.get("epoch") == epoch
+                and b["gen"] == self._probe_gen and b["pid"] == os.getpid()):
+            return False
+        # risk on B6 (1): the BUY line is EXACTLY the one this process's fence appended before
+        # the transport, and it precedes the witness in the append-only journal (append
+        # order, never a clock comparison)
+        if not (isinstance(self._probe_buy_row, dict) and b == self._probe_buy_row
+                and orders[0] < mine[0]):
+            return False
+        # lead B7 A: the BUY chronology from the two exact written timestamps (buy_at <=
+        # witness_at); a backward clock between them only DOWNGRADES (never a live clock read)
+        try:
+            return datetime.fromisoformat(b["at"]) <= datetime.fromisoformat(w["at"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
 
     def probe_stop_incident(self, ref: str) -> dict[str, Any] | None:
         """Risk on 3721d2e (5): the same-cause identity (ref, lane attempt, generation) of a
@@ -2577,7 +2617,9 @@ class IbkrClient:
                         f"{self.session.connection_generation})")
         # fixed controlled text (generation numbers, an exception type name), then the same
         # page-safety filter as the latch (security S-B2-1; lead on B3)
-        why = _page_safe(f"{why}: every write held for the staffed broker route")
+        # S-B6-3 (b): the variable first, then the fixed suffix (never cut off by a long why)
+        why = _page_safe(why, 200, default="the connection changed after the probe")
+        why = f"{why}: every write held for the staffed broker route"
         self._post_probe_hold = self._interlock_hold = why
         path = wil.interlock_path(self.orders)
         verified = False
@@ -4526,7 +4568,7 @@ class IbkrClient:
     def freeze_entries(self, key: str, reason: str) -> None:
         """The engine's freeze (e.g. a filled probe without a verified stop): new trades
         only; exits, stops and own cancels still go."""
-        safe = _page_safe(reason)                    # security S-B3-1b: the page and status are page-safe
+        safe = _page_safe(reason, default="new trades paused by the engine")   # security S-B3-1b: the page and status are page-safe
         self.session.block_entries(key, safe, "IBKR new trades paused", safe)
         path = wil.freeze_path(self.orders)          # risk (c): survives a restart
         try:

@@ -13,6 +13,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from stock_agent import broker_epoch, close_trust, config as config_helpers, market_move
@@ -22,6 +23,7 @@ from stock_agent.asset_registry import AssetRegistry, SymbolRenameEvent
 from stock_agent.broker_factory import make_broker
 from stock_agent.config import Config, pause_marker_present
 from stock_agent.execution import ExecutionEngine
+from stock_agent.probe_policy import is_incident_page_key
 from stock_agent.fmp_plan import FmpPlanDetector
 from stock_agent.fundamentals_service import UNIVERSE_CATALOGUE, FundamentalsService
 from stock_agent.heartbeat import HeartbeatClient
@@ -358,12 +360,18 @@ class StockAgentScheduler:
             self._shutdown = True
             self._stop_event.set()
 
-    async def _alert(self, severity: str, title: str, body: str, *, key: str | None = None):
+    async def _alert(self, severity: str, title: str, body: str, *, key: str | None = None,
+                     incident: Any = None):
         now = _now_utc()
-        if key and key in self._last_issue and now - self._last_issue[key] < timedelta(minutes=30):
-            return
-        if key:
-            self._last_issue[key] = now
+        # risk on B6 (4): a probe-stop / probe-hold / all-writes-hold page is never throttled
+        # here by key and records no throttle state (the alert service dedupes it by its full
+        # identity, only after an exactly-True delivery)
+        family = is_incident_page_key(key)
+        if not family:
+            if key and key in self._last_issue and now - self._last_issue[key] < timedelta(minutes=30):
+                return
+            if key:
+                self._last_issue[key] = now
         if self.alerts is not None:
             try:
                 routing = {"channel_key": "announcements"} if (
@@ -372,6 +380,8 @@ class StockAgentScheduler:
                 ) else {}
                 if isinstance(self.alerts, AlertService) and key and key.startswith("trusted-close-missed:"):
                     routing["dedupe_window_sec"] = 48 * 3600
+                if isinstance(self.alerts, AlertService) and family:
+                    routing["incident"] = incident
                 result = self.alerts.alert(severity, title, body, key=key, **routing)
                 if inspect.isawaitable(result):
                     async with asyncio.timeout(2):

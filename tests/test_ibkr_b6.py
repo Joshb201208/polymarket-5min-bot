@@ -295,14 +295,14 @@ def test_s1a_a_token_across_a_cut_is_dropped_whole_and_secrets_go_before_the_cap
 
 
 @pytest.mark.parametrize("limit", [300, 40])
-def test_s1a_one_unbroken_over_long_run_comes_out_empty_and_nothing_raises(limit):
+def test_s1a_one_unbroken_over_long_run_is_withheld_and_nothing_raises(limit):
     from stock_agent.logging_setup import page_safe_text
-    assert page_safe_text("A" * 10000, limit) == ""
+    assert page_safe_text("A" * 10000, limit) == "[redacted]"      # B7: never blank
 
     class _Bad:
         def __str__(self):
             raise ValueError("no text")
-    assert page_safe_text(_Bad(), limit) == ""
+    assert page_safe_text(_Bad(), limit) == "[redacted]"
     assert page_safe_text("short reason", limit) == "short reason"        # control
 
 

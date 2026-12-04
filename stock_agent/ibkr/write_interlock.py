@@ -326,11 +326,11 @@ def operator_safe(text: Any, limit: int = 300) -> str:
     """Security S-B3-1c: operator free text before it is persisted (and later paged):
     currency amounts stripped, then the page filter (secrets, account ids, 5+ digit
     numbers, filesystem paths, permId / orderId / execId tokens)."""
-    from stock_agent.logging_setup import page_safe_text
+    from stock_agent.logging_setup import PAGE_WITHHELD, page_safe_text
 
     out = page_safe_text(text, limit)
     # security on B4: a field the filter emptied is never persisted, paged or printed blank
-    return out if out.strip() else OPERATOR_REDACTED
+    return out if out.strip() and out != PAGE_WITHHELD else OPERATOR_REDACTED
 
 
 def _parse_at(v: Any) -> datetime | None:

@@ -17,6 +17,7 @@ Design guarantees:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from zoneinfo import ZoneInfo
 from stock_agent.config import Config, conviction_label, conviction_setting
 from stock_agent.discord_alerts import DiscordReporter
 from stock_agent.logging_setup import redact_text
+from stock_agent.probe_policy import PROBE_PAGE_KEY_PREFIXES, is_incident_page_key
 from stock_agent.telegram_alerts import TelegramReporter, _escape_html
 
 logger = logging.getLogger(__name__)
@@ -201,6 +203,10 @@ class OutboxItem:
     last_error: str | None = None
     discord_done: bool = False
     telegram_done: bool = False
+    # risk on B6 (4): the full identity of a probe / hold incident page (in memory only: an
+    # item re-loaded from disk carries none, so its delivery never suppresses a later page)
+    incident_identity: str | None = None
+    page_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +523,7 @@ class AlertService:
         embeds: list[dict[str, Any]] | None = None,
         resolved: bool = False,
         mirror_telegram: bool | None = None,
+        incident: Any = None,
     ) -> bool:
         """Queue an alert without network I/O. Returns True if queued, False if deduplicated."""
         if dedupe_window_sec is None and dedupe_window is not None:
@@ -526,6 +533,10 @@ class AlertService:
         clean_body = redact_secrets_in_text(body, config=self.config).strip()
         raw_key = key.strip() if isinstance(key, str) and key.strip() else None
         dedup_key = redact_secrets_in_text(raw_key, config=self.config) if raw_key else None
+        if dedup_key and not resolved and is_incident_page_key(dedup_key):
+            return self._incident_page(sev, clean_title, clean_body, dedup_key, incident,
+                                       category=category, channel_key=channel_key, fields=fields,
+                                       embeds=embeds, mirror_telegram=mirror_telegram)
 
         default_channel = "risk" if sev in (Severity.CRITICAL, Severity.WARNING) else "announcements"
         target_channel = channel_key or default_channel
@@ -616,6 +627,64 @@ class AlertService:
         )
         self.outbox.append(OutboxItem(event=event, next_attempt_at=now))
         self._prune_active_keys(now)
+        self._save()
+        self._record_journal(event)
+        return True
+
+    def _incident_identity(self, sev: Severity, title: str, body: str, key: str, incident: Any) -> str | None:
+        """Risk on B6 (4): the full identity of a probe / hold page, or None (unknown: never
+        suppressed). An engine probe page needs the engine's own incident identity (ref,
+        attempt, generation, epoch, typed cause, durable status, mark, facts); a session hold
+        page is identified by its exact key, title and body."""
+        if incident is None and key.startswith(PROBE_PAGE_KEY_PREFIXES):
+            return None
+        try:
+            blob = json.dumps({"key": key, "severity": sev.value, "title": title, "body": body,
+                               "incident": incident}, sort_keys=True, default=repr)
+        except Exception:  # noqa: BLE001 - not renderable = unknown
+            return None
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def _incident_page(self, sev: Severity, title: str, body: str, key: str, incident: Any, *,
+                       category: AlertCategory, channel_key: str | None,
+                       fields: Sequence[tuple[str, str, bool]] | None, embeds: list[dict[str, Any]] | None,
+                       mirror_telegram: bool | None) -> bool:
+        """Risk on B6 (4) / lead ruling, probe-stop / probe-hold / all-writes-hold keys ONLY:
+        no key-only cooldown and no throttle state before delivery. Suppressed only when the
+        same full identity was already DELIVERED with an exactly-True ack (recorded in
+        ``flush``). An identical page still queued (unsent or retrying with backoff) is not
+        queued twice: the queued one reaches the sink, so the repeats stay bounded."""
+        ident = self._incident_identity(sev, title, body, key, incident)
+        page = hashlib.sha256(json.dumps([key, sev.value, title, body]).encode("utf-8")).hexdigest()
+        acked = self.__dict__.setdefault("_incident_acked", {})
+        sent = self.__dict__.setdefault("_incident_page_sent", {})
+        now = self._clock()
+        last = sent.get(key)
+        # tester T3: an UNKNOWN-identity page whose exact text was already delivered (True) is
+        # re-sent at most once per critical remind interval: a bound, never a tight loop
+        same_text_recent = (ident is None and last is not None and last[0] == page
+                            and (now - last[1]).total_seconds() < self.critical_remind_sec)
+        if (ident is not None and acked.get(key) == ident) or same_text_recent:
+            self._record_journal(AlertEvent(event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=now, severity=sev,
+                                            title=title, body=body, key=key, category=category),
+                                 suppressed=True)
+            return False
+        for it in self.outbox:
+            if (it.event.key == key and not it.event.resolved and it.event.body == body
+                    and it.event.title == title and it.event.severity == sev
+                    and it.incident_identity == ident):
+                return False                      # the same page is queued: it is delivered once
+        if not self._make_room_for(sev):
+            self._save()
+            return False
+        default_channel = "risk" if sev in (Severity.CRITICAL, Severity.WARNING) else "announcements"
+        event = AlertEvent(
+            event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=now, severity=sev, title=title, body=body,
+            key=key, category=category, channel_key=channel_key or default_channel,
+            fields=[(redact_secrets_in_text(n, config=self.config), redact_secrets_in_text(v, config=self.config),
+                     bool(inl)) for n, v, inl in (fields or [])],
+            embeds=_redact_structure(list(embeds or []), config=self.config), mirror_telegram=mirror_telegram)
+        self.outbox.append(OutboxItem(event=event, next_attempt_at=now, incident_identity=ident, page_digest=page))
         self._save()
         self._record_journal(event)
         return True
@@ -855,6 +924,25 @@ class AlertService:
                         remove_ids.add(ev.event_id)
                         delivered_count += 1
                         changed = True
+                        # risk on B6 (4): an incident page's identity is remembered only
+                        # once a sink acknowledged it with exactly True
+                        acked_true = ((has_discord and item.discord_done is True)
+                                      or (want_telegram and item.telegram_done is True))
+                        if ev.key and acked_true and item.incident_identity is not None:
+                            self.__dict__.setdefault("_incident_acked", {})[ev.key] = item.incident_identity
+                        if ev.key and acked_true and item.page_digest is not None:
+                            self.__dict__.setdefault("_incident_page_sent", {})[ev.key] = (item.page_digest,
+                                                                                            self._clock())
+            except Exception:
+                # risk on B6 (4) / tester T3: a sink that RAISES on an incident page backs off
+                # like a False delivery (bounded, no tight loop); the error propagates as before
+                if is_incident_page_key(ev.key):
+                    item.attempts += 1
+                    item.last_error = "sink_raised"
+                    item.next_attempt_at = self._clock() + timedelta(
+                        seconds=min(15 * (2 ** max(0, item.attempts - 1)), 900))
+                    self._save()
+                raise
             finally:
                 self._in_flight_ids.discard(ev.event_id)
 

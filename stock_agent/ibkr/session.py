@@ -421,9 +421,14 @@ class IbkrSession:
         return st
 
     def _say(self, level: str, title: str, body: str, key: str) -> None:
-        if key in self._marker_alerted:
-            return
-        self._marker_alerted.add(key)
+        from stock_agent.probe_policy import HOLD_PAGE_KEYS
+        # risk on B6 (4): an all-writes-hold page is never suppressed here by key (the alert
+        # service dedupes it only after an exactly-True delivery of the same page); each
+        # call is one hold transition, so the repeats stay bounded
+        if key not in HOLD_PAGE_KEYS:
+            if key in self._marker_alerted:
+                return
+            self._marker_alerted.add(key)
         from stock_agent.logging_setup import redact_text      # security S-E2: scrub before log + alert
 
         acct = (self.settings.account,) if getattr(self.settings, "account", None) else ()

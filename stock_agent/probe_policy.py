@@ -79,6 +79,23 @@ def probe_q7b_page(*, durable_verified: bool, buy_verified: bool, stop: str, obs
 # Stage 1: automatic probe settlement does not exist (neither created nor consumed).
 PROBE_SETTLEMENT_ENABLED = False
 
+# risk on B6 (4) / lead ruling: the probe-stop / probe-hold / all-writes-hold page family.
+# For these keys ONLY, no layer suppresses by key: the alert service suppresses a page only
+# when the same full identity was earlier DELIVERED with an exactly-True ack, and no
+# throttle state is recorded before that ack. Every other alert keeps its own throttle.
+PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:")
+HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock"})
+SESSION_KEY_PREFIX = "ibkr:"          # the IBKR session prefixes its own page keys
+
+
+def is_incident_page_key(key: object) -> bool:
+    """True for a probe-stop / probe-hold / all-writes-hold page key (engine or session form)."""
+    if type(key) is not str:
+        return False
+    if key.startswith(PROBE_PAGE_KEY_PREFIXES):
+        return True
+    return (key[len(SESSION_KEY_PREFIX):] if key.startswith(SESSION_KEY_PREFIX) else key) in HOLD_PAGE_KEYS
+
 
 def probe_stop_cid(ref: str) -> str:
     """Unit P: the one client order id the probe's bound fill-protection lane may use for

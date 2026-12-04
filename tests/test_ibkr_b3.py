@@ -978,12 +978,14 @@ def _adapter_c(tmp_path, how, tamper=None):
             n = len(ib.placed)
             # the probe BUY's own possibly-handed line, as the fence writes it (this fixture
             # fills the BUY without the fenced journal)
-            wil.record_handed(wil.interlock_path(c.orders), {
+            buy = {
                 # B5 (risk on B4 (3)): exactly as the fence writes it: placeOrder (msg 3), the
                 # probe's own generation, this process
                 "kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 3,
                 "op": "submit", "ref": c._probe_ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
-                "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-01T15:00:00+00:00"})
+                "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-01T15:00:00+00:00"}
+            wil.record_handed(wil.interlock_path(c.orders), buy)
+            c._probe_buy_row = dict(buy)       # B7: the in-memory copy the fence keeps after the append
             if how == "lane":
                 b["gen"] = (b["gen"] or 0) + 1
                 with pytest.raises(BrokerError, match="not bound"):
@@ -1269,6 +1271,7 @@ def test_c_the_real_socket_sink_refusal_records_no_handoff_only_when_durable(tmp
                    "op": "submit", "ref": ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
                    "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-01T15:00:00+00:00"}
             wil.record_handed(path, buy)
+            c._probe_buy_row = dict(buy)       # B7: the in-memory copy the fence keeps after the append
             k, o = _rs_k(lib), _rs_o(lib, orderRef=probe_stop_cid(ref))
             with pytest.raises(BrokerError, match="not sent") as ei:
                 c._send_fenced("submit", c.ib.placeOrder, k, o, token=c._order_token(k, o), probe_stop=True,

@@ -139,12 +139,30 @@ def _reason_of(e: BaseException) -> str:
     return type(e).__name__
 
 
+# risk on B6 (4): the full incident identity of the probe page being sent, handed to an
+# alert sink that accepts ``incident=`` (the production Scheduler path); unset = none
+_PAGE_INCIDENT: contextvars.ContextVar[Any] = contextvars.ContextVar("probe_page_incident", default=None)
+
+
+def _accepts_incident(fn: Any) -> bool:
+    try:
+        ps = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "incident" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD) for p in ps)
+
+
 def _page_reason(e: BaseException) -> str:
     """Security S-B3-1d: the only exception text an alert page interpolates: _reason_of
     (controlled text or the type name; raw detail to the server-only log), then the page
     filter (paths, orderId / permId / execId tokens, 5+ digit numbers, account ids)."""
-    from stock_agent.logging_setup import page_safe_text
-    return page_safe_text(_reason_of(e))
+    from stock_agent.logging_setup import PAGE_WITHHELD, page_safe_text
+    out = page_safe_text(_reason_of(e))
+    if out.strip() and out != PAGE_WITHHELD:
+        return out
+    # risk on B6 (3): never an empty (or withheld-only) body: the exception class name
+    name = page_safe_text(type(e).__name__, 80)
+    return name if name.strip() and name != PAGE_WITHHELD else PAGE_WITHHELD
 
 
 class _ProbeFillContradiction(ExecutionError):
@@ -253,7 +271,11 @@ class ExecutionEngine:
         if self._alert_fn is None:
             return False
         try:
-            r = self._alert_fn(severity, title, body, key=key)
+            inc = _PAGE_INCIDENT.get()
+            if inc is not None and _accepts_incident(self._alert_fn):
+                r = self._alert_fn(severity, title, body, key=key, incident=inc)
+            else:
+                r = self._alert_fn(severity, title, body, key=key)
             if inspect.isawaitable(r):
                 r = await r
         except Exception:  # an alert failure must not stop order handling
@@ -1340,10 +1362,14 @@ class ExecutionEngine:
         observed = self._probe_stop_observed(ref)
         dur = self._durable_observation()      # risk on B5 (2): ONE snapshot keys and renders
         inc = self._stop_incident(ref, cause, (verified, PROBE_STOP_UNVERIFIED, observed), durable=dur)
-        ok = await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
-                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED, observed=observed,
-                                             durable=dur),
-                              key=f"probe-lane:{ref}")
+        tok = _PAGE_INCIDENT.set(inc)          # risk on B6 (4): the identity end to end
+        try:
+            ok = await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
+                                  self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED, observed=observed,
+                                                 durable=dur),
+                                  key=f"probe-lane:{ref}")
+        finally:
+            _PAGE_INCIDENT.reset(tok)
         if ok and inc is not None:
             self._paged_incidents()[ref] = inc
 
@@ -1384,6 +1410,20 @@ class ExecutionEngine:
                 and why.attempt == prior["attempt"] and why.gen == prior["gen"]
                 and why.epoch is not None and why.epoch == prior["epoch"]
                 and why.mark is not None and why.mark == prior["mark"])
+
+    def _reproof_identity(self, ref: str, why: Any, prior: dict[str, Any] | None, facts: tuple[Any, ...], *,
+                          durable: bool | None) -> dict[str, Any] | None:
+        """Risk on B6 (4): the full identity of a re-proof page (the attributable incident plus
+        the typed result's own ref / attempt / generation / epoch / mark), or None (unknown:
+        never suppressed downstream)."""
+        if not isinstance(why, StopNotListed):
+            return None
+        cause = prior.get("cause", "") if isinstance(prior, dict) else ""
+        inc = self._stop_incident(ref, cause, facts, durable=durable)
+        if inc is None or why.ref != ref or why.epoch is None or why.mark is None:
+            return None
+        return {**inc, "result": {"ref": why.ref, "attempt": why.attempt, "gen": why.gen,
+                                  "epoch": why.epoch, "mark": why.mark, "text": str(why)}}
 
     def _probe_epoch_locked(self) -> bool:
         """Risk q7b oracle (B2): from the moment a probe BUY frame may have been handed (the
@@ -1475,7 +1515,11 @@ class ExecutionEngine:
             paged[key] = prior
             logger.critical("IBKR probe %s: %s; the same acknowledged incident was already paged", ref, cause)
             return
-        ok = await self.alert("critical", f"{symbol}: IBKR probe incident", body, key=key)
+        tok = _PAGE_INCIDENT.set(ident)        # risk on B6 (4): the identity end to end
+        try:
+            ok = await self.alert("critical", f"{symbol}: IBKR probe incident", body, key=key)
+        finally:
+            _PAGE_INCIDENT.reset(tok)
         if ok and ident is not None:
             paged[key] = ident
 
@@ -1493,11 +1537,12 @@ class ExecutionEngine:
 
     def _durable_observation(self) -> bool | None:
         """Risk on B5 (2): the typed durability observation: exact True, exact False, or None
-        (unknown: no such method, it raised, or it returned anything but a bool)."""
-        dv = getattr(self.broker, "durable_hold_verified", None)
-        if not callable(dv):
-            return None
+        (unknown: no such method, it raised, or it returned anything but a bool). Risk on B6
+        (2): the attribute lookup itself (an adapter property may raise) is inside the guard."""
         try:
+            dv = getattr(self.broker, "durable_hold_verified", None)
+            if not callable(dv):
+                return None
             v = dv()
         except Exception:  # noqa: BLE001 - unknown
             return None
@@ -1576,11 +1621,16 @@ class ExecutionEngine:
             # generation, cause, durable status) already paged: not a second outward page
             logger.critical("IBKR probe %s: re-proof failed (%s); same incident already paged", ref, why)
             return False
-        await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
-                         f"{symbol}: IBKR probe outcome not verified",
-                         self._q7b_page(buy_verified=buy, stop=PROBE_STOP_UNVERIFIED, observed=observed,
-                                        durable=dur),
-                         key=f"probe-stop:{ref}")
+        tok = _PAGE_INCIDENT.set(self._reproof_identity(ref, why, prior, (buy, PROBE_STOP_UNVERIFIED, observed),
+                                                        durable=dur))
+        try:
+            await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
+                             f"{symbol}: IBKR probe outcome not verified",
+                             self._q7b_page(buy_verified=buy, stop=PROBE_STOP_UNVERIFIED, observed=observed,
+                                            durable=dur),
+                             key=f"probe-stop:{ref}")
+        finally:
+            _PAGE_INCIDENT.reset(tok)
         return False
 
     async def buy(self, intent: OrderIntent) -> ExecResult:
@@ -2511,6 +2561,8 @@ class ExecutionEngine:
         if rep.needs_write:
             from stock_agent.logging_setup import page_safe_text
             ro = page_safe_text(self._read_only_reason())     # security S-B4-1: the page filter
+            from stock_agent.logging_setup import PAGE_WITHHELD
+            ro = ro if ro.strip() and ro != PAGE_WITHHELD else "Order writes are held"
             await self._alert_once(
                 "protect-read-only", "warning", "Stops cannot be changed right now",
                 f"{ro}. Stop changes are due for: {', '.join(sorted(set(rep.needs_write)))}. "

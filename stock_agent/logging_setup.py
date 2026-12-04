@@ -121,9 +121,26 @@ PAGE_PATH_RE = re.compile(r"(?:~|\.{1,2})?(?:/[^\s'\"()\[\]{}<>,;:]+){2,}/?")
 # security S-B4-2 (b): a quoted id value (orderId='4321', permId="8765") is removed too
 # security S-B5-1 (b): also an id after an UNCLOSED quote, after '#' (``orderId=#4321``), or
 # inside (...) / [...]; any length. An already-written placeholder is never re-matched.
-PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution[_ ]?id)s?\b"
-                              r"[\s=:#(]*(?!\[(?:id|n|path|amount|REDACTED)\])(\[)?"
-                              r"(?:'[^']*'|\"[^\"]*\"|['\"]?[\w.\-]+)(?(2)\]?)")
+# security S-B6-2 (lead B7 F): labels perm / order / exec / execution / req joined by a space
+# (NBSP too), hyphen, underscore or camelCase, optional plural; a value must carry a digit
+# (any Unicode digit), so prose ("no permId yet", "order id is missing") is kept; wrappers
+# # ' " ( [ { < and their closers; comma- / slash-joined lists after one label; a quote never
+# spans prose; an existing placeholder is never re-matched (idempotent).
+_ID_TOKEN = r"[#'\"(\[{<]*(?=[\w.\-]*\d)[\w.\-]+['\")\]}>]*"
+PAGE_ID_FIELD_RE = re.compile(r"(?i)\b((?:perm|order|exec|execution|req)[_\-\s]?id)s?\b"
+                              r"(?:[\s=:#]+|(?=[#'\"(\[{<]))(?!\[(?:id|n|path|amount|REDACTED)\])"
+                              + _ID_TOKEN + r"(?:\s*[,/]\s*" + _ID_TOKEN + r")*")
+
+
+def _page_id_sub(m: re.Match[str]) -> str:
+    """``label [id]``; a closer the match did not open (the bracket of the surrounding
+    text, e.g. ``(orderId 4321)``) is put back, so no wrapper is left unbalanced."""
+    tail = m.group(0)[m.end(1) - m.start(0):]
+    closers = [ch for ch in tail if ch in ")]}>"]
+    surplus = len(closers) - sum(tail.count(ch) for ch in "([{<")
+    return f"{m.group(1)} [id]" + ("".join(closers[-surplus:]) if surplus > 0 else "")
+
+
 PAGE_EXEC_ID_RE = re.compile(r"\b[0-9a-f]{4,}(?:\.[0-9a-f]+){2,}\b", re.I)
 # security S-B3-1c: a dollar / currency amount (a balance) never reaches a record or a
 # page (policy P2); stripped before every other filter. S-B4-2 (a): also a prefix
@@ -136,6 +153,10 @@ PAGE_MONEY_RE = re.compile(r"(?i)-?(?:US)?\$\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)
 PAGE_OWN_REF_RE = re.compile(r"\bsa-probe-[0-9a-f]{12}(?:-ps)?\b|\bsa-[0-9a-f]{16}\b")
 
 
+# risk on B6 (3): the fixed text for an input the filter would otherwise empty
+PAGE_WITHHELD = "[redacted]"
+
+
 def _cut_whole(text: str, n: int) -> str:
     """Security S-B5-1 (a): at most ``n`` characters, and a token (a whitespace-free run)
     that straddles the cut is dropped WHOLE, never cut; a single unbroken over-long run
@@ -145,7 +166,9 @@ def _cut_whole(text: str, n: int) -> str:
     head = text[:n]
     if text[n].isspace():
         return head
-    cut = max(head.rfind(ws) for ws in (" ", "\t", "\n", "\r", "\x0b", "\x0c"))
+    # S-B6-1: ONE whitespace definition (str.isspace, NBSP included) in both branches: the
+    # rightmost whitespace index < n
+    cut = next((i for i in range(n - 1, -1, -1) if head[i].isspace()), -1)
     return head[:cut] if cut >= 0 else ""
 
 
@@ -158,18 +181,33 @@ def page_safe_text(text: Any, limit: int = 300) -> str:
     (secrets / account ids, amounts, id fields, exec ids, paths, then long numbers) runs on
     that whole text, and the result is cut to ``limit`` LAST. Both cuts drop a straddling
     token whole (never a partial account id or secret), never inside a ``[..]`` placeholder.
-    Never raises."""
+    Never raises. A non-empty input that would come out blank (one unbroken over-long run,
+    an exception) gives the fixed ``PAGE_WITHHELD`` text, never "" (risk on B6 (3))."""
     try:
-        return _page_safe_text(text, limit)
+        out = _page_safe_text(text, limit)
     except Exception:  # noqa: BLE001 - fail closed: nothing of the input
-        return ""
+        out = ""
+    if out.strip():
+        return out
+    # risk on B6 (3): a non-empty input never comes out blank (a blank hold reason would read
+    # as "not held"; a blank body is a lost page): the fixed placeholder instead
+    try:
+        had = bool(str(text).strip())
+    except Exception:  # noqa: BLE001 - unknown input = non-empty
+        had = True
+    return PAGE_WITHHELD if had else out
 
 
 def _page_safe_text(text: Any, limit: int) -> str:
-    raw = redact_text(str(text).replace("\x00", ""), [], include_config_secrets=True)
-    raw = _cut_whole(raw, max(limit * 4, 4096))
-    out = PAGE_MONEY_RE.sub("[amount]", raw)
-    out = PAGE_ID_FIELD_RE.sub(lambda m: f"{m.group(1)} [id]", out)
+    # S-B6-1: the working text is bounded to raw_cap + 512 (bounded time on any input); the
+    # secret (configured ones too) and money passes run on it BEFORE the whole-token cut at
+    # raw_cap, so an amount whose currency word straddles that cut is redacted whole
+    raw_cap = max(limit * 4, 4096)
+    work = str(text).replace("\x00", "")[:raw_cap + 512]
+    work = redact_text(work, [], include_config_secrets=True)
+    work = PAGE_MONEY_RE.sub("[amount]", work)
+    out = _cut_whole(work, raw_cap)
+    out = PAGE_ID_FIELD_RE.sub(_page_id_sub, out)
     out = PAGE_EXEC_ID_RE.sub("[id]", out)
     out = PAGE_PATH_RE.sub("[path]", out)
     kept: list[str] = []
