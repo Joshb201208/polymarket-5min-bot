@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime
+from typing import Any
 
 import httpx
 
@@ -97,6 +98,52 @@ class TelegramReporter:
         except Exception as e:
             logger.error("Telegram send failed (%s): %s", type(e).__name__, self._redact(str(e)))
             return False
+
+    async def send_incident_message(self, text: str, *, parse_mode: str = "HTML") -> Any:
+        """Lead model M2 (B10): the incident path's typed send (``send_outcome.SinkOutcome``).
+        The same request as ``send_message`` (including the plain-text retry on a 400); it
+        stops at the first chunk that is not delivered (never sends more into a 429) and
+        reports every stated Retry-After (``parameters.retry_after`` AND the ``Retry-After``
+        header). A Telegram flood limit covers the whole bot: scope ``global``.
+        ``send_message`` is unchanged."""
+        from stock_agent.send_outcome import SCOPE_GLOBAL, SinkOutcome, header_seconds
+        if not self.enabled:
+            return SinkOutcome(ok=False, error="telegram_not_configured")
+        client = await self._get_client()
+        url = f"{TELEGRAM_API}/bot{self.token}/sendMessage"
+        for chunk in _split_message(text):
+            payload: dict[str, object] = {"chat_id": self.chat_id, "text": chunk, "disable_web_page_preview": True}
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            try:
+                resp = await client.post(url, json=payload)
+                if resp.status_code == 400 and parse_mode:
+                    fallback = dict(payload)
+                    fallback.pop("parse_mode", None)
+                    resp = await client.post(url, json=fallback)
+            except Exception as e:  # noqa: BLE001 - a transport failure is a non-True outcome
+                logger.error("Telegram incident send failed (%s)", type(e).__name__)
+                return SinkOutcome(ok=False, error=type(e).__name__)
+            code = resp.status_code
+            if code == 429:
+                stated: list[Any] = []
+                try:
+                    body = resp.json()
+                    params = body.get("parameters") if isinstance(body, dict) else None
+                    if isinstance(params, dict) and "retry_after" in params:
+                        stated.append(params["retry_after"])
+                except Exception:  # noqa: BLE001 - no JSON body: the header still counts
+                    pass
+                stated.append(header_seconds(resp.headers.get("Retry-After")))
+                return SinkOutcome(ok=False, status_code=429, retry_after=tuple(stated), scope=SCOPE_GLOBAL,
+                                   error="rate_limited")
+            if code in (401, 403):
+                logger.error("Telegram incident send auth error (%s)", code)
+                return SinkOutcome(ok=False, status_code=code, auth_error=True, error=f"http_{code}")
+            if not 200 <= code < 300:
+                logger.error("Telegram incident send error (%s)", code)
+                return SinkOutcome(ok=False, status_code=code, error=f"http_{code}")
+        return SinkOutcome(ok=True, status_code=200)
 
     async def send_trade_alert(
         self,

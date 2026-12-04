@@ -176,6 +176,23 @@ def _options_recovery_line(scheduler) -> str | None:
     return None
 
 
+def _incident_episode_reset(alerts: Any, key: str) -> None:
+    """Lead M4c (B10): the producer observed its condition clear: end that key's in-process
+    reminder episode now (synchronous, in call order with raises). Never raises into the
+    scheduler; a failed reset force-breaks the episode (the next raise pages in full) and
+    sets a fixed degraded cause. A no-op unless ``alerts`` is an AlertService."""
+    if not isinstance(alerts, AlertService):
+        return
+    try:
+        alerts.incidents.reset_episode(key)
+    except Exception as exc:  # noqa: BLE001 - never silent: fail toward sending
+        logger.error("Incident episode reset for %s failed: %s", key, type(exc).__name__)
+        try:
+            alerts.incidents.reset_failed(key)
+        except Exception:  # noqa: BLE001
+            logger.exception("Incident episode reset fallback failed")
+
+
 class StockAgentScheduler:
     def __init__(self, config: Config | None = None, *, services: SimpleNamespace | None = None):
         self.config = config if config is not None else Config()
@@ -1448,6 +1465,13 @@ class StockAgentScheduler:
             logger.warning("Incident page delivery did not stop cleanly: %s", type(exc).__name__)
 
     def _schedule_notifications(self) -> None:
+        # lead N5 (B10): idempotent (a no-op while the drain task runs; restarts a dead one)
+        start = getattr(self.alerts, "start_incident_delivery", None) if isinstance(self.alerts, AlertService) else None
+        if start is not None:
+            try:
+                start()
+            except Exception as exc:  # noqa: BLE001 - visible; ordinary alerts unaffected
+                logger.error("Incident page delivery did not start: %s", type(exc).__name__)
         if self._telemetry_task is not None:
             if not self._telemetry_task.done():
                 return
@@ -2109,6 +2133,7 @@ class StockAgentScheduler:
                                   f"entries are paused. {PROBE_STOP_UNVERIFIED}",
                                   key="ibkr-probe-monitor-down")
             return
+        _incident_episode_reset(getattr(self, "alerts", None), "ibkr-probe-monitor-down")   # lead M4c: observed clear (up)
         mark_fn = getattr(self.broker, "probe_event_mark", None)
         try:
             mark = mark_fn() if callable(mark_fn) else None
@@ -2142,6 +2167,8 @@ class StockAgentScheduler:
                               "The read-only probe stop check did not complete. New entries are paused. "
                               f"{PROBE_STOP_UNVERIFIED}",
                               key="ibkr-probe-monitor")
+        else:
+            _incident_episode_reset(getattr(self, "alerts", None), "ibkr-probe-monitor")    # lead M4c: observed clear (ok)
 
     def _probe_monitor_invalidate(self, why: str) -> None:
         """Risk on 335cbf1 (3): a re-check that timed out, was cancelled or went stale revokes
@@ -2502,6 +2529,8 @@ class StockAgentScheduler:
             await self._alert("critical", "IBKR probe stop check failed",
                               f"The probe stop check did not complete. New entries stay blocked. "
                               f"{PROBE_STOP_UNVERIFIED}", key="ibkr-probe-recheck")
+        else:
+            _incident_episode_reset(getattr(self, "alerts", None), "ibkr-probe-recheck")    # lead M4c: observed clear (ok)
         await self._maybe_send_probe()
         try:
             async with asyncio.timeout(8):
@@ -3505,8 +3534,20 @@ class StockAgentScheduler:
             for task in pending_alerts:
                 task.cancel()
 
-        await self._cleanup_incident_delivery()
         seen = set()
+        # lead N5 / N5b (4) (B10): the broker closes FIRST, so no session worker can hand over
+        # an incident page after the drain's final save; then the drain stops and saves
+        broker = getattr(self, "broker", None)
+        if broker is not None:
+            seen.add(id(broker))
+            close = getattr(broker, "aclose", None) or getattr(broker, "close", None)
+            if close is not None:
+                try:
+                    async with asyncio.timeout(1):
+                        await close()
+                except Exception:
+                    logger.warning("Service resource did not close: %s", "broker")
+        await self._cleanup_incident_delivery()
         dynamic = (
             "telegram", "discord", "macro", "alerts", "prices", "news", "llm", "broker",
             "_desk_provider", "http", "heartbeat",

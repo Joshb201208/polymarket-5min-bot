@@ -377,6 +377,15 @@ def _sched(svc):
     return s
 
 
+def _persist(svc):
+    """B10 lead N5b (4): with no loop attached an admission is in memory only; start() saves
+    every not-yet-durable item first (then the drain is stopped again)."""
+    async def go():
+        svc.start_incident_delivery()
+        await svc.stop_incident_delivery()
+    run(go())
+
+
 async def _flush(svc):
     """B9: the ordinary flush, then one pass of the dedicated incident drain."""
     try:
@@ -415,7 +424,7 @@ def test_b7_4_a_false_first_delivery_then_a_changed_body_reaches_the_sink(world,
     assert len(sink.calls) == 1                         # delivered False
     eng.broker.durable_hold_verified = lambda: True      # the body changes (durable verified)
     _hold_page(eng)
-    clock.advance(1)
+    clock.advance(16)              # B10 M1: the Discord sink's own 15 s backoff is shared by its items
     run(_flush(svc))
     assert len(sink.calls) == 2 and sink.calls[1] != sink.calls[0], sink.calls
     clock.advance(3600)
@@ -507,14 +516,18 @@ def test_b7_4_session_hold_pages_end_to_end(tmp_path, key):
     ss._say("critical", "IBKR: every write held", "held; durable HOLD not verified", key)
     run(_flush(svc))                                      # delivered False
     ss._say("critical", "IBKR: every write held", "held; durable HOLD verified", key)   # changed
-    clock.advance(1)
+    clock.advance(16)              # B10 M1: the Discord sink's own 15 s backoff is shared by its items
     run(_flush(svc))
     assert sink.calls[-1].endswith("durable HOLD verified"), sink.calls
-    for _ in range(5):                                    # identical after its True ack: once
+    # B10 lead M4c-D / M4d: a session page is outside the closed reminder inventory, so each
+    # raise is one transition and one item (the session raises once per transition; see the
+    # B10 report for the counts): five identical raises are five pages, never more
+    for _ in range(5):
         ss._say("critical", "IBKR: every write held", "held; durable HOLD verified", key)
         clock.advance(1)
         run(_flush(svc))
-    assert sink.calls.count("held; durable HOLD verified") == 1, sink.calls
+    assert sink.calls.count("held; durable HOLD verified") == 6, sink.calls
+    assert svc.incidents.items == []
     assert key not in ss._marker_alerted
 
 
@@ -847,14 +860,22 @@ def test_b8_d3_a_raising_family_page_does_not_stop_the_pass(tmp_path):
     run(s._alert("critical", "IBKR: every write held", "second page", key="ibkr:all-writes-held"))
     run(s._alert("warning", "Something else", "third page", key="other-warning"))
     run(_flush(svc))                                       # never stops the pass
-    assert "second page" in sink.calls and "third page" in sink.calls, sink.calls
+    # B10 M1: the raise backs off the shared discord:risk route, so the second family page (same
+    # route) waits for it; the ordinary page is never blocked
+    assert "third page" in sink.calls and "second page" not in sink.calls, sink.calls
+    assert svc.incidents._sinks_state["discord:risk"].attempts == 1               # backing off, in memory
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
+    assert sorted(it["key"] for it in saved["items"]) == sorted([_FKEY, "ibkr:all-writes-held"]), saved
+    assert all("attempts" not in it for it in saved["items"]) and saved["sinks"] == {}, saved   # lead P2
+    clock.advance(16)
+    run(_flush(svc))
+    # drain order (least recently attempted first): the raising page never starves the route
+    assert sink.calls.count("second page") == 1, sink.calls
     left = [it.event.body for it in _all(svc)]
     assert left == ["first page"], left                    # the delivered ones were removed
-    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
-    items = saved if isinstance(saved, list) else saved.get("outbox", saved.get("items", []))
-    assert len(items) == 1 and items[0].get("attempts") == 1, saved      # persisted with backoff
+    n = sink.calls.count("first page")
     run(_flush(svc))
-    assert sink.calls.count("first page") == 1             # backing off: not due again yet
+    assert sink.calls.count("first page") == n             # backing off: not due again yet
 
 
 @pytest.mark.parametrize("bad", [False, None])
@@ -937,7 +958,6 @@ _CALLS = {"_alert", "alert", "_say", "_alert_once", "_queue_ledger_alert", "aler
 _NOT_FAMILY = {
     "probe-failed:X": "known not sent (pre-handoff broker rejection); the ambiguous branch is probe-unknown",
     "probe-ledger:X": "engine probe lifecycle",
-    "probe-missing:X": "engine probe lifecycle",
     "probe-late:X": "client: the probe was recorded but not sent (one-shot record)",
     # risk scope ruling on B9: classified by transition / typed evidence, never by severity or "held"
     "sell-held:X": ("the per-contract own-SELL reservation / entry block, not a Stage-1 probe incident or an "
@@ -1035,10 +1055,12 @@ def test_b8_a_reloaded_queued_hold_page_coalesces_with_an_identical_new_one(tmp_
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     ss = _session(_sched(svc))
     ss._say("critical", "IBKR: every write held", "held body", "all-writes-held")
+    _persist(svc)                          # B10 N5b (4): no loop attached = memory until start saves
     svc2 = _svc2(tmp_path, sink, _NoTg(), clock)            # a restart reloads the outbox
     assert len(_all(svc2)) == 1
     _session(_sched(svc2))._say("critical", "IBKR: every write held", "held body", "all-writes-held")
-    assert len(_all(svc2)) == 1
+    # B10 lead ruling (reload never coalesces): a reloaded item is never proof the new page was seen
+    assert len(_all(svc2)) == 2 and [it.reloaded for it in _all(svc2)] == [True, False]
 
 
 _COMBOS = [("discord", b) for b in (False, None, "raise")] + [("telegram", b) for b in (False, None, "raise")] \
@@ -1084,9 +1106,9 @@ def test_b8_d3_a_raising_telegram_family_page_backs_off_and_never_blocks_the_ord
     run(svc.incidents.drain())
     assert "ordinary page" in sink.calls                   # the ordinary path is untouched
     assert [it.event.body for it in _all(svc)] == ["first page"]
-    assert svc.incidents.items[0].attempts == 1            # backing off, persisted
+    assert svc.incidents._sinks_state["telegram"].attempts == 1   # backing off (B10 P2: in memory)
     saved = json.loads((tmp_path / "alert_incidents.json").read_text())
-    assert saved["items"][0]["attempts"] == 1
+    assert "attempts" not in saved["items"][0] and saved["sinks"] == {}      # B10 P2: never persisted
 
 
 # ================================================================ B8 (risk scoping): the monitor's hold page body
@@ -1404,7 +1426,8 @@ def test_b9_a_hanging_sink_under_the_real_budget_is_a_failed_attempt_and_the_oth
     assert _t.monotonic() - t0 < 8.0                              # inside the scheduler's real budget
     assert len(sink.calls) == 1 and len(tg.calls) == 1, (sink.calls, tg.calls)
     item = [it for it in _all(svc) if it.event.key == _FKEY]
-    assert len(item) == 1 and item[0].attempts == 1               # counted, backing off
+    route = "discord:risk" if which == "discord" else "telegram"
+    assert len(item) == 1 and svc.incidents._sinks_state[route].attempts == 1   # counted, backing off
     run(_scheduler_pass(svc))                                      # not due again yet
     assert len(sink.calls) == 1 and len(tg.calls) == 1
 
@@ -1427,7 +1450,7 @@ def test_b9_a_hanging_item_never_starves_the_next_incident(tmp_path):
     run(s._alert("critical", "IBKR: every write held", "second page", key="ibkr:all-writes-held"))
     for _ in range(2):
         run(_scheduler_pass(svc))
-        clock.advance(1)
+        clock.advance(16)          # B10 M1: the hang backs off the shared discord:risk route (15 s)
     assert sink.calls.count("second page") == 1, sink.calls
     assert [it.event.body for it in _all(svc)] == ["first page"]
 
@@ -1446,10 +1469,12 @@ def test_b9_an_external_cancellation_is_honoured_after_the_housekeeping(tmp_path
             await task
     run(go())
     inc = svc.incidents
-    assert inc.items[0].attempts == 1 and inc.items[0].last_error and "cancelled" in inc.items[0].last_error
-    assert not inc._in_flight and inc._draining is False
+    st = inc._sinks_state["discord:risk"]
+    assert st.attempts == 1 and inc.items[0].last_error and "cancelled" in inc.items[0].last_error
+    assert all(s.child is None or s.child.done() for s in inc._sinks_state.values()) and inc._draining is False
     saved = json.loads((tmp_path / "alert_incidents.json").read_text())
-    assert saved["items"][0]["attempts"] == 1                      # persisted before propagating
+    # persisted before propagating (B10 P2: the backoff itself is in memory only)
+    assert [it["id"] for it in saved["items"]] == [inc.items[0].event.event_id] and not inc._dirty
 
 
 def test_b9_stale_due_snapshot_two_concurrent_passes_send_the_second_item_once(tmp_path):
@@ -1487,11 +1512,12 @@ def test_b9_stale_due_snapshot_two_concurrent_passes_send_the_second_item_once(t
     run(go())
     assert sink.calls.count("second page") == 1, sink.calls
     second = [it for it in _all(svc) if it.event.body == "second page"]
-    assert len(second) == 1 and second[0].attempts == 1
+    assert len(second) == 1 and svc.incidents._sinks_state["discord:risk"].attempts == 1
 
 
 def test_b9_overflow_rejects_the_newest_visibly_with_one_notice_and_no_ack(tmp_path):
-    from stock_agent.incident_delivery import DEGRADED_FULL, DEGRADED_NOTICE_KEY
+    from stock_agent.incident_delivery import (DEGRADED_FULL, DEGRADED_FULL_TEXT, DEGRADED_NOT_RUNNING,
+                                               DEGRADED_NOTICE_KEY)
     clock = _Clock()
     sink = _Out(ok=False, status_code=400, permanent_error=True, error="bad")
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
@@ -1502,8 +1528,12 @@ def test_b9_overflow_rejects_the_newest_visibly_with_one_notice_and_no_ack(tmp_p
     for i in range(3):
         run(s._alert("critical", _FTITLE, f"newer page {i}", key=_FKEY))
     assert [it.event.body for it in svc.incidents.items] == ["first page"]   # the newest rejected
-    assert svc.incidents.state() == {"pending": 1, "degraded": DEGRADED_FULL}
-    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    # B10 lead N7 / P3: a SET of causes; the shown one is the highest priority (no loop is
+    # attached in this test, so NOT_RUNNING outranks FULL)
+    assert svc.incidents.state() == {"pending": 1, "not_durable": 0, "degraded": DEGRADED_NOT_RUNNING}
+    assert DEGRADED_FULL in svc.incidents.causes
+    notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")
+               and it.event.body == DEGRADED_FULL_TEXT]
     assert len(notices) == 1, svc.outbox                                     # ONE fixed notice
     assert not svc.incidents._acked and not svc.incidents._sent             # never an ack
 
@@ -1528,7 +1558,7 @@ def test_b9_no_sink_configured_is_visible_and_never_an_ack(tmp_path):
     svc = _svc2(tmp_path, _NoDiscord([True]), _NoTg(), clock)
     _passes(svc, clock, n=5)
     assert [it.event.key for it in svc.incidents.items] == [_FKEY]
-    assert svc.incidents.degraded == DEGRADED_NO_SINK
+    assert DEGRADED_NO_SINK in svc.incidents.causes        # B10 N7: a set (NOT_RUNNING outranks it here)
     assert not svc.incidents._acked and not svc.incidents._sent
 
 
@@ -1542,11 +1572,12 @@ def test_b9_after_a_restart_a_partial_ack_is_kept_and_only_the_missing_sink_is_s
     svc2 = _svc2(tmp_path, sink2, tg2, clock)                       # restart: same data dir
     assert [it.event.body for it in svc2.incidents.items] == ["one page"]
     assert svc2.incidents.items[0].discord_done is True and not svc2.incidents._acked
-    run(svc2.incidents.drain())                                     # the persisted backoff (15 s) holds
-    assert sink2.calls == [] and tg2.calls == []
-    clock.advance(16)
+    # B10 lead P2: the backoff is in memory only, so a restart retries the missing sink at once
     run(svc2.incidents.drain())
     assert sink2.calls == [] and len(tg2.calls) == 1                # the exactly-True Discord not re-sent
+    clock.advance(16)
+    run(svc2.incidents.drain())
+    assert sink2.calls == [] and len(tg2.calls) == 1
     assert svc2.incidents.items == []
     # changed evidence after a restart is a new page; the identical one coalesces
     run(_sched(svc2)._alert("critical", _FTITLE, "changed page", key=_FKEY))
@@ -1554,24 +1585,46 @@ def test_b9_after_a_restart_a_partial_ack_is_kept_and_only_the_missing_sink_is_s
 
 
 def test_b9_reload_clamps_the_persisted_due_time_to_900_s(tmp_path):
+    # B10 lead N3 / P2: no per-item due time exists any more; the only persisted wait is the
+    # per-sink Retry-After entry. Same boot and 0 <= deadline - now <= wait + 1 s -> the
+    # remaining time; anything else -> the FULL wait from now (never early, never longer).
+    from stock_agent.incident_delivery import DEGRADED_RATE
+    boot = "00000000-0000-0000-0000-00000000b007"
     clock = _Clock()
-    svc = _svc2(tmp_path, _Out(ok=False, status_code=429, retry_after_sec=86400.0, error="x"), _NoTg(), clock)
+    base = clock().timestamp()
+
+    def mono():
+        return clock().timestamp() - base + 1000.0
+
+    def mk(sink, boot_id=boot):
+        s = _svc2(tmp_path, sink, _NoTg(), clock)
+        s.incidents._mono = mono
+        s.incidents._boot = s.incidents._boot_w = boot_id
+        return s
+    svc = mk(_Out(ok=False, status_code=429, retry_after_sec=86400.0, error="x"))
     run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
     run(_flush(svc))
-    now = clock().timestamp()
-    it = svc.incidents.items[0]
-    assert it.due - now <= 900 and it.discord_not_before == now + 86400   # re-evaluated, not sent early
+    sent_at = mono()
+    assert svc.incidents._sinks_state["discord:risk"].rate_at == sent_at + 86400
+    assert DEGRADED_RATE in svc.incidents.causes                   # a > 900 s wait is visible
     path = tmp_path / "alert_incidents.json"
     raw = json.loads(path.read_text())
-    raw["items"][0]["next_due_at"] = "2026-12-31T00:00:00+00:00"           # far ahead: clamped on load
+    assert set(raw) == {"version", "items", "sinks"} and list(raw["sinks"]) == ["discord:risk"]
+    entry = raw["sinks"]["discord:risk"]
+    assert set(entry) == {"boot_id", "mono_deadline_ns", "wait_s", "not_before_at"} and entry["wait_s"] == 86400.0
+    clock.advance(100)
+    svc2 = mk(_Sink([True]))
+    svc2.incidents.items
+    assert svc2.incidents._sinks_state["discord:risk"].rate_at == pytest.approx(sent_at + 86400)   # remaining
+    for tamper in ({"mono_deadline_ns": 10 ** 18}, {"mono_deadline_ns": 0}, {"boot_id": "ffffffff-0000"}):
+        _write_store(path, json.dumps({**raw, "sinks": {"discord:risk": {**entry, **tamper}}}))
+        s3 = mk(_Sink([True]))
+        s3.incidents.items
+        assert s3.incidents._sinks_state["discord:risk"].rate_at == pytest.approx(mono() + 86400), tamper
     _write_store(path, json.dumps(raw))
-    svc2 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
-    assert 0 <= svc2.incidents.items[0].due - now <= 900
-    assert svc2.incidents.items[0].discord_not_before == now + 86400       # the Retry-After survives
-    raw["items"][0]["next_due_at"] = "2026-01-01T00:00:00+00:00"           # in the past: due now
-    _write_store(path, json.dumps(raw))
-    svc3 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
-    assert svc3.incidents.items[0].due == clock().timestamp()
+    s4 = mk(_Sink([True]), boot_id=None)                           # boot unknown: the full wait
+    s4.incidents.items
+    assert s4.incidents._sinks_state["discord:risk"].rate_at == pytest.approx(mono() + 86400)
 
 
 def test_b9_the_fixed_sentences_survive_a_save_and_load_unclipped(tmp_path):
@@ -1586,6 +1639,7 @@ def test_b9_the_fixed_sentences_survive_a_save_and_load_unclipped(tmp_path):
     svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), clock)
     for i, b in enumerate(bodies):
         run(_sched(svc)._alert("critical", _FTITLE, b, key=f"probe-hold:sa-probe-00000000000{i}:0"))
+    _persist(svc)                          # B10 N5b (4): no loop attached = memory until start saves
     svc2 = _svc2(tmp_path, _Sink([True]), _NoTg(), clock)
     assert [it.event.body for it in svc2.incidents.items] == bodies
 
@@ -1596,51 +1650,61 @@ def _write_store(path, text):
     os.chmod(path, 0o600)
 
 
+def _doc(items, sinks=None):
+    return json.dumps({"version": 2, "items": items, "sinks": {} if sinks is None else sinks})
+
+
 def _good_item(**over):
     from stock_agent.incident_delivery import page_digest
+    # B10 lead N3 / P2: no attempts / due / not-before per item (the backoff is in memory only)
     d = {"id": "alrt-0000000000000001", "key": _FKEY, "severity": "critical", "title": _FTITLE,
-         "body": "one page", "channel_key": "risk", "discord_done": False, "telegram_done": False,
-         "attempts": 0, "created_at": "2026-12-04T15:00:00+00:00", "next_due_at": "2026-12-04T15:00:00+00:00",
-         "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "discord_not_before_at": None}
+         "body": "one page", "channel_key": "risk", "telegram_mirror": None, "discord_done": False,
+         "telegram_done": False, "created_at": "2026-12-04T15:00:00+00:00",
+         "page_digest": page_digest(_FKEY, "critical", _FTITLE, "one page"), "identity": None}
     d.update(over)
     return d
 
 
 def test_b9_a_well_formed_store_loads(tmp_path):
-    _write_store(tmp_path / "alert_incidents.json", json.dumps({"version": 1, "items": [_good_item()]}))
+    _write_store(tmp_path / "alert_incidents.json", _doc([_good_item()]))
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     assert [it.event.body for it in svc.incidents.items] == ["one page"] and svc.incidents.degraded is None
     assert svc.incidents.items[0].identity is None and not svc.incidents._acked and not svc.incidents._sent
 
 
-_BAD_ITEMS = [dict(id="alrt-1"), dict(key="ordinary-key"), dict(key="probe-stop:\u00e9"), dict(severity="info"),
+# B10: the per-item backoff fields are gone (lead P2; a stray one is an unknown key) and
+# "info" is a valid severity (lead P5)
+_BAD_ITEMS = [dict(id="alrt-1"), dict(key="ordinary-key"), dict(key="probe-stop:\u00e9"), dict(severity="debug"),
               dict(title="two\nlines"), dict(title=""), dict(body="   "), dict(body="x" * 1201),
-              dict(channel_key=""), dict(discord_done=1), dict(telegram_done=None), dict(attempts=-1),
-              dict(attempts=True), dict(attempts=1_000_001), dict(created_at="2026-12-04T15:00:00"),
-              dict(next_due_at="2025-12-31T23:59:59+00:00"), dict(next_due_at=1.0),
+              dict(channel_key=""), dict(discord_done=1), dict(telegram_done=None), dict(attempts=0),
+              dict(next_due_at="2026-12-04T15:00:00+00:00"), dict(discord_not_before_at=None),
+              dict(created_at="2026-12-04T15:00:00"),
               dict(created_at="2026-12-04T15:00:00+08:00"), dict(page_digest="ab"),
-              dict(discord_not_before_at="2026-12-05T15:00:02+00:00"), dict(discord_not_before_at=0),
-              dict(discord_not_before_at="2026-12-04T15:00:00"), dict(extra=1)]
+              dict(telegram_mirror=1), dict(telegram_mirror="yes"), dict(identity="ab"), dict(identity=1),
+              dict(key="probe-stop:" + "a" * 128), dict(channel_key="x" * 65), dict(channel_key="r\u00e9"),
+              dict(title="\ud800"), dict(extra=1)]
 
 
 @pytest.mark.parametrize("text", [
-    '{"version": 1, "items": [], "x": 1}', '{"version": 2, "items": []}', '{"version": true, "items": []}',
-    "[]", "not json", '{"version": 1, "version": 1, "items": []}', '{"version": 1, "items": [NaN]}',
+    '{"version": 2, "items": [], "sinks": {}, "x": 1}', '{"version": 2, "items": []}',
+    '{"version": 1, "items": [], "sinks": {}}', '{"version": true, "items": [], "sinks": {}}',
+    "[]", "not json", '{"version": 2, "version": 2, "items": [], "sinks": {}}',
+    '{"version": 2, "items": [NaN], "sinks": {}}',
     "BIG", "DUPITEM", "TOOMANY", *[f"ITEM{i}" for i in range(len(_BAD_ITEMS))]])
 def test_b9_the_store_is_parsed_strictly_and_a_bad_one_is_dropped_visibly(tmp_path, text):
     from stock_agent.incident_delivery import DEGRADED_NOTICE_KEY, DEGRADED_STORE, MAX_FILE_BYTES
     if text == "BIG":
-        text = json.dumps({"version": 1, "items": [_good_item()]}) + " " * MAX_FILE_BYTES
+        text = _doc([_good_item()]) + " " * MAX_FILE_BYTES
     elif text == "DUPITEM":
-        text = json.dumps({"version": 1, "items": [_good_item(), _good_item()]})
+        text = _doc([_good_item(), _good_item()])
     elif text == "TOOMANY":
-        text = json.dumps({"version": 1, "items": [_good_item(id=f"alrt-{i:016x}") for i in range(33)]})
+        text = _doc([_good_item(id=f"alrt-{i:016x}") for i in range(33)])
     elif text.startswith("ITEM"):
         over = _BAD_ITEMS[int(text[4:])]
         item = _good_item(**{k: v for k, v in over.items() if k != "extra"})
         if "extra" in over:
             item["extra"] = 1
-        text = json.dumps({"version": 1, "items": [item]})
+        text = _doc([item])
     _write_store(tmp_path / "alert_incidents.json", text)
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     assert svc.incidents.items == [] and svc.incidents.degraded == DEGRADED_STORE
@@ -1653,7 +1717,7 @@ def test_b9_an_untrusted_store_file_is_never_followed_or_blocked_on(tmp_path, ki
     import os
     from stock_agent.incident_delivery import DEGRADED_STORE
     path = tmp_path / "alert_incidents.json"
-    good = json.dumps({"version": 1, "items": [_good_item()]})
+    good = _doc([_good_item()])
     if kind == "symlink":
         _write_store(tmp_path / "elsewhere.json", good)
         os.symlink(tmp_path / "elsewhere.json", path)
@@ -1682,7 +1746,9 @@ def test_b9_a_planted_non_regular_target_is_never_replaced(tmp_path):
     os.mkdir(path)
     svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
     run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
-    assert path.is_dir() and svc.incidents.degraded == DEGRADED_WRITE
+    _persist(svc)                          # B10 N5b (4): the save is attempted at start
+    # B10 N7 / P3: a set of causes (reading the planted directory is STORE, which outranks WRITE)
+    assert path.is_dir() and DEGRADED_WRITE in svc.incidents.causes
     assert [it.event.body for it in svc.incidents.items] == ["one page"]      # kept in memory
     assert not list(tmp_path.glob(".alert_incidents.*"))                    # no orphaned temp
 
@@ -1692,8 +1758,8 @@ def test_b9_persisted_text_is_re_sanitised_on_load(tmp_path, monkeypatch):
     from stock_agent.incident_delivery import page_digest
     secret = _synth("SYNTHROT", 24)
     body = f"held ({secret}) DU0000001"
-    _write_store(tmp_path / "alert_incidents.json", json.dumps({"version": 1, "items": [
-        _good_item(body=body, page_digest=page_digest(_FKEY, "critical", _FTITLE, body))]}))
+    _write_store(tmp_path / "alert_incidents.json", _doc([
+        _good_item(body=body, page_digest=page_digest(_FKEY, "critical", _FTITLE, body))]))
     monkeypatch.setattr(Config, "secret_values", classmethod(lambda cls: (secret,)))   # rotated in later
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     it = svc.incidents.items[0]
@@ -1714,6 +1780,7 @@ def test_b9_the_store_is_owner_only_and_atomic(tmp_path):
     import stat
     svc = _svc2(tmp_path, _Out(ok=False, error="x"), _NoTg(), _Clock())
     run(_sched(svc)._alert("critical", _FTITLE, "one page", key=_FKEY))
+    _persist(svc)                          # B10 N5b (4): no loop attached = memory until start saves
     mode = stat.S_IMODE((tmp_path / "alert_incidents.json").stat().st_mode)
     assert mode == 0o600, oct(mode)
     assert not list(tmp_path.glob(".alert_incidents.*"))
@@ -1725,19 +1792,22 @@ def test_b9_a_session_worker_page_is_handed_to_the_loop_thread(tmp_path):
     clock, sink = _Clock(), _Sink([True])
     svc = _svc2(tmp_path, sink, _NoTg(), clock)
     s = _sched(svc)
-    seen = []
-    real = svc.incidents._enqueue_now
+    # B10 lead N5b: admission happens synchronously on the caller's thread (memory only);
+    # every disk save runs on the loop thread
+    seen, results = [], []
+    real = svc.incidents._save
 
     def spy(*a):
         seen.append(threading.get_ident())
         return real(*a)
-    svc.incidents._enqueue_now = spy
+    svc.incidents._save = spy
 
     async def go():
         svc.start_incident_delivery()
         loop_thread = threading.get_ident()
-        th = threading.Thread(target=lambda: s._queue_ledger_alert(
-            "critical", "IBKR: every write held", "held", key="ibkr:all-writes-held"))
+        seen.clear()
+        th = threading.Thread(target=lambda: results.append(svc.alert(
+            "critical", "IBKR: every write held", "held", key="ibkr:all-writes-held")))
         th.start()
         th.join()
         for _ in range(100):
@@ -1747,7 +1817,9 @@ def test_b9_a_session_worker_page_is_handed_to_the_loop_thread(tmp_path):
         await svc.stop_incident_delivery()
         return loop_thread
     loop_thread = run(go())
-    assert seen == [loop_thread], (seen, loop_thread)              # queued on the loop thread
+    from stock_agent.incident_delivery import Admission
+    assert results == [Admission.QUEUED_NOT_DURABLE] and results[0].durable is False
+    assert seen and set(seen) == {loop_thread}, (seen, loop_thread)          # saved on the loop thread
     assert sink.calls == ["held"] and svc.incidents.items == []
 
 
@@ -1802,9 +1874,9 @@ def test_b9_the_real_scheduler_starts_and_stops_the_drain(tmp_path):
     assert state["running"] is True and sink.calls == ["one page"]
     assert svc.incidents._task is None
     item = svc.incidents.items[0]
-    assert item.attempts == 1 and "cancelled" in (item.last_error or "")   # finalised on stop
-    saved = json.loads((tmp_path / "alert_incidents.json").read_text())
-    assert saved["items"][0]["attempts"] == 1
+    assert svc.incidents._sinks_state["discord:risk"].attempts == 1 and "cancelled" in (item.last_error or "")
+    saved = json.loads((tmp_path / "alert_incidents.json").read_text())       # finalised on stop
+    assert [d["id"] for d in saved["items"]] == [item.event.event_id] and "attempts" not in saved["items"][0]
 
 
 # ================================================================ B9: security S-B8-1 / S-B8-2
@@ -2004,7 +2076,7 @@ class _TimedTg(_Tg):
 
 @pytest.mark.parametrize("ra", [0.1, 30.0, 2000.0, 1e9, -5.0, float("nan"), "soon"], ids=str)
 def test_b9_risk_b_a_retry_after_is_honoured_per_sink_and_never_silences_the_item(tmp_path, ra):
-    from stock_agent.incident_delivery import DEGRADED_RATE, MAX_REEVAL_S, valid_retry_after
+    from stock_agent.incident_delivery import DEGRADED_RATE, IDLE_WAKE_S, MAX_REEVAL_S, valid_retry_after
     clock = _Clock()
     sink, tg = _Timed429(clock, ra), _TimedTg(clock, [False])
     svc = _svc2(tmp_path, sink, tg, clock)
@@ -2013,10 +2085,17 @@ def test_b9_risk_b_a_retry_after_is_honoured_per_sink_and_never_silences_the_ite
     degraded_seen = []
     while clock().timestamp() - t0 <= horizon:
         run(svc.incidents.drain())
-        it = svc.incidents.items[0]
         now = clock().timestamp()
-        assert it.due - now <= MAX_REEVAL_S, (it.due - now)              # re-evaluated within 900 s
-        degraded_seen.append(svc.incidents.degraded == DEGRADED_RATE)
+        # B10 lead M1 / N3 (per-sink assertions): the pass is re-run at least every 5 s; each
+        # sink has its own wait: Telegram's backoff never exceeds 900 s, Discord's wait is
+        # exactly its own valid Retry-After (or its backoff), never shared with Telegram
+        assert svc.incidents._next_wake() <= IDLE_WAKE_S
+        tst, dst = svc.incidents._sinks_state.get("telegram"), svc.incidents._sinks_state.get("discord:risk")
+        assert tst is not None and tst.rate_at is None and (tst.next_at or now) - now <= MAX_REEVAL_S
+        assert dst is not None and (dst.next_at or now) - now <= MAX_REEVAL_S
+        if valid_retry_after(ra) is not None and dst.rate_at is not None:
+            assert dst.rate_at - sink.at[-1] == pytest.approx(valid_retry_after(ra))
+        degraded_seen.append(DEGRADED_RATE in svc.incidents.causes)
         clock.advance(step)
     valid = valid_retry_after(ra)
     assert len(sink.at) <= horizon / 900 + 10 and len(tg.at) <= horizon / 900 + 10, (len(sink.at), len(tg.at))
@@ -2149,26 +2228,45 @@ def test_b9_risk_a_e_every_family_producer_sends_critical_with_default_attribute
 @pytest.mark.parametrize("extra", [dict(severity="info"), dict(fields=[("a", "b", False)]),
                                    dict(embeds=[{"title": "t"}]), dict(mirror_telegram=True),
                                    dict(mirror_telegram=False), dict(category="RISK")], ids=str)
-def test_b9_risk_e_an_unsupported_family_page_is_refused_by_the_incident_path(tmp_path, extra, caplog):
+def test_b9_risk_e_an_unsupported_family_page_is_admitted_by_the_incident_path(tmp_path, extra, caplog):
+    # B10 lead N4 / N4a / P5 (replaces the B9 refusal): never the ordinary outbox; display-only
+    # extras are dropped with the fixed suffix + an error log (names / counts only) + the
+    # UNSUPPORTED cause; routing controls are honoured exactly; "info" is admitted as is
     from stock_agent.alerts import AlertCategory
+    from stock_agent.incident_delivery import (DEGRADED_NOTICE_KEY, DEGRADED_UNSUPPORTED, DEGRADED_UNSUPPORTED_TEXT,
+                                               DETAILS_SUFFIX)
     svc = _svc2(tmp_path, _Sink([True]), _NoTg(), _Clock())
     kw = dict(extra)
     sev = kw.pop("severity", "critical")
     if "category" in kw:
         kw["category"] = next(c for c in AlertCategory if c != AlertCategory.GENERAL)
     with caplog.at_level("ERROR"):
-        svc.alert(sev, _FTITLE, "one page", key=_FKEY, **kw)
-    assert svc.incidents.items == [] and [it.event.key for it in svc.outbox] == [_FKEY]
-    assert any("refused by the incident path" in r.getMessage() for r in caplog.records)
-    assert not (tmp_path / "alert_incidents.json").exists()
+        res = svc.alert(sev, _FTITLE, "one page", key=_FKEY, **kw)
+    notices = [o.event.body for o in svc.outbox if (o.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
+    assert res and len(svc.outbox) == len(notices)                              # never the ordinary path
+    assert all(k.startswith(DEGRADED_NOTICE_KEY + ":") for k in svc.active_keys), svc.active_keys
+    [it] = svc.incidents.items
+    display = {"fields", "embeds", "category"} & set(kw)
+    assert notices == ([DEGRADED_UNSUPPORTED_TEXT] if display else [])          # one fixed notice
+    if display:
+        assert it.event.body == f"one page\n\n{DETAILS_SUFFIX}" and DEGRADED_UNSUPPORTED in svc.incidents.causes
+        msgs = [r.getMessage() for r in caplog.records if "unsupported details dropped" in r.getMessage()]
+        assert msgs and all("'a'" not in m and "'b'" not in m and "'t'" not in m for m in msgs), msgs
+        assert all(f"{n}=" in msgs[0] for n in display)
+    else:
+        assert it.event.body == "one page" and DEGRADED_UNSUPPORTED not in svc.incidents.causes
+    assert it.telegram_mirror is kw.get("mirror_telegram")
+    assert it.route == ("announcements" if sev == "info" else "risk") and it.event.severity.value == sev
 
 
 def test_b9_risk_b_the_degraded_causes_are_a_fixed_set():
     import stock_agent.incident_delivery as m
-    assert m.DEGRADED_CAUSES == {m.DEGRADED_NO_SINK, m.DEGRADED_FULL, m.DEGRADED_STORE, m.DEGRADED_WRITE,
-                                 m.DEGRADED_RATE}
-    src = open(m.__file__).read()
-    assert src.count("self._notice(") == 4                 # FULL, STORE, WRITE, RATE texts only
+    # B10 lead N7 / P3: the closed set and its display priority (test-pinned)
+    assert m.CAUSE_ORDER == (m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_NOT_RUNNING, m.DEGRADED_NO_SINK,
+                             m.DEGRADED_FULL, m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET, m.DEGRADED_RATE)
+    assert m.DEGRADED_CAUSES == set(m.CAUSE_ORDER) and len(m.CAUSE_ORDER) == 8
+    assert set(m.NOTICE_TEXT) == {m.DEGRADED_FULL, m.DEGRADED_STORE, m.DEGRADED_WRITE, m.DEGRADED_RATE,
+                                  m.DEGRADED_UNSUPPORTED, m.DEGRADED_RESET}       # fixed texts only
 
 
 def test_b9_risk_a_enqueue_filtering_leaves_every_real_producer_body_unchanged(tmp_path):
@@ -2249,7 +2347,7 @@ def test_b9_t2_the_incident_path_never_raises_into_the_ordinary_flush(tmp_path):
     run(svc.incidents.drain())                                     # the family sink raised: absorbed
     assert run(svc.flush()) == 1 and svc.outbox == []
     assert [it.event.body for it in svc.incidents.items] == ["family page"]
-    assert svc.incidents.items[0].attempts == 1
+    assert svc.incidents._sinks_state["discord:risk"].attempts == 1
 
 
 @pytest.mark.parametrize("ordinary_cap,queued", [(5, 3), (3, 3)], ids=["room", "ordinary_full"])
@@ -2268,9 +2366,11 @@ def test_b9_t3_fifty_family_pages_never_evict_an_ordinary_alert(tmp_path, ordina
     ordinary = [it.event.body for it in svc.outbox if not (it.event.key or "").startswith(DEGRADED_NOTICE_KEY)]
     assert ordinary == [f"ordinary {i}" for i in range(queued)]               # none evicted
     assert [it.event.body for it in svc.incidents.items] == [f"family page {i:02d}" for i in range(MAX_ITEMS)]
-    assert svc.incidents.degraded == DEGRADED_FULL and not svc.incidents._acked
+    assert DEGRADED_FULL in svc.incidents.causes and not svc.incidents._acked      # B10 N7: a set
     notices = [it for it in svc.outbox if (it.event.key or "").startswith(DEGRADED_NOTICE_KEY + ":")]
     assert len(notices) == (1 if queued < ordinary_cap else 0)
+    # Test T-a: never withheld: with the ordinary queue full this path's own sinks carry it
+    assert len(svc.incidents._notice_items) == (0 if queued < ordinary_cap else 1)
     assert any("degraded" in r.getMessage() for r in caplog.records)
 
 

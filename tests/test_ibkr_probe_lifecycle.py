@@ -131,15 +131,33 @@ def test_a_stop_that_cannot_be_placed_pages_and_freezes_entries(world, tmp_path,
     assert [it.client_order_id for it in eng.unproven_probes()] == [REF]      # durable: entries stay frozen
 
 
-@pytest.mark.parametrize("uncertain", [False, True])
-def test_a_failed_send_pages_and_is_never_requeued(world, tmp_path, monkeypatch, uncertain):
+_NO_HOOK = object()
+
+
+def _raise_hook():
+    raise RuntimeError("synthetic handoff hook failure")
+
+
+# B10 Risk 8 / M10 (lead ruling): "nothing is at IBKR" (REJECTED) only when probe_handed() is
+# exactly False AND the error is a known rejection; a missing hook, None, a non-bool or a
+# raising hook is unknown (AMBIGUOUS)
+@pytest.mark.parametrize("uncertain,handed,want", [
+    (False, _NO_HOOK, IntentStatus.AMBIGUOUS), (False, False, IntentStatus.REJECTED),
+    (False, None, IntentStatus.AMBIGUOUS), (False, 0, IntentStatus.AMBIGUOUS),
+    (False, "False", IntentStatus.AMBIGUOUS), (False, _raise_hook, IntentStatus.AMBIGUOUS),
+    (True, _NO_HOOK, IntentStatus.AMBIGUOUS), (True, False, IntentStatus.AMBIGUOUS),
+    (True, None, IntentStatus.AMBIGUOUS)],
+    ids=["no-hook", "hook-False", "hook-None", "hook-0", "hook-str", "hook-raises",
+         "uncertain-no-hook", "uncertain-hook-False", "uncertain-hook-None"])
+def test_a_failed_send_pages_and_is_never_requeued(world, tmp_path, monkeypatch, uncertain, handed, want):
     eng, calls = _setup(world, tmp_path, monkeypatch)
 
     async def submit(req):
         raise BrokerError("guard", "IBKR stage 1 probe: ticket changed; not sent", uncertain=uncertain)
     eng.broker.submit_order = submit
+    if handed is not _NO_HOOK:
+        eng.broker.probe_handed = handed if callable(handed) else (lambda: handed)
     res = run(eng.run_ibkr_probe(_book))
-    want = IntentStatus.AMBIGUOUS if uncertain else IntentStatus.REJECTED
     assert res.status == want and eng.ledger.get_intent(res.intent_id).status == want
     assert _crit(eng) and calls["drop"] == [REF]
     run(eng.resolve_pending())                      # not at the broker: stays unresolved, pages

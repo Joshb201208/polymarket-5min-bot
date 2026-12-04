@@ -389,6 +389,65 @@ class DiscordReporter:
 
         return SendOutcome(ok=True, status_code=200, message_id=last_message_id)
 
+    async def send_incident_payload(
+        self,
+        channel_id: str,
+        *,
+        content: str | None = None,
+        embeds: list[dict[str, Any]] | None = None,
+        allowed_mentions: dict[str, Any] | None = None,
+    ) -> Any:
+        """Lead model M2 (B10): the incident path's typed send (``send_outcome.SinkOutcome``).
+        The same request as ``send_payload_once``; it stops at the first batch that is not
+        delivered and reports every stated Retry-After (JSON body ``retry_after`` AND the
+        ``Retry-After`` header) and the scope (``global`` when the body or the rate-limit
+        headers say so). ``send_payload_once`` is unchanged."""
+        from stock_agent.send_outcome import SCOPE_GLOBAL, SCOPE_ROUTE, SinkOutcome, header_seconds
+        if not self.token:
+            return SinkOutcome(ok=False, error="discord_not_configured")
+        if not channel_id:
+            return SinkOutcome(ok=False, error="missing_channel_id")
+        mentions = allowed_mentions if allowed_mentions is not None else {"parse": []}
+        url = f"{DISCORD_API}/channels/{channel_id}/messages"
+        client = await self._get_client()
+        batches = chunk_embeds_for_discord(embeds or [], mode=self.mode) if embeds else [[]]
+        for idx, batch in enumerate(batches):
+            payload: dict[str, Any] = {"allowed_mentions": mentions}
+            if idx == 0 and content:
+                payload["content"] = _clamp_optional(content, MAX_CONTENT_LENGTH)
+            if batch:
+                payload["embeds"] = batch
+            try:
+                resp = await client.post(url, json=payload)
+            except Exception as e:  # noqa: BLE001 - a transport failure is a non-True outcome
+                logger.error("Discord incident send transport error (%s)", type(e).__name__)
+                return SinkOutcome(ok=False, error=type(e).__name__)
+            code = resp.status_code
+            if code == 429:
+                body: Any = None
+                try:
+                    body = resp.json()
+                except Exception:  # noqa: BLE001 - no JSON body: the header still counts
+                    body = None
+                stated = []
+                if isinstance(body, dict) and "retry_after" in body:
+                    stated.append(body["retry_after"])
+                stated.append(header_seconds(resp.headers.get("Retry-After")))
+                is_global = (isinstance(body, dict) and body.get("global") is True) \
+                    or str(resp.headers.get("X-RateLimit-Global", "")).lower() == "true" \
+                    or str(resp.headers.get("X-RateLimit-Scope", "")).lower() == "global"
+                scope = SCOPE_GLOBAL if is_global else (
+                    SCOPE_ROUTE if resp.headers.get("X-RateLimit-Scope") else None)
+                return SinkOutcome(ok=False, status_code=429, retry_after=tuple(stated), scope=scope,
+                                   error="rate_limited")
+            if code in (401, 403):
+                logger.error("Discord incident send auth/permission error (%s)", code)
+                return SinkOutcome(ok=False, status_code=code, auth_error=True, error=f"http_{code}")
+            if not 200 <= code < 300:
+                logger.error("Discord incident send error (%s)", code)
+                return SinkOutcome(ok=False, status_code=code, error=f"http_{code}")
+        return SinkOutcome(ok=True, status_code=200)
+
     async def edit_payload_once(
         self,
         channel_id: str,

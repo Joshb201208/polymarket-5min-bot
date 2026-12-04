@@ -691,7 +691,21 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
                 await alerts.flush()
             except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
                 logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
-        box["alerts_pending"] = len(getattr(alerts, "outbox", []) or [])
+        incidents = getattr(alerts, "incidents", None) if hasattr(type(alerts), "incidents") else None
+        pending_incidents = 0
+        if incidents is not None:
+            # lead N6 / N5b (4) (B10): one bounded incident pass (saves first) when no drain task
+            # is running; an incident page this command raised is never left unsaved
+            try:
+                async with asyncio.timeout(8):
+                    await incidents.drain_scoped()
+            except Exception as e:  # noqa: BLE001 - stays queued for the bot's drain
+                logger.warning("IBKR operator incident pass failed (%s); queued for the bot", type(e).__name__)
+            try:
+                pending_incidents = len(incidents.items)
+            except Exception:  # noqa: BLE001
+                pending_incidents = 0
+        box["alerts_pending"] = len(getattr(alerts, "outbox", []) or []) + pending_incidents
         for name in ("discord", "telegram"):         # flush opened their HTTP clients
             closer = getattr(getattr(alerts, name, None), "close", None)
             if closer is not None:

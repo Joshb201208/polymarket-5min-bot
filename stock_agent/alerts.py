@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -35,7 +36,9 @@ from stock_agent.config import Config, conviction_label, conviction_setting
 from stock_agent.discord_alerts import DiscordReporter
 from stock_agent.incident_delivery import STORE_NAME as INCIDENT_STORE
 from stock_agent.incident_delivery import IncidentDelivery
-from stock_agent.incident_delivery import accepts_logged as incident_accepts
+from stock_agent.incident_delivery import dropped_extras as incident_dropped_extras
+from stock_agent.incident_delivery import mirror_of as incident_mirror_of
+from stock_agent.incident_delivery import valid_channel_key as incident_valid_channel_key
 from stock_agent.logging_setup import redact_text
 from stock_agent.probe_policy import is_incident_page_key
 from stock_agent.telegram_alerts import TelegramReporter, _escape_html
@@ -255,6 +258,9 @@ class DedupState:
         )
 
 
+_INCIDENTS_INIT_LOCK = threading.Lock()
+
+
 class AlertService:
     """Non-blocking alert bus with deduplication, persistent outbox and plain-English formatters."""
 
@@ -284,6 +290,7 @@ class AlertService:
         self.options_live_panel_state: dict[str, str] = {}
         self._in_flight_ids: set[str] = set()
         self._discord_halted_until: datetime | None = None
+        self._owner_thread = threading.get_ident()      # B10 N5: the incident path's owner thread
         self._load()
 
     def __call__(
@@ -301,7 +308,12 @@ class AlertService:
         """Risk on B8 / lead ruling (B9): the dedicated incident page delivery path."""
         inc = self.__dict__.get("_incidents")
         if inc is None:
-            inc = self.__dict__["_incidents"] = IncidentDelivery(self, self.outbox_path.parent / INCIDENT_STORE)
+            with _INCIDENTS_INIT_LOCK:        # lead N5: one instance even under a first-use race
+                inc = self.__dict__.get("_incidents")
+                if inc is None:
+                    inc = IncidentDelivery(self, self.outbox_path.parent / INCIDENT_STORE)
+                    inc._owner = self.__dict__.get("_owner_thread", inc._owner)
+                    self.__dict__["_incidents"] = inc
         return inc
 
     def start_incident_delivery(self) -> None:
@@ -537,6 +549,73 @@ class AlertService:
         mirror_telegram: bool | None = None,
         incident: Any = None,
     ) -> bool:
+        """Queue an alert without network I/O. Returns True if queued, False if deduplicated.
+
+        Lead M7 / N4 / N4a (B10): ``is_incident_page_key`` is a HARD partition: a family key
+        never enters the ordinary outbox or ``active_keys``. ``resolved=True`` on a family key:
+        error log, False. Display-only extras (fields, embeds, a non-default category) are
+        dropped with a fixed suffix line, an error log (names and counts only) and a degraded
+        cause; an explicit ``mirror_telegram`` is a routing control honoured exactly; a
+        syntactically invalid ``channel_key`` is replaced by the severity default. The result
+        is the incident path's ``Admission`` (``.durable`` says whether it is on disk).
+        Ordinary keys are unchanged; the ordinary path runs under one lock so a no-eviction
+        notice admission is atomic with it."""
+        sev = coerce_severity(severity)
+        raw_key = key.strip() if isinstance(key, str) and key.strip() else None
+        dedup_key = redact_secrets_in_text(raw_key, config=self.config) if raw_key else None
+        if dedup_key and is_incident_page_key(dedup_key):
+            if resolved:
+                logger.error("Incident page %s: resolved=True refused (family latches are never resolved here)",
+                             dedup_key)
+                return False
+            dropped = incident_dropped_extras(category, fields, embeds)
+            route = channel_key
+            if route is not None and not incident_valid_channel_key(route):
+                logger.error("Incident page %s: channel_key not valid; the severity default route is used",
+                             dedup_key)
+                dropped["channel_key"] = 1
+                route = None
+            clean_title = redact_secrets_in_text(title, config=self.config).strip() or "Stock Agent Notice"
+            clean_body = redact_secrets_in_text(body, config=self.config).strip()
+            return self.incidents.enqueue(sev, clean_title, clean_body, dedup_key, incident, channel_key=route,
+                                          mirror=incident_mirror_of(mirror_telegram), dropped=dropped)
+        with self._ordinary_lock:
+            return self._alert_ordinary(severity, title, body, key, dedupe_window_sec, dedupe_window=dedupe_window,
+                                        category=category, channel_key=channel_key, fields=fields, embeds=embeds,
+                                        resolved=resolved, mirror_telegram=mirror_telegram)
+
+    @property
+    def _ordinary_lock(self) -> threading.RLock:
+        lock = self.__dict__.get("_ordinary_lock_obj")
+        if lock is None:
+            lock = self.__dict__.setdefault("_ordinary_lock_obj", threading.RLock())
+        return lock
+
+    def admit_notice_without_eviction(self, severity: Severity | str, title: str, body: str, *,
+                                      key: str) -> bool | None:
+        """Lead M9 (B10): queue an ordinary notice only if the ordinary outbox has room (never
+        an eviction), atomically with every ordinary writer. None = no room (retry later)."""
+        with self._ordinary_lock:
+            if len(self.outbox) >= max(1, self.max_outbox_items):
+                return None
+            return self._alert_ordinary(severity, title, body, key)
+
+    def _alert_ordinary(
+        self,
+        severity: Severity | str,
+        title: str,
+        body: str,
+        key: str | None = None,
+        dedupe_window_sec: float | None = None,
+        *,
+        dedupe_window: float | None = None,
+        category: AlertCategory = AlertCategory.GENERAL,
+        channel_key: str | None = None,
+        fields: Sequence[tuple[str, str, bool]] | None = None,
+        embeds: list[dict[str, Any]] | None = None,
+        resolved: bool = False,
+        mirror_telegram: bool | None = None,
+    ) -> bool:
         """Queue an alert without network I/O. Returns True if queued, False if deduplicated."""
         if dedupe_window_sec is None and dedupe_window is not None:
             dedupe_window_sec = dedupe_window
@@ -545,13 +624,6 @@ class AlertService:
         clean_body = redact_secrets_in_text(body, config=self.config).strip()
         raw_key = key.strip() if isinstance(key, str) and key.strip() else None
         dedup_key = redact_secrets_in_text(raw_key, config=self.config) if raw_key else None
-        if dedup_key and not resolved and is_incident_page_key(dedup_key) \
-                and incident_accepts(sev, category, fields, embeds, mirror_telegram, dedup_key):
-            # risk on B8 / lead ruling (B9): the incident page family has its own delivery path
-            return self.incidents.enqueue(
-                sev, clean_title, clean_body, dedup_key, incident, category=category, channel_key=channel_key,
-                fields=[(redact_secrets_in_text(n, config=self.config), redact_secrets_in_text(v, config=self.config),
-                         bool(inl)) for n, v, inl in (fields or [])], mirror_telegram=mirror_telegram)
 
         default_channel = "risk" if sev in (Severity.CRITICAL, Severity.WARNING) else "announcements"
         target_channel = channel_key or default_channel
@@ -905,6 +977,11 @@ class AlertService:
         queued = self.alert(severity, title, body, key=key, **kwargs)
         if queued:
             await self.flush(max_items=5, max_budget_sec=4.0)
+            # lead M8 (B10): a one-shot / startup caller without the running drain task gets one
+            # explicit bounded incident pass (the running task owns delivery otherwise)
+            inc = self.__dict__.get("_incidents")
+            if inc is not None and inc.items and not inc.running:
+                await inc.drain_scoped()
         return queued
 
     # ── Mandatory operator alert rules (plain English for the owner) ──

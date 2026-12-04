@@ -86,8 +86,9 @@ PROBE_SETTLEMENT_ENABLED = False
 # risk on B8 (4): also the recovery "not terminal" page (probe-open), the sticky "sent, booking
 # failed" page (probe-finish) and every post-handoff / ambiguous probe outcome (probe-unknown);
 # only a positively pre-handoff / known-not-sent outcome stays outside (probe-failed, probe-ledger)
+# lead M10 (B10): the recovery "not visible" page (probe-missing) is an unresolved possible handoff
 PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:", "probe-open:", "probe-finish:",
-                           "probe-unknown:")
+                           "probe-unknown:", "probe-missing:")
 HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock"})
 SESSION_KEY_PREFIX = "ibkr:"          # the IBKR session prefixes its own page keys
 # tester T1 on B7: the scheduler's own probe-stop / hold pages (hyphenated keys, raised

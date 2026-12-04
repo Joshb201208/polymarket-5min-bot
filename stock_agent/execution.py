@@ -283,6 +283,27 @@ class ExecutionEngine:
             return False
         return r is True
 
+    def _incident_episode_reset(self, key: str) -> None:
+        """Lead M4c / M4e (B10): the producer positively observed its condition clear: end that
+        key's in-process reminder episode now (synchronous, in call order with raises). Never
+        raises; a failed reset force-breaks the episode (the next raise pages in full) and sets
+        a fixed degraded cause. A no-op unless the alert sink belongs to an AlertService."""
+        from stock_agent.alerts import AlertService
+        try:
+            svc = getattr(getattr(self._alert_fn, "__self__", None), "alerts", None)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(svc, AlertService):
+            return
+        try:
+            svc.incidents.reset_episode(key)
+        except Exception as exc:  # noqa: BLE001 - never silent: fail toward sending
+            logger.error("Incident episode reset for %s failed: %s", key, type(exc).__name__)
+            try:
+                svc.incidents.reset_failed(key)
+            except Exception:  # noqa: BLE001
+                logger.exception("Incident episode reset fallback failed")
+
     def _kv_get(self, key: str, default: Any = None) -> Any:
         return self.ledger.store.kv_get(key, default)
 
@@ -648,9 +669,11 @@ class ExecutionEngine:
         o = await self.broker.get_order_by_client_id(ref)
         if o is None:
             # risk: an unknown probe send stays unresolved (never re-queued) until seen
+            # lead M10 (B10): absence is not proof: an unresolved possible handoff (family page),
+            # the exact unverified sentence and no instruction to clear on absence alone
             await self.alert("critical", "IBKR stage 1 probe outcome unknown",
-                             f"Probe {ref} is not visible at IBKR; it is not resent. "
-                             "Check IBKR, then clear the entry intent with clear_intents.",
+                             f"Probe {ref} is not visible at IBKR; it is not resent and it stays unresolved. "
+                             f"Not being visible is not proof it was never sent. {PROBE_STOP_UNVERIFIED}",
                              key=f"probe-missing:{it.intent_id}")
             return
         if not o.is_terminal:
@@ -1240,6 +1263,10 @@ class ExecutionEngine:
         new ready generation) re-verifies PROVEN probes too: a stop that went bad on the
         same connection invalidates the proof, freezes entries and pages. Read-only."""
         pending = self.filled_probes() if refresh else self.unproven_probes()
+        if None not in pending:
+            # lead M4e: ONLY a positively readable ledger result (a readable empty one too) ends
+            # the "probe-stop:state" episode, before the early return
+            self._incident_episode_reset("probe-stop:state")
         if not pending:
             return
         for it in pending:
@@ -1281,9 +1308,10 @@ class ExecutionEngine:
         cur = self.ledger.get_intent(intent.intent_id)
         handed = getattr(self.broker, "probe_handed", None)
         try:
-            out = bool(handed()) if callable(handed) else False
+            h = handed() if callable(handed) else None
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
-            out = True
+            h = True
+        out = h is True
         if out:     # risk on Addendum 1 (a): the BUY reached the SDK: never "nothing is at IBKR"
             self._hold_all_writes(intent.client_order_id, f"the probe BUY failed after its handoff ({type(e).__name__})")
             if cur is not None and cur.status == IntentStatus.SUBMITTING:
@@ -1297,7 +1325,9 @@ class ExecutionEngine:
         if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED) \
                 and isinstance(e, BrokerError):
             return await self._broker_failure(intent, e)    # accepted: resolve, protect, page
-        known = isinstance(e, BrokerError) and not e.uncertain
+        # lead M10 (B10): "nothing is at IBKR" needs probe_handed() exactly False AND the
+        # positive known-rejection proof; None / a non-bool / no hook = unknown (family page)
+        known = h is False and isinstance(e, BrokerError) and not e.uncertain
         status = IntentStatus.REJECTED if known else IntentStatus.AMBIGUOUS
         if cur is not None and cur.status == IntentStatus.SUBMITTING:
             self.ledger.ack_intent(intent.intent_id, status, error=str(e),
@@ -1599,9 +1629,12 @@ class ExecutionEngine:
                 self._kv_set(self.PROBE_PROOF_KEY + ref, {"at": self.now().isoformat(), "symbol": symbol,
                                                           "epoch": epoch, "mono": _time.monotonic(),
                                                           "mark": mark})
-                return True
             except Exception as e:  # noqa: BLE001 - proof not durable = not proven
                 why = f"the stop is proven but the proof was not saved ({type(e).__name__})"
+            else:
+                # lead M4e: ONLY after the strict proof persisted does this ref's episode end
+                self._incident_episode_reset(f"probe-stop:{ref}")
+                return True
         # risk on bca40e6 (5): the sticky all-writes latch FIRST (in memory, then durable),
         # then the best-effort invalidation, freeze and page: none of them can delay it
         self._hold_all_writes(ref, why)
