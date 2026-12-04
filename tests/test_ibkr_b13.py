@@ -192,62 +192,6 @@ def test_b13_r3_a_handed_over_page_refused_at_the_final_ingest_is_counted_and_no
 
 # ================================================================ 4. the stamp at the choke point
 
-def _late_change(inc, change):
-    """Lead R-N6 / Risk on B13 (1): ``change`` runs AFTER every parent-side check of this send
-    (the send coroutine is constructed in the parent) and BEFORE the queued child starts."""
-    orig = inc._construct
-
-    def late(*a):
-        coro = orig(*a)
-        change()
-        return coro
-    inc._construct = late
-    return orig
-
-
-def test_b13_r4_a_route_change_after_the_parent_check_and_before_the_child_sends_nothing(tmp_path):
-    from tests.test_ibkr_b7 import _FKEY, _FTITLE, _Sink
-    m = _m()
-    d = _Sink([True])
-    svc = _owner(tmp_path, d)
-    inc = svc.incidents
-    assert svc.alert("critical", _FTITLE, "one page", key=_FKEY)
-    [it] = inc.items
-    orig = _late_change(inc, lambda: setattr(svc.config, "ALERT_ROUTE_EPOCH", 1))
-    run(inc.drain())
-    assert d.calls == []                                           # nothing left this process
-    assert inc.items == [it] and it.discord_done is not True and inc._acked == {}   # no ACK, pending
-    assert inc._route_changed is True and m.DEGRADED_ROUTE in inc.causes
-    svc.config.ALERT_ROUTE_EPOCH, inc._construct = 0, orig         # reverted in-process ...
-    run(inc.drain())
-    assert d.calls == [] and inc.items == [it]                     # ... LATCHED until a restart
-    rep = run(inc.stop())
-    assert rep["route_changed"] is True and rep["pending"] == 1
-    from stock_agent.ibkr_operator import _incident_problem
-    assert "a restart is required" in _incident_problem(rep)
-
-
-def test_b13_r4_an_owed_notice_under_an_in_process_change_is_sent_only_after_a_restart(tmp_path):
-    from tests.test_ibkr_b7 import _Clock, _NoTg, _Sink, _svc_unclaimed
-    m = _m()
-    d = _Sink([True])
-    svc = _owner(tmp_path, d)
-    inc = svc.incidents
-    inc._cause_on(m.DEGRADED_FULL)
-    _late_change(inc, lambda: setattr(svc.config, "ALERT_ROUTE_EPOCH", 1))
-    run(inc.drain())
-    assert m.DEGRADED_FULL_TEXT not in d.calls and m.DEGRADED_FULL in inc._notices   # owed, not sent
-    run(inc.stop())                                                # persisted at the seal
-    d2 = _Sink([True])
-    d2.channels = {"risk": "7", "announcements": "8"}              # the next start's routes
-    r = _svc_unclaimed(tmp_path, d2, _NoTg(), _Clock())
-    r.claim_incident_owner()
-    run(r.incidents.drain())
-    assert m.DEGRADED_FULL_TEXT in d2.calls                        # delivered to the current routes
-    doc = " ".join(m.__doc__.split())
-    assert "routes of the next process start" in doc and "LATCHED until a restart" in doc
-
-
 # ================================================================ Risk on B13 (3): the ONE seal on every path
 
 def _two_stops(inc):

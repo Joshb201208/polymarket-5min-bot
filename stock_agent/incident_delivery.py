@@ -59,10 +59,12 @@ episode included); each degraded cause has ONE fixed notice slot carried only by
 route is the configured channel NAME; every record stores the route names and
 ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) on reload when
 either differs; any Discord floor gates every Discord route. The send fence is ONE check in the
-child, in the same synchronous step as the transport call. Lead R-N6 (B13): the route
-configuration is PROCESS-IMMUTABLE: the owner snapshots its stamp ONCE at the claim, and that
-same child check compares it with the live stamp; a mismatch is LATCHED until a restart (a
-revert never resumes) and nothing more is sent by this process, pages and owed notices alike.
+child, in the same synchronous step as the transport call. Lead R-N7 (B15): the owner snapshots
+its route stamp ONCE at the claim and EVERY page this process admits carries that stamp. Route /
+epoch changes are detected at process start only; an in-process mutation of routing settings is
+unsupported and UNVERIFIED (the same class as a same-stamp retarget). A record whose stamp differs
+(HELD) never absorbs a fresh raise: reloaded records never join an episode or match an identity
+or ACK, and they are never re-stamped or retired.
 
 The freeze (Risk on R-N3): a record's destination set (route + Telegram mirror) is fixed at
 admission; the route NAME set covers which aliases resolve and whether Telegram is enabled. The
@@ -482,8 +484,11 @@ def _merge_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _stamp_from(names: Any, epoch: Any) -> tuple[tuple[str, ...], int]:
-    """Lead R-N3: a record's route stamp (sorted unique route names + ALERT_ROUTE_EPOCH)."""
+def _stamp_from(names: Any, epoch: Any) -> tuple[tuple[str, ...], int] | None:
+    """Lead R-N3: a record's route stamp (sorted unique route names + ALERT_ROUTE_EPOCH); None
+    for exactly (None, None): an unstamped record, persisted as such and held on every reload."""
+    if names is None and epoch is None:
+        return None
     if type(names) is not list or len(names) > MAX_SINKS or names != sorted(set(names)) \
             or any(type(n) is not str or not _ROUTE_RE.fullmatch(n) for n in names) \
             or type(epoch) is not int or not -1 <= epoch <= MAX_ROUTE_EPOCH:
@@ -604,7 +609,6 @@ class IncidentDelivery:
         # next ingest clears EVERY episode (a duplicate page, never a suppressed one)
         self._reset_lost = False
         self._claim_stamp: tuple[tuple[str, ...], int] | None = None
-        self._route_changed = False                         # lead R-N6: LATCHED until a restart
         self._dirty = False
         self._saving = False
         self._draining = False
@@ -646,11 +650,15 @@ class IncidentDelivery:
         if self._is_owner:
             return
         self._is_owner = True
-        try:                                            # lead R-N6: the ONE snapshot of the route stamp
+        try:                                            # lead R-N7: the ONE snapshot of the route stamp
             self._claim_stamp = self._stamp_now()
-        except Exception as e:  # noqa: BLE001 - None: every loaded page held; the first send trips
-            logger.error("Incident page delivery: alert routes unreadable at the owner claim (%s)", type(e).__name__)
-        if sum(1 for n in self._route_names() if n.startswith("discord:")) > MAX_SINKS - 2:
+        except Exception as e:  # noqa: BLE001 - None: every loaded page held, every new one refused
+            logger.error("Incident page delivery: alert routes unreadable at the owner claim (%s); every incident "
+                         "page is refused", type(e).__name__)
+            self._route_overflow = True                 # security S2 (iii): never sent under an unknown stamp
+            self._cause_on(DEGRADED_REFUSED)
+        # security S1: after the snapshot the route names come ONLY from the claim stamp
+        if sum(1 for n in self._claim_names() if n.startswith("discord:")) > MAX_SINKS - 2:
             # lead R-N4: more routes than the closed sink set can persist: refused at config
             self._route_overflow = True
             logger.error("Incident page delivery: more than %d Discord alert routes configured; every "
@@ -906,9 +914,8 @@ class IncidentDelivery:
             return self._refuse(DEGRADED_NOT_OWNER, key)
         if self._state != OPEN and not (final and self._state == STOPPING):
             return self._refuse(DEGRADED_STOPPED, key)
-        if self._route_overflow:
-            logger.error("Incident page %s refused: too many alert routes configured", key)
-            return Admission.REFUSED
+        if self._route_overflow:                        # R-N4 / security S2 (iii): counted, seal unclean
+            return self._refuse(DEGRADED_REFUSED, key)
         if dropped:
             # lead N4a: attribute NAMES and counts only, never the raw values
             logger.error("Incident page %s: unsupported details dropped (%s); sent without them", key,
@@ -936,7 +943,7 @@ class IncidentDelivery:
                                severity=sev, title=title, body=body, key=key, channel_key=route)
             item = IncidentItem(event=event, route=route, identity=ident, digest=digest,
                                 telegram_mirror=mirror, reminder=in_reminder_inventory(key, ident),
-                                required=None if req == (None, False) else req, stamp=self._stamp_now(),
+                                required=None if req == (None, False) else req, stamp=self._claim_stamp,
                                 ep_tag=rtag, last_raise=now)
             if item.reminder:
                 self._episodes[key] = item
@@ -1085,6 +1092,9 @@ class IncidentDelivery:
             names.append(TELEGRAM_ROUTE)
         return tuple(sorted(names))
 
+    def _claim_names(self) -> tuple[str, ...]:
+        return () if self._claim_stamp is None else self._claim_stamp[0]
+
     def _stamp_now(self) -> tuple[tuple[str, ...], int]:
         ep = getattr(getattr(self.svc, "config", None), "ALERT_ROUTE_EPOCH", 0)
         return self._route_names(), ep if type(ep) is int and 0 <= ep <= MAX_ROUTE_EPOCH else -1
@@ -1199,7 +1209,7 @@ class IncidentDelivery:
                 self._notices[cause] = self._notice_item(cause)
         if problems:
             self._sink_problems(problems)
-        names = set(self._route_names())
+        names = set(self._claim_names())
         folded = 0
         now = self._mono()
         for route in sorted(sinks):
@@ -1224,7 +1234,7 @@ class IncidentDelivery:
             it.durable = True
             if self._finished(it):
                 continue
-            it.held = it.stamp != stamp
+            it.held = stamp is None or it.stamp is None or it.stamp != stamp   # two unknowns never match
             kept.append(it)
         self._items = kept
         if len(kept) != len(items):
@@ -1490,7 +1500,7 @@ class IncidentDelivery:
                 report = self._report(final_save=ok, abandoned=abandoned)
                 clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned \
                     and not report["held"] and not report["load_refused"] and not report["refused"] \
-                    and not report["route_changed"] and not report["unadmitted"]
+                    and not report["unadmitted"]
                 (logger.info if clean else logger.error)(
                     "Incident page delivery sealed: final save %s; %d pending (%d not durable, %d held); unresolved "
                     "destinations %s; unresolved destination not recorded durably %s%s%s",
@@ -1518,7 +1528,7 @@ class IncidentDelivery:
                 "not_durable": sum(1 for it in self._items if not it.durable),
                 "held": sum(1 for it in self._items if it.held), "load_refused": self.load_refused,
                 "unresolved": unresolved, "not_recorded_durably": sorted(self.marker_unsaved),
-                "refused": refused, "owed_notices": self._notice_docs(), "route_changed": self._route_changed}
+                "refused": refused, "owed_notices": self._notice_docs()}
 
     def _abandon(self, fut: asyncio.Future[Any]) -> None:
         """Cancel and never await; keep it referenced until done; its result is discarded."""
@@ -1689,7 +1699,7 @@ class IncidentDelivery:
                     if sent and loop.time() - t0 + need > budget:
                         break                           # no room for its sinks + cleanup: next pass
                     for i, (sink, route) in enumerate(todo):
-                        if not self._open() or self._route_changed or not self._live(item):
+                        if not self._open() or not self._live(item):
                             break                       # the pass ends (the fence is in the child)
                         if not self._eligible(route):
                             continue
@@ -1715,23 +1725,6 @@ class IncidentDelivery:
         if item.notice is not None:
             return self._notices.get(item.notice) is item
         return any(x is item for x in self._items) and not item.held
-
-    def _wire_ok(self) -> bool:
-        """Lead R-N6 (Risk on B13 (1)/(2)): route configuration is PROCESS-IMMUTABLE. THE one
-        compare of the claim-time stamp with the live stamp, at the child's transport admission
-        only; a mismatch is LATCHED (a revert never resumes): nothing more is sent by this
-        process, pages and owed notices alike (no ACK, no retirement, all pending), until a
-        restart re-checks every page at load and owed notices take that start's routes."""
-        if not self._route_changed:
-            try:
-                self._route_changed = self._stamp_now() != self._claim_stamp
-            except Exception:  # noqa: BLE001 - unreadable = changed
-                self._route_changed = True
-            if self._route_changed:
-                logger.error("Incident page delivery: the alert route names or ALERT_ROUTE_EPOCH changed in this "
-                             "process; nothing more is sent: a restart is required")
-                self._cause_on(DEGRADED_ROUTE)
-        return not self._route_changed
 
     def _retire(self, item: IncidentItem) -> None:
         self._dirty = True
@@ -1814,7 +1807,7 @@ class IncidentDelivery:
                          item.event.key, sink, type(e).__name__)
             rendered = self._fallback(sink)
         # lead R-G5: the destination's in-flight marker is saved BEFORE the transport admission;
-        # a failed save still sends from memory (WRITE cause) and is reported
+        # a failed save is reported; the send attempt still proceeds from memory (WRITE cause)
         st.marker, _at = self._rate_entry(UNRESOLVED_HOLD_S)
         st.marker_done = False
         self._dirty = True
@@ -1822,8 +1815,8 @@ class IncidentDelivery:
             self.marker_unsaved.discard(route)
         else:
             self.marker_unsaved.add(route)
-            logger.error("Incident page sink %s: unresolved destination not recorded durably; sent from memory",
-                         route)
+            logger.error("Incident page sink %s: unresolved destination not recorded durably before the send "
+                         "attempt", route)
         try:
             coro = self._construct(sink, route, rendered)
         except Exception as e:  # noqa: BLE001
@@ -1853,7 +1846,7 @@ class IncidentDelivery:
         """Lead R-N1 item 1 (B12): THE fence: the state check and the transport call are one
         synchronous step of the child (no await between them). A send already past this step
         is on the wire: reported as unresolved / abandoned, never as fenced."""
-        if not self._open() or not self._wire_ok():
+        if not self._open():
             if inspect.iscoroutine(coro):
                 coro.close()
             raise _Fenced

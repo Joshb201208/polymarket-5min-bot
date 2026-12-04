@@ -850,14 +850,12 @@ def _incident_problem(rep: Any) -> str | None:
                      "(count unknown) were not loaded or sent")
     if rep.get("held"):
         parts.append(f"{rep['held']} incident page(s) held unresolved: the alert route configuration changed; "
-                     "not sent")
+                     "not sent (route/epoch changes are detected at process start only; an in-process mutation "
+                     "of routing settings is unsupported and UNVERIFIED)")
     if rep.get("abandoned"):
         parts.append("the incident delivery task was abandoned at stop (delivery unverified)")
     elif rep.get("owner") and rep.get("abandoned") is None:
         parts.append("whether the incident delivery task was abandoned at stop is unknown (delivery unverified)")
-    if rep.get("route_changed"):
-        parts.append("the alert route configuration changed in this process: nothing more was sent; a restart "
-                     "is required")
     if rep.get("unadmitted"):
         parts.append(f"{rep['unadmitted']} handed-over incident entr(ies) not admitted at stop; not delivered")
     if rep.get("owner") and rep.get("final_save") is not True:
