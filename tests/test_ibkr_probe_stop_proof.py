@@ -27,9 +27,12 @@ async def _filled_probe(tmp_path):
     return ib, c
 
 
-async def _stop(c, ref="sa-stop-0001"):
-    await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
-                             position_intent="sell_to_close", client_order_id=ref))
+async def _stop(c, ref=None):
+    from stock_agent.probe_policy import probe_stop_cid
+    ref = ref or probe_stop_cid(c._probe_ref)    # unit P: only the probe's bound stop id
+    with c.probe_stop_lane(c._probe_ref):        # ... inside the trusted fill-protection lane
+        await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
+                                 position_intent="sell_to_close", client_order_id=ref))
     return next(t for t in c.ib.trades() if t.order.orderRef == ref)
 
 

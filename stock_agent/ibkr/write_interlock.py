@@ -42,11 +42,15 @@ fsync, atomic rename, directory fsync; free text is redacted and capped first.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -70,6 +74,111 @@ _HOLD = {RUNNING: "the previous process did not close cleanly (crash or lost wri
          BOOTSTRAP: "a new orders DB has no broker proof yet (init-orders-db)",
          HELD: "the record was missing, corrupt or failed a bootstrap re-proof (no tool clear in this release)",
          CLEARED: "a bootstrap clear waits for this process to re-prove an empty account"}
+
+
+# Hold-all-writes (risk pre-ruling on the 4 Dec design 9fd63906): one shared, bounded write
+# mutex per epoch dir, separate from the bot's lifetime agent.lock, so the operator can hold a
+# RUNNING bot. Every interlock write (cas / write_state / provision_held) and the bot's final
+# order-byte handoff (client wire fence) run under it; it is re-entrant per thread (one flock
+# fd per process and path) and never held across an await, a callback or a SQLite call.
+MUTEX_BOT_S = 0.25          # the bot's wire path: a timeout drops the bytes and latches the hold
+MUTEX_OPERATOR_S = 5.0      # hold-all-writes
+_MUTEX_POLL_S = 0.005
+_mutex_local = threading.local()
+
+
+class MutexTimeout(RuntimeError):
+    """The write mutex was not acquired within its bound (fail closed: nothing sent / written)."""
+
+
+class HoldUnsafe(RuntimeError):
+    """hold-all-writes could not durably verify the hold: unsafe, do not log in."""
+
+
+def mutex_path(path: Path) -> Path:
+    return path.with_name(path.name + ".mutex")
+
+
+@contextmanager
+def mutex(path: Path, timeout_s: float = MUTEX_BOT_S) -> Any:
+    """The shared write mutex of the interlock file ``path`` (bounded; MutexTimeout)."""
+    mp = str(mutex_path(Path(path)))
+    held = getattr(_mutex_local, "held", None)
+    if held is not None and held[0] == mp:      # re-entrant within this thread
+        held[1] += 1
+        try:
+            yield
+        finally:
+            held[1] -= 1
+        return
+    if held is not None:
+        raise RuntimeError("a second write mutex in one thread (lock order)")
+    fd = os.open(mp, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise MutexTimeout(f"the write mutex was not acquired within {timeout_s:g} s") from None
+                time.sleep(_MUTEX_POLL_S)
+        _mutex_local.held = [mp, 1]
+        try:
+            yield
+        finally:
+            _mutex_local.held = None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def all_writes_held(rec: dict[str, Any] | None) -> bool:
+    """The sticky all-writes subtype: an operator / bot hold-all-writes, or post-probe."""
+    return isinstance(rec, dict) and bool(rec.get("all_writes") or rec.get("post_probe"))
+
+
+def ever_bound(rec: dict[str, Any]) -> bool:
+    """Risk pre-ruling: post_probe whenever a ticket was ever bound in this epoch; an unknown
+    or incomplete epoch is never inferred never-bound (True)."""
+    epoch = rec.get("epoch_id")
+    if not (isinstance(epoch, str) and _NONCE.fullmatch(epoch)) or rec.get("init_complete") is not True:
+        return True
+    return rec.get("bound_ticket") is not None or bool(rec.get("post_probe"))
+
+
+def hold_all_writes(path: Path, *, by: str, reason: str, writer: str = "operator",
+                    timeout_s: float = MUTEX_OPERATOR_S) -> dict[str, Any]:
+    """CAS any readable record to a sticky all-writes HELD (FAULT / HELD keep their state),
+    under the write mutex, then read it back byte for byte. Idempotent. Raises HoldUnsafe
+    (never rewrites a missing / corrupt record, never reports success) when it cannot."""
+    try:
+        with mutex(path, timeout_s):
+            rec, why = read_record(path)
+            if rec is None:
+                raise HoldUnsafe(f"{why}; the record was not rewritten")
+            if rec.get("all_writes") and rec["state"] in (HELD, FAULT):
+                out = rec
+            else:
+                target = rec["state"] if rec["state"] in (HELD, FAULT) else HELD
+                hold = {"by": clean_text(by, 80), "at": datetime.now(timezone.utc).isoformat(),
+                        "reason": clean_text(reason), "writer": writer, "writer_pid": os.getpid(),
+                        "writer_uid": os.getuid() if hasattr(os, "getuid") else None}
+                held_from = {k: rec.get(k) for k in ("state", "nonce", "pid", "at", "why")}
+                out = cas(path, rec["nonce"], target, expect=rec["state"], all_writes=True,
+                          **({"post_probe": True} if ever_bound(rec) else {}),
+                          operator_hold=hold, held_from=held_from, prior=rec["state"],
+                          why=f"hold-all-writes ({writer}): {clean_text(reason, 200)}")
+            back = path.read_bytes()
+    except HoldUnsafe:
+        raise
+    except Exception as e:  # noqa: BLE001 - mutex timeout, write / fsync failure, changed record
+        raise HoldUnsafe(f"the hold was not durably written ({type(e).__name__}: {clean_text(e, 200)})") from e
+    want = json.dumps(out, sort_keys=True).encode("utf-8")
+    if back != want or not all_writes_held(read_record(path)[0]):
+        raise HoldUnsafe("the hold's readback does not match what was written")
+    return out
 
 
 def interlock_path(store: Any) -> Path | None:
@@ -146,6 +255,10 @@ def read_state(path: Path) -> tuple[str | None, str | None]:
     if rec.get("proof_started") is not None:     # security S-E1: an interrupted start proof
         return state, (f"an earlier start proof began at {rec.get('proof_started')} and never finished "
                        "(hard stop): not retryable")
+    if rec.get("all_writes"):                    # hold-all-writes: every write, own cancels too
+        h = rec.get("operator_hold") if isinstance(rec.get("operator_hold"), dict) else {}
+        return state, (f"every write is held ({h.get('writer') or 'hold-all-writes'} at {h.get('at') or '?'}): "
+                       "no orders, stops, replaces or cancels; no tool clears it in this release")
     if state == CLEAN:
         return CLEAN, None
     if state == FAULT:
@@ -159,7 +272,8 @@ def write_state(path: Path, state: str, **extra: Any) -> dict[str, Any]:
     extra = {k: clean_text(v) if k in ("by", "proof", "why") else v for k, v in extra.items()}
     rec = {**extra, "v": V, "state": state, "at": datetime.now(timezone.utc).isoformat(),
            "nonce": secrets.token_hex(8), "pid": os.getpid()}
-    _write(path, rec)
+    with mutex(path):
+        _write(path, rec)
     return rec
 
 
@@ -176,11 +290,12 @@ def provision_held(path: Path, *, why: str, by: str | None = None, post_probe: b
     record (fresh nonce). Existing bytes are kept beside it, never discarded. ``post_probe``
     (risk on 3179d2b (7)) marks the all-writes subtype, which ``cas`` never drops."""
     nonce_hint = secrets.token_hex(8)
-    if path.exists():
-        keep = path.with_name(f"{path.name}.prior-{nonce_hint}")
-        _write_bytes(keep, path.read_bytes())
-    return write_state(path, HELD, why=why[:300], **({"by": by} if by else {}),
-                       **({"post_probe": True} if post_probe else {}))
+    with mutex(path):
+        if path.exists():
+            keep = path.with_name(f"{path.name}.prior-{nonce_hint}")
+            _write_bytes(keep, path.read_bytes())
+        return write_state(path, HELD, why=why[:300], **({"by": by} if by else {}),
+                           **({"post_probe": True} if post_probe else {}))
 
 
 def _write_bytes(path: Path, data: bytes) -> None:
@@ -201,7 +316,12 @@ def cas(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **
     record in the expected prior state(s) AND with ``nonce`` (callers hold agent.lock, the
     shared owner lock, so no other process writes in between). The epoch identity and the
     bootstrap provenance are carried unchanged into every later record and can never be
-    rewritten; bound_ticket is carried unless explicitly replaced."""
+    rewritten; bound_ticket is carried unless explicitly replaced. Under the write mutex."""
+    with mutex(path):
+        return _cas_locked(path, nonce, state, expect=expect, **extra)
+
+
+def _cas_locked(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **extra: Any) -> dict[str, Any]:
     rec, why = read_record(path)
     want = (expect,) if isinstance(expect, str) else tuple(expect)
     if rec is None or rec["nonce"] != nonce or rec["state"] not in want:
@@ -216,6 +336,13 @@ def cas(path: Path, nonce: str, state: str, *, expect: str | tuple[str, ...], **
         if state in (CLEAN, CLEARED, RUNNING):
             raise RuntimeError("a post-probe hold never returns to clean, cleared or running")
         carried["post_probe"] = True
+    if rec.get("all_writes"):                    # hold-all-writes: sticky, its evidence carried
+        if state in (CLEAN, CLEARED, RUNNING):
+            raise RuntimeError("an all-writes hold never returns to clean, cleared or running")
+        carried["all_writes"] = True
+        for k in ("operator_hold", "held_from"):
+            if k in rec:
+                carried[k] = rec[k]
     for k in IMMUTABLE:
         if k in extra and k in carried and extra[k] != carried[k]:
             raise RuntimeError(f"the interlock {k} is immutable within an epoch")

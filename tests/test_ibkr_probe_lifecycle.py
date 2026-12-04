@@ -225,8 +225,8 @@ def test_an_accepted_probe_after_a_broker_error_is_never_called_protected_withou
     calls["proof"] = "no stop yet"
     real = eng._place_and_wait
 
-    async def lost(req):
-        await real(req)
+    async def lost(req, **kw):
+        await real(req, **kw)
         raise BrokerError("server", "poll failed after send (test)", uncertain=True)
     monkeypatch.setattr(eng, "_place_and_wait", lost)
     res = run(eng.run_ibkr_probe(_book))

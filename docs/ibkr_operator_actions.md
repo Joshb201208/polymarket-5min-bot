@@ -125,6 +125,17 @@ An existing production epoch with a missing interlock is held and cannot be clea
 - The bootstrap position reads use the one strict position intake: two rows for one account and contract, even both exactly zero, refuse.
 - The probe price refuses a quote with no displayed offer size, including a quote object with no ask size at all.
 
+### Hold all writes and Stage 1 monitor-only (risk + lead, hold-all-writes head)
+
+- Scope: the probe ends with the account at +1 OR flat, on coherent exclusive premises only. The bot never decides which. Any uncertainty is a sticky HOLD of every write plus a page that says the position may be flat; the page grants no authority to trade.
+- Operator verb: `python -m stock_agent.ibkr_operator hold-all-writes --by NAME --reason TEXT`. It is offline (no agent lock, no socket), takes the interlock mutex (5 s), CAS-writes `held_unproven` with `all_writes` (and `post_probe` once the epoch was ever bound), reads it back, and exits 0 only on a verified readback (4 otherwise). It is sticky: no verb, restart or clean close undoes it; only a new empty epoch's bootstrap starts over.
+- Mutex (M): every bot write and every interlock CAS reserves under one cross-process lock on `<db>.write-interlock` (bot 0.25 s, operator 5 s). The bot reserves under the lock, releases it before the SDK call and consumes the reservation at the wire. A lock timeout holds.
+- Wire fence (W): every SDK frame is classified at the socket. Handshake and read frames pass. An order frame (placeOrder 3, cancelOrder 4, exerciseOptions 21) passes only if it matches, field by field, a single-use token reserved for exactly that write by the gated path in the same connection generation; anything else (an unreserved, replayed or edited frame, or a frame queued before a hold landed) is dropped and latches every write. Forbidden ids (15, 19, 58, 65, 66, 69, 72, 73) and unknown frames are dropped and latch. A generation change clears all tokens.
+- Strict B: the first failed stop proof after a probe fill, including the first incoherent broker mark, latches every write durably (`held_unproven` + `all_writes` + `post_probe`). There is no retry.
+- Stage 1 lifecycle (P): one initial protective SELL STP GTC for 1 share, sent only through the bound fill-protection lane (`probe_stop_lane(ref)`, opened once by the engine for the probe's own fill) with client id `probe_stop_cid(ref)` = `<ref>-ps`, at most two order frames after the probe. Every other same-conId write after the probe (a legacy or generic stop, a hand-made `<ref>-ps` without the lane, a second lane, cancels, replaces, exits, renewals, option writes) is refused and latches every write. Once proven, the stop is left untouched.
+- The probe BUY is never cancelled by the bot once handed to the SDK: a timeout or a non-terminal status latches every write and pages "The BUY may still be working or may have filled; its stop coverage is unverified ... This grants no authority to trade", with the staffed text. A late fill after the latch sends nothing.
+- A graceful stop under HELD keeps the hold and adds at most the bot mutex timeout (0.25 s) to the close; measured 0.000 to 0.26 s against the unit's 105 s stop budget.
+
 ## Restore rules (summary)
 
 - Restore state files only with the bot stopped, the market closed and zero working orders.

@@ -9,6 +9,8 @@ there; the main ones inline below.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from contextlib import contextmanager, nullcontext as _nullcontext
 import re
 import secrets
 import dataclasses
@@ -65,13 +67,18 @@ from stock_agent.ibkr.mapping import (
     whole_shares,
 )
 from stock_agent.ibkr.ports import FillJournal, LatchDeferred, LatchWalFailed, MemoryOrderStore, OrderStore
-from stock_agent.probe_policy import PROBE_STAFFED_TEXT
+from stock_agent.probe_policy import PROBE_STAFFED_TEXT, probe_stop_cid
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, exc_name, fingerprint
 from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr import write_interlock as wil
+from stock_agent.ibkr import wire_fence
+
+# unit P: the single-use secret of the probe's trusted fill-protection lane, visible only to
+# the task (and the awaits) inside ``IbkrClient.probe_stop_lane``
+_PROBE_STOP_SECRET: contextvars.ContextVar[str | None] = contextvars.ContextVar("ibkr_probe_stop", default=None)
 from stock_agent.ibkr.entry_permit import EntryPermit, ExecBook, stock_fee_reserve
 
 logger = logging.getLogger(__name__)
@@ -420,7 +427,11 @@ class IbkrClient:
         self.session.on_connecting.append(self.stream.reset)
         # risk R1 (a): the post-probe hold fires from the raw loss / generation bump itself
         self.session.on_bump.append(self._on_generation_bump)
-        # risk (b) on e5d4bce: the proof tripwire at the transport -> SDK-evidence boundary
+        # risk (b) on e5d4bce: the proof tripwire at the transport -> SDK-evidence boundary;
+        # hold-all-writes: the same seam is the wire fence (every order byte, the queue too)
+        self._all_writes_latch: str | None = None
+        self._wire_send: Any = None
+        self._wire_tokens: list[dict[str, Any]] = []   # single-use order-frame reservations
         self._boundary_hooked = self._hook_evidence_boundary(ib)
         self.stream.on_recover = lambda: self._reconnect_for_proof("AccountReady true after a loss")
         if getattr(ib, "errorEvent", None) is not None:
@@ -461,6 +472,13 @@ class IbkrClient:
         self._pos_captures: list[list[Any]] = []         # position events while a positions request is in flight
         self._portfolio_last: dict[tuple[str, int], Any] = {}
         self._probe_sent = False
+        # unit P (Stage 1 monitor-only): after the probe, one protective stop, nothing else
+        self._probe_con: int | None = None
+        self._probe_ref: str | None = None
+        self._probe_stop_secret: str | None = None   # the one lane secret; set once, never reissued
+        self._probe_lane_opened = False
+        self._probe_budget = 0               # call-site: order-affecting calls still admitted
+        self._probe_wire_left = 0            # wire: order frames still admitted (BUY + stop)
         self._probe_gen: int | None = None                  # risk R1: the probe went out; any later generation holds
         self._post_probe_hold: str | None = None
         self._hooks_missing: str | None = None    # lead R4: a relied-on IB event missing / not attached
@@ -680,8 +698,9 @@ class IbkrClient:
                 if self._boundary_blocked:
                     self.session._safe_disconnect()     # no API byte without the durable mark
                     return None
-                return _send(msg)
+                return self._wire_fence(msg, _send)
             conn.sendMsg = guarded_send
+            self._wire_send = guarded_send
             return getattr(conn, "sendMsg", None) is guarded_send
         except Exception:  # noqa: BLE001 - unverifiable seam = tripwire before the connect
             return False
@@ -704,6 +723,7 @@ class IbkrClient:
     def _on_generation_bump(self) -> None:
         """Risk R1 (a): every generation change (1100/1101/1102, socket close, reconnect) runs
         the post-probe check synchronously in the raw event handler: durable HELD + page now."""
+        self._wire_tokens.clear()            # hold-all-writes: no reservation survives a generation
         if self._probe_sent:
             self._post_probe_lost()
 
@@ -1355,8 +1375,268 @@ class IbkrClient:
                     missing.append(name)
             except Exception:  # noqa: BLE001 - unknown = missing
                 missing.append(name)
+        if self._wire_required():
+            try:
+                conn = getattr(getattr(self.ib, "client", None), "conn", None)
+                if self._wire_send is None or getattr(conn, "sendMsg", None) is not self._wire_send:
+                    missing.append("client.conn.sendMsg (the wire fence)")
+            except Exception:  # noqa: BLE001 - unknown = missing
+                missing.append("client.conn.sendMsg (the wire fence)")
         return ("the IB API object lacks or did not attach the events the proofs rely on: " + ", ".join(missing)
                 if missing else None)
+
+    def _wire_required(self) -> bool:
+        """A real ib_async IB must carry the wire fence (pinned ib_async 2.1.0); a missing or
+        replaced byte sink is a hook gap (held). Test doubles carry the call-site fence only."""
+        mod = type(self.ib).__module__ or ""
+        return mod == "ib_async" or mod.startswith("ib_async.")
+
+    # ------------------------------------------------------------ hold-all-writes fence
+    def _fence_why(self) -> tuple[str | None, bool]:
+        """Risk pre-ruling on the hold design: the one admission of an order-affecting
+        handoff, called under the write mutex, no await. (why, latch): in-memory latch and
+        holds first, then the durable record re-read now: this process's own RUNNING record
+        without the all-writes subtype, or refused. No own-cancel exemption."""
+        if self._all_writes_latch is not None:
+            return self._all_writes_latch, False
+        if self._post_probe_hold is not None:
+            return self._post_probe_hold, False
+        if self._interlock_hold:
+            return self._interlock_hold, False
+        path = wil.interlock_path(self.orders)
+        if path is None:
+            return None, False
+        rec, why = wil.read_record(path)
+        if rec is None:
+            return why or "the write interlock record is unreadable", False
+        if wil.all_writes_held(rec):
+            return wil.read_state(path)[1] or "the write interlock holds every write", True
+        if not (self._interlock_armed and rec["state"] == wil.RUNNING and rec["nonce"] == self._interlock_nonce):
+            return "the write interlock record is not this process's own running record", False
+        return None, False
+
+    def _send_fenced(self, op: str, fn: Callable[..., Any], *args: Any, token: dict[str, Any] | None = None,
+                     probe_lane: bool = False, probe_stop: bool = False) -> Any:
+        """The call-site fence for every order-affecting SDK call (the only fence on a test
+        double). Under the write mutex: the in-memory latch, the holds and the durable record
+        re-read now; unit P's budget; then a single-use wire token for exactly this message
+        is reserved. The mutex is released BEFORE the SDK call: ib_async's placeOrder runs the
+        socket sink and then emits callbacks synchronously (ib.py:790-812), and the sink
+        re-takes the mutex and consumes the token itself (``_wire_fence``).
+
+        Unit P: once the probe went out, only the bound fill-protection lane's one-share GTC
+        SELL STOP of the probe contract is admitted, once (spent here, even if the call then
+        raises); any other call is refused and latches every write."""
+        path = wil.interlock_path(self.orders)
+        latch = False
+        tok: dict[str, Any] | None = None
+        try:
+            with wil.mutex(path) if path is not None else _nullcontext():
+                why, latch = self._fence_why()
+                if why is None and self._probe_sent and not probe_lane:
+                    if probe_stop and self._probe_budget > 0:
+                        self._probe_budget -= 1
+                    else:
+                        why, latch = ("Stage 1 is monitor-only after the probe: the bot sends no order, "
+                                      "stop, replace, cancel or exit beyond the one initial protective stop"), True
+                if why is None:
+                    tok = dict(token or {"msg": None}, op=op, gen=self.session.connection_generation,
+                               probe=probe_lane or probe_stop, used=False)
+                    self._wire_tokens.append(tok)
+        except wil.MutexTimeout as e:
+            why = str(e)
+        if tok is None:
+            if latch:
+                self._latch_all_writes(f"IBKR {op} refused by the write fence ({why})")
+            raise BrokerError("guard", f"IBKR {op}: write fence: {why}; not sent", path=f"ibkr:{op}")
+        try:
+            out = fn(*args)
+        except BaseException:
+            if not tok["used"]:
+                self._drop_token(tok)        # raised before any queueing: never usable later
+            raise
+        if not tok["used"] and tok["msg"] is None:
+            self._drop_token(tok)            # a call-site-only check: single use
+        return out
+
+    def _drop_token(self, tok: dict[str, Any]) -> None:
+        try:
+            self._wire_tokens.remove(tok)
+        except ValueError:
+            pass
+
+    @staticmethod
+    def _order_token(contract: Any, order: Any, *, order_id: int | None = None) -> dict[str, Any]:
+        """The exact placeOrder identity the wire must see (ib_async 2.1.0 field positions,
+        pinned by a real-SDK test): orderRef, conId, action, quantity, type, limit / aux
+        price, TIF, account, outside-RTH, and the orderId when it is already known."""
+        def num(v: Any) -> Decimal | None:
+            try:
+                d = Decimal(str(v))
+            except (InvalidOperation, ValueError, TypeError):
+                return None
+            return d if d.is_finite() and abs(d) < Decimal("1e300") else None
+        return {"msg": 3, "ref": str(getattr(order, "orderRef", "") or ""),
+                "con": int(getattr(contract, "conId", 0) or 0), "action": str(order.action),
+                "qty": num(order.totalQuantity), "type": str(order.orderType),
+                "lmt": num(getattr(order, "lmtPrice", None)), "aux": num(getattr(order, "auxPrice", None)),
+                "tif": str(getattr(order, "tif", "") or ""), "acct": str(getattr(order, "account", "") or ""),
+                "rth": bool(getattr(order, "outsideRth", False)),
+                "order_id": int(order_id) if order_id else None}
+
+    # ib_async 2.1.0 placeOrder / cancelOrder field positions (a real-SDK test pins them)
+    _F_ID, _F_CON, _F_ACTION, _F_QTY, _F_TYPE, _F_LMT, _F_AUX, _F_TIF, _F_ACCT, _F_REF, _F_RTH = (
+        1, 2, 16, 17, 18, 19, 20, 21, 23, 26, 33)
+
+    def _token_matches(self, tok: dict[str, Any], mid: int, f: list[bytes]) -> bool:
+        if tok["used"] or tok["gen"] != self.session.connection_generation or tok.get("msg") != mid:
+            return False
+        try:
+            if mid == 4:
+                return len(f) >= 3 and f[1] == b"1" and int(f[2]) == tok["order_id"]
+            if mid == 21:
+                return tok.get("con") is not None and len(f) > 3 and int(f[3] or 0) == tok["con"]
+            if len(f) <= self._F_RTH:
+                return False
+            if tok.get("what_if"):
+                return tok["con"] == int(f[self._F_CON] or 0)
+
+            def num(b: bytes) -> Decimal | None:
+                return Decimal(b.decode()) if b else None
+            ok = (f[self._F_REF].decode() == tok["ref"] and tok["ref"] != ""
+                  and int(f[self._F_CON] or 0) == tok["con"] and f[self._F_ACTION].decode() == tok["action"]
+                  and num(f[self._F_QTY]) == tok["qty"] and f[self._F_TYPE].decode() == tok["type"]
+                  and f[self._F_TIF].decode() == tok["tif"] and f[self._F_ACCT].decode() == tok["acct"]
+                  and (f[self._F_RTH] == b"1") == tok["rth"])
+            for k, i in (("lmt", self._F_LMT), ("aux", self._F_AUX)):
+                if ok and tok[k] is not None and tok[k] != Decimal("1.7976931348623157E+308"):
+                    ok = num(f[i]) == tok[k]
+            if ok and tok["order_id"] is not None:
+                ok = int(f[self._F_ID]) == tok["order_id"]
+            return ok
+        except (ValueError, InvalidOperation, UnicodeDecodeError):
+            return False
+
+    def _wire_fence(self, msg: Any, send: Callable[[Any], Any]) -> Any:
+        """The last SDK byte sink, every message including a throttled ``_msgQ`` drain:
+        handshake / reads pass; an order frame passes only under the write mutex while
+        ``_fence_why`` admits it AND it matches one unused token the call-site fence reserved
+        for exactly this message (unit P: two at most after the probe). Forbidden, unknown,
+        malformed, unmatched or refused frames are dropped and latch every write; nothing is
+        raised into the SDK's drain loop. A HOLD that wins before the drain drops the bytes."""
+        kind, mid = wire_fence.classify(msg)
+        if kind in ("handshake", "read"):
+            return send(msg)
+        why: str | None
+        if kind == "order":
+            path = wil.interlock_path(self.orders)
+            try:
+                with wil.mutex(path) if path is not None else _nullcontext():
+                    why, _latch = self._fence_why()
+                    tok = None
+                    if why is None:
+                        f = bytes(msg)[4:].split(b"\0")
+                        tok = next((t for t in self._wire_tokens if self._token_matches(t, int(mid or 0), f)), None)
+                        if tok is None:
+                            why = "an order frame no write-fence call reserved (or not exactly it)"
+                    if why is None and self._probe_sent:
+                        if self._probe_wire_left > 0 and tok is not None and tok["probe"]:
+                            self._probe_wire_left -= 1
+                        else:
+                            why = "an order frame after the probe other than the probe BUY and its one stop"
+                    if why is None and tok is not None:
+                        tok["used"] = True
+                        self._drop_token(tok)
+                        return send(msg)
+            except wil.MutexTimeout as e:
+                why = str(e)
+            except Exception as e:  # noqa: BLE001 - unknown = not sent
+                why = f"the wire fence failed ({type(e).__name__})"
+        else:
+            why = f"a {kind} API message (id {mid}) reached the socket"
+        logger.critical("IBKR wire fence: %s frame id %s dropped: %s", kind, mid, why)
+        self._latch_all_writes(f"order-affecting bytes were dropped at the IBKR socket ({why})")
+        return None
+
+    def _latch_all_writes(self, why: str) -> None:
+        """Sticky, synchronous: in-memory first (the fence reads it), then the durable
+        all-writes HELD (post_probe when a ticket was ever bound or a probe went out), then
+        the page. A failed durable write or a failed page never un-latches."""
+        first = self._all_writes_latch is None
+        if first:
+            self._all_writes_latch = f"{why}: every write held, own cancels too, for the staffed broker route"
+        self._post_probe_hold = self._post_probe_hold or self._all_writes_latch
+        self._interlock_hold = self._interlock_hold or self._all_writes_latch
+        if not first:
+            return
+        path = wil.interlock_path(self.orders)
+        if path is not None:
+            try:
+                with wil.mutex(path):
+                    rec, _ = wil.read_record(path)
+                    if rec is not None and not rec.get("all_writes"):
+                        target = rec["state"] if rec["state"] in (wil.HELD, wil.FAULT) else wil.HELD
+                        pp = self._probe_sent or wil.ever_bound(rec)
+                        wil.cas(path, rec["nonce"], target, expect=rec["state"], all_writes=True,
+                                **({"post_probe": True} if pp else {}), prior=rec["state"],
+                                held_from={k: rec.get(k) for k in ("state", "nonce", "pid", "at", "why")},
+                                operator_hold={"writer": "bot", "at": datetime.now(timezone.utc).isoformat(),
+                                                 "reason": wil.clean_text(why, 200), "writer_pid": os.getpid()},
+                                why=wil.clean_text(why, 300))
+                    elif rec is None:
+                        logger.critical("IBKR all-writes latch: the record is unreadable; held in-process only")
+            except Exception:  # noqa: BLE001 - held in-process regardless; the next boot holds too
+                logger.exception("IBKR all-writes latch: durable HELD not saved")
+        self._interlock_armed = False
+        try:
+            self.session._say("critical", "IBKR: every write held", f"{self._all_writes_latch}. {self.POST_PROBE_HANDOFF}",
+                              "all-writes-held")
+        except Exception:  # noqa: BLE001 - a notifier failure never un-latches
+            logger.exception("IBKR all-writes latch: page failed")
+
+    def _probe_entry_gate(self, op: str, cid: str | None = None) -> None:
+        """Unit P, first thing in every order-affecting entry point: after the probe, only
+        the trusted lane's one initial stop proceeds to the ordinary gates (its slot is spent
+        at the fence). Anything else is refused BEFORE any other check and latches every
+        write: the attempt itself means the bot believes protection is wrong."""
+        if not self._probe_sent:
+            return
+        secret = _PROBE_STOP_SECRET.get()
+        if (op == "submit" and self._probe_ref is not None and cid == probe_stop_cid(self._probe_ref)
+                and secret is not None and secret == self._probe_stop_secret and self._probe_budget > 0):
+            return
+        why = ("Stage 1 is monitor-only after the probe: the bot sends no order, stop, replace, cancel or "
+               "exit beyond the one initial protective stop")
+        self._latch_all_writes(f"IBKR {op} attempted after the probe ({why})")
+        raise BrokerError("guard", f"IBKR {op}: {why}; not sent", path=f"ibkr:{op}")
+
+    @contextmanager
+    def probe_stop_lane(self, ref: str) -> Any:
+        """Unit P: the probe's trusted fill-protection lane, opened once per process for the
+        probe that went out, by the engine's ``_finish`` only. Inside it (and only there) the
+        one initial protective stop ``probe_stop_cid(ref)`` can spend the stop slot; the cid
+        alone never can. A second opening, or one for another ref, latches every write."""
+        if (not self._probe_sent or self._probe_ref is None or ref != self._probe_ref
+                or self._probe_lane_opened):
+            self._latch_all_writes("the probe's stop lane was requested out of order (second, early or another ref)")
+            raise BrokerError("guard", "IBKR probe stop lane: refused; not sent", path="ibkr:submit")
+        self._probe_lane_opened = True
+        self._probe_stop_secret = secrets.token_hex(16)
+        tok = _PROBE_STOP_SECRET.set(self._probe_stop_secret)
+        try:
+            yield
+        finally:
+            _PROBE_STOP_SECRET.reset(tok)
+            self._probe_stop_secret = None        # closed: never valid again in this process
+
+    def probe_handed(self) -> bool:
+        """Unit P: the probe BUY passed every gate and was (or may have been) handed to the SDK."""
+        return bool(self._probe_sent)
+
+    def hold_all_writes(self, why: str) -> None:
+        """Risk pre-ruling (strict B): the engine's first completed failed proof of a filled
+        probe latches every write here (same generation, no grace, no retry)."""
+        self._latch_all_writes(why)
 
     def _coverage_lost(self) -> str | None:
         """Risk R1: strict stop coverage is void at once while the connection is down, the
@@ -3026,6 +3306,7 @@ class IbkrClient:
         """M5/N3: every option write (open, close, combo, replace, exercise, lapse) is refused
         below stage 3 and while this release caps the stage below 3, synchronously before the
         socket write; N4: no order of any kind while rolled back / quarantined."""
+        self._probe_entry_gate(op)
         if entry_fence.STAGE_CAP < 3 or self._stage() < 3:
             raise BrokerError("guard", f"IBKR entry stage {self._stage()} (release cap {entry_fence.STAGE_CAP}): "
                               "options are off below stage 3; not sent", path=f"ibkr:{op}")
@@ -3104,6 +3385,7 @@ class IbkrClient:
     async def submit_order(self, req: OrderRequest, *, skip_guard: bool = False) -> BrokerOrder:
         """Raises BrokerError; uncertain=True means the order may exist under
         req.client_order_id. Never resubmits by itself (the gateway may still deliver)."""
+        self._probe_entry_gate("submit", req.client_order_id)
         if _OCC_RE.match(req.symbol):
             if self.options is None or not hasattr(self.options, "submit_order"):
                 raise BrokerError("guard", "IBKR options orders go through the options desk (not attached)",
@@ -3258,8 +3540,19 @@ class IbkrClient:
             self._arm_gen_bound = False      # the probe may be out: no later write is pre-probe
             self._probe_sent = True          # from here any generation loss holds everything
             self._probe_gen = gen            # the generation the gates passed on, not a later one
+            self._probe_con = int(lane["con_id"])
+            self._probe_ref = str(lane["ref"])
+            self._probe_budget, self._probe_wire_left = 1, 2   # unit P: + the one protective stop
+        secret = _PROBE_STOP_SECRET.get()
+        probe_stop = (sell and self._probe_con is not None and con == self._probe_con
+                      and self._probe_ref is not None and cid == probe_stop_cid(self._probe_ref)
+                      and secret is not None and secret == self._probe_stop_secret
+                      and order.action == "SELL" and order.orderType == "STP" and order.tif == "GTC"
+                      and _dec(order.totalQuantity) == Decimal(1))
         try:
-            trade = self.ib.placeOrder(contract, order)
+            trade = self._send_fenced("submit", self.ib.placeOrder, contract, order,
+                                      token=self._order_token(contract, order, order_id=order.orderId or None),
+                                      probe_lane=lane is not None, probe_stop=probe_stop)
         except BaseException as e:
             if lane is not None:             # an uncertain probe send: held for the staffed route now
                 self._post_probe_lost(force=f"the probe send raised {type(e).__name__}; its outcome is unknown")
@@ -3543,7 +3836,8 @@ class IbkrClient:
             self._inactive_cancelled[ref] = gen
             try:
                 self._final_admission(gen, "cancel", risk_reducing=True)
-                self.ib.cancelOrder(t.order)
+                self._send_fenced("cancel", self.ib.cancelOrder, t.order,
+                                  token={"msg": 4, "order_id": int(t.order.orderId)})
                 did = "A cancel was sent"
             except Exception as e:  # noqa: BLE001 - stays blocked (fail closed)
                 logger.warning("IBKR cancel of Inactive SELL %s failed: %s", ref, e)
@@ -3938,6 +4232,7 @@ class IbkrClient:
     async def cancel_order(self, order_id: str) -> None:
         """Returns once sent; wait_terminal confirms. Only the placing clientId can
         cancel: https://www.interactivebrokers.com/docs/tws-api/doc/orders/cancel-order"""
+        self._probe_entry_gate("cancel")
         await self._started()
         gen = self.session.require_write("cancel", risk_reducing=True)  # own orders only (lead ruling)
         trade = self._own_trade(order_id, "cancel")
@@ -3948,12 +4243,14 @@ class IbkrClient:
             self._order_gate("cancel", sell_con=int(getattr(trade.contract, "conId", 0) or 0))
             await self._sell_write_ready(trade.order.orderRef or order_id)
         self._final_admission(gen, "cancel", risk_reducing=True)
-        self.ib.cancelOrder(trade.order)
+        self._send_fenced("cancel", self.ib.cancelOrder, trade.order,
+                          token={"msg": 4, "order_id": int(trade.order.orderId)})
 
     async def replace_order(self, order_id: str, **fields: Any) -> BrokerOrder:
         """Modify in place: placeOrder with the same orderId; only qty/limit/stop change.
         The order keeps its id (IBKR has no replacement child):
         https://www.interactivebrokers.com/docs/tws-api/doc/orders/modify-order"""
+        self._probe_entry_gate("replace")
         await self._started()
         self.session.require_read("replace")
         trade = self._own_trade(order_id, "replace")
@@ -4039,7 +4336,8 @@ class IbkrClient:
             order.auxPrice = aux
         n_log = len(trade.log)
         self._socket_gate(gen, "replace", risk_reducing=reducing)
-        self.ib.placeOrder(trade.contract, order)
+        self._send_fenced("replace", self.ib.placeOrder, trade.contract, order,
+                          token=self._order_token(trade.contract, order, order_id=order.orderId or None))
         return n_log
 
     def _modify_gate(self, stock: bool, op: str) -> None:

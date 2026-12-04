@@ -54,8 +54,20 @@ epoch validated just before a synchronous commit, and never a write-then-revert.
 action does not exist yet (adapter owner: broker execution), so `set-stage 2` is refused
 here (exit 1) and changes nothing. `set-stage 1` (lowering) is the audited adapter action.
 
+hold-all-writes (risk pre-ruling on the 4 Dec design): the ONE verb that runs while the bot
+holds agent.lock. Offline (no client, no connect, no SQLite): under the shared write mutex
+(write_interlock.mutex, bounded) it CAS-writes the write interlock to a sticky all-writes
+HELD (FAULT / HELD keep their state; post_probe whenever a ticket was ever bound), with its
+own identity beside the original record's evidence, fsync, then a byte readback. The bot
+latches it at its next order-byte handoff (every write class, own cancels too) and on every
+restart. No verb clears it in this release. Exit 0 only after the readback matches; exit 4
+= UNSAFE (do not log in at IBKR until the bot and Gateway are stopped and the state is
+reconciled): a missing / corrupt record (never rewritten), a mutex timeout, a write / fsync
+failure or a readback mismatch.
+
 Exit codes: 0 done, 1 refused by the adapter (nothing changed), 2 usage,
-3 precondition (lock held, wrong broker, no orders DB, no pinned account).
+3 precondition (lock held, wrong broker, no orders DB, no pinned account), 4 hold-all-writes
+not verified (unsafe).
 """
 
 from __future__ import annotations
@@ -204,6 +216,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("init-orders-db", help="write a HELD (bootstrap_unproven) write interlock, then create the empty orders DB, on a new "
                    "empty IBKR data dir (offline; refused if any IBKR state file exists)")
     sub.add_parser("status", help="read the durable stage, ticket, budget and blockers (offline)")
+    h = sub.add_parser("hold-all-writes", help="hold every bot write now, while the bot runs (offline; no clear "
+                       "in this release; exit 0 = held and verified, 4 = UNSAFE)")
+    h.add_argument("--reason", required=True, help="why (kept in the record and the alert)")
     a = sub.add_parser("approve-probe", help="store the stage 1 one-share probe ticket (offline)")
     a.add_argument("--symbol", required=True)
     a.add_argument("--con-id", required=True, help="the qualified IBKR conId the ticket pins")
@@ -446,6 +461,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
         if broker_name(config) != "ibkr":
             raise Precondition("BROKER is not ibkr")
         data = Path(config.DATA_DIR)
+        if args.action == "hold-all-writes":       # never agent.lock: it holds a RUNNING bot
+            return _hold_all_writes(data, by, str(args.reason or ""), config, alert_factory or _build_alerts, out)
         if args.action == "init-orders-db":
             if found := [n for n in INIT_REFUSES if (data / n).exists()]:
                 raise Precondition(f"init-orders-db is for a new empty data dir only; found {', '.join(found)}")
@@ -526,6 +543,50 @@ def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any]
         print(json.dumps(red.value({"ok": True, "action": "init-orders-db", "alert": line,
                                     "result": {"stage": state.get("stage"), "ticket": state.get("ticket"),
                                                "write_interlock": wil.BOOTSTRAP}}), sort_keys=True), file=out)
+        return 0
+
+
+def _hold_all_writes(data: Path, by: str, reason: str, config: Any, alert_factory: Callable[[Any], Any],
+                     out: Any) -> int:
+    """hold-all-writes: the durable hold first (under the write mutex, verified by readback),
+    the audited alert after it (best effort: an alert failure never changes the exit)."""
+    from datetime import datetime, timezone
+
+    from stock_agent.ibkr import write_interlock as wil
+
+    with _Scrubbing(Redactor(config=config)) as red:
+        if not reason.strip():
+            print(json.dumps({"ok": False, "action": "hold-all-writes", "error": "--reason is required"}), file=out)
+            return 2
+        path = data / (ORDER_DB + ".write-interlock")
+        try:
+            rec = wil.hold_all_writes(path, by=by, reason=reason)
+        except Exception as e:  # noqa: BLE001 - HoldUnsafe or anything else: never success
+            print(json.dumps(red.value({"ok": False, "action": "hold-all-writes", "unsafe": True, "do_not_log_in": True,
+                                        "error": red.text(f"{type(e).__name__}: {e}")}), sort_keys=True), file=out)
+            return 4
+        line = (f"IBKR operator ({by}): every bot write held (hold-all-writes, record {rec['state']}); no tool clears "
+                "it in this release")
+        try:
+            alerts = alert_factory(config)
+            alerts.alert("critical", "IBKR operator action", red.text(line),
+                         key=f"ibkr-operator:hold-all-writes:{datetime.now(timezone.utc).isoformat()}",
+                         mirror_telegram=True)
+
+            async def flush() -> None:
+                try:
+                    await alerts.flush()
+                except Exception as e:  # noqa: BLE001 - stays in the outbox for the bot
+                    logger.warning("IBKR operator alert flush failed (%s); queued in the outbox", type(e).__name__)
+            asyncio.run(flush())
+            alerted = True
+        except Exception as e:  # noqa: BLE001 - the hold is durable and verified either way
+            logger.warning("IBKR operator hold-all-writes alert failed (%s)", type(e).__name__)
+            alerted = False
+        print(json.dumps(red.value({"ok": True, "action": "hold-all-writes", "alert": line, "alerted": alerted,
+                                    "result": {"write_interlock": rec["state"], "all_writes": True,
+                                               "post_probe": bool(rec.get("post_probe")), "verified": True}}),
+                         sort_keys=True), file=out)
         return 0
 
 

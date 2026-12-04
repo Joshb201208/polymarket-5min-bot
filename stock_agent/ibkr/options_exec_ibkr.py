@@ -157,6 +157,9 @@ class IbkrOptions:
         self.require_write = require_write
         self.entry_gate: Callable[..., None] | None = None   # the client's final option-entry gate
         self.write_gate: Callable[[str], None] | None = None  # M5: every option write (stage < 3: none)
+        # hold-all-writes: the client's write fence (durable re-read + SDK call under the mutex)
+        self.send_fenced: Callable[..., Any] | None = None
+        self._client: Any = None
         self.write_lock: Any = None                            # M1: the client's per-account write lock
         # the client's ack wait: learns the permId into the shared id map (B4)
         self.await_ack = await_ack
@@ -445,6 +448,8 @@ class IbkrOptions:
             if err_contract is None or err_contract is contract or err_contract == contract:
                 errors.append((int(code), str(msg)))
 
+        # previews are order frames too: fenced first, one reserved what-if frame
+        self._fenced("what_if", lambda: None, token={"msg": 3, "what_if": True, "con": int(contract.conId or 0)})
         ev = getattr(self.ib, "errorEvent", None)
         if ev is not None:
             ev += on_error
@@ -529,7 +534,10 @@ class IbkrOptions:
         if self.write_gate is not None:  # risk (3): the final socket gate after the durable save
             self.write_gate("submit_raw_order", risk_reducing=risk_reducing)
         try:
-            trade = self.ib.placeOrder(contract, order)
+            trade = self._fenced("submit_raw_order", self.ib.placeOrder, contract, order,
+                                 token=self._order_token(contract, order))
+        except BrokerError:
+            raise
         except Exception as e:
             raise BrokerError("network", f"placeOrder failed: {type(e).__name__}", uncertain=True,
                               method="submit_raw_order", path="ibkr") from e
@@ -586,7 +594,20 @@ class IbkrOptions:
         contract.conId = con[symbol]
         if self.write_gate is not None:  # M5 / risk (3): the final gate, no await before the instruction
             self.write_gate("exercise", risk_reducing=False)
-        self.ib.exerciseOptions(contract, action, n, account, override)
+        self._fenced("exercise", self.ib.exerciseOptions, contract, action, n, account, override,
+                     token={"msg": 21, "con": int(contract.conId or 0)})
+
+    def _order_token(self, contract: Any, order: Any) -> dict[str, Any] | None:
+        make = getattr(self._client, "_order_token", None) if self._client is not None else None
+        return make(contract, order) if make is not None else None
+
+    def _fenced(self, op: str, fn: Callable[..., Any], *args: Any, token: dict[str, Any] | None = None) -> Any:
+        """Through the client's write fence (wired by ``make_options_execution`` for every
+        production client; a test-built standalone executor has no client and only the
+        wire fence of a real SDK)."""
+        if self.send_fenced is None:
+            return fn(*args)
+        return self.send_fenced(op, fn, *args, token=token)
 
     async def exercise(self, symbol: str) -> None:
         await self._exercise(symbol, exercise=True)
@@ -603,6 +624,7 @@ class IbkrOptions:
         self._refuse_dark_route(str(contract.exchange), "what_if")
         order.whatIf = True
         assert order.whatIf is True
+        self._fenced("what_if", lambda: None, token={"msg": 3, "what_if": True, "con": int(contract.conId or 0)})
         st = await self.ib.whatIfOrderAsync(contract, order)
         if st is None:
             raise BrokerError("bad_response", "no what-if answer", method="what_if", path="ibkr")
@@ -630,6 +652,8 @@ def attach_ibkr_options(client: Any) -> IbkrOptions:
                        clock=(lambda: client.now()) if hasattr(client, "now") else None)
     opts.entry_gate = getattr(client, "_option_entry_gate", None)
     opts.write_gate = getattr(client, "_option_write_gate", None)
+    opts.send_fenced = getattr(client, "_send_fenced", None)
+    opts._client = client
     opts.write_lock = getattr(client, "_write_lock", None)
     try:  # news_data's neutral factory (notes/ibkr/options_data.md)
         from stock_agent.options_native_data import make_options_data  # type: ignore[import-not-found]

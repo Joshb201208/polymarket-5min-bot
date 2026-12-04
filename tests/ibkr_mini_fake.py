@@ -265,7 +265,7 @@ class MiniIB:
             raise ConnectionRefusedError("502 synthetic")
         conn = self.client.conn                  # TCP up; ib_async sends the API handshake first
         conn.open = True
-        conn.sendMsg(b"API\0v100..176")
+        conn.sendMsg(b"API\0\0\0\0\tv100..176")   # ib_async framing: API\0 + len + versions
         if not conn.open:                        # the handshake was not sent: apiStart never comes
             raise TimeoutError("apiStart not received (synthetic)")
         self.connected = True

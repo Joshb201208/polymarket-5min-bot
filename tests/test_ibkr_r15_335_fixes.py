@@ -44,7 +44,7 @@ def _state(c):
 
 
 def _stop(ib):
-    return next(t for t in ib.trades() if t.order.orderRef == "sa-stop-0001")
+    return next(t for t in ib.trades() if t.order.orderRef.endswith("-ps"))   # unit P: the bound stop id
 
 
 def _new_client(ib, c):
@@ -645,12 +645,12 @@ def test_s1_a_second_handshake_in_one_pending_admission_sends_nothing_and_holds(
     c._hold_after_dispatch = lambda why: (held.append(why), setattr(c, "_bootstrap_pending", None))
     c.session = SimpleNamespace(_safe_disconnect=lambda: held.append("drop"))
     assert c._hook_evidence_boundary(ib)
-    conn.sendMsg(b"API\0v100..176")                      # attempt 2: TCP up, handshake out
-    conn.sendMsg(b"\0\0\0\x0271")                          # its startApi
+    conn.sendMsg(b"API\0\0\0\0\tv100..176")                      # attempt 2: TCP up, handshake out
+    conn.sendMsg(b"\0\0\0\x0871\x002\x001\x00\x00")                          # its startApi
     assert len(sent) == 2
     c._bootstrap_pending = {"nonce": "0001", "state": wil.CLEARED}   # still pending (stalled, dropped)
-    conn.sendMsg(b"API\0v100..176")                      # attempt 3: a new socket's handshake
-    conn.sendMsg(b"\0\0\0\x0271")
+    conn.sendMsg(b"API\0\0\0\0\tv100..176")                      # attempt 3: a new socket's handshake
+    conn.sendMsg(b"\0\0\0\x0871\x002\x001\x00\x00")
     assert len(sent) == 2 and held and "reconnect during the start proof" in held[0]
 
 

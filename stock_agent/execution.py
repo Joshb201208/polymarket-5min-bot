@@ -26,6 +26,7 @@ import inspect
 import asyncio
 import time as _time
 import contextlib
+import contextvars
 import logging
 import math
 import uuid
@@ -39,13 +40,15 @@ from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPos
 from stock_agent.broker_protocol import ALPACA_CAPABILITIES
 from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
 from stock_agent.trial_metrics import primary_evidence_flags
-from stock_agent.probe_policy import PROBE_STAFFED_TEXT
+from stock_agent.probe_policy import PROBE_STAFFED_TEXT, probe_stop_cid
 from stock_agent.ledger import (
     IntentStatus, LedgerError, NewIntent, NewStockEntryRefused, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday,
 )
 
 logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
+# unit P: the probe ref while (and only while) its own fill-protection lane runs
+_PROBE_STOP_LANE: contextvars.ContextVar[str | None] = contextvars.ContextVar("probe_stop_lane", default=None)
 _OCC_LEN = 15  # option symbols are longer than any equity ticker plus date/strike
 
 
@@ -354,14 +357,21 @@ class ExecutionEngine:
             raise err
         return final
 
-    async def _place_and_wait(self, req: OrderRequest, *, wait_s: float | None = None) -> BrokerOrder:
-        """Submit, poll for a fill, cancel-confirm any remainder. Returns the terminal order."""
+    async def _place_and_wait(self, req: OrderRequest, *, wait_s: float | None = None,
+                              probe_ref: str | None = None) -> BrokerOrder:
+        """Submit, poll for a fill, cancel-confirm any remainder. Returns the terminal order.
+        Unit P (risk on Addendum 1 (a)): the probe BUY's remainder is never cancelled; a
+        non-terminal probe latches every write and stays outcome-unknown."""
         self._in_flight.add(req.client_order_id)
         try:
             order = await self.broker.submit_order(req)
             self._mark_accepted(req.client_order_id, order.id)
             final = await self.broker.wait_terminal(order.id, timeout_s=wait_s or self.s.fill_wait_seconds,
                                                     poll_s=self.s.fill_poll_seconds)
+            if not final.is_terminal and probe_ref is not None:
+                self._hold_all_writes(probe_ref, f"the probe BUY is not terminal (status {final.status})")
+                raise BrokerError("conflict", f"the probe BUY is not terminal (status {final.status}); "
+                                  "not cancelled", uncertain=True)
             if not final.is_terminal:
                 final = await self._cancel_confirm(final)
             return final
@@ -552,7 +562,30 @@ class ExecutionEngine:
                 await self.ledger.refresh(f"entry fill {it.symbol}")
             except Exception as e:
                 logger.warning("ledger refresh after %s fill failed: %s", it.symbol, e)
-            await self._protect_symbol(it.symbol, fill_price=price)
+            # unit P: only this bound fill-protection lane may spend the probe's one stop slot
+            probe = it.origin == self.PROBE_ORIGIN
+            lane_cm = getattr(self.broker, "probe_stop_lane", None) if probe else None
+            tok = _PROBE_STOP_LANE.set(it.client_order_id if probe else None)
+            try:
+                if lane_cm is not None:
+                    try:
+                        cm = lane_cm(it.client_order_id)
+                        cm.__enter__()
+                    except Exception as e:  # noqa: BLE001 - refused (latched): no stop is attempted
+                        await self.alert("critical", f"{it.symbol}: IBKR probe stop lane refused",
+                                         f"Probe {it.client_order_id}: {e}. The bot sends nothing more; the "
+                                         f"account may be +1 or flat. {PROBE_STAFFED_TEXT}",
+                                         key=f"probe-lane:{it.client_order_id}")
+                        cm = None
+                    if cm is not None:
+                        try:
+                            await self._protect_symbol(it.symbol, fill_price=price)
+                        finally:
+                            cm.__exit__(None, None, None)
+                else:
+                    await self._protect_symbol(it.symbol, fill_price=price)
+            finally:
+                _PROBE_STOP_LANE.reset(tok)
             self._journal_entry_fill(it, filled, price, order.id)
         return ExecResult(it.intent_id, it.symbol, status, filled, price, order.status, order.id, code=code)
 
@@ -994,12 +1027,27 @@ class ExecutionEngine:
                              "sent and the ticket is unchanged.", key=f"probe-ledger:{ref}")
             return None
         try:
-            return intent, await self._place_and_wait(req)
+            return intent, await self._place_and_wait(req, probe_ref=req.client_order_id)
         except Exception as e:  # noqa: BLE001 - every failure pages; an unknown one stays unresolved
             return await self._probe_failed(intent, e)
 
     async def _probe_failed(self, intent: OrderIntent, e: Exception) -> ExecResult:
         cur = self.ledger.get_intent(intent.intent_id)
+        handed = getattr(self.broker, "probe_handed", None)
+        try:
+            out = bool(handed()) if callable(handed) else False
+        except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
+            out = True
+        if out:     # risk on Addendum 1 (a): the BUY reached the SDK: never "nothing is at IBKR"
+            self._hold_all_writes(intent.client_order_id, f"the probe BUY failed after its handoff ({type(e).__name__})")
+            if cur is not None and cur.status == IntentStatus.SUBMITTING:
+                self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
+            await self.alert("critical", "IBKR stage 1 probe outcome unknown",
+                             f"Probe {intent.client_order_id}: {type(e).__name__}: {e}. The BUY may still be working "
+                             "or may have filled; its stop coverage is unverified. Every bot write is held; the "
+                             "bot sends nothing more. This grants no authority to trade. " + PROBE_STAFFED_TEXT,
+                             key=f"probe-failed:{intent.client_order_id}")
+            return ExecResult(intent.intent_id, intent.symbol, IntentStatus.AMBIGUOUS, reason=str(e))
         if cur is not None and cur.status in (IntentStatus.SUBMITTED, IntentStatus.PARTIALLY_FILLED) \
                 and isinstance(e, BrokerError):
             return await self._broker_failure(intent, e)    # accepted: resolve, protect, page
@@ -1023,6 +1071,19 @@ class ExecutionEngine:
                 freeze("probe_stop", why)
             except Exception as e:  # noqa: BLE001 - the durable ledger state still blocks entries
                 logger.warning("probe freeze failed: %s", e)
+
+    def _hold_all_writes(self, ref: str, why: str) -> None:
+        """Risk pre-ruling (strict B): the first completed failed proof of a filled (or
+        possibly filled) probe latches every write at the broker, own cancels and protective
+        re-placement too; no grace, no retry. A failure here never un-latches (the broker
+        latches in memory first)."""
+        hold = getattr(self.broker, "hold_all_writes", None)
+        if hold is None:
+            return
+        try:
+            hold(f"probe {ref}: the stop proof failed ({why})")
+        except Exception:  # noqa: BLE001 - the broker's in-memory latch is set before any I/O
+            logger.exception("all-writes hold request failed")
 
     async def _verify_probe_stop(self, symbol: str, ref: str, *, filled: bool = True) -> bool:
         """Risk (1)/(6)/(c): the filled probe is protected only on the broker's strict proof
@@ -1049,6 +1110,8 @@ class ExecutionEngine:
             if self._probe_mark() == mark:      # nothing the proof depends on moved during it
                 break
             why = "a broker order, fill or position event arrived during the stop proof"
+            if getattr(self.broker, "hold_all_writes", None) is not None:
+                break       # risk pre-ruling (strict B): an incoherent proof is a failed proof, no retry
         if why is None and epoch is None:
             why = "the broker connection epoch is unknown"
         if why is None and self._coverage_epoch() != epoch:   # risk on 335cbf1 (4): stale = discarded
@@ -1067,6 +1130,7 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - the freeze below holds entries
             logger.exception("probe proof invalidation not saved")
         self._freeze_probe(ref, f"probe {ref} filled without a verified stop: {why}")
+        self._hold_all_writes(ref, why)
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
                          f"{symbol}: IBKR probe outcome not verified",
                          f"Probe {ref}: {why}. New entries are paused. {PROBE_STAFFED_TEXT}",
@@ -2186,7 +2250,9 @@ class ExecutionEngine:
         if qty < 1:
             rep.uncoverable.append(sym)
             return
-        cid = f"sa-stop-{sym}-{now.astimezone(ET):%Y%m%d}-{uuid.uuid4().hex[:12]}"
+        lane = _PROBE_STOP_LANE.get()
+        cid = (probe_stop_cid(lane) if lane else
+               f"sa-stop-{sym}-{now.astimezone(ET):%Y%m%d}-{uuid.uuid4().hex[:12]}")
         req = OrderRequest(symbol=sym, side="sell", qty=qty, type="stop", time_in_force="gtc",
                            stop_price=round_price(price), client_order_id=cid, position_intent="sell_to_close")
         order = await self.broker.submit_order(req)

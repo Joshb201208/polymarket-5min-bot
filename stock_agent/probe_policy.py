@@ -21,3 +21,9 @@ PROBE_STAFFED_TEXT = (
 
 # Stage 1: automatic probe settlement does not exist (neither created nor consumed).
 PROBE_SETTLEMENT_ENABLED = False
+
+
+def probe_stop_cid(ref: str) -> str:
+    """Unit P: the one client order id the probe's bound fill-protection lane may use for
+    its single initial protective stop; the client admits the stop slot only for it."""
+    return f"{ref}-ps"
