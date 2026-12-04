@@ -181,6 +181,62 @@ def hold_all_writes(path: Path, *, by: str, reason: str, writer: str = "operator
     return out
 
 
+HANDED_MAX_LINE = 512
+
+
+def handed_path(path: Path) -> Path:
+    """The append-only journal of order frames handed to the IBKR transport (lead on 39a8d78
+    (A)): one line per frame, written and fsynced UNDER the write mutex immediately before
+    the transport write. No frame bytes, no account, no permId/orderId: kind, message id,
+    op, the bot's order ref, the epoch, the generation, the writer pid and the time."""
+    return path.with_name(path.name + ".handed")
+
+
+def record_handed(path: Path, entry: dict[str, Any]) -> None:
+    """Append one handed-frame line (O_APPEND|O_NOFOLLOW, 0600, fsync). Called under the
+    mutex; a failure raises and the caller does not send."""
+    line = (json.dumps({k: clean_text(v, 128) if isinstance(v, str) else v for k, v in entry.items()},
+                       sort_keys=True) + "\n").encode("utf-8")
+    if len(line) > HANDED_MAX_LINE:
+        raise ValueError("handed-frame line too long")
+    fd = os.open(str(handed_path(path)), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        if os.write(fd, line) != len(line):
+            raise OSError("short write to the handed-frame journal")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]], str | None]:
+    """(entries of this epoch, None) or ([...], why the journal is not fully readable). A
+    missing journal = no entry; an unreadable or malformed line is reported, never hidden."""
+    hp = handed_path(path)
+    try:
+        fd = os.open(str(hp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return [], None
+    except OSError as e:
+        return [], f"the handed-frame journal is unreadable ({type(e).__name__})"
+    with os.fdopen(fd, "rb") as f:
+        raw = f.read()
+    out, bad = [], 0
+    for ln in raw.splitlines():
+        try:
+            e = json.loads(ln)
+            if not isinstance(e, dict):
+                raise ValueError
+        except Exception:  # noqa: BLE001 - counted, never dropped silently
+            bad += 1
+            continue
+        if epoch_id is None or e.get("epoch") == epoch_id:
+            out.append(e)
+    if raw and not raw.endswith(b"\n"):
+        bad += 1
+    return out, (f"{bad} handed-frame journal line(s) are malformed" if bad else None)
+
+
 def interlock_path(store: Any) -> Path | None:
     hw = getattr(store, "_hw", None) if getattr(store, "persistent", False) else None
     return None if hw is None else Path(str(hw).removesuffix(".hw") + ".write-interlock")

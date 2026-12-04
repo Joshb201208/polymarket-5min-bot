@@ -676,6 +676,24 @@ class StockAgentScheduler:
             f"{pct:.0%} for {recovery} consecutive trusted closes; a fresh breach at expiry can start a new pause"
         )
 
+    def _pause_witness_paths(self) -> list[Path]:
+        """Lead scope ruling (2b): every pause-marker path _manually_paused reads, as data for
+        the adapter's sink-time witness (lstat only, under the write flock)."""
+        paths = [Path(self.pause_file)]
+        if isinstance(self.runtime, RuntimeStatus):
+            paths.append(self.runtime.path.with_name("pause-trading"))
+        if getattr(self.config, "is_trading_paused", None) is not None:
+            from stock_agent.config import _candidate_data_dirs
+
+            paths += [base / "PAUSED" for base in _candidate_data_dirs(Path(self.config.DATA_DIR))]
+        return paths
+
+    def _pause_witness_flags(self) -> tuple[str, ...]:
+        flags = ["STOCK_TRADING_PAUSED"]
+        if getattr(self.config, "is_trading_paused", None) is not None:
+            flags.append("RISK_PAUSE_NEW_BUYS")
+        return tuple(flags)
+
     def _manually_paused(self) -> bool:
         if pause_marker_present(self.pause_file) or getattr(self.config, "STOCK_TRADING_PAUSED", False):
             return True        # security S3: symlink / OSError / non-regular = paused (openings only)
@@ -1309,6 +1327,9 @@ class StockAgentScheduler:
                 set_write_admission(self._broker_write_admission)
             if set_entry_pause := getattr(self.broker, "set_entry_pause", None):
                 set_entry_pause(self._entry_pause_now)
+            if set_sink_witness := getattr(self.broker, "set_sink_witness", None):
+                set_sink_witness(owner=self, config=self.config, paths=self._pause_witness_paths(),
+                                 flags=self._pause_witness_flags())
             self._wire_broker_alerts()
             try:
                 async with asyncio.timeout(8):

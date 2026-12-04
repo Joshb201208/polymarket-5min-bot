@@ -10,6 +10,7 @@ Synthetic data only: U0000001, round prices, 0000-padded ids.
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import multiprocessing
@@ -240,7 +241,9 @@ def _lane(c, ref, stop_price=27.0):
     lane = getattr(c, "probe_stop_lane", None)
     if lane is None:
         return _nullctx()
-    return lane(ref, stop_price=stop_price) if "stop_price" in inspect.signature(lane).parameters else lane(ref)
+    from tests._probe_grant import grant_lane
+
+    return grant_lane(c, ref, stop_price)
 
 
 def _ref(c):
@@ -633,9 +636,11 @@ def test_engine_generic_protection_never_uses_the_lane(world, tmp_path, monkeypa
         world.alpaca._cancel(o)                                   # the stop went terminal
     calls["stop_cids"].clear()
     run(eng.ensure_protection())
-    assert calls["stop_cids"], "the generic path did not try to re-place (control)"
-    assert all(cid != probe_stop_cid(REF) and cid.startswith("sa-stop-SPYX-") and lane == []
-               for cid, lane in calls["stop_cids"])
+    # B2 (risk q7b oracle, stricter than 39a8d78): after the probe the engine never even
+    # tries the generic re-place; it holds every write (sticky) and pages the staffed route
+    assert calls["stop_cids"] == [], "the generic path tried to re-place after the probe"
+    assert calls["held"], "no all-writes hold when the probe's stop went away"
+    assert any("All bot writes held" in b for s, _t, b in eng.alerts if s == "critical")
 
 
 def test_engine_b_the_first_failed_proof_latches_every_write(world, tmp_path, monkeypatch):
@@ -1150,6 +1155,23 @@ def test_6_a_request_in_the_lane_that_is_not_the_grant_latches_spends_the_slot_a
                                   position_intent="sell_to_close", client_order_id=cid, extended_hours=True),
                  "no_grant": _stop_req(cid)}[bad]
             n, rec0 = len(ib.placed), c.orders.get(cid) if hasattr(c.orders, "get") else None
+            if bad == "no_grant" and "binding" in inspect.signature(c.probe_stop_lane).parameters:
+                # B2 (risk on 39a8d78 (ii), stricter): no grant = the lane itself refuses at
+                # entry and latches; nothing in or after it can spend the slot
+                with pytest.raises(BrokerError):
+                    with _lane(c, ref, stop_price=None):
+                        pass
+                assert len(ib.placed) == n and _latch(c) is not None
+                with pytest.raises(BrokerError):
+                    await c.submit_order(_stop_req(cid))
+                with pytest.raises(BrokerError):                     # never a second opening
+                    with _lane(c, ref, stop_price=27.0):
+                        pass
+                assert len(ib.placed) == n
+                assert wil.all_writes_held(_rec(wil.interlock_path(c.orders)))
+                if rec0 is None and hasattr(c.orders, "get"):
+                    assert c.orders.get(cid) is None, "a durable id-map row / release was written"
+                return
             with _lane(c, ref, stop_price=None if bad == "no_grant" else 27.0):
                 with pytest.raises(BrokerError):
                     await c.submit_order(r)

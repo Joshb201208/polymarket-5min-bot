@@ -6,6 +6,8 @@ Synthetic data only: account U0000001, round prices, 0000-padded ids.
 
 from __future__ import annotations
 
+import types
+
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -443,6 +445,8 @@ def test_the_post_consume_gate_passes_on_its_own_spent_permit(tmp_path):
     async def go():
         ib, c = await _armed(tmp_path)
         c.set_entry_pause(lambda: None)
+        # B2 (lead scope ruling 2b): the scheduler registers its sink-time pause witness with it
+        c.set_sink_witness(owner=types.SimpleNamespace(_shutdown=False), config=types.SimpleNamespace(), paths=())
         c.set_write_admission(lambda: None)
         got = await _send(c, _quote(ib))
         assert got["sent"] and len(ib.placed) == 1

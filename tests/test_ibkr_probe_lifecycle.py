@@ -53,6 +53,32 @@ def _lane(eng, world, *, req=True):
         ok = len(stops) == 1 and stops[0].time_in_force == "gtc" and stops[0].qty == 1
         return None if ok else f"{len(stops)} stop(s)"
     eng.broker.verify_probe_stop = verify_probe_stop
+
+    # B2 (risk on 39a8d78 (ii)): the engine binds the stop grant to the adapter's OWN fill
+    # evidence and opens the adapter's trusted lane; the stub derives both from the fake
+    # world's order (synthetic ids). The adapter side: test_ibkr_hold_all_writes.py (B2).
+    def probe_fill_evidence(ref):
+        from decimal import Decimal
+        o = next(o for o in world.alpaca.orders.values() if o.client_order_id == ref)
+        if o.status != "filled" or o.filled_avg_price is None:
+            raise RuntimeError("no own execution for the probe (stub)")
+        return {"ref": ref, "order_id": 1, "client_id": 0, "con_id": 1, "gen": 0,
+                "exec_ids": ["0000e1"], "qty": Decimal(str(o.filled_qty)),
+                "price": Decimal(str(o.filled_avg_price)), "epoch": eng.broker.coverage_epoch()}
+    eng.broker.probe_fill_evidence = probe_fill_evidence
+    calls["lane"] = []
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def probe_stop_lane(ref, *, stop_price, fill_price=None, binding=None):
+        calls["lane"].append((ref, stop_price, fill_price, binding))
+        yield
+    eng.broker.probe_stop_lane = probe_stop_lane
+    # B2 (Risk refinement 4 Dec (3)): Stage 1 never arms on a broker without the all-writes
+    # hold; the production adapter has it (IbkrClient.hold_all_writes), the stub records it
+    calls["held"] = []
+    eng.broker.hold_all_writes = calls["held"].append
     return calls
 
 

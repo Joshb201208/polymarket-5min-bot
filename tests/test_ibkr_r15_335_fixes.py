@@ -891,6 +891,13 @@ def test_mark_a_proof_is_stored_only_on_an_unmoved_known_mark(world, tmp_path, m
         eng.broker.probe_event_mark = mark
     v0 = len(calls["verify"])
     ok = run(eng._verify_probe_stop("SPYX", ref))
+    if getattr(eng.broker, "hold_all_writes", None) is not None and how in ("always_moves", "moves_once"):
+        # B2 MIGRATION (Risk refinement 4 Dec (3)): Stage 1 arms only on a broker with the
+        # all-writes hold, so the stub has it; under strict B a moved mark is a FAILED proof:
+        # latched at once, never re-proved, never stored (stricter than the re-prove branch)
+        assert ok is False and len(calls["verify"]) - v0 == 1 and calls["held"]
+        assert eng.unproven_probes() and not (eng._kv_get(eng.PROBE_PROOF_KEY + ref) or {}).get("epoch")
+        return
     assert ok is (how == "moves_once")
     if how == "moves_once":
         assert len(calls["verify"]) - v0 == 2             # re-proved within the call

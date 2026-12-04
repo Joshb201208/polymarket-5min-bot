@@ -359,6 +359,15 @@ class StateStore:
         row = self.conn.execute("SELECT value_json FROM kv WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
 
+    def kv_insert_once(self, key: str, value: Any) -> bool:
+        """First writer wins, atomically at the storage layer (INSERT OR IGNORE on the
+        primary key): True if this call wrote the row, False if the key already existed
+        (the existing value is never changed)."""
+        with self.transaction() as c:
+            cur = c.execute("INSERT OR IGNORE INTO kv(key, value_json, updated_at) VALUES (?, ?, ?)",
+                            (key, json.dumps(value, default=str), self._clock().isoformat()))
+            return cur.rowcount == 1
+
     def kv_set(self, key: str, value: Any) -> None:
         with self.transaction() as c:
             c.execute("INSERT OR REPLACE INTO kv(key, value_json, updated_at) VALUES (?, ?, ?)",

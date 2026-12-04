@@ -30,7 +30,8 @@ async def _filled_probe(tmp_path):
 async def _stop(c, ref=None):
     from stock_agent.probe_policy import probe_stop_cid
     ref = ref or probe_stop_cid(c._probe_ref)    # unit P: only the probe's bound stop id
-    with c.probe_stop_lane(c._probe_ref, stop_price=27.0):  # the lane + grant
+    from tests._probe_grant import grant_lane
+    with grant_lane(c, c._probe_ref, 27.0):  # the lane + grant
         await c.submit_order(req(side="sell", qty=1, type="stop", stop_price=27.0, time_in_force="gtc",
                                  position_intent="sell_to_close", client_order_id=ref))
     return next(t for t in c.ib.trades() if t.order.orderRef == ref)

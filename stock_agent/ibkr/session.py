@@ -20,9 +20,11 @@ import hashlib
 import logging
 import os
 import random
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -166,6 +168,9 @@ class IbkrSession:
         self.on_connecting: list[Callable[[], None]] = []   # before each connectAsync
         self.on_bump: list[Callable[[], None]] = []   # risk R1 (a): synchronously at every generation change
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
+        # tester on B2: a pacing clock fault (monotonic backwards / not advancing / non-finite,
+        # or the wall-clock bound) refuses the request and calls this (the client latches)
+        self.on_clock_fault: Callable[[str], None] | None = None
         self.settings = settings
         self._sleep = sleep
         self._rng = rng
@@ -482,16 +487,41 @@ class IbkrSession:
                               path=f"ibkr:{op}")
         return self.connection_generation
 
+    THROTTLE_MAX_WAIT_S = 5.0     # tester on B2: a pacing wait is bounded on the wall clock too
+
+    def _clock_fault(self, why: str) -> BrokerError:
+        cb = self.on_clock_fault
+        if cb is not None:
+            try:
+                cb(why)
+            except Exception:  # noqa: BLE001 - the refusal below still stands
+                logger.exception("IBKR clock-fault latch failed")
+        return BrokerError("guard", f"IBKR pacing: {why}; not sent", path="ibkr:throttle")
+
     async def throttle(self) -> None:
-        """Token bucket under IBKR's 50 messages/second."""
+        """Token bucket under IBKR's 50 messages/second. Tester on B2: never entered under the
+        sink flock (all callers are reads that run before the write's final check); the wait
+        is bounded on the wall clock (THROTTLE_MAX_WAIT_S) and on the monotonic clock: a
+        non-finite or backwards reading, or one that does not advance across a wait, refuses
+        the request and latches every write (``on_clock_fault``), never an indefinite hang."""
         rate = self.settings.pacing_per_s
+        wall0 = datetime.now(timezone.utc)
+        last: float | None = None
         while True:
             now = self._mono()
+            if not (isinstance(now, (int, float)) and math.isfinite(now)) or now < self._token_t:
+                raise self._clock_fault("the monotonic clock is not finite or went backwards")
+            if last is not None and now <= last:
+                raise self._clock_fault("the monotonic clock did not advance across a pacing wait")
+            waited = (datetime.now(timezone.utc) - wall0).total_seconds()
+            if waited < 0 or waited > self.THROTTLE_MAX_WAIT_S:
+                raise self._clock_fault(f"a pacing wait left its wall-clock bound ({waited:.1f} s)")
             self._tokens = min(rate, self._tokens + (now - self._token_t) * rate)
             self._token_t = now
             if self._tokens >= 1:
                 self._tokens -= 1
                 return
+            last = now
             await self._sleep((1 - self._tokens) / rate)
 
     # ------------------------------------------------------------ events

@@ -40,7 +40,13 @@ from stock_agent.broker import AlpacaClient, BrokerError, BrokerOrder, BrokerPos
 from stock_agent.broker_protocol import ALPACA_CAPABILITIES
 from stock_agent.config import Config, conviction_setting, is_starter, sizing_grade
 from stock_agent.trial_metrics import primary_evidence_flags
-from stock_agent.probe_policy import PROBE_STAFFED_TEXT, probe_stop_cid
+from stock_agent.probe_policy import (
+    PROBE_STAFFED_TEXT,
+    PROBE_STOP_NOT_EXECUTED,
+    PROBE_STOP_UNVERIFIED,
+    probe_incident_text,
+    probe_stop_cid,
+)
 from stock_agent.ledger import (
     IntentStatus, LedgerError, NewIntent, NewStockEntryRefused, OrderIntent, ThesisRecord, ThesisRole, TopUpAlreadyToday,
 )
@@ -118,6 +124,18 @@ class MonitorReport:
 
 class ExecutionError(Exception):
     pass
+
+
+class _ProbeFillContradiction(ExecutionError):
+    """The probe's fill quantity / status / own evidence is contradictory or incomplete."""
+
+
+class _ProbeFillPriceMismatch(ExecutionError):
+    """A trusted one-share fill whose broker price is not exactly its own execution's."""
+
+    def __init__(self, msg: str, *, raw: dict[str, Any]) -> None:
+        super().__init__(msg)
+        self.raw = raw          # private incident record only (never alerts)
 
 
 def _f(x: Any) -> float:
@@ -324,20 +342,68 @@ class ExecutionEngine:
         self._last_atr[symbol] = (atr, dist)
         return dist
 
-    async def _probe_stop_grant(self, it: OrderIntent, fill_price: float | None) -> float:
-        """Risk on bca40e6 (6): the probe's one stop price, decided by the engine before the
-        lane opens, from the broker-reported fill price of the probe BUY and the ordinary stop
-        policy (``_stop_price_for``), rounded to the tick ONCE (``round_price``); the lane
-        admits exactly this price. Recorded durably (``exec.probe_stop_grant.<ref>``) before
-        the lane opens; a failed record = no grant (nothing can spend the slot)."""
-        if fill_price is None or not float(fill_price) > 0:
-            raise ExecutionError("no broker fill price for the probe: no stop grant")
-        grant = round_price(await self._stop_price_for(it.symbol, float(fill_price)))
-        if not grant > 0:
+    async def _probe_stop_grant(self, it: OrderIntent, order: BrokerOrder,
+                                fill_price: float | None) -> tuple[float, float, dict[str, Any]]:
+        """Risk on bca40e6 (6) / on 39a8d78 (ii): the probe's one stop price, decided by the
+        engine before the lane opens, ONLY on the first path (buy_probe, never recovery):
+        the broker order is terminal ``filled`` for exactly one share at a finite positive
+        price, the adapter's own fill evidence (``probe_fill_evidence``: this process's probe
+        Trade, its own executions, same generation and epoch) shows exactly one share at
+        EXACTLY that price, then the ordinary stop policy (``_stop_price_for``) rounded to the
+        tick ONCE (``round_price``). The record is first-writer-wins at the storage layer
+        (``kv_insert_once``): an existing grant for the ref refuses, it is never rewritten.
+        Returns (stop, fill, binding); raises ExecutionError (the caller holds every write
+        first)."""
+        ref = str(it.client_order_id)
+        evidence = getattr(self.broker, "probe_fill_evidence", None)
+        insert_once = getattr(self.ledger.store, "kv_insert_once", None)
+        if evidence is None or insert_once is None:
+            raise ExecutionError("this broker or store cannot bind a probe stop grant: no grant")
+        if not (order.is_terminal and order.status == "filled" and _f(order.filled_qty) == 1.0):
+            raise _ProbeFillContradiction("the probe BUY is not terminal filled for exactly one share")
+        fp = None if fill_price is None else float(fill_price)
+        if fp is None or not math.isfinite(fp) or not fp > 0:
+            raise ExecutionError("no finite, positive broker fill price for the probe: no stop grant")
+        try:
+            ev = evidence(ref)
+        except Exception as e:  # noqa: BLE001 - no own evidence = no grant
+            raise _ProbeFillContradiction(f"the probe's own fill evidence is not complete ({e})") from e
+        if ev.get("qty") != Decimal(1):
+            raise _ProbeFillContradiction("the probe's own executions are not exactly one share")
+        if Decimal(str(fp)) != ev.get("price"):
+            raise _ProbeFillPriceMismatch("the broker fill price is not exactly the probe's own execution price",
+                                          raw={"order_avg": str(fp), "execution": str(ev.get("price")),
+                                               "exec_ids": list(ev.get("exec_ids") or ())})
+        grant = round_price(await self._stop_price_for(it.symbol, fp))
+        if not (math.isfinite(grant) and grant > 0):
             raise ExecutionError("the probe stop grant is not positive")
-        self._kv_set(self.PROBE_GRANT_KEY + str(it.client_order_id),
-                     {"at": self.now().isoformat(), "symbol": it.symbol, "fill": str(fill_price), "stop": str(grant)})
-        return grant
+        binding = {k: ev.get(k) for k in ("ref", "order_id", "con_id", "gen", "epoch")}
+        binding["exec_ids"] = list(ev.get("exec_ids") or ())
+        if self.ledger.store.kv_get(self.PROBE_GRANT_KEY + ref) is not None:
+            raise ExecutionError("a stop grant for this probe already exists: never re-granted")
+        # lead on the B2 draft (2): nothing is committed here; the caller writes the
+        # insert-once record only AFTER the broker's lane accepted every binding field
+        return grant, fp, binding
+
+    def _commit_probe_grant(self, it: OrderIntent, grant: float, fill: float, binding: dict[str, Any]) -> None:
+        """The insert-once grant record, written only after the lane's binding checks passed.
+        An existing record refuses (never rewritten, never re-granted)."""
+        rec = {"at": self.now().isoformat(), "symbol": it.symbol, "fill": str(fill), "stop": str(grant),
+               "binding": binding, "state": "granted"}
+        if not self.ledger.store.kv_insert_once(self.PROBE_GRANT_KEY + str(it.client_order_id), rec):
+            raise ExecutionError("a stop grant for this probe already exists: never re-granted")
+
+    def _reject_probe_grant(self, it: OrderIntent, why: str) -> None:
+        """Risk refinement (4 Dec, 2): a race detected after the grant record was committed
+        leaves it as a permanent audit record; this marks it rejected (a separate insert-once
+        key: the grant is never rewritten, retried or recovered and spends nothing). Called
+        only AFTER the all-writes latch."""
+        try:
+            self.ledger.store.kv_insert_once(self.PROBE_GRANT_KEY + str(it.client_order_id) + ".rejected",
+                                             {"at": self.now().isoformat(), "state": "rejected",
+                                              "why": str(why)[:300]})
+        except Exception:  # noqa: BLE001 - the latch already holds every write
+            logger.exception("probe grant rejection record not written")
 
     PROBE_GRANT_KEY = "exec.probe_stop_grant."
 
@@ -356,6 +422,10 @@ class ExecutionEngine:
         """Cancel and wait until the broker reports a terminal state."""
         if order.is_terminal:
             return order
+        if self._probe_epoch_locked():      # q7b oracle: no bot cancel after the probe, ever
+            await self._probe_write_refused(order.symbol, "cancel", PROBE_STOP_UNVERIFIED)
+            raise BrokerError("guard", "Stage 1 after the probe: the bot cancels nothing (every write held); "
+                              "not cancelled")
         try:
             await self.broker.cancel_order(order.id)
         except BrokerError as e:
@@ -381,6 +451,10 @@ class ExecutionEngine:
         """Submit, poll for a fill, cancel-confirm any remainder. Returns the terminal order.
         Unit P (risk on Addendum 1 (a)): the probe BUY's remainder is never cancelled; a
         non-terminal probe latches every write and stays outcome-unknown."""
+        if (probe_ref is None or probe_ref != req.client_order_id) and self._probe_epoch_locked():
+            await self._probe_write_refused(req.symbol, "order", PROBE_STOP_UNVERIFIED)
+            raise BrokerError("guard", "Stage 1 after the probe: the bot sends no further order (every write "
+                              "held); not sent")
         self._in_flight.add(req.client_order_id)
         try:
             order = await self.broker.submit_order(req)
@@ -486,7 +560,45 @@ class ExecutionEngine:
         finally:
             self._busy -= 1
 
+    async def _resolve_probe(self, it: OrderIntent) -> None:
+        """Risk on 39a8d78 (ii): restart / late recovery of a probe is READ-ONLY. The exact
+        ref only (no -m / -f aggregation); a non-terminal probe is waited on (reads) and then
+        held, never cancelled; a terminal one is booked without any lane, grant, stop or
+        submit, and re-proved read-only (strict B). The reservation and the entry intent stay
+        until an operator resolves them."""
+        ref = it.client_order_id
+        o = await self.broker.get_order_by_client_id(ref)
+        if o is None:
+            # risk: an unknown probe send stays unresolved (never re-queued) until seen
+            await self.alert("critical", "IBKR stage 1 probe outcome unknown",
+                             f"Probe {ref} is not visible at IBKR; it is not resent. "
+                             "Check IBKR, then clear the entry intent with clear_intents.",
+                             key=f"probe-missing:{it.intent_id}")
+            return
+        if not o.is_terminal:
+            o = await self.broker.wait_terminal(o.id, timeout_s=self.s.fill_wait_seconds,
+                                                poll_s=self.s.fill_poll_seconds)
+        if not o.is_terminal:
+            self._hold_all_writes(ref, "the probe BUY is not terminal on recovery (never cancelled by the bot)")
+            try:
+                self._freeze_probe(ref, f"probe {ref}: not terminal on recovery")
+            except Exception:  # noqa: BLE001 - every write is already held
+                logger.exception("probe entry freeze not saved")
+            await self.alert("critical", f"{it.symbol}: IBKR probe not terminal",
+                             probe_incident_text(buy_verified=False, stop=PROBE_STOP_UNVERIFIED)
+                             + f"\n\nProbe {ref}: not terminal on recovery. {PROBE_STAFFED_TEXT}",
+                             key=f"probe-open:{it.intent_id}")
+            return
+        if it.status == IntentStatus.AMBIGUOUS:
+            it = self.ledger.ack_intent(it.intent_id, IntentStatus.SUBMITTED, broker_order_id=o.id)
+        await self._finish(it, o)                     # probe_initial=False: no lane, grant or stop
+        if _f(o.filled_qty) > 0:
+            await self._verify_probe_stop(it.symbol, ref)    # restart/recovered fill (read-only)
+
     async def _resolve_inner(self, it: OrderIntent) -> None:
+        if it.origin == self.PROBE_ORIGIN:
+            await self._resolve_probe(it)
+            return
         found: list[BrokerOrder] = []
         for cid in self._order_ids_for(it):
             o = await self.broker.get_order_by_client_id(cid)
@@ -533,7 +645,7 @@ class ExecutionEngine:
                 await self._verify_probe_stop(it.symbol, it.client_order_id)    # restart/recovered fill
 
     async def _finish(self, it: OrderIntent, order: BrokerOrder, extra_filled: float = 0.0,
-                      avg: float | None = None) -> ExecResult:
+                      avg: float | None = None, *, probe_initial: bool = False) -> ExecResult:
         filled = _f(order.filled_qty) + extra_filled
         price = avg if avg is not None else (_f(order.filled_avg_price) or None)
         if filled > 0:
@@ -587,27 +699,44 @@ class ExecutionEngine:
             tok = _PROBE_STOP_LANE.set(it.client_order_id if probe else None)
             gtok = _PROBE_STOP_GRANT.set(None)
             try:
-                if lane_cm is not None:
+                if probe and not probe_initial:
+                    # risk on 39a8d78 (ii): recovery / a second booking is read-only: no lane,
+                    # no grant, no stop; the caller re-proves read-only (strict B)
+                    pass
+                elif probe and lane_cm is None:
+                    self._probe_protection_failed(it, "this broker has no probe stop lane")
+                    await self._probe_protection_page(it, "no probe stop lane", order)
+                elif probe:
                     try:
                         # risk on bca40e6 (6): the engine's grant, decided BEFORE the lane opens
-                        grant = await self._probe_stop_grant(it, price)
+                        grant, fill, binding = await self._probe_stop_grant(it, order, price)
                         _PROBE_STOP_GRANT.set(grant)
-                        cm = lane_cm(it.client_order_id, stop_price=grant)
+                        cm = lane_cm(it.client_order_id, stop_price=grant, fill_price=fill, binding=binding)
                         cm.__enter__()
-                    except Exception as e:  # noqa: BLE001 - refused (latched): no stop is attempted
-                        await self.alert("critical", f"{it.symbol}: IBKR probe stop lane refused",
-                                         f"Probe {it.client_order_id}: {e}. The bot sends nothing more; the "
-                                         f"account may be +1 or flat. {PROBE_STAFFED_TEXT}",
-                                         key=f"probe-lane:{it.client_order_id}")
+                        try:              # the lane accepted every binding field: commit now
+                            self._commit_probe_grant(it, grant, fill, binding)
+                        except BaseException:
+                            cm.__exit__(None, None, None)
+                            raise
+                    except Exception as e:  # noqa: BLE001 - risk (iii): sticky hold FIRST, then the page
+                        self._probe_protection_failed(it, f"the probe stop grant or lane was refused ({e})", e)
+                        await self._probe_protection_page(it, str(e), order, e)
                         cm = None
                     if cm is not None:
                         try:
                             await self._protect_symbol(it.symbol, fill_price=price)
+                        except BaseException as e:
+                            self._probe_protection_failed(it, f"the probe's protective stop failed ({e})", e)
+                            self._reject_probe_grant(it, f"the protective stop failed after the grant ({e})")
+                            raise
                         finally:
                             cm.__exit__(None, None, None)
+                            rj = getattr(self.broker, "probe_grant_rejected", None)
+                            if rj is not None and (rwhy := rj()):
+                                # the broker latched at its sink first; only then the audit mark
+                                self._hold_all_writes(it.client_order_id, rwhy)
+                                self._reject_probe_grant(it, rwhy)
                 else:
-                    if probe:                # a broker without a lane: the same single granted price
-                        _PROBE_STOP_GRANT.set(await self._probe_stop_grant(it, price))
                     await self._protect_symbol(it.symbol, fill_price=price)
             finally:
                 _PROBE_STOP_GRANT.reset(gtok)
@@ -882,6 +1011,10 @@ class ExecutionEngine:
         an unknown outcome AMBIGUOUS (resolve_pending, never re-queued); both page. A fill
         whose exact own GTC stop is not verified pages and freezes entries. None = not sent."""
         prepare = getattr(self.broker, "prepare_probe", None)
+        if prepare is not None and not callable(getattr(self.broker, "hold_all_writes", None)):
+            # Risk refinement (4 Dec, 3): Stage 1 never arms on a broker that cannot latch
+            logger.error("IBKR stage 1 probe not armed: the broker has no all-writes hold")
+            return None
         if (prepare is None or self._draining or not self.normalised or not self._writable()
                 or self.ledger.trading_block() or self.unproven_probes() or not (await self._gate("entry")).allowed):
             return None
@@ -903,8 +1036,11 @@ class ExecutionEngine:
                 return got
             intent, order = got
             try:
-                res = await self._finish(intent, order)
+                res = await self._finish(intent, order, probe_initial=True)
             except Exception as e:  # noqa: BLE001 - risk (4): the order may be at IBKR; never "not sent"
+                # risk on 39a8d78 (iii): the sticky hold FIRST, before the freeze and the page
+                self._hold_all_writes(intent.client_order_id, f"the probe was sent and booking it failed "
+                                      f"({type(e).__name__})")
                 self._freeze_probe(intent.client_order_id, f"probe {intent.client_order_id} sent; booking failed")
                 await self.alert("critical", f"{intent.symbol}: IBKR probe sent, booking failed",
                                  f"Probe {intent.client_order_id} reached IBKR but booking its outcome failed "
@@ -1098,6 +1234,79 @@ class ExecutionEngine:
             except Exception as e:  # noqa: BLE001 - the durable ledger state still blocks entries
                 logger.warning("probe freeze failed: %s", e)
 
+    def _probe_protection_failed(self, it: OrderIntent, why: str, exc: BaseException | None = None) -> None:
+        """Risk on 39a8d78 (iii): any probe grant / lane / protection / booking failure after
+        the BUY holds every write FIRST (in memory, then durable), synchronously, before any
+        page or other I/O; then the entry freeze and the private incident record. A failure of
+        either never un-holds."""
+        ref = str(it.client_order_id)
+        self._hold_all_writes(ref, why)
+        logger.error("IBKR probe %s protection failed: %s", ref, why)
+        try:
+            self._freeze_probe(ref, f"probe {ref}: {why}")
+        except Exception:  # noqa: BLE001 - every write is already held
+            logger.exception("probe entry freeze not saved")
+        raw = getattr(exc, "raw", None)
+        if raw is not None:
+            try:              # private, server-side only: both raw prices and the evidence ids
+                self._kv_set("exec.probe_incident." + ref, {"at": self.now().isoformat(), "why": why, **raw})
+            except Exception:  # noqa: BLE001
+                logger.exception("probe incident record not saved")
+
+    async def _probe_protection_page(self, it: OrderIntent, why: str, order: BrokerOrder,
+                                     exc: BaseException | None = None) -> None:
+        # Risk q7b addendum (exact, supersedes the 39a8d78 (C) wording): +1 only when proved
+        verified = (not isinstance(exc, _ProbeFillContradiction)
+                    and self._probe_buy_verified(str(it.client_order_id)))
+        body = probe_incident_text(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED)
+        await self.alert("critical", f"{it.symbol}: IBKR probe stop lane refused",
+                         f"{body}\n\nProbe {it.client_order_id}: no bot protection was sent. {PROBE_STAFFED_TEXT}",
+                         key=f"probe-lane:{it.client_order_id}")
+
+    def _probe_epoch_locked(self) -> bool:
+        """Risk q7b oracle (B2): from the moment a probe BUY frame may have been handed (the
+        broker says so, or the ledger holds any claimed probe intent, which survives a restart)
+        the bot makes ZERO further order writes for the life of the epoch: no cancel, replace,
+        re-place, retry, exit or new order. Only the probe's own BUY and the trusted lane's one
+        initial stop pass (their call sites exempt them). Unknown = locked."""
+        handed = getattr(self.broker, "probe_handed", None)
+        try:
+            if callable(handed) and handed():
+                return True
+        except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
+            return True
+        return bool(self.filled_probes())
+
+    def _probe_ref_for(self, symbol: str) -> str:
+        try:
+            for it in self.filled_probes():
+                if it is not None and it.symbol == symbol:
+                    return str(it.client_order_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return "state"
+
+    def _probe_buy_verified(self, ref: str) -> bool:
+        """Only the adapter's own authoritative evidence of exactly one filled share counts."""
+        ev = getattr(self.broker, "probe_fill_evidence", None)
+        try:
+            return callable(ev) and ev(ref).get("qty") == Decimal(1)
+        except Exception:  # noqa: BLE001 - not proved = the weaker form
+            return False
+
+    async def _probe_write_refused(self, symbol: str, what: str, stop_text: str) -> None:
+        """Latch FIRST (sticky all-writes hold), then the entry freeze, then the exact page."""
+        ref = self._probe_ref_for(symbol)
+        why = f"Stage 1 after the probe: a bot {what} for {symbol} was refused"
+        self._hold_all_writes(ref, why)
+        try:
+            self._freeze_probe(ref, f"probe {ref}: {why}")
+        except Exception:  # noqa: BLE001 - every write is already held
+            logger.exception("probe entry freeze not saved")
+        await self._alert_once(f"probe-hold:{ref}:{what}", "critical", f"{symbol}: IBKR probe incident",
+                               probe_incident_text(buy_verified=self._probe_buy_verified(ref), stop=stop_text)
+                               + "\n\n" + PROBE_STAFFED_TEXT)
+
     def _hold_all_writes(self, ref: str, why: str) -> None:
         """Risk pre-ruling (strict B): the first completed failed proof of a filled (or
         possibly filled) probe latches every write at the broker, own cancels and protective
@@ -1164,7 +1373,9 @@ class ExecutionEngine:
             logger.exception("probe entry freeze not saved")
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
                          f"{symbol}: IBKR probe outcome not verified",
-                         f"Probe {ref}: {why}. New entries are paused. {PROBE_STAFFED_TEXT}",
+                         probe_incident_text(buy_verified=filled and self._probe_buy_verified(ref),
+                                             stop=PROBE_STOP_UNVERIFIED)
+                         + f"\n\nProbe {ref}: {why}. New entries are paused. {PROBE_STAFFED_TEXT}",
                          key=f"probe-stop:{ref}")
         return False
 
@@ -1766,6 +1977,10 @@ class ExecutionEngine:
     async def exit(self, intent: OrderIntent) -> ExecResult:
         """Sell (part of) a long. Cancel our stop, confirm, sell, re-protect any rest."""
         rule = str((intent.meta or {}).get("rule") or "model")
+        if self._probe_epoch_locked():      # q7b: no bot exit after the probe, held and paged
+            await self._probe_write_refused(intent.symbol, "exit", PROBE_STOP_UNVERIFIED)
+            return await self._hold(intent, "Stage 1 after the probe: every bot write is held",
+                                    code="broker_read_only")
         if not self._exits_writable():
             return await self._hold(intent, f"broker is read-only: {self._read_only_reason()}",
                                     code="broker_read_only")
@@ -2113,6 +2328,11 @@ class ExecutionEngine:
             return
         if now - datetime.fromisoformat(first) < timedelta(minutes=self.s.gap_exit_after_minutes):
             return
+        if self._probe_epoch_locked():
+            # q7b oracle (f_gap_resting_not_filling): leave the original stop alone, no cancel,
+            # no SELL; a sustained breach with no fill is a staffed incident and holds every write
+            await self._probe_write_refused(sym, "gap exit", PROBE_STOP_NOT_EXECUTED)
+            return
         rep.gap_exits.append(sym)
         stop = min(_f(o.stop_price) for o in stops)
         await self._alert_once(f"gap-{sym}", "critical", f"{sym}: gapped through its stop",
@@ -2258,6 +2478,10 @@ class ExecutionEngine:
             if ref <= 0:
                 raise ExecutionError("no valid price to set a stop from")
             price = await self._stop_price_for(sym, ref)
+        if _f(pos.current_price) > 0 and price >= _f(pos.current_price) and self._probe_epoch_locked():
+            rep.breached.append(sym)       # q7b: never a bot SELL after the probe; staffed incident
+            await self._probe_write_refused(sym, "exit", PROBE_STOP_NOT_EXECUTED)
+            return
         if _f(pos.current_price) > 0 and price >= _f(pos.current_price):
             rep.breached.append(sym)
             await self.alert("critical", f"{sym}: price is below its stop",
@@ -2289,7 +2513,11 @@ class ExecutionEngine:
         cid = (probe_stop_cid(lane) if lane else
                f"sa-stop-{sym}-{now.astimezone(ET):%Y%m%d}-{uuid.uuid4().hex[:12]}")
         req = OrderRequest(symbol=sym, side="sell", qty=qty, type="stop", time_in_force="gtc",
-                           stop_price=round_price(price), client_order_id=cid, position_intent="sell_to_close")
+                           stop_price=price if lane else round_price(price), client_order_id=cid,
+                           position_intent="sell_to_close")    # risk (v): the grant is never re-rounded
+        if not lane and self._probe_epoch_locked():   # q7b: only the lane's one initial stop
+            await self._probe_write_refused(sym, "stop", PROBE_STOP_UNVERIFIED)
+            raise ExecutionError("Stage 1 after the probe: no stop re-place (every write held); not sent")
         order = await self.broker.submit_order(req)
         self._kv_set(f"exec.stop_basis.{sym}", {"qty": str(pos2.qty), "avg": str(pos2.avg_entry_price)})
         exp = order.expires_at or (now + timedelta(days=self._gtc_life_days()))
@@ -2320,6 +2548,9 @@ class ExecutionEngine:
         return adj
 
     def _enqueue_hard_stop(self, symbol: str, meta: Any) -> None:
+        if self._probe_epoch_locked():      # q7b: no exit intent after the probe (callers page)
+            self._hold_all_writes(self._probe_ref_for(symbol), "a hard-stop exit was requested after the probe")
+            return
         self.ledger.enqueue_intents([NewIntent(
             symbol=symbol, side="sell", dedupe_key=f"hard_stop:{symbol}:{self.session_date().isoformat()}",
             position_id=getattr(meta, "position_id", None), origin="repair",

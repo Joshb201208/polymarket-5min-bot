@@ -16,6 +16,7 @@ instead of, IBKR_ALLOW_LIVE + the account pin + session readiness.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import time
@@ -57,13 +58,15 @@ class MarkerState:
 
 
 def marker_state(mode_file: Path | str | None, *, strict: bool | None = None,
-                 now: Callable[[], float] = time.time, max_age_s: float = MAX_AGE_S) -> MarkerState:
-    """Never raises. Checks every file; "invalid" beats "stop" beats "degraded"."""
+                 now: Callable[[], float] = time.time, max_age_s: float = MAX_AGE_S,
+                 uid: int | None = None) -> MarkerState:
+    """Never raises. Checks every file; "invalid" beats "stop" beats "degraded". ``uid``: the
+    health user's uid resolved earlier (the write-flock sink never looks it up)."""
     if not mode_file:
         return MarkerState("invalid", "gateway health marker path is not configured")
     mode_path = Path(mode_file)
     strict = (mode_path == DEFAULT_MODE_FILE) if strict is None else strict
-    uid = _health_uid() if strict else None
+    uid = (uid if uid is not None else _health_uid()) if strict else None
     if strict and uid is None:
         return MarkerState("invalid", f"gateway health user {HEALTH_USER!r} does not exist")
     t = now()
@@ -110,6 +113,54 @@ def _one(p: Path, name: str, want: str, *, strict: bool, uid: int | None, t: flo
     if name == "settings" and text == "unverified\n":
         return MarkerState("unverified", "gateway settings no longer verified")
     return MarkerState("invalid", f"gateway health {name} file is malformed")
+
+
+def marker_paths(mode_file: Path | str) -> tuple[Path, ...]:
+    """Every file ``marker_state`` reads for this mode file."""
+    mode_path = Path(mode_file)
+    return tuple(mode_path if name == "mode" else mode_path.with_name(name) for name in _EXPECT)
+
+
+_WITNESS_MAX = 4096
+
+
+def file_witness(paths: Any) -> tuple[tuple[Any, ...], ...]:
+    """Lead on the B2 draft (tester): the identity of each local witness file, taken under
+    the write flock: absent (a clean lstat ENOENT only), or (device, inode, size, mtime_ns,
+    ctime_ns, sha256 of the content) read through O_NOFOLLOW from a regular file whose open
+    descriptor is the lstat'ed inode. Any other error, a symlink, a non-regular or an
+    oversized file RAISES (the caller refuses). No callback, no SQLite, no network."""
+    out: list[tuple[Any, ...]] = []
+    for p in paths:
+        p = str(p)
+        try:
+            ls = os.lstat(p)
+        except FileNotFoundError:
+            out.append((p, "absent"))
+            continue
+        if not stat.S_ISREG(ls.st_mode):
+            raise OSError(f"witness {p} is not a regular file")
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+        try:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (ls.st_dev, ls.st_ino) or not stat.S_ISREG(st.st_mode):
+                raise OSError(f"witness {p} changed while it was opened")
+            if st.st_size > _WITNESS_MAX:
+                raise OSError(f"witness {p} is too large")
+            raw = os.read(fd, _WITNESS_MAX + 1)
+        finally:
+            os.close(fd)
+        out.append((p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                    hashlib.sha256(raw).hexdigest()))
+    return tuple(out)
+
+
+def boot_health_uid() -> int | None:
+    """The health user's uid, resolved once at startup (outside any write flock)."""
+    try:
+        return _health_uid()
+    except Exception:  # noqa: BLE001 - unknown = the sink's strict check fails closed
+        return None
 
 
 def marker_problem(mode_file: Path | str | None, **kw: Any) -> str | None:
