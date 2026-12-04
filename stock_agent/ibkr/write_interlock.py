@@ -254,7 +254,7 @@ def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]],
     out, bad = [], 0
     for ln in raw.splitlines():
         try:
-            e = json.loads(ln)
+            e = json.loads(ln, object_pairs_hook=_no_duplicate_keys)
             if not isinstance(e, dict):
                 raise ValueError
         except Exception:  # noqa: BLE001 - counted, never dropped silently
@@ -265,6 +265,16 @@ def read_handed(path: Path, epoch_id: Any = None) -> tuple[list[dict[str, Any]],
     if raw and not raw.endswith(b"\n"):
         bad += 1
     return out, (f"{bad} handed-frame journal line(s) are malformed" if bad else None)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Risk on B5 (1): a JSON object with a repeated key (last-wins ambiguity) is malformed."""
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
 
 
 def interlock_path(store: Any) -> Path | None:
@@ -295,7 +305,7 @@ def _write(path: Path, body: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
-    dfd = os.open(str(path.parent), os.O_RDONLY)
+    dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
         os.fsync(dfd)
     finally:

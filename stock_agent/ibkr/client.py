@@ -735,6 +735,7 @@ class IbkrClient:
             why = (self._hooks_missing if rec.get("proof_started") is None else
                    f"an earlier start proof began at {rec.get('proof_started')} and never finished "
                    "(hard stop): not retryable")
+            why = _page_safe(why)               # security S-B5-2: proof_started is disk-sourced
             try:
                 wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
             except Exception as e:  # noqa: BLE001 - still held in-process; a changed record is never overwritten
@@ -2296,21 +2297,40 @@ class IbkrClient:
     _WITNESS_STAGES = {"lane": ("lane_refused", (0, "submit")), "sink_before_call": ("sink_refused", (0, "submit")),
                        "sink": ("sink_refused", (3, "submit"))}
 
-    @staticmethod
-    def _handed_at_ok(v: Any) -> bool:
+    # risk on B5 (1): a journal timestamp is possible only after this floor and at most this
+    # far past the wall clock now (a skew allowance); else the line is impossible
+    _HANDED_AT_FLOOR = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    _HANDED_AT_SKEW = timedelta(minutes=5)
+
+    @classmethod
+    def _handed_at_ok(cls, v: Any) -> bool:
         if type(v) is not str:
             return False
         try:
             t = datetime.fromisoformat(v)
-        except ValueError:
+            if t.tzinfo is None:
+                return False
+            return cls._HANDED_AT_FLOOR <= t <= datetime.now(timezone.utc) + cls._HANDED_AT_SKEW
+        except (ValueError, OverflowError, TypeError):
             return False
-        return t.tzinfo is not None
 
     @classmethod
     def _handed_row_kind(cls, e: Any) -> str | None:
         """The schema kind of one journal line ("order", "late_refused", "sink_refused",
         "witness"), or None (unknown / malformed: the whole journal is unknown)."""
-        if not isinstance(e, dict) or e.get("kind") not in cls._HANDED_KINDS:
+        try:
+            return cls._handed_row_kind_typed(e)
+        except Exception:  # noqa: BLE001 - risk on B5 (1): total; anything odd = unknown
+            return None
+
+    @classmethod
+    def _handed_row_kind_typed(cls, e: Any) -> str | None:
+        # risk on B5 (1): type-check before any lookup (kind=[] / stage=[] are unknown)
+        if not isinstance(e, dict) or any(type(k) is not str for k in e):
+            return None
+        if type(e.get("kind")) is not str or e["kind"] not in cls._HANDED_KINDS:
+            return None
+        if "stage" in e and type(e["stage"]) is not str:
             return None
         if any(type(e.get(k)) is not t for k, t in cls._HANDED_TYPES):
             return None
@@ -2362,17 +2382,26 @@ class IbkrClient:
                                            "attempt": row.get("attempt"), "kind": row.get("kind")}
 
     def probe_stop_not_handed(self, ref: str) -> bool:
-        """Risk on scenario C / 3721d2e (6): True ONLY with a known probe epoch, generation,
-        pid and lane attempt; a durable refusal witness row matching all of them; and a
-        complete, schema-valid handed-frame journal holding at least one probe-BUY order line
-        of that epoch and NO other order line in that epoch or with no epoch (other epochs'
-        lines are not this probe's). Anything else = False (generic / unknown). The absence
-        of a line alone is never proof."""
+        """Risk on scenario C / 3721d2e (6), B4 (3), B5 (1): True ONLY with a known probe
+        epoch (the one the probe BUY was independently bound to), generation, pid and lane
+        attempt; a complete, schema-valid handed-frame journal (no duplicate keys, possible
+        timestamps); exactly ONE coherent refusal witness row for the stop matching all of
+        them; and, among this epoch's (and epoch-less) order lines, exactly ONE line: the
+        exact own probe BUY. Anything else = False (generic / unknown). Never raises."""
+        try:
+            return self._probe_stop_not_handed(ref)
+        except Exception:  # noqa: BLE001 - the adapter contract is total: unknown
+            logger.exception("probe stop no-handoff check failed (unknown)")
+            return False
+
+    def _probe_stop_not_handed(self, ref: str) -> bool:
         ev = self._probe_stop_no_handoff
-        if not isinstance(ev, dict) or ev.get("ref") != ref or ref != self._probe_ref:
+        if type(ref) is not str or not isinstance(ev, dict) or ev.get("ref") != ref or ref != self._probe_ref:
             return False
         epoch, gen, pid, att = ev.get("epoch"), ev.get("gen"), ev.get("pid"), ev.get("attempt")
-        if epoch is None or gen is None or pid is None or not att or att != self._probe_stop_attempt:
+        if (type(epoch) is not str or not epoch or epoch != self._probe_epoch or type(gen) is not int
+                or type(pid) is not int or pid != os.getpid() or type(att) is not str or not att
+                or att != self._probe_stop_attempt or type(self._probe_gen) is not int):
             return False
         path = wil.interlock_path(self.orders)
         if path is None:
@@ -2389,24 +2418,26 @@ class IbkrClient:
         if None in kinds:
             return False                          # risk on B4 (3): any line off-schema = unknown
         stop = probe_stop_cid(ref)
-        st = self._WITNESS_STAGES.get(ev.get("stage"))
+        stage = ev.get("stage")
+        st = self._WITNESS_STAGES.get(stage) if type(stage) is str else None
         if st is None or ev.get("kind") != st[0]:
             return False                          # the in-memory evidence's own stage / kind disagree
-        if not any(k == "witness" and e["kind"] == st[0] and e["stage"] == ev.get("stage") and e["ref"] == stop
-                   and e.get("epoch") == epoch and e["gen"] == gen and e["pid"] == pid == os.getpid()
-                   and e["attempt"] == att
-                   for k, e in zip(kinds, entries)):
+        mine = [e for k, e in zip(kinds, entries) if k == "witness" and e["ref"] == stop and e.get("epoch") == epoch]
+        if len(mine) != 1:
+            return False                          # risk on B5 (1): exactly one, unambiguous
+        w = mine[0]
+        if not (w["kind"] == st[0] and w["stage"] == stage and w["gen"] == gen and w["pid"] == pid
+                and w["attempt"] == att):
             return False
         orders = [e for k, e in zip(kinds, entries)
                   if k == "order" and (e.get("epoch") is None or e.get("epoch") == epoch)]
-        # risk on B4 (3): the EXACT own probe BUY line: this ref, a place-order submit, this
-        # epoch, the generation the probe went out on and this process
-        if not any(e["ref"] == ref and (e["msg"], e["op"]) == (3, "submit") and e.get("epoch") == epoch
-                   and e["gen"] == self._probe_gen and e["pid"] == os.getpid() for e in orders):
+        # risk on B4 (3) / B5 (1): the ONLY relevant order line is the ONE exact own probe
+        # BUY: this ref, a place-order submit, this epoch, the probe's generation, this pid
+        if len(orders) != 1:
             return False
-        if any(e.get("epoch") is None or e["ref"] != ref for e in orders):
-            return False                          # a stop (or anything else) was possibly handed
-        return True
+        b = orders[0]
+        return (b["ref"] == ref and (b["msg"], b["op"]) == (3, "submit") and b.get("epoch") == epoch
+                and b["gen"] == self._probe_gen and b["pid"] == os.getpid())
 
     def probe_stop_incident(self, ref: str) -> dict[str, Any] | None:
         """Risk on 3721d2e (5): the same-cause identity (ref, lane attempt, generation) of a

@@ -186,14 +186,15 @@ def test_s_b4_3_the_interlock_record_and_the_hold_carry_only_page_safe_text(tmp_
 def test_ruling_a_the_private_incident_record_keeps_raw_detail_but_no_secret(world, tmp_path, monkeypatch):
     from stock_agent.config import Config
     eng = _engine(world, tmp_path, monkeypatch)
-    monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", "0000000000:SYNTHETICSECRETVALUE0000", raising=False)
+    tok = ":".join(["0" * 10, "SYNTHETIC" + "SECRET" + "VALUE" + "0" * 4])   # security S-B5-2: built at run time
+    monkeypatch.setattr(Config, "TELEGRAM_BOT_TOKEN", tok, raising=False)
     exc = SimpleNamespace(raw={"price": 30.0, "exec_id": "0000e0d5.1.01",
-                               "detail": "token 0000000000:SYNTHETICSECRETVALUE0000 orderId=4321000",
-                               "nested": {"note": "bot0000000000:SYNTHETICSECRETVALUE0000"}})
+                               "detail": f"token {tok} orderId=4321000",
+                               "nested": {"note": f"bot{tok}"}})
     it = SimpleNamespace(client_order_id="sa-probe-000000000001")
-    eng._probe_protection_failed(it, "why with token 0000000000:SYNTHETICSECRETVALUE0000", exc)
+    eng._probe_protection_failed(it, f"why with token {tok}", exc)
     rec = eng._kv_get("exec.probe_incident.sa-probe-000000000001", None)
     assert rec is not None
-    assert "SYNTHETICSECRETVALUE" not in str(rec), rec
+    assert tok.split(":")[1] not in str(rec) and "SECRETVALUE" not in str(rec), rec
     assert rec["price"] == 30.0 and rec["exec_id"] == "0000e0d5.1.01"     # raw detail stays (private)
     assert "4321000" in rec["detail"]

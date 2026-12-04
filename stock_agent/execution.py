@@ -1338,19 +1338,24 @@ class ExecutionEngine:
         # generation) AND the page's delivery was acknowledged; anything else pages again
         self._paged_incidents().pop(ref, None)
         observed = self._probe_stop_observed(ref)
-        inc = self._stop_incident(ref, cause, (verified, PROBE_STOP_UNVERIFIED, observed))
+        dur = self._durable_observation()      # risk on B5 (2): ONE snapshot keys and renders
+        inc = self._stop_incident(ref, cause, (verified, PROBE_STOP_UNVERIFIED, observed), durable=dur)
         ok = await self.alert("critical", f"{it.symbol}: IBKR probe stop refused",
-                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED, observed=observed),
+                              self._q7b_page(buy_verified=verified, stop=PROBE_STOP_UNVERIFIED, observed=observed,
+                                             durable=dur),
                               key=f"probe-lane:{ref}")
         if ok and inc is not None:
             self._paged_incidents()[ref] = inc
 
-    def _stop_incident(self, ref: str, cause: str, facts: tuple[Any, ...]) -> dict[str, Any] | None:
+    def _stop_incident(self, ref: str, cause: str, facts: tuple[Any, ...], *,
+                       durable: bool | None) -> dict[str, Any] | None:
         """The same-cause identity of a lane/sink non-handoff, or None (not attributable).
         Risk on B4 (2): the FULL outward identity: ref, typed cause, lane attempt, generation,
         coverage epoch, broker event mark, durable status and the page's facts (buy
-        verified, stop text, observed); an unknown epoch or mark = not attributable."""
-        if cause not in ("lane", "sink") or not self._stop_not_handed(ref):
+        verified, stop text, observed); an unknown epoch or mark = not attributable. Risk on
+        B5 (2): ``durable`` is the caller's ONE typed durability observation (exact True /
+        exact False / None = unknown); unknown = not attributable (never deduped)."""
+        if durable is None or cause not in ("lane", "sink") or not self._stop_not_handed(ref):
             return None
         try:
             fn = getattr(self.broker, "probe_stop_incident", None)
@@ -1360,20 +1365,21 @@ class ExecutionEngine:
             epoch, mark = self._coverage_epoch(), self._probe_mark()
             if epoch is None or mark is None:
                 return None
-            return {"cause": cause, "durable": self._durable_verified(), "ref": ref,
+            return {"cause": cause, "durable": durable, "ref": ref,
                     "attempt": ev["attempt"], "gen": ev["gen"], "epoch": epoch, "mark": mark,
                     "facts": tuple(facts)}
         except Exception:  # noqa: BLE001 - unknown = not attributable
             return None
 
-    def _same_incident(self, ref: str, why: Any, prior: dict[str, Any] | None, facts: tuple[Any, ...]) -> bool:
+    def _same_incident(self, ref: str, why: Any, prior: dict[str, Any] | None, facts: tuple[Any, ...], *,
+                       durable: bool | None) -> bool:
         """Risk on 3721d2e (5) / B4 (2): suppress a re-proof page only for the same ref AND
         attempt, an unchanged generation, coverage epoch, event mark, durable status and page
         facts, a typed "stop not listed" result read coherently on exactly that generation /
         epoch / mark, and an acknowledged first page."""
         if not isinstance(prior, dict) or not isinstance(why, StopNotListed):
             return False
-        now = self._stop_incident(ref, prior.get("cause", ""), facts)
+        now = self._stop_incident(ref, prior.get("cause", ""), facts, durable=durable)
         return (now is not None and now == prior and why.ref == ref
                 and why.attempt == prior["attempt"] and why.gen == prior["gen"]
                 and why.epoch is not None and why.epoch == prior["epoch"]
@@ -1447,7 +1453,8 @@ class ExecutionEngine:
         status, buy evidence and broker event mark, the same body, AND an acknowledged
         (exactly True) earlier page. Anything unknown, changed or unacknowledged pages again."""
         buy = self._probe_buy_verified(ref)
-        body = self._q7b_page(buy_verified=buy, stop=stop, observed=observed)
+        dur = self._durable_observation()      # risk on B5 (2): ONE snapshot keys and renders
+        body = self._q7b_page(buy_verified=buy, stop=stop, observed=observed, durable=dur)
         key = f"probe-hold:{ref}:{cause}"
         ident: dict[str, Any] | None = None
         try:
@@ -1456,9 +1463,9 @@ class ExecutionEngine:
             if (isinstance(ev, dict) and ev.get("ref") == ref and ev.get("attempt")
                     and ev.get("gen") is not None and ev.get("epoch")):
                 mark = self._probe_mark()
-                if mark is not None:
+                if mark is not None and dur is not None:
                     ident = {"ref": ref, "cause": cause, "attempt": ev["attempt"], "gen": ev["gen"],
-                             "epoch": ev["epoch"], "durable": self._durable_verified(), "buy": buy,
+                             "epoch": ev["epoch"], "durable": dur, "buy": buy,
                              "mark": mark, "body": body}
         except Exception:  # noqa: BLE001 - unknown identity = not the same incident
             ident = None
@@ -1472,18 +1479,29 @@ class ExecutionEngine:
         if ok and ident is not None:
             paged[key] = ident
 
-    def _q7b_page(self, *, buy_verified: bool, stop: str, observed: str | None = None) -> str:
+    _NO_SNAPSHOT: Any = object()
+
+    def _q7b_page(self, *, buy_verified: bool, stop: str, observed: str | None = None,
+                  durable: Any = _NO_SNAPSHOT) -> str:
         """Risk on df08ece (6): every q7b alert consults the broker's durable status at page
-        time (unknown / absent = unverified, the local-only text)."""
-        return probe_q7b_page(durable_verified=self._durable_verified(), buy_verified=buy_verified, stop=stop,
+        time (unknown / absent = unverified, the local-only text). Risk on B5 (2): a caller
+        that keys a dedupe passes the SAME observation it keyed (``durable``)."""
+        if durable is self._NO_SNAPSHOT:
+            durable = self._durable_observation()
+        return probe_q7b_page(durable_verified=durable is True, buy_verified=buy_verified, stop=stop,
                               observed=observed)
 
-    def _durable_verified(self) -> bool:
+    def _durable_observation(self) -> bool | None:
+        """Risk on B5 (2): the typed durability observation: exact True, exact False, or None
+        (unknown: no such method, it raised, or it returned anything but a bool)."""
         dv = getattr(self.broker, "durable_hold_verified", None)
+        if not callable(dv):
+            return None
         try:
-            return (dv() is True) if callable(dv) else False   # only a real True, never truthy
-        except Exception:  # noqa: BLE001 - unknown = unverified
-            return False
+            v = dv()
+        except Exception:  # noqa: BLE001 - unknown
+            return None
+        return v if type(v) is bool else None
 
     def _hold_all_writes(self, ref: str, why: str) -> None:
         """Risk pre-ruling (strict B): the first completed failed proof of a filled (or
@@ -1552,14 +1570,16 @@ class ExecutionEngine:
         prior = self._paged_incidents().pop(ref, None)
         buy = filled and self._probe_buy_verified(ref)
         observed = self._probe_stop_observed(ref)
-        if self._same_incident(ref, why, prior, (buy, PROBE_STOP_UNVERIFIED, observed)):
+        dur = self._durable_observation()      # risk on B5 (2): ONE snapshot keys and renders
+        if self._same_incident(ref, why, prior, (buy, PROBE_STOP_UNVERIFIED, observed), durable=dur):
             # risk on scenario C / 3721d2e (5): the same acknowledged incident (ref, attempt,
             # generation, cause, durable status) already paged: not a second outward page
             logger.critical("IBKR probe %s: re-proof failed (%s); same incident already paged", ref, why)
             return False
         await self.alert("critical", f"{symbol}: IBKR probe filled, stop not verified" if filled else
                          f"{symbol}: IBKR probe outcome not verified",
-                         self._q7b_page(buy_verified=buy, stop=PROBE_STOP_UNVERIFIED, observed=observed),
+                         self._q7b_page(buy_verified=buy, stop=PROBE_STOP_UNVERIFIED, observed=observed,
+                                        durable=dur),
                          key=f"probe-stop:{ref}")
         return False
 

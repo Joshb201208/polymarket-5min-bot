@@ -119,8 +119,11 @@ def redact_text(
 PAGE_LONG_NUMBER_RE = re.compile(r"\d[\d,]{4,}(?:\.\d+)?")
 PAGE_PATH_RE = re.compile(r"(?:~|\.{1,2})?(?:/[^\s'\"()\[\]{}<>,;:]+){2,}/?")
 # security S-B4-2 (b): a quoted id value (orderId='4321', permId="8765") is removed too
-PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution id)s?\b\s*[=:#]?\s*"
-                              r"(?:'[^']*'|\"[^\"]*\"|[\w.\-]+)")
+# security S-B5-1 (b): also an id after an UNCLOSED quote, after '#' (``orderId=#4321``), or
+# inside (...) / [...]; any length. An already-written placeholder is never re-matched.
+PAGE_ID_FIELD_RE = re.compile(r"(?i)\b(perm_?id|order_?id|exec_?id|execution[_ ]?id)s?\b"
+                              r"[\s=:#(]*(?!\[(?:id|n|path|amount|REDACTED)\])(\[)?"
+                              r"(?:'[^']*'|\"[^\"]*\"|['\"]?[\w.\-]+)(?(2)\]?)")
 PAGE_EXEC_ID_RE = re.compile(r"\b[0-9a-f]{4,}(?:\.[0-9a-f]+){2,}\b", re.I)
 # security S-B3-1c: a dollar / currency amount (a balance) never reaches a record or a
 # page (policy P2); stripped before every other filter. S-B4-2 (a): also a prefix
@@ -133,16 +136,39 @@ PAGE_MONEY_RE = re.compile(r"(?i)-?(?:US)?\$\s*-?\d[\d,]*(?:\.\d+)?(?:\s*[km]\b)
 PAGE_OWN_REF_RE = re.compile(r"\bsa-probe-[0-9a-f]{12}(?:-ps)?\b|\bsa-[0-9a-f]{16}\b")
 
 
+def _cut_whole(text: str, n: int) -> str:
+    """Security S-B5-1 (a): at most ``n`` characters, and a token (a whitespace-free run)
+    that straddles the cut is dropped WHOLE, never cut; a single unbroken over-long run
+    gives ""."""
+    if len(text) <= n:
+        return text
+    head = text[:n]
+    if text[n].isspace():
+        return head
+    cut = max(head.rfind(ws) for ws in (" ", "\t", "\n", "\r", "\x0b", "\x0c"))
+    return head[:cut] if cut >= 0 else ""
+
+
 def page_safe_text(text: Any, limit: int = 300) -> str:
     """Operator / exception text before it reaches a chat page, a status line or a record.
     ``limit`` bounds the REASON only (callers wrap it in their fixed template).
 
-    Security S-B4-2 (c): the raw input is capped at max(limit * 4, 4096) characters; every
-    redaction pass (secrets / account ids, amounts, id fields, exec ids, paths, then long
-    numbers) runs on that whole text FIRST and the result is cut to ``limit`` LAST, never
-    inside a trailing ``[..]`` placeholder."""
-    raw = str(text).replace("\x00", "")[:max(limit * 4, 4096)]
-    out = PAGE_MONEY_RE.sub("[amount]", redact_text(raw, [], include_config_secrets=True))
+    Security S-B4-2 (c) / S-B5-1 (a): configured secrets are replaced on the WHOLE input
+    first; then the text is capped at max(limit * 4, 4096) characters, every redaction pass
+    (secrets / account ids, amounts, id fields, exec ids, paths, then long numbers) runs on
+    that whole text, and the result is cut to ``limit`` LAST. Both cuts drop a straddling
+    token whole (never a partial account id or secret), never inside a ``[..]`` placeholder.
+    Never raises."""
+    try:
+        return _page_safe_text(text, limit)
+    except Exception:  # noqa: BLE001 - fail closed: nothing of the input
+        return ""
+
+
+def _page_safe_text(text: Any, limit: int) -> str:
+    raw = redact_text(str(text).replace("\x00", ""), [], include_config_secrets=True)
+    raw = _cut_whole(raw, max(limit * 4, 4096))
+    out = PAGE_MONEY_RE.sub("[amount]", raw)
     out = PAGE_ID_FIELD_RE.sub(lambda m: f"{m.group(1)} [id]", out)
     out = PAGE_EXEC_ID_RE.sub("[id]", out)
     out = PAGE_PATH_RE.sub("[path]", out)
@@ -154,7 +180,7 @@ def page_safe_text(text: Any, limit: int = 300) -> str:
     out = PAGE_OWN_REF_RE.sub(_keep, out)
     out = PAGE_LONG_NUMBER_RE.sub("[n]", out)
     out = re.sub("\x00(\\d+)\x00", lambda m: kept[int(m.group(1))], out)
-    out = out[:limit]
+    out = _cut_whole(out, limit)
     if out.rfind("[") > out.rfind("]"):
         out = out[:out.rfind("[")]               # never a cut-open placeholder
     return out

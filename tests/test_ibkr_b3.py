@@ -983,7 +983,7 @@ def _adapter_c(tmp_path, how, tamper=None):
                 # probe's own generation, this process
                 "kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 3,
                 "op": "submit", "ref": c._probe_ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
-                "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-07T15:00:00+00:00"})
+                "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-01T15:00:00+00:00"})
             if how == "lane":
                 b["gen"] = (b["gen"] or 0) + 1
                 with pytest.raises(BrokerError, match="not bound"):
@@ -1262,11 +1262,12 @@ def test_c_the_real_socket_sink_refusal_records_no_handoff_only_when_durable(tmp
                 if c._interlock_nonce == r0["nonce"]:
                     c._interlock_nonce = r1["nonce"]
             c._fence_rec = wil.read_record(path)[0]
+            c._probe_epoch = c._fence_rec["epoch_id"]      # B6: the epoch the probe BUY's fence bound
             c._probe_stop_attempt = "0000000000000001"
             c._probe_gen = c.session.connection_generation      # the generation the probe went out on
             buy = {"kind": "order", "status": "possibly handed (pre-transport; not confirmed)", "msg": 3,
                    "op": "submit", "ref": ref, "epoch": (c._fence_rec or {}).get("epoch_id"),
-                   "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-07T15:00:00+00:00"}
+                   "gen": c._probe_gen, "pid": os.getpid(), "at": "2026-12-01T15:00:00+00:00"}
             wil.record_handed(path, buy)
             k, o = _rs_k(lib), _rs_o(lib, orderRef=probe_stop_cid(ref))
             with pytest.raises(BrokerError, match="not sent") as ei:
