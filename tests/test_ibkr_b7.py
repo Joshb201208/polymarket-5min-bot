@@ -1108,9 +1108,11 @@ def test_b8_d3_a_raising_telegram_family_page_backs_off_and_never_blocks_the_ord
     s = _sched(svc)
     run(s._alert("critical", _FTITLE, "first page", key=_FKEY))
     svc.alert("critical", "Ordinary", "ordinary page", key="ordinary-key", mirror_telegram=False)
-    sink.token = "synthetic"                               # the ordinary page goes to Discord
-    run(svc.flush())
     run(svc.incidents.drain())
+    # risk on B12 (4): turning Discord on changes the route names, so it comes after the
+    # incident pass (a pending page would be HELD); the ordinary page then goes to Discord
+    sink.token = "synthetic"
+    run(svc.flush())
     assert "ordinary page" in sink.calls                   # the ordinary path is untouched
     assert [it.event.body for it in _all(svc)] == ["first page"]
     assert svc.incidents._sinks_state["telegram"].attempts == 1   # backing off (B10 P2: in memory)

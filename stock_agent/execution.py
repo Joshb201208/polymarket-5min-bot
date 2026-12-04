@@ -251,7 +251,8 @@ class ExecutionEngine:
         self._now = now
         self._draining = False
         self._in_flight: set[str] = set()
-        self._probe_submitted: set[str] = set()   # R-H (B12): probe refs whose submit returned (local proof)
+        # R-H (B12) / risk on B12 (6): probe ref -> the broker order id its submit returned (local proof)
+        self._probe_submitted: dict[str, str] = {}
         self._busy = 0  # whole order workflows (submit -> fill -> stop) still running; drain waits on these
         self._last_atr: dict[str, tuple[Any, Any]] = {}
 
@@ -559,7 +560,7 @@ class ExecutionEngine:
         try:
             order = await self.broker.submit_order(req)
             if probe_ref is not None:
-                self._probe_submitted.add(probe_ref)     # R-H (B12): before any fallible ledger write
+                self._probe_submitted[probe_ref] = str(order.id)   # R-H (B12): before any ledger write
             self._mark_accepted(req.client_order_id, order.id)
             final = await self.broker.wait_terminal(order.id, timeout_s=wait_s or self.s.fill_wait_seconds,
                                                     poll_s=self.s.fill_poll_seconds)
@@ -1310,11 +1311,11 @@ class ExecutionEngine:
         except Exception:  # noqa: BLE001 - unknown = it may be at IBKR
             h = None
         # R-H (B12): the LOCAL positive submit result is acceptance proof that needs no ledger read
-        submitted = ref in self._probe_submitted
-        if submitted or h is not False:
+        submitted = self._probe_submitted.get(ref)
+        if submitted is not None or h is not False:
             # R-H (B12): the conservative latch FIRST, before any fallible ledger / page work;
             # worded by the evidence in hand (never "nothing is at IBKR")
-            if submitted:
+            if submitted is not None:
                 observed, why = "buy_failed_after_acceptance", "the probe BUY failed after it was accepted"
             elif h is True:
                 observed, why = "buy_failed_after_handoff", "the probe BUY failed after its handoff"
@@ -1324,7 +1325,12 @@ class ExecutionEngine:
             try:
                 cur = self.ledger.get_intent(intent.intent_id)
                 if cur is not None and cur.status == IntentStatus.SUBMITTING:
-                    self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
+                    # risk on B12 (6): a positively accepted order is SUBMITTED with its broker id
+                    # (never downgraded to AMBIGUOUS); only an unproven handoff is AMBIGUOUS
+                    if submitted is not None:
+                        self.ledger.ack_intent(intent.intent_id, IntentStatus.SUBMITTED, broker_order_id=submitted)
+                    else:
+                        self.ledger.ack_intent(intent.intent_id, IntentStatus.AMBIGUOUS, error=str(e))
             except Exception:  # noqa: BLE001 - the latch above holds; the resolver re-reads IBKR
                 logger.exception("probe %s: ledger update after a possible handoff failed", ref)
             _reason_of(e)                       # the raw detail: server-only log

@@ -75,6 +75,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import inspect
 import json
 import logging
 import sys
@@ -801,12 +802,15 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
         if connecting:
             client.session.alert = say              # risk T1: never for an offline verb
         box: dict[str, Any] = {}
+        stop: BaseException | None = None
         try:
             code, result = asyncio.run(_run(client, args, by, account, say, alerts, box))
             body = {"ok": code == 0, "action": args.action, "account": red.fp, "result": _jsonable(result)}
-        except Exception as e:  # noqa: BLE001 - refusal: reported, exit 1
+        except BaseException as e:  # noqa: BLE001 - refusal: reported, exit 1
             code = 1
             body = {"ok": False, "action": args.action, "account": red.fp, "error": f"{type(e).__name__}: {e}"}
+            if not isinstance(e, Exception):
+                stop = e                    # risk on B12 (1): a cancellation is reported, then propagates
         body.update(box)
         problem = _incident_problem(box.get("incident_delivery"))
         if problem is not None:
@@ -817,6 +821,8 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
             if code == 0:
                 code = EXIT_NOTIFY_FAILED
         print(json.dumps(red.value(body), sort_keys=True), file=out)
+        if stop is not None:
+            raise stop
         return code
 
 
@@ -836,6 +842,9 @@ def _incident_problem(rep: Any) -> str | None:
     if refused.get("incident queue full"):
         parts.append(f"{refused['incident queue full']} incident page(s) refused: the incident queue was full; "
                      "not delivered")
+    if refused.get("incident page refused by the store rules"):
+        parts.append(f"{refused['incident page refused by the store rules']} incident page(s) refused by the "
+                     "incident store rules; not delivered")
     if rep.get("load_refused"):
         parts.append("the incident store on disk was rejected at load and kept aside: its pending incident pages "
                      "(count unknown) were not loaded or sent")
@@ -853,10 +862,18 @@ def _incident_problem(rep: Any) -> str | None:
     return "; ".join(parts) or None
 
 
-async def _step(what: str, fn: Callable[[], Any], failed: list[str]) -> Any:
-    """One guarded cleanup step: a raise is named in the result and never skips the next one."""
+async def _step(what: str, fn: Callable[[], Any], failed: list[str], cut: list[str]) -> Any:
+    """One guarded cleanup step (its attribute lookups included): a raise is named in the
+    result and never skips the next one. Risk on B12 (1): a cancellation is named too (in
+    ``cut``); the seal and the report still run and ``_run`` re-raises it after them."""
     try:
-        return await fn()
+        got = fn()
+        return await got if inspect.isawaitable(got) else got
+    except asyncio.CancelledError:
+        failed.append(what)
+        cut.append(what)
+        logger.warning("IBKR operator cleanup step %s cancelled; the rest still runs", what)
+        return None
     except Exception as e:  # noqa: BLE001 - reported in the facts below
         failed.append(what)
         logger.warning("IBKR operator cleanup step %s failed (%s)", what, type(e).__name__)
@@ -871,9 +888,13 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
     whether anything was abandoned; never a claim that delivery is quiescent."""
     from datetime import datetime, timezone
 
-    raw = record_raw(alerts)
+    raw: dict[str, dict[str, Any]] = {}
     state: dict[str, Any] = {"code": None, "key": None}
     try:
+        try:
+            raw = record_raw(alerts)
+        except Exception:  # noqa: BLE001 - nothing recorded: every send unverified
+            logger.warning("IBKR operator: the send recorder could not be installed (unverified)")
         code, result = await _act(client, args, by, account, say)
         state["code"] = code
         line = _summary(args.action, args, result) if code == 0 else None
@@ -884,21 +905,21 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
         return code, result
     finally:
         failed: list[str] = []
+        cut: list[str] = []
         if args.action not in OFFLINE:
-            await _step("client close", client.aclose, failed)
+            await _step("client close", lambda: client.aclose(), failed, cut)
         notification = "none"
         if "alert" in box:          # only a done state change flushes; a refusal or no-op never does
-            item = next((x for x in list(getattr(alerts, "outbox", []) or [])
-                         if getattr(getattr(x, "event", None), "key", None) == state["key"]), None)
-            await _step("alert flush", alerts.flush, failed)
-            try:
-                notification = hold_receipt(alerts, item, raw)["overall"]
-            except Exception:  # noqa: BLE001 - never a claim of delivery; the rest still runs
-                notification = "unverified"
-                failed.append("receipt")
-        incidents = getattr(alerts, "incidents", None) if hasattr(type(alerts), "incidents") else None
-        pending_incidents: int | None = 0
-        durability = "no incident delivery"
+            item = await _step("receipt lookup", lambda: next(
+                (x for x in list(getattr(alerts, "outbox", []) or [])
+                 if getattr(getattr(x, "event", None), "key", None) == state["key"]), None), failed, cut)
+            await _step("alert flush", lambda: alerts.flush(), failed, cut)
+            got = await _step("receipt", lambda: hold_receipt(alerts, item, raw)["overall"], failed, cut)
+            notification = got if isinstance(got, str) else "unverified"   # never a claim of delivery
+        incidents = await _step("incident lookup", lambda: getattr(alerts, "incidents", None)
+                                if hasattr(type(alerts), "incidents") else None, failed, cut)
+        pending_incidents: int | None = None if "incident lookup" in failed else 0
+        durability = "unknown" if "incident lookup" in failed else "no incident delivery"
         rep: dict[str, Any] | None = None
         if incidents is not None and args.action in CONNECTING:
             # lead N6 / N5b (4) (B10) / R-G4 (B11): one bounded incident pass when no drain task
@@ -906,24 +927,30 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
             async def scoped() -> None:
                 async with asyncio.timeout(8):
                     await incidents.drain_scoped()
-            await _step("incident pass", scoped, failed)
-            rep = await _step("incident seal", incidents.stop, failed)
+            await _step("incident pass", scoped, failed, cut)
+            rep = await _step("incident seal", lambda: incidents.stop(), failed, cut)
             if not isinstance(rep, dict):
                 rep = {"owner": True, "final_save": False, "pending": None}
             box["incident_delivery"] = rep
-            pending_incidents = rep.get("pending") if isinstance(rep.get("pending"), int) else None
+            # risk on B12 (1): a store rejected at load = the count is unknown (None), never a number
+            pending_incidents = rep.get("pending") if isinstance(rep.get("pending"), int) \
+                and not rep.get("load_refused") else None
             durability = ("incident store saved" if rep.get("final_save") is True and not rep.get("load_refused")
                           else "incident store NOT saved durably")
         elif incidents is not None:
-            box["incident_delivery"] = {"owner": False, "refused": {k: v for k, v in incidents.refused.items() if v}}
+            box["incident_delivery"] = {"owner": False, "refused": await _step(
+                "incident refusals", lambda: {k: v for k, v in incidents.refused.items() if v}, failed, cut)}
             durability = "not the incident delivery owner"
-        box["alerts_pending"] = (None if pending_incidents is None
-                                 else len(getattr(alerts, "outbox", []) or []) + pending_incidents)
-        await _step("sink close", lambda: _close_sinks(alerts), failed)
+        outbox = await _step("outbox count", lambda: len(getattr(alerts, "outbox", []) or []), failed, cut)
+        box["alerts_pending"] = (None if pending_incidents is None or not isinstance(outbox, int)
+                                 else outbox + pending_incidents)
+        await _step("sink close", lambda: _close_sinks(alerts), failed, cut)
         box["facts"] = {"state_change": {0: "done"}.get(state["code"], "not done" if state["code"] is not None
                                                        else "unknown"),
                         "notification": notification, "durability": durability,
                         "abandoned": bool(rep and rep.get("abandoned")), "cleanup_failed": failed}
+        if cut:
+            raise asyncio.CancelledError()      # risk on B12 (1): propagated AFTER the seal and report
 
 
 if __name__ == "__main__":  # pragma: no cover

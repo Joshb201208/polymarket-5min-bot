@@ -57,17 +57,21 @@ mutex). The store is loaded once, inside ``claim_owner``; capacity refuses (neve
 rejected store is kept aside and reported as ``load_refused``. Each page is ONE record (its
 episode included); each degraded cause has ONE fixed notice slot carried only by this path. The
 route is the configured channel NAME; every record stores the route names and
-ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) on reload when
-either differs; any Discord floor gates every Discord route. The send fence is ONE check in the
+ALERT_ROUTE_EPOCH it was admitted under and is HELD (never sent, never retired) when either
+differs, checked at ONE choke point (``_live``) before every transport and every retirement
+(Risk on B12 (4)); any Discord floor gates every Discord route. The send fence is ONE check in the
 child, in the same synchronous step as the transport call.
 
 The freeze (Risk on R-N3): a record's destination set (route + Telegram mirror) is fixed at
-admission; the route NAME set covers which aliases resolve and whether Telegram is enabled. A
-changed channel id or chat under an unchanged name set and an unchanged ALERT_ROUTE_EPOCH is
-NOT detected: that window is UNVERIFIED (bump the epoch on every destination change). Rate
-floors are stored per route independently of the records and of the epoch: an epoch change or
-an empty queue never shortens one, and a Discord floor whose route is no longer configured gates
-every Discord route until it expires.
+admission; the route NAME set covers which aliases resolve and whether Telegram is enabled. The
+freeze covers PAGES only: an owed degraded notice is never stamped and goes to the current
+routes by design. A held page resumes only once its exact original names and epoch are current
+again AND its destinations are configured; that never clears the sticky ROUTE cause and never
+verifies the destination. A changed channel id or chat under an unchanged name set and an unchanged
+ALERT_ROUTE_EPOCH is NOT detected: that window is UNVERIFIED (bump the epoch on every destination
+change). Rate floors are stored per route independently of the records and of the epoch: an
+epoch change or an empty queue never shortens one, and a Discord floor whose route is no longer
+configured gates every Discord route until it expires.
 """
 
 from __future__ import annotations
@@ -115,7 +119,6 @@ MAX_TITLE_BYTES = 1_536                 # lead N1: JSON-encoded bytes of the tit
 MAX_PERSISTED_TEXT = 1200               # lead on B9 (3b): one limit for the body and the reload
 MAX_BODY_BYTES = 8_192                  # lead N1: JSON-encoded bytes of the body (whole-token trim)
 MAX_KEY = 128
-MAX_CHANNEL_KEY = 32                    # security S2 (B11): == the persisted route grammar
 # lead R-G5 (B11): the provisional recovery hold of a destination whose send outcome is not yet
 # durable (Risk owns the number; nothing else depends on its value). Never a cap on a real floor.
 UNRESOLVED_HOLD_S = 300.0
@@ -128,7 +131,6 @@ BACKOFF_EXP_MAX = math.ceil(math.log2(BACKOFF_MAX_S / BACKOFF_BASE_S))
 AUTH_FLOOR_S = 600.0                    # a 401/403 on a family sink: that sink only (M9)
 MAX_REEVAL_S = 900.0
 RETRY_AFTER_CEILING_S = 86_400.0
-CLOCK_TOLERANCE_S = 2.0                 # M5: wall vs monotonic elapsed agreement on reload
 # per-sink deadline slices under the scheduler's alert flush budget (8 s)
 DISCORD_SLICE_S = 3.0
 TELEGRAM_SLICE_S = 3.0
@@ -536,7 +538,6 @@ class SinkState:
     next_at: float | None = None                 # monotonic; backoff (in memory only)
     rate_at: float | None = None                 # monotonic; a valid explicit Retry-After
     rate_entry: dict[str, Any] | None = None     # lead N3: the persisted entry (exact schema)
-    disk_entry: dict[str, Any] | None = None     # the entry as last read (applied once only)
     child: asyncio.Future[Any] | None = None     # an abandoned send still running: quarantined
     last_error: str | None = None
     # lead R-G5 (B11): the in-flight marker (a provisional UNRESOLVED_HOLD_S rate entry) saved
@@ -603,6 +604,9 @@ class IncidentDelivery:
         # accepted entry is always seen by the final ingest; never held across I/O or a callback
         self._count_lock = threading.Lock()
         self._handover_full = False
+        # lead on Test 7 (B13): a reset refused at the hand-over (set under _count_lock): the owner's
+        # next ingest clears EVERY episode (a duplicate page, never a suppressed one)
+        self._reset_lost = False
         self._dirty = False
         self._saving = False
         self._draining = False
@@ -625,7 +629,9 @@ class IncidentDelivery:
         # lead R-G4 (B11): OPEN -> STOPPING -> SEALED, one way
         self._state = OPEN
         self._final_saving = False                           # the ONE owned final-save path
-        self.refused: dict[str, int] = {DEGRADED_NOT_OWNER: 0, DEGRADED_STOPPED: 0, DEGRADED_FULL: 0}
+        self._sealing: asyncio.Future[dict[str, Any]] | None = None   # risk on B12 (2): the ONE seal
+        self.refused: dict[str, int] = {DEGRADED_NOT_OWNER: 0, DEGRADED_STOPPED: 0, DEGRADED_FULL: 0,
+                                        DEGRADED_REFUSED: 0}
         self._silent = 0                                     # off-thread refusals not yet reported
         self._silent_local = False
         self.load_refused = False                            # the store on disk was rejected (count unknown)
@@ -766,14 +772,13 @@ class IncidentDelivery:
                     self._q.put_nowait(entry)
                 except queue.Full:
                     cause = DEGRADED_FULL
+            if cause is not None and entry[0] != "page":
+                self._reset_lost = True
         if cause is not None:
-            if entry[0] != "page":                      # a reset that could not be handed over
-                self._handover_full = True
-                self._wake_loop()
-                return Admission.REFUSED
-            self._count(cause, silent=True, local=cause == DEGRADED_STOPPED and key in LOCAL_ONLY_KEYS)
-            if cause == DEGRADED_FULL:
-                self._handover_full = True
+            if entry[0] == "page":
+                self._count(cause, silent=True, local=cause == DEGRADED_STOPPED and key in LOCAL_ONLY_KEYS)
+            if entry[0] != "page" or cause == DEGRADED_FULL:   # (or a reset that could not be handed over)
+                self._handover_full = self._handover_full or cause == DEGRADED_FULL
                 self._wake_loop()
             return Admission.REFUSED
         self._wake_loop()
@@ -785,6 +790,11 @@ class IncidentDelivery:
         if self._handover_full:
             self._handover_full = False
             self._cause_on(DEGRADED_FULL)
+        with self._count_lock:
+            lost, self._reset_lost = self._reset_lost, False
+        if lost:                                        # Test 7: which key is unknown: every episode
+            self._episodes.clear()
+            self._cause_on(DEGRADED_RESET)
         n = 0
         while True:
             try:
@@ -794,13 +804,19 @@ class IncidentDelivery:
             n += 1
             try:
                 if entry[0] == "page":
-                    self._admit_now(*entry[1:], save=False, final=final)
+                    got = self._admit_now(*entry[1:], save=False, final=final)
+                    if got is Admission.REFUSED and self._is_owner and (self._state == OPEN or final):
+                        # risk on B12 (3): its caller was told QUEUED: counted, the seal not clean
+                        self._count(DEGRADED_FULL if len(self._items) >= self.cap else DEGRADED_REFUSED,
+                                    silent=False)
                 elif entry[0] == "reset":
                     self._episodes.pop(entry[1], None)
                 else:
                     self.reset_failed(entry[1])
-            except Exception:  # noqa: BLE001 - one bad entry never stops the rest
+            except Exception:  # noqa: BLE001 - one bad entry never stops the rest; a page is counted
                 logger.exception("incident hand-over entry failed")
+                if entry[0] == "page":
+                    self._count(DEGRADED_REFUSED, silent=False)
 
     # ------------------------------------------------------------------ causes
     def _cause_on(self, cause: str) -> None:
@@ -1181,21 +1197,20 @@ class IncidentDelivery:
             self._sink_problems(problems)
         names = set(self._route_names())
         folded = 0
+        now = self._mono()
         for route in sorted(sinks):
             st = sinks[route]
             if route.startswith("discord:") and route not in names:
-                folded += 1
                 # lead R-N4: a floor on a route no longer configured still gates every Discord
-                # route: kept (the longer one) under the global route
-                g = self._sinks_state.get(DISCORD_GLOBAL)
-                if g is None or (st.rate_at or 0.0) > (g.rate_at or 0.0):
-                    st.route = DISCORD_GLOBAL
-                    self._sinks_state[DISCORD_GLOBAL] = st
-                continue
-            if route == DISCORD_GLOBAL and route in self._sinks_state \
-                    and (self._sinks_state[route].rate_at or 0.0) >= (st.rate_at or 0.0):
-                continue
-            self._sinks_state[route] = st
+                # route: kept under the global route
+                folded += 1
+                route = st.route = DISCORD_GLOBAL
+            g = self._sinks_state.setdefault(route, st)
+            live = [x for x in (g, st) if g is not st and x.rate_at is not None and x.rate_at > now
+                    and x.rate_entry is not None]
+            if live:
+                # risk on B12 (5): MERGED (the later deadline AND the longer full wait), never one
+                g.rate_entry, g.rate_at = _merge_entries([x.rate_entry for x in live]), max(x.rate_at for x in live)
         if folded:                                      # never sliced: every floor still gates
             logger.warning("Incident store: %d Discord rate floor(s) of routes not configured now gate every "
                            "Discord route", folded)
@@ -1252,7 +1267,7 @@ class IncidentDelivery:
             if not self._entry_ok(sd):
                 problems["malformed"] += 1
                 continue
-            stt = SinkState(route=route, disk_entry=dict(sd))
+            stt = SinkState(route=route)
             if not dry_run:
                 stt.rate_entry, stt.rate_at = self._restore_rate(sd, now_mono)
             sinks[route] = stt
@@ -1422,31 +1437,35 @@ class IncidentDelivery:
         self._cause_off(DEGRADED_NOT_RUNNING)
 
     async def stop(self) -> dict[str, Any]:
-        """M3 / M8 / N5b / lead R-G4: bounded, then SEALED (one way). STOPPING is set first: from
-        here no page is admitted and no save runs except the ONE owned final save below; a send
-        is fenced in the child at its transport admission (lead R-N1 item 1). The drain task is
-        cancelled and waited for at most STOP_BOUND_S (abandoned otherwise); the pages handed
-        over while OPEN are admitted; the final save records every pending item and every
-        destination whose send is unresolved (its in-flight marker); then the seal. Returns
-        (and keeps as ``stop_report``) an honest outcome. A cancellation of the caller
-        propagates after the seal."""
+        """M3 / M8 / N5b / lead R-G4: bounded, then SEALED (one way). Only the caller that moves
+        OPEN -> STOPPING seals; any other caller awaits and returns that ONE report (Risk on B12
+        (2)). STOPPING is set first: from here no page is admitted and no save runs except the
+        ONE owned final save below; a send is fenced in the child at its transport admission
+        (lead R-N1 item 1). The drain task is cancelled and waited for at most STOP_BOUND_S; still
+        running when the wait ends (timed out or interrupted) = abandoned. The pages handed over
+        while OPEN are admitted (one refused there is counted and the seal is not clean); the
+        final save records every pending item and every destination whose send is unresolved
+        (its in-flight marker); then the seal. Returns (and keeps as ``stop_report``) an honest
+        outcome. A cancellation of the caller propagates after the seal."""
+        if self._sealing is not None:
+            return await asyncio.shield(self._sealing)
         if not self._is_owner or self._state == SEALED:
             if self.stop_report is None:
                 self.stop_report = self._report(final_save=None, abandoned=False)
             return self.stop_report
         with self._count_lock:                          # no hand-over is accepted after this
             self._state = STOPPING
+        sealing = self._sealing = asyncio.get_running_loop().create_future()
         task, self._task = self._task, None
-        abandoned = False
         try:
             if task is not None:
                 task.cancel()
-                done, _ = await asyncio.wait({task}, timeout=STOP_BOUND_S)
-                if not done:
-                    logger.error("Incident page delivery did not stop within %.0f s; abandoned", STOP_BOUND_S)
-                    abandoned = True
-                    self._abandon(task)
+                await asyncio.wait({task}, timeout=STOP_BOUND_S)
         finally:
+            abandoned = task is not None and not task.done()
+            if abandoned:
+                logger.error("Incident page delivery did not stop within %.0f s; abandoned", STOP_BOUND_S)
+                self._abandon(task)
             ok = False
             self._final_saving = True
             try:
@@ -1457,9 +1476,13 @@ class IncidentDelivery:
                 self._state = SEALED
                 self._loop = self._thread = self._wake = None
                 self._owner = threading.get_ident()
-            report = self.stop_report = self._report(final_save=ok, abandoned=abandoned)
+            report: dict[str, Any] = {"owner": True, "sealed": True, "final_save": False}
+            try:
+                report = self.stop_report = self._report(final_save=ok, abandoned=abandoned)
+            finally:                                    # a waiter never waits forever
+                sealing.set_result(report)
             clean = ok and not report["unresolved"] and not report["not_recorded_durably"] and not abandoned \
-                and not report["held"] and not report["load_refused"]
+                and not report["held"] and not report["load_refused"] and not report["refused"]
             (logger.info if clean else logger.error)(
                 "Incident page delivery sealed: final save %s; %d pending (%d not durable, %d held); unresolved "
                 "destinations %s; unresolved destination not recorded durably %s%s%s",
@@ -1621,9 +1644,8 @@ class IncidentDelivery:
             self._save_if_dirty()
             # no head-of-line poison: the least recently attempted item goes first (FIFO among
             # the untried), so one always-failing page never starves the route; owed degraded
-            # notices (Test T-a) go first; a HELD record (R-N3) is never sent
-            order = list(self._notices.values()) + sorted((x for x in self._items if not x.held),
-                                                          key=lambda x: x.tried)
+            # notices (Test T-a) go first; a HELD record (R-N3) is never sent (``_live``)
+            order = list(self._notices.values()) + sorted(self._items, key=lambda x: x.tried)
             rank = {id(x): i for i, x in enumerate(self._items)}       # admission order
             # a pass never ENDS on a superseded body: once a NEWER item of the same key was
             # acked on a sink in this pass, an older same-key retry on that sink waits for the
@@ -1653,7 +1675,7 @@ class IncidentDelivery:
                     if sent and loop.time() - t0 + need > budget:
                         break                           # no room for its sinks + cleanup: next pass
                     for i, (sink, route) in enumerate(todo):
-                        if not self._open():
+                        if not self._open() or not self._live(item):
                             break                       # the pass ends (the fence is in the child)
                         if not self._eligible(route):
                             continue
@@ -1676,9 +1698,24 @@ class IncidentDelivery:
         return delivered
 
     def _live(self, item: IncidentItem) -> bool:
+        """THE choke point before every transport and retirement: a page's stamp vs the current
+        names + epoch (Risk on B12 (4)); a match again resumes it (the ROUTE cause stays). An
+        owed notice is a fixed-text diagnostic that goes to the current routes by design (never
+        stamped)."""
         if item.notice is not None:
             return self._notices.get(item.notice) is item
-        return any(x is item for x in self._items) and not item.held
+        if not any(x is item for x in self._items):
+            return False
+        try:
+            held = item.stamp != self._stamp_now()
+        except Exception:  # noqa: BLE001 - the routes cannot be read: unknown = held
+            held = True
+        if held and not item.held:
+            logger.error("Incident page %s HELD unresolved: the alert route names or ALERT_ROUTE_EPOCH changed "
+                         "since it was queued; not sent", item.event.key)
+            self._cause_on(DEGRADED_ROUTE)
+        item.held = held
+        return not held
 
     def _retire(self, item: IncidentItem) -> None:
         self._dirty = True
@@ -1886,9 +1923,9 @@ class IncidentDelivery:
             valid = [v for v in (valid_retry_after(x) for x in stated) if v is not None]
             if valid:                                   # never shorter than the longest stated wait
                 ra = max(valid)
-                target = st
-                if scope == SCOPE_GLOBAL and st.route.startswith("discord:"):
-                    target = self._sink(DISCORD_GLOBAL)
+                target = self._sink(DISCORD_GLOBAL) if scope == SCOPE_GLOBAL and st.route.startswith("discord:") else st
                 rec, at = self._rate_entry(ra)
-                if target.rate_at is None or at > target.rate_at:
-                    target.rate_entry, target.rate_at = rec, at
+                if target.rate_entry is not None and target.rate_at is not None and target.rate_at > self._mono():
+                    # risk on B13 (g): an ACTIVE floor is MERGED (later deadline, longer full wait)
+                    rec, at = _merge_entries([target.rate_entry, rec]), max(target.rate_at, at)
+                target.rate_entry, target.rate_at = rec, at   # an expired floor is not carried
