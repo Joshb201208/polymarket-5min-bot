@@ -90,10 +90,13 @@ def test_b16_r1_an_unbuildable_notice_is_owed_by_cause_and_built_at_a_readable_s
     svc = _unclaimed(tmp_path, _Unreadable())
     svc.claim_incident_owner()
     inc = svc.incidents
-    notice = inc._notices[m.DEGRADED_REFUSED]                     # owed with NO destination: never a guess
-    assert notice.required is None and inc._routes(Severity.CRITICAL, "risk") == (None, False)
+    # lead R-N11 (B17): an unreadable route is NOT an empty one: NO notice item is built (never a
+    # guess, never required=None); the notice stays owed BY CAUSE NAME
+    assert m.DEGRADED_REFUSED not in inc._notices and m.DEGRADED_REFUSED in inc._owed
+    with pytest.raises(RuntimeError):
+        inc._routes(Severity.CRITICAL, "risk")
     run(inc.drain())
-    assert m.DEGRADED_REFUSED in inc._notices                      # still owed, never retired
+    assert m.DEGRADED_REFUSED in inc._owed                         # still owed, never retired
     run(inc.stop())
     assert m.DEGRADED_REFUSED in _store(tmp_path)["notices"]
     good = _Sink([True])
@@ -110,7 +113,7 @@ def test_b16_r1_an_aborted_load_never_writes_the_store(tmp_path, monkeypatch):
     before = path.read_bytes()
     svc = _unclaimed(tmp_path, _Sink([True]))
 
-    def boom(_self):
+    def boom(_self, _now):                                         # B17 R-N10: _load takes the claim's instant
         raise RuntimeError("synthetic load failure")
     monkeypatch.setattr(m.IncidentDelivery, "_load", boom)
     with pytest.raises(RuntimeError):
@@ -239,7 +242,7 @@ def test_b16_sa_raising_route_properties_never_raise_out_of_claim_load_or_drain(
     svc.claim_incident_owner()                                     # never raises; the load ran
     inc = svc.incidents
     assert inc._loaded and inc._claim_stamp is None and [it.held for it in inc.items] == [True]
-    assert m.DEGRADED_FULL in inc._notices
+    assert m.DEGRADED_FULL in inc._owed and m.DEGRADED_FULL not in inc._notices   # B17 R-N11: owed by name
     assert inc._available("discord", "discord:risk") is False or which == "telegram"
     assert inc._available("telegram", m.TELEGRAM_ROUTE) is False or which == "channels"
     for _ in range(2):

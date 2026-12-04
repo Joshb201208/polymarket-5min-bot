@@ -628,6 +628,7 @@ class IncidentDelivery:
         self._is_owner = False
         self._route_overflow = False
         self._loaded = False                                  # lead R-N8 (1): no save before a completed load
+        self._owed: set[str] = set()                          # R-N9 (2): owed notices not built yet
         self._store_blocked = False                           # a rejected store could not be moved aside
         # lead R-G4 (B11): OPEN -> STOPPING -> SEALED, one way
         self._state = OPEN
@@ -650,6 +651,7 @@ class IncidentDelivery:
         (B12): the store is loaded HERE, synchronously, inside the claim; nothing loads lazily."""
         if self._is_owner:
             return
+        now = self._mono()                              # lead R-N10: the ONE clock read; raises NOT owner
         try:                                            # lead R-N7: the ONE snapshot of the route stamp
             stamp = self._stamp_now()
         except Exception as e:  # noqa: BLE001 - None: every loaded page held, every new one refused
@@ -664,8 +666,8 @@ class IncidentDelivery:
         if refuse:
             logger.error("Incident page delivery: the alert route stamp is unknown or more than %d Discord alert "
                          "routes are configured; every incident page is refused", MAX_SINKS - 2)
-        self._load()                                    # lead R-N8: owner, stamp, LOAD, then causes
-        self._loaded = True
+        self._load(now)                                 # lead R-N8: owner, stamp, LOAD, then causes
+        self._loaded = True                             # R-N9 / R-N10: _load never raises (no clock; causes total)
         if self._route_overflow:
             self._cause_on(DEGRADED_REFUSED)
 
@@ -825,21 +827,31 @@ class IncidentDelivery:
         if rl:                                          # Test 7: which key is unknown: every episode
             self._episodes.clear()
         for cause in [DEGRADED_FULL] * hf + [DEGRADED_RESET] * rl:
-            try:                                        # risk on B13 (3): after the queue is consumed
-                self._cause_on(cause)
-            except Exception:  # noqa: BLE001 - a notice never stops the ingest
-                logger.exception("incident degraded cause could not be raised")
+            self._cause_on(cause)                       # risk on B13 (3): after the queue; total (R-N9)
         return n
 
     # ------------------------------------------------------------------ causes
     def _cause_on(self, cause: str) -> None:
+        """Lead R-N9 (2): TOTAL by construction: the cause is recorded and logged first; the
+        notice build is inside the ONE guard (``_owe``)."""
         new = cause not in self._causes
         self._causes.add(cause)
-        if cause in NOTICE_TEXT and cause not in self._notices and cause not in self._noticed:
-            self._notices[cause] = self._notice_item(cause)    # never raises (lead R-N8 (2), _routes)
-            self._dirty = True                          # B11 Risk 5: an owed notice is persisted
         if new:
             logger.error("Incident page delivery degraded: %s", cause)
+        if cause in NOTICE_TEXT and cause not in self._notices and cause not in self._noticed:
+            self._owe(cause)
+            self._dirty = True                          # B11 Risk 5: an owed notice is persisted
+
+    def _owe(self, cause: str) -> None:
+        """Lead R-N9 (2): THE guard: a notice that cannot be built stays owed BY CAUSE NAME
+        (persisted in the owed list) and is rebuilt on a later worker pass. Never raises."""
+        try:
+            self._notices[cause] = self._notice_item(cause)
+            self._owed.discard(cause)
+        except Exception as e:  # noqa: BLE001 - the debt is kept, never lost
+            if cause not in self._owed:
+                logger.error("Incident degraded notice not built yet (%s); still owed", type(e).__name__)
+            self._owed.add(cause)
 
     def _cause_off(self, cause: str) -> None:
         if cause in STICKY_CAUSES:
@@ -927,19 +939,19 @@ class IncidentDelivery:
         sev_v = sev.value
         try:
             check_fields(key, sev_v, title, body, route, mirror)
-        except _Unsafe as e:
-            logger.error("Incident page %s refused by the store rules (%s)", key, e)
+            req = self._routes(sev, route, mirror)      # lead R-N11: unreadable is NOT empty: refused
+        except Exception as e:  # noqa: BLE001 - security: an unreadable route logs its type name only
+            logger.error("Incident page %s refused by the store rules (%s)", key,
+                         e if isinstance(e, _Unsafe) else type(e).__name__)
             self._cause_on(DEGRADED_REFUSED)               # B11 Risk 4: never called FULL
             self._count(DEGRADED_REFUSED, silent=False)
             return Admission.REFUSED
-        req = self._routes(sev, route, mirror)
         rtag = _required_tag(route, req, mirror)
         ident = incident_identity(sev_v, title, body, key, incident, rtag)
         digest = page_digest(key, sev_v, title, body)
         now = self._mono()
         journal: list[Any] = []
-        decided, item = self._decide(key, sev, title, body, route, ident, digest, now, journal, rtag)
-        rules = False
+        decided, rules, item = self._decide(key, sev, title, body, route, ident, digest, now, journal, rtag)
         if decided is None:
             event = AlertEvent(event_id=f"alrt-{uuid.uuid4().hex[:16]}", created_at=self.svc._clock(),
                                severity=sev, title=title, body=body, key=key, channel_key=route)
@@ -985,23 +997,24 @@ class IncidentDelivery:
 
     def _decide(self, key: str, sev: Any, title: str, body: str, route: str, ident: str | None,
                 digest: str, now: float, journal: list[Any],
-                rtag: str) -> tuple[Admission | None, IncidentItem | None]:
-        """(None, None) = a new item. M4b/M4d episode model for the inventory; exact typed
-        identity for the rest; untyped pages outside the inventory are always new items."""
+                rtag: str) -> tuple[Admission | None, bool, IncidentItem | None]:
+        """(admission, refused by the store rules, item); None = a new item. M4b/M4d episode
+        model for the inventory; exact typed identity for the rest; untyped pages outside the
+        inventory are always new items."""
         if not in_reminder_inventory(key, ident):
             if self._episodes.pop(key, None) is not None:       # M4d (2): identity-state change
                 logger.info("Incident page %s: identity state changed; episode broken", key)
             if ident is None:
-                return None, None
+                return None, False, None
             if self._acked.get(key) == ident or any(
                     it.identity == ident and not it.reloaded for it in self._items):
                 journal.append(self._sup_event(key, sev, title, body, route))
-                return Admission.SUPPRESSED, None
-            return None, None
+                return Admission.SUPPRESSED, False, None
+            return None, False, None
         it = self._episodes.get(key)
         if it is None or it.digest != digest or it.ep_tag != rtag or now - it.last_raise > EPISODE_GAP_S:
             self._episodes.pop(key, None)
-            return None, None
+            return None, False, None
         it.last_raise = now
         remind = float(self.svc.critical_remind_sec)
         due: list[str] = []
@@ -1012,14 +1025,12 @@ class IncidentDelivery:
         for s in due:
             setattr(it, f"{s}_done", False)          # the reminder for that sink
         if not self._pending(it) and self._needs(it):
-            res, _rules = self._admit(it, journal)    # a reminder (or a retry of a refused one)
-            if res:
-                return res, it
+            return (*self._admit(it, journal), it)     # a reminder / a retry; R-N9 (1): REFUSED as is
         it.suppressed_total += 1
         logger.info("Incident page %s: identical raise attached to its episode (%d so far)", key,
                     it.suppressed_total)
         journal.append(self._sup_event(key, sev, title, body, route))
-        return Admission.SUPPRESSED, None
+        return Admission.SUPPRESSED, False, None
 
     def _sup_event(self, key: str, sev: Any, title: str, body: str, route: str) -> Any:
         from stock_agent.alerts import AlertEvent
@@ -1138,17 +1149,18 @@ class IncidentDelivery:
 
     def _notice_docs(self) -> list[str]:
         """B11 Risk 5: the causes whose ONE notice is still owed, in CAUSE_ORDER."""
-        return [c for c in CAUSE_ORDER if c in self._notices]
+        return [c for c in CAUSE_ORDER if c in self._notices or c in self._owed]
 
     @staticmethod
     def _encode_docs(items: list[dict[str, Any]], sinks: dict[str, Any], notices: list[str] | None = None) -> bytes:
         return json.dumps({"version": STORE_VERSION, "items": items, "sinks": sinks, "notices": notices or []},
                           allow_nan=False).encode("utf-8")
 
-    def _read_disk(self) -> tuple[Any, BaseException | None]:
+    def _read_disk(self, now: float) -> tuple[Any, BaseException | None]:
         """Security B9 Part 3: O_NOFOLLOW|O_NONBLOCK, fstat regular / one link / owner / mode /
-        size, strict parse. Returns (parsed or None when missing, error). A rejected file is
-        moved aside (never silently destroyed)."""
+        size, strict parse at the claim's ONE monotonic instant ``now`` (lead R-N10: no clock read
+        here). Returns (parsed or None when missing, error). A rejected file is moved aside
+        (never silently destroyed)."""
         try:
             _ensure_safe_dir(self.path.parent, create=False)
             fd = os.open(str(self.path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -1171,7 +1183,7 @@ class IncidentDelivery:
                 raw += chunk
             if len(raw) > MAX_FILE_BYTES:
                 raise _Unsafe("size")
-            parsed = self._parse(raw, self._mono())
+            parsed = self._parse(raw, now)
         except Exception as e:  # noqa: BLE001
             os.close(fd)
             self._move_aside()
@@ -1190,12 +1202,12 @@ class IncidentDelivery:
         except Exception:  # noqa: BLE001
             self._store_blocked = True
 
-    def _load(self) -> None:
+    def _load(self, now: float) -> None:
         """Lead R-N1 item 2 (B12): the ONE load, inside the owner claim. A rejected store is
         moved aside and reported as ``load_refused`` (its count unknown); a valid one above the
         cap is rejected by the parser (never sliced). Items whose configured sinks are all done
         are retired (no ack is minted); a record whose route stamp differs is HELD (R-N3)."""
-        parsed, err = self._read_disk()
+        parsed, err = self._read_disk(now)            # lead R-N10: the claim's ONE clock instant
         if err is not None:
             self.load_refused = True
             logger.error("Incident page store rejected (%s); kept aside as %s.rejected; its pending incident "
@@ -1205,14 +1217,13 @@ class IncidentDelivery:
         if parsed is None:
             return
         items, sinks, problems, notices = parsed
-        for cause in notices:                           # B11 Risk 5: still owed after a restart
-            self._notices.setdefault(cause, self._notice_item(cause))
+        for cause in [c for c in notices if c not in self._notices]:   # B11 Risk 5: owed; never replaced
+            self._owe(cause)                            # lead R-N9 (2): the same guarded build
         if problems:
             self._sink_problems(problems)
         stamp = self._claim_stamp
         names = set(() if stamp is None else stamp[0])
         folded = 0
-        now = self._mono()
         for route in sorted(sinks):
             st = sinks[route]
             if route.startswith("discord:") and route not in names:
@@ -1573,19 +1584,18 @@ class IncidentDelivery:
         """(the Discord route or None, Telegram wanted). Lead R-N1 item 4 (B12): the route is the
         immutable configured NAME the page is sent to (its own channel key, else ``risk``); no
         alias canonicalisation (any Discord floor gates every Discord route, R-N4). Lead N4a: an
-        explicit mirror flag is honoured exactly; None = Telegram for critical only. Lead R-N8 (2) /
-        security on B15 (A): an unreadable route is NO destination (never a guess): a notice stays
-        owed (persisted by cause name) and is rebuilt at the next start; never raises."""
+        explicit mirror flag is honoured exactly; None = Telegram for critical only. Lead R-N11:
+        an UNREADABLE route RAISES (never read as an empty configuration, never a guess; (None,
+        False) only for a readable, genuinely empty one). Both callers are guarded: ``enqueue``
+        refuses the page (counted once, the store-rules cause) and ``_owe`` keeps a notice owed
+        by cause name (rebuilt on a later worker pass / the next start)."""
         from stock_agent.alerts import Severity
-        try:
-            d = self.svc.discord
-            chans = getattr(d, "channels", {}) or {}
-            name = channel_key if str(chans.get(channel_key) or "") else ("risk" if str(chans.get("risk") or "") else None)
-            droute = f"discord:{name}" if d.token and name is not None and valid_channel_key(name) else None
-            tg = self.svc.telegram
-            want_tg = bool(tg.enabled) and (mirror if mirror is not None else sev == Severity.CRITICAL)
-        except Exception:  # noqa: BLE001 - fail closed (the no-destination path raises its own cause)
-            return None, False
+        d = self.svc.discord
+        chans = getattr(d, "channels", {}) or {}
+        name = channel_key if str(chans.get(channel_key) or "") else ("risk" if str(chans.get("risk") or "") else None)
+        droute = f"discord:{name}" if d.token and name is not None and valid_channel_key(name) else None
+        tg = self.svc.telegram
+        want_tg = bool(tg.enabled) and (mirror if mirror is not None else sev == Severity.CRITICAL)
         return droute, want_tg
 
     @staticmethod
@@ -1673,6 +1683,8 @@ class IncidentDelivery:
         sent = False
         try:
             self._ingest()
+            for cause in sorted(self._owed):            # lead R-N9 (2): rebuilt on a worker pass
+                self._owe(cause)
             self._save_if_dirty()
             # no head-of-line poison: the least recently attempted item goes first (FIFO among
             # the untried), so one always-failing page never starves the route; owed degraded

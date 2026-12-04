@@ -847,7 +847,7 @@ def test_b11_rg3_a_non_owner_never_opens_the_store_or_sends(tmp_path, monkeypatc
     before = _store_path(tmp_path).read_bytes()
     opened = []
     real = m.IncidentDelivery._read_disk
-    monkeypatch.setattr(m.IncidentDelivery, "_read_disk", lambda self: opened.append(1) or real(self))
+    monkeypatch.setattr(m.IncidentDelivery, "_read_disk", lambda self, now: opened.append(1) or real(self, now))
     sink = _Sink([True])
     svc = _non_owner(tmp_path, sink)
     inc = svc.incidents
