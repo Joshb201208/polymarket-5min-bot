@@ -313,16 +313,36 @@ def test_k7_a_read_waiting_for_pacing_when_close_begins_never_reaches_the_sdk(tm
 
         async def read():
             sdk.append(1)
+        faults = _clock_fault_spy(c)
+        said = _says(c)
         c.session._tokens = 0.0                   # the bucket is empty (as after a burst): the read waits
         task = asyncio.ensure_future(c._req(read, "reqPositions"))
-        await asyncio.sleep(0)
-        assert not task.done()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not task.done() and len(c._pacing_waiters) == 1
+        bucket = (c.session._tokens, c.session._token_t)        # the waiter is inside the real throttle
         await c.aclose()
         with pytest.raises(BrokerError) as e:
             await task
+        await asyncio.sleep(3 / c.settings.pacing_per_s)       # well past the wait it was sleeping
         assert "the client is closing; not sent" in str(e.value) and sdk == []
+        # Risk R1 / SEC-R1: no token, no token-clock advance, no clock fault, no page
+        assert (c.session._tokens, c.session._token_t) == bucket
+        assert faults == [] and said == [] and c._all_writes_latch is None
+        assert not c._pacing_waiters and not c._pacing_cancelled     # deregistered after close-cancel
         c.orders.close()
     run(go())
+
+
+def _clock_fault_spy(c):
+    out: list[str] = []
+    real = c.session.on_clock_fault
+
+    def spy(why):
+        out.append(why)
+        real(why)
+    c.session.on_clock_fault = spy
+    return out
 
 
 def test_k2_a_late_fill_after_the_timeout_decision_keeps_its_evidence_and_writes_no_record(tmp_path, monkeypatch):
@@ -680,4 +700,390 @@ def test_k8_a_first_retirement_from_own_running_keeps_the_generic_ordinary_text(
         assert rec["state"] == wil.HELD and rec["retired"] is True and rec["prior"] == wil.RUNNING
         assert rec["why"] == "closed while bot writes were held in this process (an ordinary in-process hold)"
         assert running["state"] == wil.RUNNING and not rec.get("proof_started")
+    run(go())
+
+
+# ================================================================== R1 (Risk on 5ab3598)
+
+def test_r1_a_capture_waiting_for_pacing_when_close_begins_takes_no_token_and_sends_nothing(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        faults = _clock_fault_spy(c)
+        sent: list[int] = []
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._capture("reqAccountSummary", c.session.connection_generation,
+                                                sent.append, lambda _rid: None))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not task.done()
+        bucket = (c.session._tokens, c.session._token_t)
+        await c.aclose()
+        with pytest.raises(BrokerError) as e:
+            await task
+        await asyncio.sleep(3 / c.settings.pacing_per_s)
+        assert "the client is closing; not sent" in str(e.value) and sent == [] and faults == []
+        assert (c.session._tokens, c.session._token_t) == bucket and not c._pacing_waiters
+        c.orders.close()
+    run(go())
+
+
+def test_r1_wake_order_a_a_wake_already_queued_when_close_starts_takes_no_token(tmp_path):
+    """(a) The pacing sleep is DONE and the inner task's wake is queued, but it has not
+    resumed when close starts: close's synchronous cancel wins; nothing after the await runs."""
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        faults = _clock_fault_spy(c)
+        said = _says(c)
+        sdk: list[int] = []
+        wake = asyncio.get_running_loop().create_future()
+        c.session._sleep = lambda _d: wake                # the session's own sleep seam
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not wake.done() and not task.done()
+        bucket = (c.session._tokens, c.session._token_t)
+        c.session._mono = (lambda real: (lambda: real() + 10.0))(c.session._mono)   # a full bucket on resume
+        wake.set_result(None)                             # the wake is queued now ...
+        await c.aclose()                                  # ... and close starts before it runs
+        with pytest.raises(BrokerError) as e:
+            await task
+        assert "the client is closing; not sent" in str(e.value)
+        assert sdk == [] and faults == [] and said == []
+        assert (c.session._tokens, c.session._token_t) == bucket and not c._pacing_waiters
+        c.orders.close()
+    run(go())
+
+
+def test_r1_wake_order_b_a_token_taken_before_close_is_not_refunded_and_the_caller_is_refused(tmp_path):
+    """(b) The inner task resumed and took its token before close; the outer caller resumes
+    only after close began: no refund, and still no SDK call."""
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        faults = _clock_fault_spy(c)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        wake = asyncio.get_running_loop().create_future()
+        c.session._sleep = lambda _d: wake                # the session's own sleep seam
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        (inner,) = tuple(c._pacing_waiters)               # registered, waiting in the real throttle
+        assert not inner.done() and not task.done()
+        c.session._mono = (lambda real: (lambda: real() + 10.0))(c.session._mono)
+        wake.set_result(None)
+        await asyncio.sleep(0)                            # the inner task resumes and takes its token
+        assert inner.done() and not task.done()           # the outer's wake is queued, not run
+        after_token = (c.session._tokens, c.session._token_t)
+        assert after_token[0] == c.settings.pacing_per_s - 1          # exactly one token taken
+        await c.aclose()
+        with pytest.raises(BrokerError) as e:
+            await task
+        assert "the client is closing; not sent" in str(e.value) and sdk == [] and faults == []
+        assert (c.session._tokens, c.session._token_t) == after_token        # no refund, nothing more
+        assert not c._pacing_waiters
+        c.orders.close()
+    run(go())
+
+
+def test_r1_a_pacing_wait_started_after_close_began_is_refused_without_a_token(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        await c.aclose()
+        bucket = (c.session._tokens, c.session._token_t)
+        with pytest.raises(BrokerError) as e:
+            await c._req(read, "reqPositions")
+        assert "the client is closing; not sent" in str(e.value) and sdk == []
+        assert (c.session._tokens, c.session._token_t) == bucket and not c.__dict__.get("_pacing_waiters")
+        c.orders.close()
+    run(go())
+
+
+def test_r1_registry_is_empty_after_a_normal_read(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+
+        async def read():
+            return "ok"
+        assert await c._req(read, "reqPositions") == "ok"
+        assert not c._pacing_waiters and not c._pacing_cancelled
+        await c.aclose()
+        c.orders.close()
+    run(go())
+
+
+def test_r1_control_a_caller_cancelling_its_own_read_still_sees_cancelled_error(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+
+        async def read():
+            return None
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not c._pacing_waiters and not c._pacing_cancelled
+        await c.aclose()
+        c.orders.close()
+    run(go())
+
+
+def test_r1_a_caller_cancellation_colliding_with_close_still_propagates(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        task.cancel()                                     # the caller cancels ...
+        await c.aclose()                                  # ... and close cancels the same wait
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sdk == [] and not c._pacing_waiters and not c._pacing_cancelled
+        c.orders.close()
+    run(go())
+
+
+# ================================================================== R2 / R3 (Risk on 5ab3598)
+
+def _interlock_read_fails_once_after(monkeypatch, path, arm):
+    """A transient read failure of the REAL interlock file: the next read_text of ``path``
+    after ``arm()`` turns True raises EIO once (read_record handles it as unreadable)."""
+    import errno
+    from pathlib import Path
+    real = Path.read_text
+    state = {"spent": False}
+
+    def read_text(self, *a, **k):
+        if not state["spent"] and arm() and Path(self) == Path(path):
+            state["spent"] = True
+            raise OSError(errno.EIO, "transient")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return state
+
+
+def test_r2_a_failed_first_read_back_of_the_in_flight_proof_hold_is_never_upgraded(tmp_path, dress, monkeypatch):
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        _ib, c, _seen = await _armed_a(data)
+        said = _says(c)
+        entered = asyncio.Event()
+
+        async def suspended_inventory(self):
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(cl.IbkrClient, "bootstrap_inventory", suspended_inventory)
+        task = asyncio.ensure_future(_reproof(c))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert c._proof_begun and c._bootstrap_pending is not None
+        held_written = {"v": False}
+        real_cas = wil.cas
+
+        def cas(p, nonce, state, **k):
+            out = real_cas(p, nonce, state, **k)
+            held_written["v"] = held_written["v"] or (state == wil.HELD and k.get("retired") is not True)
+            return out
+        monkeypatch.setattr(wil, "cas", cas)
+        st = _interlock_read_fails_once_after(monkeypatch, path, lambda: held_written["v"])
+        await c.aclose()                                    # close finds the proof in flight
+        monkeypatch.undo()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        c.orders.close()
+        rec = wil.read_record(path)[0]
+        assert st["spent"] and rec["state"] == wil.HELD          # written; its first read-back failed
+        assert c._hold_unsaved is True
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_WRITE)]
+    run(go())
+
+
+def test_r3_an_owed_fault_whose_own_record_was_unreadable_is_sticky_unsaved(tmp_path, monkeypatch):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        before = _path(c).read_bytes()
+        st = _interlock_read_fails_once_after(monkeypatch, _path(c), lambda: True)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # the real origin
+        monkeypatch.undo()
+        assert st["spent"]
+        assert _path(c).read_bytes() == before and _rec(c)["state"] == wil.RUNNING   # read recovered
+        assert c._hold_unsaved is True and not c._interlock_armed
+        why, latch = c._fence_why(own_cancel=True)                    # no own-cancel exemption
+        assert why and "own cancel refused" in why and latch is False, (why, latch)
+        await c.aclose()
+        assert _path(c).read_bytes() == before                         # no ordinary retirement
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_r3_a_fault_on_a_foreign_record_in_a_fresh_process_is_sticky_unsaved(tmp_path):
+    """A fresh process on a record it does not own (the previous process's retired FAULT):
+    a fault here is not saved by this process: sticky unsaved, close writes nothing, 75."""
+    from tests.test_ibkr_c_retire import _fresh
+    from tests.test_ibkr_equity import connected
+
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        await c.aclose()
+        c.orders.close()
+        assert _rec(c)["state"] == wil.FAULT and _rec(c)["retired"] is True
+        _ib2, c2 = await _fresh(tmp_path)
+        await connected(c2)
+        said = _says(c2)
+        assert not c2._interlock_armed and c2._own_hold_rec is None
+        before = _path(c2).read_bytes()
+        c2._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c2._hold_unsaved is True
+        await c2.aclose()
+        assert _path(c2).read_bytes() == before
+        assert c2.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c2) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c2.orders.close()
+    run(go())
+
+
+def test_r3_a_fault_after_a_peer_changed_the_own_record_is_sticky_unsaved(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        cur = _rec(c)
+        wil.cas(_path(c), cur["nonce"], wil.RUNNING, expect=wil.RUNNING)      # another writer, real CAS
+        before = _path(c).read_bytes()
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c._hold_unsaved is True and not c._interlock_armed
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_r3_a_fault_on_the_own_cached_held_is_sticky_unsaved(tmp_path, dress):
+    """Own non-FAULT state, the exact own cached HELD included (a re-proof failure): the
+    FAULT is not verified, so close never retires it as an ordinary HELD."""
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        from tests.ibkr_mini_fake import Position
+        from tests.test_ibkr_equity import LIVE, stock
+        ib, c, _seen = await _armed_a(data)
+        said = _says(c)
+        ib.positions = [Position(LIVE, stock(), 1, 40.0)]
+        await _reproof(c)
+        held = wil.read_record(path)[0]
+        assert held["state"] == wil.HELD and c._own_hold_rec == held and c._hold_unsaved is False
+        before = path.read_bytes()
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c._hold_unsaved is True
+        why, latch = c._fence_why(own_cancel=True)
+        assert why and "own cancel refused" in why and latch is False
+        await c.aclose()
+        c.orders.close()
+        assert path.read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+    run(go())
+
+
+def test_r3_the_sole_exception_a_second_fault_on_the_verified_own_fault(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        fault = _rec(c)
+        assert fault["state"] == wil.FAULT and c._own_hold_rec == fault
+        c._interlock_fault("entry freeze not saved (OSError)")                  # a second fault
+        assert c._hold_unsaved is False and _rec(c) == fault
+        await c.aclose()
+        rec = _rec(c)
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.FAULT and rec["retired"] is True and rec["why"] == fault["why"]
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        c.orders.close()
+    run(go())
+
+
+def test_r3_the_exception_never_clears_a_prior_sticky_failure(tmp_path, monkeypatch):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        _peer_rewrites_after_the_cas(monkeypatch)                  # the FAULT read-back is not exact
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        monkeypatch.undo()
+        assert c._hold_unsaved is True
+        c._own_hold_rec = _rec(c)       # even were the current record this process's cached FAULT
+        c._interlock_fault("entry freeze not saved (OSError)")
+        assert c._hold_unsaved is True
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        c.orders.close()
+    run(go())
+
+
+# ------------------------------------------------- R3 (path None): no interlock record at all
+
+def test_r3_path_none_a_fault_with_no_interlock_record_is_sticky_unsaved():
+    async def go():
+        from tests.test_ibkr_equity import connected
+        _ib, c = make()                                     # an in-memory orders store: no interlock path
+        await connected(c)
+        assert wil.interlock_path(c.orders) is None
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c._hold_unsaved is True
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+    run(go())
+
+
+def test_r3_path_none_control_an_ordinary_close_without_a_fault_is_unchanged():
+    async def go():
+        from tests.test_ibkr_equity import connected
+        _ib, c = make()
+        await connected(c)
+        said = _says(c)
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_UNCHANGED and said == []
+    run(go())
+
+
+def test_r3_path_none_after_the_decision_the_fault_stays_in_process_only():
+    async def go():
+        from tests.test_ibkr_equity import connected
+        _ib, c = make()
+        await connected(c)
+        await c.aclose()
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c.shutdown_outcome == cl.SHUTDOWN_UNCHANGED and c._hold_unsaved is False and said == []
+        assert c._interlock_hold
     run(go())

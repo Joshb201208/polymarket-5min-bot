@@ -1375,18 +1375,49 @@ class IbkrClient:
         why = _page_safe(why, default="the write interlock faulted")  # security S3 / S-B3-1a: no ids / paths / amounts
         self._interlock_hold = self._interlock_hold or why
         path = wil.interlock_path(self.orders)
-        if path is None or self._after_close(why):                    # Risk K2
+        if path is None:
+            # Risk R3 / SEC-R3 (path None): no durable FAULT can exist, so before the close
+            # decision it is a FAULT not saved: sticky unsaved (typed 75 at close). After the
+            # decision: unchanged (in-process only)
+            if not self._close_decided:
+                self._fault_not_saved("IBKR write interlock: a fault with no interlock record was not saved "
+                                      "(held in-process, typed at close)")
             return
+        if self._after_close(why):                                     # Risk K2
+            return
+        # Risk R3 / SEC-R3: before the close decision a fault is saved ONLY by this process's
+        # own FAULT CAS from its own RUNNING record, read back exactly (S1 a). The sole
+        # exception: the current record read back exactly equal to this process's verified
+        # cached FAULT (a second fault does not clobber it; it never clears a prior failure).
+        # Anything else (unreadable, missing, foreign, own non-FAULT state including the own
+        # cached HELD, a failed write or read-back) = sticky unsaved: no ordinary retirement
+        # (75) and no own-cancel exemption. Fixed-text logs only
         try:
-            if wil.own_running(path, self._interlock_nonce):
+            rec, _rwhy = wil.read_record(path)
+            mine = self._own_hold_rec
+            if (rec is not None and rec["state"] == wil.RUNNING and self._interlock_nonce is not None
+                    and rec["nonce"] == self._interlock_nonce):
                 wrote = self._owner_cas(path, str(self._interlock_nonce), wil.FAULT, expect=wil.RUNNING,
                                         why=why[:300])
                 self._interlock_armed = False
                 self._note_own_hold(path, wrote)                                   # S1 (a)
-        except Exception:  # noqa: BLE001 - the armed "running" state already holds the next boot
-            # commit C: never retired as an ordinary HELD later (it would weaken the FAULT's fence)
-            self._hold_unsaved = True
-            logger.exception("IBKR write interlock fault not saved (the armed state still holds a restart)")
+                if not (isinstance(wrote, dict) and self._own_hold_rec == wrote):
+                    self._fault_not_saved("IBKR write interlock: a fault was written but not confirmed by its "
+                                          "read-back (held in-process, typed at close)")
+            elif not (rec is not None and isinstance(mine, dict) and rec == mine and rec["state"] == wil.FAULT):
+                self._fault_not_saved("IBKR write interlock: a fault could not be saved on this process's own "
+                                      "running record (held in-process, typed at close)")
+        except Exception:  # noqa: BLE001 - never retired as an ordinary HELD later (commit C)
+            self._fault_not_saved("IBKR write interlock: a fault was not saved (held in-process, typed at close)")
+
+    def _fault_not_saved(self, text: str) -> None:
+        """Risk R3: a fault this process owed is not durably saved. Sticky: close writes
+        nothing and exits 75 (``_hold_unsaved``); own cancels lose their exemption
+        (``_fault_unsaved``). ``text`` is fixed (no exception text, path, nonce or epoch)."""
+        self._interlock_armed = False
+        self._hold_unsaved = True
+        self.__dict__["_fault_unsaved"] = True
+        logger.error(text)
 
     def _storage_unavailable(self) -> str | None:
         """U1/U2: every DATA_DIR file the client writes (orders DB + its high-water sidecar,
@@ -1407,6 +1438,7 @@ class IbkrClient:
 
     async def aclose(self) -> None:
         self._raw_off = True           # a closed client records no more broker evidence
+        self._cancel_pacing_waiters()  # Risk R1: no pacing waiter acquires once close began
         # risk R5: close begins: no background retry may write or upgrade from here on.
         # Cancelling the task does not stop a worker thread already inside an attempt, so
         # close joins it through the retry gate (its final checks see _closing first).
@@ -1599,8 +1631,12 @@ class IbkrClient:
         |   failed admission / transport-failure HELD / boot  |   as it is)                       |                    |      |
         |   / FAULT / dispatch write; K3: a post-probe loss   |                                   |                    |      |
         |   not written or not read back exact; S1: any own  |                                   |                    |      |
-        |   in-session hold CAS whose read-back is inexact)   |                                   |                    |      |
+        |   in-session hold CAS whose read-back is inexact;   |                                   |                    |      |
+        |   R3: an owed FAULT whose own record was unreadable,|                                   |                    |      |
+        |   changed or not written)                           |                                   |                    |      |
         | start proof in flight                               | CAS proof record -> HELD          | held / h_w_failed  | 0/75 |
+        |   (R2: ONE authoritative read-back; a failed first  |                                   |                    |      |
+        |   read-back is never upgraded by a later read)      |                                   |                    |      |
         | owed, no path / missing / corrupt / unreadable /    | none (foreign files untouched)    | held_write_failed  | 75   |
         |   foreign / changed record                          |                                   |                    |      |
         | owed, probe handed, own RUNNING or own hold record  | ONE CAS -> HELD retired=True,     | held               | 0    |
@@ -1670,11 +1706,9 @@ class IbkrClient:
             return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_HOLD_UNSAVED
         if self._bootstrap_pending is not None and self._proof_begun:     # risk da1 (1)
             wrote = self._hold_after_dispatch("the client closed while its start proof was in flight")
-            try:
-                back = wil.read_record(path)[0] if path is not None else None
-            except Exception:  # noqa: BLE001
-                back = None
-            ok = isinstance(wrote, dict) and back == wrote
+            # Risk R2: ONE authoritative read-back, _note_own_hold's inside _hold_after_dispatch;
+            # failed first evidence (the sticky _hold_unsaved) is never upgraded by a later read
+            ok = not self._hold_unsaved and isinstance(wrote, dict) and self._own_hold_rec == wrote
             return (SHUTDOWN_HELD, None) if ok else (SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE)
         pending, self._bootstrap_pending = self._bootstrap_pending, None   # never completes now
         owed = self._probe_sent or (self.__dict__.get("_armed_once", False) and self._interlock_hold is not None)
@@ -1826,10 +1860,51 @@ class IbkrClient:
         if self.__dict__.get("_raw_off"):
             raise BrokerError("guard", f"IBKR {what}: the client is closing; not sent", path=f"ibkr:{what}")
 
-    async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
+    async def _paced(self, what: str) -> None:
+        """Risk R1 / SEC-R1 (K7): the client owns every pacing wait it starts. The frozen
+        session throttle runs in an inner task, registered BEFORE the outer await and
+        deregistered in ``finally``; aclose cancels every unfinished one synchronously
+        (``_cancel_pacing_waiters``) before any yield, so a waiter never resumes into the
+        bucket: no token, no token-clock advance and no clock-fault callback once close
+        began (a task's cancellation is delivered at its next step, before any code after
+        its await; a wake already queued included). Only a cancellation close itself issued
+        to the inner task becomes the after-close refusal; a caller's own cancellation (one
+        colliding with close included) or any other inner cancellation propagates. A token
+        taken before close is never refunded; the outer caller is still refused after it.
+        The inner task starts eagerly, so a read with a token available is unchanged."""
         self._refuse_after_close_began(what)
-        await self.session.throttle()
-        self._refuse_after_close_began(what)        # close may have begun during the wait
+        waiters = self.__dict__.setdefault("_pacing_waiters", set())
+        closed = self.__dict__.setdefault("_pacing_cancelled", set())
+        # eager start: a token already available is taken synchronously (no extra loop hop,
+        # the pre-R1 interleaving); a wait suspends inside and is registered before any yield
+        t = asyncio.Task(self.session.throttle(), loop=asyncio.get_running_loop(), eager_start=True)
+        waiters.add(t)
+        try:
+            await t
+        except asyncio.CancelledError:
+            me = asyncio.current_task()
+            if t in closed and not (me is not None and me.cancelling()):    # close cancelled this wait
+                try:
+                    self._refuse_after_close_began(what)
+                except BrokerError as refused:
+                    raise refused from None
+            raise
+        finally:
+            waiters.discard(t)
+            closed.discard(t)
+        self._refuse_after_close_began(what)        # close began after the token was taken
+
+    def _cancel_pacing_waiters(self) -> None:
+        """Risk R1: run first in aclose, synchronously (no await): every unfinished pacing
+        wait this client started is cancelled before it can acquire."""
+        closed = self.__dict__.setdefault("_pacing_cancelled", set())
+        for t in list(self.__dict__.get("_pacing_waiters", ())):
+            if not t.done():
+                closed.add(t)
+                t.cancel()
+
+    async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
+        await self._paced(what)
         try:
             return await asyncio.wait_for(aw_fn(), timeout=self.settings.request_timeout)
         except BrokerError:
@@ -2022,6 +2097,10 @@ class IbkrClient:
                 return wil.read_state(path)[1] or "the write interlock holds every write after the probe", False
             if rec.get("proof_started") is not None:
                 return "own cancel refused: an interrupted start proof is not an ordinary hold", False
+            if self.__dict__.get("_fault_unsaved"):
+                # Risk R3: a FAULT this process owed was not saved: the record is not an
+                # ordinary hold for this process, whatever it reads now
+                return "own cancel refused: a write-interlock fault this process owes was not saved", False
             if rec.get("bootstrap_burned"):
                 # Risk K1: a burned bootstrap clear was CLEARED (own cancel refused) before close
                 # burned it; the burn never opens a cancel that was refused before
@@ -3366,8 +3445,7 @@ class IbkrClient:
         """One request-scoped read: rows for this reqId only, until its own end marker."""
         self._refuse_after_close_began(what)
         self._rows.install(self.ib.wrapper)
-        await self.session.throttle()
-        self._refuse_after_close_began(what)        # close may have begun during the wait
+        await self._paced(what)
         req_id = self.ib.client.getReqId()
         cap = self._rows.open(req_id, gen)
         try:
