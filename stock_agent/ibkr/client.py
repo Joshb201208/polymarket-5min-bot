@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -380,6 +381,27 @@ _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
 HOLD_BOOK_KEY = "ibkr_hold_book"
 BOOTSTRAP_READ_S = 60.0     # risk: first inventory read to the clear / RUNNING write
+# commit C (option (i)): the typed outcome of retire_on_shutdown. HELD_WRITE_FAILED: a
+# durable HELD this close needed was not written or not read back; the process exits with
+# HELD_WRITE_FAILED_EXIT (stock_agent.__main__) so the unit and the operator see it.
+SHUTDOWN_CLEAN = "clean"
+SHUTDOWN_HELD = "held"
+SHUTDOWN_UNCHANGED = "unchanged"                      # no record of this process to retire
+SHUTDOWN_CLEAN_WRITE_FAILED = "clean_write_failed"    # nothing owed; never a success outcome
+SHUTDOWN_HELD_WRITE_FAILED = "held_write_failed"
+HELD_WRITE_FAILED_EXIT = 75
+# Security C8: the ONLY causes the shutdown page may show (typed, closed, static text)
+_CAUSE_TIMEOUT, _CAUSE_WRITE, _CAUSE_NO_EVIDENCE, _CAUSE_HOLD_UNSAVED = "timeout", "write", "no_evidence", "hold_unsaved"
+_CAUSE_AW_UNSAVED = "all_writes_unsaved"     # lead C9 (final)
+_CAUSE_SELL_UNSAVED = "sell_evidence_unsaved"   # Risk R5d: the W8 sell-evidence latch, not all-writes
+_RETIRE_CAUSES = {
+    _CAUSE_TIMEOUT: "a write-interlock worker, the close request or the publication gate did not finish in time",
+    _CAUSE_WRITE: "its retirement write or the exact read-back did not complete",
+    _CAUSE_NO_EVIDENCE: "it could not be confirmed as this process's own record",
+    _CAUSE_HOLD_UNSAVED: "a hold this process needed was never saved",
+    _CAUSE_AW_UNSAVED: "the all-writes hold could not be confirmed as this process's own saved record",
+    _CAUSE_SELL_UNSAVED: "a sell-evidence record was never saved",
+}
 PROOF_TEXT_MIN = 20          # an operator clear names what was reconciled at IBKR
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 # M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
@@ -600,6 +622,9 @@ class IbkrClient:
         self._latch_retry_until: float | None = None     # session._mono() deadline, set at the latch
         self._latch_basis: dict[str, Any] | None = None  # the exact record the retry may replace
         self._closing = False
+        self.shutdown_outcome: str | None = None    # commit C: set once by retire_on_shutdown
+        self._own_hold_rec: dict[str, Any] | None = None   # commit C: the exact hold this process wrote + read back
+        self._hold_unsaved = False                  # commit C: a hold this process needed was never saved
         self._retry_pinned = False
         self._retry_closed = False               # risk on 3721d2e (1): set under the gate by close; the receipt is final
         self._retry_gate = threading.Lock()      # risk R5: one retry attempt at a time; close joins it
@@ -729,6 +754,7 @@ class IbkrClient:
                             **{**keep, "post_probe": True, "post_probe_why": wil.clean_text(post_probe),
                                "prior_nonce": rec["nonce"]})
             except Exception as e:  # noqa: BLE001 - still held in-process
+                self._hold_unsaved = True
                 post_probe = f"{post_probe}; the HELD record could not be written ({type(e).__name__})"
             rec = None                           # page below (why + the post-probe hold)
         if post_probe is not None:
@@ -739,6 +765,7 @@ class IbkrClient:
             try:
                 wil.provision_held(path, why=str(why))
             except Exception as e:  # noqa: BLE001 - still held in-process
+                self._hold_unsaved = True
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
         elif rec["state"] in (wil.CLEAN, wil.CLEARED) and (rec.get("proof_started") is not None
                                                             or self._hooks_missing):
@@ -751,6 +778,7 @@ class IbkrClient:
             try:
                 wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
             except Exception as e:  # noqa: BLE001 - still held in-process; a changed record is never overwritten
+                self._hold_unsaved = True
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
             rec = None                              # page below
         elif rec["state"] in (wil.CLEAN, wil.CLEARED):
@@ -1204,21 +1232,25 @@ class IbkrClient:
             return f"bot start B needs write mode now ({why})" if why else None
         return f"no admission phase for a {origin} record"
 
-    def _hold_after_dispatch(self, why: str) -> None:
+    def _hold_after_dispatch(self, why: str) -> dict[str, Any] | None:
         """Risk da1 (1): a cancelled or closed admission after the proof began: durable HELD
-        now, synchronously, by CAS on the proof-in-progress record (never a foreign one)."""
+        now, synchronously, by CAS on the proof-in-progress record (never a foreign one).
+        Commit C: returns the record the CAS wrote (None = not written)."""
         why = _page_safe(why, default="the admission ended after the proof began")  # security S-B4-3
         rec = self._proof_rec or self._bootstrap_pending
         self._bootstrap_pending = None
         self._interlock_armed = False
         self._interlock_hold = why
+        wrote = None
         if rec is not None:
             try:
-                wil.cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"],
-                        why=why[:300], prior=rec["state"])
+                wrote = wil.cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"],
+                                why=why[:300], prior=rec["state"])
             except Exception:  # noqa: BLE001 - the proof_started record (or a foreign one) stays: held
+                self._hold_unsaved = True
                 logger.exception("IBKR write interlock: HELD not saved after an interrupted proof")
         self._page_interlock(why)
+        return wrote
 
     async def _admit(self) -> None:
         """Run the admission for the pending record; RUNNING by CAS on success, durable HELD
@@ -1265,6 +1297,7 @@ class IbkrClient:
             why = _page_safe(why, default="admission re-proved")     # security S-B4-3: page-safe
             wil.cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300], prior=rec["state"])
         except Exception as e:  # noqa: BLE001 - stays held
+            self._hold_unsaved = True
             why = f"{why or 'admission re-proved'}; the interlock write failed or changed ({type(e).__name__})"
             self._interlock_armed = False          # never overwrites a changed / foreign record
         self._interlock_hold = _page_safe(str(why), default=_HELD_DEFAULT)
@@ -1303,6 +1336,7 @@ class IbkrClient:
             wil.cas(wil.interlock_path(self.orders), cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300],
                     prior=rec["state"])
         except Exception:  # noqa: BLE001 - stays held in-process; a changed record is never overwritten
+            self._hold_unsaved = True              # Risk R6: close never ends unchanged / 0 over this
             logger.exception("IBKR write interlock: HELD not saved (the record changed)")
         self._interlock_hold = why
         self._page_interlock(why)
@@ -1324,6 +1358,8 @@ class IbkrClient:
                 wil.cas(path, str(self._interlock_nonce), wil.FAULT, expect=wil.RUNNING, why=why[:300])
                 self._interlock_armed = False
         except Exception:  # noqa: BLE001 - the armed "running" state already holds the next boot
+            # commit C: never retired as an ordinary HELD later (it would weaken the FAULT's fence)
+            self._hold_unsaved = True
             logger.exception("IBKR write interlock fault not saved (the armed state still holds a restart)")
 
     def _storage_unavailable(self) -> str | None:
@@ -1348,51 +1384,256 @@ class IbkrClient:
         # risk R5: close begins: no background retry may write or upgrade from here on.
         # Cancelling the task does not stop a worker thread already inside an attempt, so
         # close joins it through the retry gate (its final checks see _closing first).
-        self._request_close()
-        self._close_publication_gate()
-        if self._bootstrap_pending is not None and self._proof_begun:     # risk da1 (1)
-            self._hold_after_dispatch("the client closed while its start proof was in flight")
-        self._bootstrap_pending = None  # a pending admission never completes in a closing client
-        # Risk (b): a graceful stop (SIGTERM from systemctl stop/restart or a deploy) is clean
-        # when no sell-evidence write failed. Written BEFORE the session close, which the
-        # scheduler bounds to 1 s: a slow socket close never turns a routine stop into a hold.
-        # From here this client sends nothing new (the interlock holds it in-process).
-        if self._probe_sent and self._interlock_armed and not self._latch_failed:
-            # lead RULING (4 Dec, B2): an epoch in which a probe BUY frame was ever handed
-            # closes HELD (post-probe), NEVER clean, proven or not; releasing writes after a
-            # probe is an explicit operator step. The record says which (proven / unproved).
-            # risk on df08ece (5): nothing is re-read at close, so an earlier good proof is
-            # only HISTORICAL (it may be older than its age limit, or predate an inventory
-            # event); it is never labelled as a current proof
-            path = wil.interlock_path(self.orders)
-            hist = (self._probe_last_proof is True and self._all_writes_latch is None
-                    and self._post_probe_hold is None and self._probe_last_proof_at is not None)
-            proof = "historical" if hist else "unproved"
-            note = (f"last stop proof at {self._probe_last_proof_at[0]} on generation {self._probe_last_proof_at[1]}: "
-                    "historical, not currently proved" if hist else "no current or historical stop proof")
-            self._interlock_hold = self._interlock_hold or "the client is closing after the probe"
-            self._post_probe_hold = self._post_probe_hold or "the client closed after the probe"
-            try:
-                if path is not None:
-                    wil.cas(path, str(self._interlock_nonce), wil.HELD, expect=wil.RUNNING,
-                            why=f"post-probe close: every bot write held ({note})", prior=wil.RUNNING,
-                            post_probe=True, post_probe_proof=proof, post_probe_proof_current=False)
-                self._interlock_armed = False
-            except Exception:  # noqa: BLE001 - stays "running" (or the stronger HELD): the next boot holds
-                logger.exception("IBKR write interlock not set held on the post-probe close")
-        elif self._interlock_armed and self._interlock_hold is None and not self._latch_failed:
-            path = wil.interlock_path(self.orders)
-            self._interlock_hold = "the client is closing"
-            try:
-                if path is not None:       # only while this process still owns its RUNNING record
-                    wil.cas(path, str(self._interlock_nonce), wil.CLEAN, expect=wil.RUNNING)
-                self._interlock_armed = False
-            except Exception:  # noqa: BLE001 - stays "running": the next boot holds
-                logger.exception("IBKR write interlock not set clean on close")
+        # Commit C: this whole block is synchronous (no await before the session close), so
+        # every page it raises is raised while the incident delivery is still open.
+        deadline = time.monotonic() + self.CLOSE_RETRY_BOUND_S
+        if self._request_close(deadline) and self._close_publication_gate(deadline):
+            self.retire_on_shutdown()
+        else:
+            self._close_join_timed_out()
         await self.session.aclose()
+
+    # commit C / risk on B4 (1): the bound on close's waits for the close-request lock, the
+    # join of every retry worker (its fsyncs included) and the publication gate. It does NOT
+    # bound close's own retirement write (retire_on_shutdown). Real seconds (time.monotonic),
+    # never the loop's clock; a class attribute so a test can shorten it.
+    CLOSE_RETRY_BOUND_S = 10.0
+
+    @property
+    def _interlock_armed(self) -> bool:
+        """This process holds its own RUNNING record armed. Commit C: once ever True, the
+        process armed (``_armed_once``, sticky): its close owes a retirement."""
+        return self.__dict__.get("_interlock_armed_v", False)
+
+    @_interlock_armed.setter
+    def _interlock_armed(self, v: bool) -> None:
+        if v:
+            self.__dict__["_armed_once"] = True
+        self.__dict__["_interlock_armed_v"] = v
+
+    @property
+    def _latch_durable(self) -> bool:
+        """The all-writes latch read back durably. Commit C / risk on B4 (1): sticky False
+        once close could not join a retry worker (a straggler's later assignment is void)."""
+        return False if self.__dict__.get("_close_join_failed") else self.__dict__.get("_latch_durable_v", False)
+
+    @_latch_durable.setter
+    def _latch_durable(self, v: bool) -> None:
+        self.__dict__["_latch_durable_v"] = v
+
+    def _close_join_timed_out(self) -> None:
+        """Risk on B4 (1): a retry worker, the close request or the publication gate did not
+        finish within CLOSE_RETRY_BOUND_S (e.g. a worker stuck in an fsync). Fail closed: the
+        receipt is pinned UNVERIFIED and can never be upgraded (the sticky ``_latch_durable``;
+        the owner loop never publishes "verified" once close began), close attempts no
+        retirement write, and the outcome is the typed failure (exit 75). What the record
+        holds afterwards is not known to this process."""
+        self.__dict__["_close_join_failed"] = True          # first: no receipt from here on
+        self._closing = self._retry_closed = self._retry_pinned = True
+        self._latch_durable = False
+        self._interlock_hold = self._interlock_hold or "close could not join a write-interlock worker"
+        logger.error("IBKR write interlock: close did not join a retry worker within %.1f s; "
+                     "durable HOLD unverified", self.CLOSE_RETRY_BOUND_S)
+        if self.shutdown_outcome is None:
+            self.shutdown_outcome = SHUTDOWN_HELD_WRITE_FAILED
+            self._say_held_not_saved(_CAUSE_TIMEOUT)
 
     async def close(self) -> None:
         await self.aclose()
+
+    def retire_on_shutdown(self) -> str:
+        """Commit C (option (i), Risk rulings 4-5 Dec): the ONE durable end state of this
+        process's interlock at a graceful close, decided once (idempotent) and typed in
+        ``shutdown_outcome``; the table is ``_retire``'s. Residual (lead ruling D, Risk C3):
+        this method's own CAS (flock wait bounded by MUTEX_BOT_S, then a temp fsync, the
+        atomic replace and the directory fsync) runs on the loop thread and is NOT under
+        CLOSE_RETRY_BOUND_S. A write whose fsync did not complete is never a success
+        outcome; a write that hangs is ended by the service stop timeout, and what the
+        record then holds is not known to this process."""
+        if self.shutdown_outcome is not None:
+            return self.shutdown_outcome
+        try:
+            out, cause = self._retire()
+        except Exception:  # noqa: BLE001 - unknown = the durable HOLD is unverified
+            logger.exception("IBKR write interlock: retire on shutdown failed")
+            out, cause = SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE
+        self.shutdown_outcome = out
+        if out == SHUTDOWN_HELD_WRITE_FAILED:
+            self._say_held_not_saved(cause or _CAUSE_WRITE)
+        return out
+
+    def _say_held_not_saved(self, cause: str) -> None:
+        """Security C8: the body is fixed text plus ONE closed cause (``_RETIRE_CAUSES``),
+        chosen from the typed outcome, never free text. Requirement (C8), not enforced here:
+        callers (``retire_on_shutdown`` / ``aclose``) must run before the incident delivery
+        stops; the scheduler's close-before-cleanup order is pinned by a test."""
+        text = _RETIRE_CAUSES.get(cause, _RETIRE_CAUSES[_CAUSE_WRITE])
+        try:
+            self.session._say("critical", "IBKR: durable HOLD not saved at shutdown",
+                              f"The bot stopped but could not confirm its durable HOLD record ({text}). "
+                              f"{LATCH_UNVERIFIED_TEXT} Do not restart the bot until the record is checked.",
+                              "retire-held-write-failed")
+        except Exception:  # noqa: BLE001 - the typed exit code still reports it
+            logger.exception("IBKR write interlock: shutdown page failed")
+
+    def _retire_held(self, path: Path, cur: dict[str, Any], why: str, *, keep_state: bool = False,
+                     **extra: Any) -> tuple[str, str | None]:
+        """CAS from exactly ``cur`` (its nonce and state) to HELD (``keep_state``: a FAULT stays
+        FAULT, Risk C9 precision 2), then the exact read-back. Sticky fields only via _cas_fields."""
+        to = wil.FAULT if keep_state and cur.get("state") == wil.FAULT else wil.HELD
+        try:
+            wrote = wil.cas(path, cur["nonce"], to, expect=cur["state"], why=why[:300], prior=cur["state"],
+                            retired=True, **extra)
+            back, _ = wil.read_record(path)
+        except Exception:  # noqa: BLE001 - not written, or its fsync did not complete = unverified
+            logger.exception("IBKR write interlock: HELD not saved at shutdown")
+            return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE
+        if isinstance(wrote, dict) and back == wrote:
+            return SHUTDOWN_HELD, None
+        return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE
+
+    def _retire(self) -> tuple[str, str | None]:
+        """Commit C, the outcome table (Risk C6, lead/Risk C9 final, Risk R1-R8). Rows are
+        checked top to bottom; the first match wins. "Armed" = this process ever armed its own
+        RUNNING record (``_armed_once``, sticky). "A-w latch" = the all-writes latch is set
+        (``_all_writes_latch``), armed or not. "W8" = the sell-evidence latch write failed
+        (``_latch_failed``). "Own hold" = the exact record this process's own CAS returned and
+        read back equal (``_own_hold_rec``), NEVER how the file looks now. "Owed" = a probe BUY
+        frame was handed, or armed and an in-process hold. Close NEVER calls
+        wil.hold_all_writes and never adds all_writes / operator_hold / held_from (R5); a CAS
+        carries them only when already on disk (wil._cas_fields). A success outcome needs THIS
+        close's own CAS returning a record and its exact read-back.
+
+        | state at close                                      | disk action                       | outcome            | exit |
+        | outer bound expired (``_close_join_timed_out``)     | none                              | held_write_failed  | 75   |
+        | a-w latch, file != own all-writes hold (missing,    | none: RUNNING / CLEARED / any     | held_write_failed  | 75   |
+        |   corrupt, unreadable, foreign, saved by another    |   file left exactly as it is; no  |   (cause: a-w hold |      |
+        |   writer, changed, looks HELD after an unconfirmed  |   proof-record hold, no burn, no  |   not confirmed as |      |
+        |   write; post-probe, proof in flight, a CLEARED     |   upgrade                         |   own saved)       |      |
+        |   candidate and never armed included)               |                                   |                    |      |
+        | a-w latch, file == own HELD a-w hold                | ONE CAS -> HELD retired=True      | held               | 0    |
+        | a-w latch, file == own FAULT a-w hold               | ONE CAS -> FAULT retired=True,    | held               | 0    |
+        |   (sell-evidence fault kept)                        |   its why kept, fields carried    |                    |      |
+        | W8, no a-w latch, any process (armed or not, proof  | none: a stamped proof record /    | held_write_failed  | 75   |
+        |   in flight or a CLEARED candidate included)        |   CLEARED candidate left as it is |   (cause: sell     |      |
+        |                                                     |                                   |   evidence unsaved)|      |
+        | a hold this process needed was never saved (a       | none (a stamped proof record left | held_write_failed  | 75   |
+        |   failed admission / transport-failure HELD / boot  |   as it is)                       |                    |      |
+        |   / FAULT / dispatch write)                         |                                   |                    |      |
+        | start proof in flight                               | CAS proof record -> HELD          | held / h_w_failed  | 0/75 |
+        | owed, no path / missing / corrupt / unreadable /    | none (foreign files untouched)    | held_write_failed  | 75   |
+        |   foreign / changed record                          |                                   |                    |      |
+        | owed, probe handed, own RUNNING or own hold record  | ONE CAS -> HELD retired=True,     | held               | 0    |
+        |                                                     |   post_probe                      |                    |      |
+        | owed, ordinary in-process hold only, own RUNNING    | ONE CAS -> plain HELD retired     | held               | 0    |
+        |   ... any CAS above: CAS / fsync / read-back fails  | (as far as it got)                | held_write_failed  | 75   |
+        | armed, nothing owed, not own RUNNING                | none                              | held_write_failed  | 75   |
+        | armed, nothing owed, own RUNNING                    | CAS -> CLEAN                      | clean              | 0    |
+        |   ... CAS / fsync / read-back fails (logged)        | (as far as it got)                | clean_write_failed | 0    |
+        | never armed, exact CLEARED pre-proof candidate      | CAS -> HELD bootstrap_burned      | held / h_w_failed  | 0/75 |
+        | never armed, candidate changed / unreadable         | none                              | unchanged          | 0    |
+        | never armed, nothing owed or unsaved                | none                              | unchanged          | 0    |
+
+        A held outcome classifies the disk retirement only: an unverified all-writes receipt
+        stays unverified (no "verified" page, no staffed text, no readiness)."""
+        path = wil.interlock_path(self.orders)
+        if self._all_writes_latch is not None:
+            # Risk R5a/b: the all-writes receipt row, FIRST, armed or not. Evidence of "saved" is
+            # ONLY this process's own exact written-and-read-back record (``_own_hold_rec``),
+            # never how the file looks now. Otherwise no write at all (R5, R5c): no proof-record
+            # hold, no burn, the record left exactly as it is; never wil.hold_all_writes
+            self._bootstrap_pending = None                                 # never completes now
+            try:
+                cur = wil.read_record(path)[0] if path is not None else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            mine = self._own_hold_rec
+            if not (isinstance(cur, dict) and isinstance(mine, dict) and cur == mine and cur.get("all_writes")
+                    and cur.get("state") in (wil.HELD, wil.FAULT)):
+                return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_AW_UNSAVED
+            self._interlock_hold = self._interlock_hold or "the client is closing while held"
+            # Risk R2: a FAULT keeps its state AND its fault provenance (why; held_from and
+            # operator_hold are carried by wil._cas_fields)
+            why = (str(cur.get("why") or "") if cur.get("state") == wil.FAULT else "") or \
+                "closed with the all-writes hold saved and read back by this process"
+            out = self._retire_held(path, cur, why, keep_state=True)
+            self._interlock_armed = False
+            return out
+        if self._latch_failed:
+            # Risk R5d / R8: the W8 sell-evidence latch failed (no all-writes latch), in ANY
+            # process: conservative, no write (a stamped proof record or CLEARED candidate is
+            # left exactly as it is), its own closed cause
+            self._bootstrap_pending = None                                 # never completes now
+            return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_SELL_UNSAVED
+        if self._hold_unsaved:
+            # Risk R8: ahead of proof in flight; the stamped proof record is not touched
+            self._bootstrap_pending = None                                 # never completes now
+            return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_HOLD_UNSAVED
+        if self._bootstrap_pending is not None and self._proof_begun:     # risk da1 (1)
+            wrote = self._hold_after_dispatch("the client closed while its start proof was in flight")
+            try:
+                back = wil.read_record(path)[0] if path is not None else None
+            except Exception:  # noqa: BLE001
+                back = None
+            ok = isinstance(wrote, dict) and back == wrote
+            return (SHUTDOWN_HELD, None) if ok else (SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE)
+        pending, self._bootstrap_pending = self._bootstrap_pending, None   # never completes now
+        owed = self._probe_sent or (self.__dict__.get("_armed_once", False) and self._interlock_hold is not None)
+        if owed or self._interlock_armed:
+            try:
+                cur = wil.read_record(path)[0] if path is not None else None
+            except Exception:  # noqa: BLE001 - unreadable = no evidence; never touched
+                cur = None
+            own = isinstance(cur, dict) and (
+                (cur.get("state") == wil.RUNNING and self._interlock_nonce is not None
+                 and cur.get("nonce") == self._interlock_nonce)
+                or (self._own_hold_rec is not None and cur == self._own_hold_rec))
+            if not own:
+                return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_NO_EVIDENCE
+            if not owed:
+                self._interlock_hold = "the client is closing"
+                try:
+                    wrote = wil.cas(path, cur["nonce"], wil.CLEAN, expect=wil.RUNNING)
+                    back, _ = wil.read_record(path)
+                except Exception:  # noqa: BLE001 - never a success outcome
+                    logger.exception("IBKR write interlock not set clean on close")
+                    return SHUTDOWN_CLEAN_WRITE_FAILED, None
+                self._interlock_armed = False
+                if not (isinstance(wrote, dict) and back == wrote):
+                    logger.error("IBKR write interlock: clean on close not confirmed by its read-back")
+                    return SHUTDOWN_CLEAN_WRITE_FAILED, None
+                return SHUTDOWN_CLEAN, None
+            extra: dict[str, Any] = {}
+            if self._probe_sent:
+                # lead RULING (4 Dec, B2): an epoch in which a probe BUY frame was ever handed
+                # closes HELD (post-probe), NEVER clean, proven or not. risk on df08ece (5):
+                # nothing is re-read at close, so an earlier good proof is only HISTORICAL
+                hist = (self._probe_last_proof is True and self._all_writes_latch is None
+                        and self._post_probe_hold is None and self._probe_last_proof_at is not None)
+                note = (f"last stop proof at {self._probe_last_proof_at[0]} on generation "
+                        f"{self._probe_last_proof_at[1]}: historical, not currently proved" if hist
+                        else "no current or historical stop proof")
+                why = f"post-probe close: every bot write held ({note})"
+                extra.update(post_probe=True, post_probe_proof="historical" if hist else "unproved",
+                             post_probe_proof_current=False)
+                self._post_probe_hold = self._post_probe_hold or "the client closed after the probe"
+            else:
+                why = "closed while bot writes were held in this process (an ordinary in-process hold)"
+            self._interlock_hold = self._interlock_hold or "the client is closing while held"
+            out = self._retire_held(path, cur, why, **extra)
+            self._interlock_armed = False
+            return out
+        if pending is not None and pending.get("state") == wil.CLEARED and pending.get("proof_started") is None \
+                and path is not None:
+            # Risk 4 Dec / C2: bootstrap burn on an intentional pre-proof shutdown, strictly the
+            # exact candidate this process read (nonce + state + epoch + provenance unchanged)
+            cur, _ = wil.read_record(path)
+            if (cur is None or cur.get("nonce") != pending.get("nonce") or cur.get("state") != wil.CLEARED
+                    or any(cur.get(k) != pending.get(k) for k in wil.IMMUTABLE)):
+                return SHUTDOWN_UNCHANGED, None
+            return self._retire_held(path, cur, "retired before its start proof (intentional shutdown): the "
+                                     "bootstrap clear is spent; a new dress clear is needed", bootstrap_burned=True)
+        return SHUTDOWN_UNCHANGED, None
 
     @property
     def ready(self) -> bool:
@@ -1999,33 +2240,53 @@ class IbkrClient:
         own = (self._latch_basis or {}).get("epoch_id") if isinstance(self._latch_basis, dict) else None
         return own is not None and back.get("epoch_id") == own
 
-    def _request_close(self) -> None:
+    def _request_close(self, deadline: float | None = None) -> bool:
         """Risk on 3721d2e (1a): the close REQUEST, immediate: no new retry is admitted and
         no later read-back upgrades the receipt. It does not by itself order against a
         replace already admitted (a check-then-syscall cannot); ``_close_publication_gate``
-        is that transition."""
-        with self._retry_cv:                     # no worker registers after this
-            self._closing = True
+        is that transition. Commit C: a worker holds ``_retry_cv`` across its replace (B5), so
+        this wait is bounded by ``deadline`` (time.monotonic). None = the default close bound.
+        False = not acquired (``_closing`` is still set, and the caller fails closed)."""
+        if deadline is None:
+            deadline = time.monotonic() + self.CLOSE_RETRY_BOUND_S
+        got = self._retry_cv.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            self._closing = True                 # no worker registers after this
+        finally:
+            if got:
+                self._retry_cv.release()
         if self._latch_retry_task is not None:
             self._latch_retry_task.cancel()
+        return got
 
-    def _join_dispatched_retries(self) -> None:
+    def _join_dispatched_retries(self, deadline: float) -> bool:
         """Risk on B4: join EVERY retry worker dispatched before the close request, even one
         that has not reached the publication gate yet (it then sees the close and exits
         without publishing). Registration and the close request share ``_retry_cv``, so no
         worker is dispatched after the snapshot. A worker's gate and flock waits are each
         bounded by min(MUTEX_BOT_S, time left); its fsyncs are not, so this join is not
-        time-bounded (risk on B4 (1)): commit C's outer timeout fails closed."""
-        with self._retry_cv:
+        time-bounded (risk on B4 (1)): commit C's outer timeout fails closed. ``deadline``
+        (time.monotonic) bounds the whole join; False = a worker is still alive."""
+        if not self._retry_cv.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self._closing = True
+            return False
+        try:
             self._closing = True
             workers = list(self._retry_workers)
+        finally:
+            self._retry_cv.release()
         for th in workers:
             if th is not threading.current_thread():
-                th.join()
-        with self._retry_cv:
+                th.join(max(0.0, deadline - time.monotonic()))
+        if not self._retry_cv.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
             self._retry_workers = [t for t in self._retry_workers if t.is_alive()]
+            return not any(t is not threading.current_thread() for t in self._retry_workers)
+        finally:
+            self._retry_cv.release()
 
-    def _close_publication_gate(self) -> None:
+    def _close_publication_gate(self, deadline: float) -> bool:
         """Risk on 3721d2e (1b): the close / publication linearisation transition, under the
         SAME publication gate a retry replaces under, BLOCKING (no timeout): once it wins no
         replace is admitted; an attempt already admitted is joined first, and its read-back
@@ -2034,12 +2295,20 @@ class IbkrClient:
         (min(MUTEX_BOT_S, time left)), but the join is NOT time-bounded: a worker may sit in
         its temp or directory fsync (risk on B4 (1)). It is not claimed that this cannot
         hang; the outer shutdown timeout (commit C) fails closed with no receipt if a join
-        does not finish. Close makes no attempt of its own."""
-        self._join_dispatched_retries()
-        with self._retry_gate:
+        does not finish. Close makes no attempt of its own. ``deadline`` (commit C, the same
+        one as the close request's) bounds the join and the gate wait; False = not
+        linearised (the caller fails closed)."""
+        if not self._join_dispatched_retries(deadline):
+            return False
+        if not self._retry_gate.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
             self._closing = True
             self._retry_closed = True
             self._retry_pinned = True
+        finally:
+            self._retry_gate.release()
+        return True
 
     def bound_latch_retry(self, deadline_mono: float) -> None:
         """Risk on df08ece (R5): 30 s is only a ceiling. Any earlier original safety or close
@@ -2120,13 +2389,33 @@ class IbkrClient:
                     # ordered strictly before (no upgrade) or after this assignment
                     with self._retry_cv:
                         self._latch_durable = ok and self._latch_retry_open()
+                        if self._latch_durable and isinstance(wrote, dict) and back == wrote:
+                            self._own_hold_rec = back  # Risk R7: only this process's own exact write
             finally:
                 self._retry_gate.release()
         except Exception:  # noqa: BLE001 - still unverified; the next attempt may succeed
             return False
         finally:
             wil.discard_prepared(prep)
-        if self._latch_durable:
+        # Risk C5: the worker commits ONLY its result; the owning loop publishes the receipt
+        # (``_publish_latch_verified``)
+        return bool(self._latch_durable)
+
+    def _publish_latch_verified(self) -> None:
+        """Risk C5: on the OWNING loop thread, after a retry worker finished: the "now
+        verified" log and page, only while the client is still live. Close runs on the same
+        loop thread and sets its flags synchronously, and the check and the publication
+        here are one synchronous step under ``_retry_cv`` (never waited for: if a worker
+        holds it, nothing is published), so no "verified" claim follows a close or its
+        timeout. A page already handed to the alert service before close began may still
+        be delivered after it."""
+        if self.__dict__.get("_latch_verified_said") or not self._retry_cv.acquire(blocking=False):
+            return
+        try:
+            if (not self._latch_durable or self._closing or self._retry_closed or self._retry_pinned
+                    or self.__dict__.get("_close_join_failed")):
+                return
+            self.__dict__["_latch_verified_said"] = True
             logger.critical("IBKR all-writes latch: the durable HOLD is now verified by read-back")
             try:
                 self.session._say("critical", "IBKR: durable hold verified",
@@ -2134,7 +2423,8 @@ class IbkrClient:
                                   f"{LATCH_RECEIPT_LABEL} {self.POST_PROBE_HANDOFF}", "all-writes-durable")
             except Exception:  # noqa: BLE001
                 logger.exception("IBKR all-writes latch: page failed")
-        return bool(self._latch_durable)
+        finally:
+            self._retry_cv.release()
 
     def _schedule_durable_hold_retry(self) -> None:
         """Re-attempt the durable HELD as soon as the mutex is free (bounded), off the loop
@@ -2151,21 +2441,37 @@ class IbkrClient:
                 await asyncio.sleep(self.LATCH_RETRY_S)
                 if not self._latch_retry_open():
                     break
-                th = self._dispatch_retry_worker()
+                done = loop.create_future()
+                th = self._dispatch_retry_worker(lambda: done.done() or done.set_result(None))
                 if th is None:
                     break
-                await asyncio.to_thread(th.join)     # cancelling this wait never orphans the worker
+                # Risk C7: the worker notifies this loop (no executor thread waits on it, so a
+                # worker blocked at the OS boundary never holds up the loop's teardown);
+                # cancelling this wait never orphans the worker
+                await done
+                self._publish_latch_verified()
         self._latch_retry_task = loop.create_task(go())
 
-    def _dispatch_retry_worker(self) -> threading.Thread | None:
+    def _dispatch_retry_worker(self, on_done: Callable[[], Any] | None = None) -> threading.Thread | None:
         """Risk on B4: register, then start, one retry worker under ``_retry_cv``; None once
-        close was requested (nothing is dispatched after it)."""
+        close was requested (nothing is dispatched after it). ``on_done`` (Risk C7) runs on
+        the dispatching loop once the worker finished (dropped if that loop is closed)."""
+        try:
+            loop = asyncio.get_running_loop() if on_done is not None else None
+        except RuntimeError:
+            loop = None
+
         def work() -> None:
             try:
                 self._retry_durable_hold()
             finally:
                 with self._retry_cv:
                     self._retry_cv.notify_all()
+                if loop is not None and on_done is not None:
+                    try:
+                        loop.call_soon_threadsafe(on_done)
+                    except RuntimeError:            # the loop already closed: nothing to publish
+                        pass
         with self._retry_cv:
             if self._closing or self._retry_closed:
                 return None
@@ -2212,6 +2518,8 @@ class IbkrClient:
                         logger.critical("IBKR all-writes latch: the record is unreadable; held in-process only")
                     back, _ = wil.read_record(path)      # verified: read back under the same flock
                     self._latch_durable = self._own_durable_hold(back, wrote)
+                    if self._latch_durable and isinstance(wrote, dict) and back == wrote:
+                        self._own_hold_rec = back      # Risk R7: only this process's own exact write
             except Exception:  # noqa: BLE001 - held in-process regardless; the next boot holds too
                 logger.exception("IBKR all-writes latch: durable HELD not saved")
         self._interlock_armed = False
@@ -2645,6 +2953,8 @@ class IbkrClient:
                 # lead ruling on B3: verified only by a read-back equal to the record this CAS wrote
                 verified = isinstance(wrote, dict) and isinstance(back, dict) and back == wrote and bool(
                     back.get("post_probe")) and back.get("state") == wil.HELD
+                if verified:
+                    self._own_hold_rec = back
             except Exception:  # noqa: BLE001 - a changed record is never overwritten; held in-process
                 logger.exception("IBKR write interlock: post-probe HELD not saved")
         # an all-writes latch whose durable HOLD this process already read back also counts

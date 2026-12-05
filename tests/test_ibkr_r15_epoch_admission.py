@@ -285,12 +285,12 @@ def test_t3_a_transport_only_failure_leaves_the_record_and_the_retry_keeps_the_w
         assert any(lvl == "warning" and "start proof not begun" in t for lvl, t, _b in seen)
         await c.aclose()
         c.orders.close()
-        assert _p(data).read_bytes() == before
-        ib2, c2, _s = await _boot(data)                                       # the retry: full proof
+        rec = _rec(_p(data))                    # Risk C2: the exact unproved candidate is burned
+        assert rec["state"] == wil.HELD and rec.get("bootstrap_burned") is True and rec.get("retired") is True
+        assert all(rec.get(k) == cleared.get(k) for k in wil.IMMUTABLE)
+        ib2, c2, _s = await _boot(data)                                       # the retry: never arms
         try:
-            rec = _rec(_p(data))
-            assert c2._interlock_armed and rec["state"] == wil.RUNNING
-            assert rec["expires_at"] == cleared["expires_at"] and rec["cleared_at"] == cleared["cleared_at"]
+            assert not c2._interlock_armed and _rec(_p(data))["state"] == wil.HELD
         finally:
             await c2.aclose()
             c2.orders.close()

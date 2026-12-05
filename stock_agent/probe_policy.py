@@ -92,7 +92,8 @@ PROBE_SETTLEMENT_ENABLED = False
 # lead M10 (B10): the recovery "not visible" page (probe-missing) is an unresolved possible handoff
 PROBE_PAGE_KEY_PREFIXES = ("probe-lane:", "probe-hold:", "probe-stop:", "probe-open:", "probe-finish:",
                            "probe-unknown:", "probe-missing:")
-HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock"})
+HOLD_PAGE_KEYS = frozenset({"all-writes-held", "all-writes-durable", "post-probe-held", "write-interlock",
+                            "retire-held-write-failed"})
 SESSION_KEY_PREFIX = "ibkr:"          # the IBKR session prefixes its own page keys
 # tester T1 on B7: the scheduler's own probe-stop / hold pages (hyphenated keys, raised
 # every tick): the post-probe hold and the read-only probe-stop monitor / re-check pages
