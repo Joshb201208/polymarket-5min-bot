@@ -5,6 +5,7 @@ import asyncio
 import json
 import socket
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -1869,15 +1870,54 @@ def test_scheduler_regime_boundary_admission_stamp_close_recheck_and_1500s_latch
                 await sched._job_tasks["live_news"]
                 await sched._collect_finished_jobs()
 
-            # 5. SN-g: Deferral episode before 16:00 ET close is cleared when market closes (cannot carry overnight!)
+            # 5. SN-g: Same-day CLOSED tick keeps the deferral episode present and unchanged; normal ET
+            #    day-key rollover clears it before any next-session admission or launch (cannot carry overnight).
             busy = True
             await clock.advance(180)
             await sched._tick(clock.now_et)
             assert sched._news_deferral is not None
             await clock.advance(1400)  # 1400s deferred before close
+            ep_ref_before_close = sched._news_deferral
+            ep_val_before_close = replace(sched._news_deferral)
+            news_runs_before_close = len(news_runs)
+            alerts_before_rollover = len(alerts_log)
             sched_cal.state = MarketState(MarketStatus.CLOSED, MarketSource.LIVE, sched_cal.session)
             await sched._tick(clock.now_et)
-            assert sched._news_deferral is None  # Cleared on market close!
+            assert sched._news_deferral is ep_ref_before_close
+            assert sched._news_deferral == ep_val_before_close
+            assert len(news_runs) == news_runs_before_close
+
+            next_session_open = datetime(2026, 11, 30, 9, 35, tzinfo=ET)
+            await clock.advance((next_session_open - clock.now_et).total_seconds())
+            busy = False
+            sched_cal = OfflineCalendar(next_session_open, open_market=True)
+            sched.calendar = sched_cal
+            seen_before_next_session_drive: list[object] = []
+            orig_drive_live_news = sched._drive_live_news
+
+            async def _spy_drive_live_news(now_arg, day_arg, wkey_arg):
+                seen_before_next_session_drive.append(sched._news_deferral)
+                return await orig_drive_live_news(now_arg, day_arg, wkey_arg)
+
+            sched._drive_live_news = _spy_drive_live_news
+            try:
+                await sched._tick(clock.now_et)
+            finally:
+                sched._drive_live_news = orig_drive_live_news
+            assert seen_before_next_session_drive == [None]
+            assert sched._news_deferral is None
+            assert len(alerts_log) == alerts_before_rollover
+            with sched.store.transaction() as conn:
+                carried_rows = conn.execute(
+                    "SELECT 1 FROM job_runs WHERE job='live_news_deferral' AND window_key=?",
+                    (ep_val_before_close.first_window,),
+                ).fetchall()
+            assert carried_rows == []
+            for job_name in ("market_regime", "live_news"):
+                if job_name in sched._job_tasks:
+                    await sched._job_tasks[job_name]
+            await sched._collect_finished_jobs()
+            assert len(news_runs) == news_runs_before_close + 1
 
             # 6. RN5a after-close re-check inside ResearchPipeline.run("news") when lock wait crosses 16:00 ET close!
             cfg = make_settings()
@@ -5145,12 +5185,95 @@ def test_n1_no_orig_record_news_deferral_bound_seam():
 
 
 def test_n2_expiry_journal_append_returns_none_preserves_cancel_fallback(tmp_path, monkeypatch, caplog):
-    """N2: when real Journal.append catches ENOSPC and returns None without raising during
-    _warn_expiry_issue, unresolved_journaled stays False so task cancellation synchronously
-    writes the fallback research.news_expiry record."""
+    """N2 + NG-3: when real Journal.append catches ENOSPC and returns None without raising at
+    either the first expiry site (research_pipeline.py:510-519, _record_cancel_unresolved_sync)
+    or the second expiry site (_warn_expiry_issue), unresolved_journaled stays False so a
+    subsequent fallback writes the research.news_expiry record once."""
+    import errno
     import logging
+    import stock_agent.journal as journal_mod
+
+    def _run_first_site() -> None:
+        site1_dir = tmp_path / "n2_first_site"
+        now_et = datetime(2026, 11, 27, 10, 0, tzinfo=ET)
+        now_utc = now_et.astimezone(UTC)
+        cfg = make_settings()
+        journal = Journal(site1_dir / "journal", clock=lambda: now_utc)
+        state = StateStore(site1_dir / "state.db", journal, clock=lambda: now_utc)
+        state.open()
+        try:
+            rstore = ResearchStore(state, cfg)
+            clock_ns = SimpleNamespace(now_utc=lambda: now_utc)
+            ledger = make_ledger(state, journal, clock_ns)
+            gate = ResearchGate(
+                ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg
+            )
+            cal = OfflineCalendar(now_et, open_market=True)
+            pipe = ResearchPipeline(
+                cfg,
+                ledger,
+                cal,
+                SimpleNamespace(),
+                rstore,
+                SimpleNamespace(),
+                gate,
+                clock=lambda: now_utc,
+                focus=lambda **_: (),
+                daily_focus=lambda **_: (),
+                directives=lambda **_: {},
+            )
+            ns = rp_mod._NewsRunState(timer_b=None, task=None, pre_cancels=0)
+            real_os_write = journal_mod.os.write
+            fail_first = True
+
+            def _enospc_site1(fd: int, buf: bytes | memoryview) -> int:
+                nonlocal fail_first
+                if fail_first and b'"kind":"research.news_expiry"' in bytes(buf):
+                    fail_first = False
+                    raise OSError(errno.ENOSPC, "enospc site1")
+                return real_os_write(fd, buf)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(journal_mod.os, "write", _enospc_site1)
+                pipe._record_cancel_unresolved_sync(
+                    ns,
+                    reason="work_time_budget_unresolved",
+                    work_key="story-n2-site1",
+                )
+                assert ns.unresolved_journaled is False
+                assert [
+                    e for e in journal.read() if e.get("kind") == "research.news_expiry"
+                ] == []
+
+                # Subsequent sync fallback after ENOSPC clears writes the single record and sets receipt
+                pipe._record_cancel_unresolved_sync(
+                    ns,
+                    reason="work_time_budget_unresolved",
+                    work_key="story-n2-site1",
+                )
+                assert ns.unresolved_journaled is True
+                events = [
+                    e for e in journal.read() if e.get("kind") == "research.news_expiry"
+                ]
+                assert len(events) == 1
+                assert events[0]["work_key"] == "story-n2-site1"
+                assert events[0]["reason"] == "work_time_budget_unresolved"
+
+                # Third call does not duplicate once unresolved_journaled is True
+                pipe._record_cancel_unresolved_sync(
+                    ns,
+                    reason="work_time_budget_unresolved",
+                    work_key="story-n2-site1",
+                )
+                assert (
+                    len([e for e in journal.read() if e.get("kind") == "research.news_expiry"])
+                    == 1
+                )
+        finally:
+            state.close()
 
     with caplog.at_level(logging.WARNING):
+        _run_first_site()
         asyncio.run(
             _r040_expiry_case(
                 tmp_path / "n2_story_cancel",
@@ -6803,12 +6926,24 @@ def test_s1_awaitable_alert_timeout_2s_blocks_and_recalls(tmp_path, monkeypatch)
 
             sched.alerts = SimpleNamespace(alert=_hang_alert)
 
+            async def _bounded_real_wait(aw, limit_s: float = 2.0):
+                loop.time = clock._orig_time
+                try:
+                    return await asyncio.wait_for(aw, timeout=limit_s)
+                finally:
+                    loop.time = clock.time
+
             for expected_calls in (1, 2):
                 entered.clear()
                 t = asyncio.create_task(_step_scheduler_tick(sched, clock))
-                await entered.wait()
-                await clock.advance(2.1)
-                await t
+                try:
+                    await _bounded_real_wait(entered.wait(), limit_s=2.0)
+                    await clock.advance(2.1)
+                    await _bounded_real_wait(t, limit_s=2.0)
+                finally:
+                    if not t.done():
+                        t.cancel()
+                        await asyncio.gather(t, return_exceptions=True)
                 assert call_count == expected_calls
                 assert sched._news_deferral.bound_published is False
                 assert sched._news_deferral.bound_latched is False
@@ -7933,3 +8068,1420 @@ def test_l7_unrelated_and_extra_top_key_journal_markers_never_copied_or_logged(
 
     with caplog.at_level(logging.DEBUG):
         asyncio.run(_run())
+
+
+class _RawRecordCaptureHandler:
+    """Attaches a lightweight logging.Handler directly to a named logger so LogRecord.args
+    is captured before any root-logger RedactingFilter formats msg and clears args."""
+
+    def __init__(self, logger_name: str, min_level: int = 0) -> None:
+        import logging
+
+        self._logger = logging.getLogger(logger_name)
+        self._old_level = self._logger.level
+        self.records: list[tuple[int, str, tuple[object, ...], object, str]] = []
+
+        class _H(logging.Handler):
+            def __init__(h_self, sink: list[tuple[int, str, tuple[object, ...], object, str]]):
+                super().__init__(level=min_level)
+                h_self._sink = sink
+
+            def emit(h_self, record: logging.LogRecord) -> None:
+                raw_args = tuple(record.args) if isinstance(record.args, tuple) else (record.args,)
+                h_self._sink.append(
+                    (
+                        record.levelno,
+                        str(record.msg),
+                        raw_args,
+                        record.exc_info,
+                        record.getMessage(),
+                    )
+                )
+
+        self._handler = _H(self.records)
+
+    def __enter__(self) -> _RawRecordCaptureHandler:
+        import logging
+
+        if self._logger.level == logging.NOTSET or self._logger.level > logging.DEBUG:
+            self._logger.setLevel(logging.DEBUG)
+        self._logger.addHandler(self._handler)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._old_level)
+
+    def clear(self) -> None:
+        self.records.clear()
+
+
+def test_g1_research_leg_unknown_variants_z7_c_z7_d_and_r7_1(tmp_path, monkeypatch, caplog):
+    """G-1 (c5759f45 lines 14-23): Z7-c, Z7-d, and R7-1 (6-tick unreadable + tick-3 recovery)
+    with research.news_deferral as the UNKNOWN leg and decision leg ACK on the same tick.
+    Asserts record.args == (ep_window, 'research.news_deferral'), strictly one decision record
+    on disk, zero retries, zero premature admission/launch, and protection advancing every tick."""
+    import errno
+    import logging
+    import stock_agent.journal as journal_mod
+
+    async def _run_z7_research_case(mode: str) -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        prot = [0]
+        sched, alerts_log = _make_r565_scheduler(
+            tmp_path / f"g1_{mode}",
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            protection_counter=prot,
+        )
+        report_exc: list[object] = []
+        monkeypatch.setattr(
+            sched,
+            "_report_exception",
+            lambda *a, **kw: asyncio.sleep(0, result=report_exc.append(a)),
+        )
+        with _RawRecordCaptureHandler("stock_agent.scheduler", logging.WARNING) as raw_sched:
+            try:
+                await _step_scheduler_tick(sched, clock)
+                ep_window = sched._news_deferral.first_window
+                await clock.advance(1500)
+                busy[0] = False
+
+                real_write = journal_mod.os.write
+                fault_step = 0
+                ao_calls: list[tuple[str, str]] = []
+                orig_ao = sched.journal.append_outcome
+
+                def _fault_research_write(fd: int, buf: bytes | memoryview) -> int:
+                    nonlocal fault_step
+                    raw = bytes(buf)
+                    if mode == "z7_c":
+                        if fault_step == 0 and b'"status":"bound_exceeded"' in raw:
+                            fault_step = 1
+                            return real_write(fd, raw[:14])
+                        if fault_step == 1:
+                            fault_step = 2
+                            raise OSError(errno.ENOSPC, "research torn enospc")
+                    elif mode == "z7_d":
+                        if fault_step == 0 and b'"status":"bound_exceeded"' in raw:
+                            fault_step = 1
+                            raise OSError(errno.EIO, "research first write eio")
+                    return real_write(fd, buf)
+
+                monkeypatch.setattr(journal_mod.os, "write", _fault_research_write)
+                monkeypatch.setattr(
+                    sched.journal,
+                    "append_outcome",
+                    lambda kind, /, **kw: (r := orig_ao(kind, **kw), ao_calls.append((kind, repr(r))))[0],
+                )
+
+                caplog.clear()
+                raw_sched.clear()
+                for _ in range(6):
+                    p0 = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p0 + 1
+                    assert sched._news_deferral.bound_latched is False
+                    await clock.advance(30)
+
+                assert len(ao_calls) == 2
+                assert ao_calls[0][0] == "decision" and ao_calls[0][1].startswith("ACK(")
+                assert ao_calls[1] == ("research.news_deferral", "UNKNOWN")
+                assert _count_z2_records(sched.journal, ep_window, 1500.0) == (1, 0)
+                dec_disk = [
+                    r
+                    for r in sched.journal.read(kinds={"decision"})
+                    if r.get("job") == "live_news_deferral"
+                ]
+                assert len(dec_disk) == 1
+                assert alerts_log == [] and news_runs == [] and report_exc == []
+
+                assert len(raw_sched.records) == 1
+                lvl, msg, args, exc_info, formatted = raw_sched.records[0]
+                assert lvl == logging.WARNING
+                assert args == (ep_window, "research.news_deferral")
+                assert exc_info is None
+                assert (
+                    formatted
+                    == f"live_news blocked: deferral journal leg unconfirmed: window={ep_window} leg=research.news_deferral"
+                )
+                sched_warns = [
+                    r
+                    for r in caplog.records
+                    if r.name == "stock_agent.scheduler" and r.levelno >= logging.WARNING
+                ]
+                assert len(sched_warns) == 1
+                if sched_warns[0].args:
+                    assert sched_warns[0].args == (ep_window, "research.news_deferral")
+                assert sched_warns[0].getMessage() == formatted
+            finally:
+                monkeypatch.setattr(journal_mod.os, "write", real_write)
+                sched.ledger.store.close()
+
+    async def _run_r7_1_research_case(case_name: str, *, restore_at_tick: int | None) -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        prot = [0]
+        sched, alerts_log = _make_r565_scheduler(
+            tmp_path / case_name,
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            protection_counter=prot,
+        )
+        report_exc: list[object] = []
+        monkeypatch.setattr(
+            sched,
+            "_report_exception",
+            lambda *a, **kw: asyncio.sleep(0, result=report_exc.append(a)),
+        )
+        with _RawRecordCaptureHandler("stock_agent.scheduler", logging.WARNING) as raw_sched:
+            try:
+                await _step_scheduler_tick(sched, clock)
+                ep_window = sched._news_deferral.first_window
+                await clock.advance(1500)
+                busy[0] = False
+
+                real_write = journal_mod.os.write
+                real_close = journal_mod.os.close
+                saw_bound_write = False
+                fail_research_close = True
+                unreadable = False
+                ao_calls: list[tuple[str, str]] = []
+                orig_ao = sched.journal.append_outcome
+
+                def _spy_write(fd: int, buf: bytes | memoryview) -> int:
+                    nonlocal saw_bound_write
+                    if b'"status":"bound_exceeded"' in bytes(buf):
+                        saw_bound_write = True
+                    return real_write(fd, buf)
+
+                def _close_fail_research(fd: int) -> None:
+                    nonlocal fail_research_close, unreadable
+                    real_close(fd)
+                    if saw_bound_write and fail_research_close:
+                        fail_research_close = False
+                        unreadable = True
+                        raise OSError(errno.EIO, "research close fail")
+
+                def _unreadable_open(file, *a, **kw):
+                    if unreadable and str(sched.journal.directory) in str(file):
+                        raise OSError(errno.EIO, "unreadable journal")
+                    return open(file, *a, **kw)
+
+                monkeypatch.setattr(journal_mod.os, "write", _spy_write)
+                monkeypatch.setattr(journal_mod.os, "close", _close_fail_research)
+                monkeypatch.setattr(journal_mod, "open", _unreadable_open, raising=False)
+                monkeypatch.setattr(
+                    sched.journal,
+                    "append_outcome",
+                    lambda kind, /, **kw: (r := orig_ao(kind, **kw), ao_calls.append((kind, repr(r))))[0],
+                )
+
+                caplog.clear()
+                raw_sched.clear()
+                total_ticks = 6 if restore_at_tick is None else 3
+                for tick_idx in range(1, total_ticks + 1):
+                    if restore_at_tick is not None and tick_idx == restore_at_tick:
+                        unreadable = False
+                    p0 = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p0 + 1
+                    if restore_at_tick is None or tick_idx < restore_at_tick:
+                        assert len(ao_calls) == 2
+                        assert ao_calls[0][0] == "decision" and ao_calls[0][1].startswith("ACK(")
+                        assert ao_calls[1] == ("research.news_deferral", "UNKNOWN")
+                        assert sched._news_deferral.bound_latched is False
+                        assert alerts_log == []
+                        assert news_runs == []
+                        assert report_exc == []
+                    await clock.advance(30)
+
+                assert len(raw_sched.records) == 1
+                lvl, _msg, args, exc_info, formatted = raw_sched.records[0]
+                assert lvl == logging.WARNING
+                assert args == (ep_window, "research.news_deferral")
+                assert exc_info is None
+                assert (
+                    formatted
+                    == f"live_news blocked: deferral journal leg unconfirmed: window={ep_window} leg=research.news_deferral"
+                )
+                sched_warns = [
+                    r
+                    for r in caplog.records
+                    if r.name == "stock_agent.scheduler" and r.levelno >= logging.WARNING
+                ]
+                assert len(sched_warns) == 1
+                if sched_warns[0].args:
+                    assert sched_warns[0].args == (ep_window, "research.news_deferral")
+
+                unreadable = False
+                dec_disk = [
+                    r
+                    for r in sched.journal.read(kinds={"decision"})
+                    if r.get("job") == "live_news_deferral"
+                ]
+                assert len(dec_disk) == 1
+                assert _count_z2_records(sched.journal, ep_window, 1500.0) == (1, 1)
+                if restore_at_tick is not None:
+                    assert len(ao_calls) == 2
+                    assert len([a for a in alerts_log if a[3] == f"news-deferral-bound:{ep_window}"]) == 1
+                    assert len(news_runs) == 1
+            finally:
+                monkeypatch.setattr(journal_mod.os, "write", real_write)
+                monkeypatch.setattr(journal_mod.os, "close", real_close)
+                monkeypatch.delattr(journal_mod, "open", raising=False)
+                sched.ledger.store.close()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run_z7_research_case("z7_c"))
+        asyncio.run(_run_z7_research_case("z7_d"))
+        asyncio.run(_run_r7_1_research_case("g1_r7_1_six_ticks", restore_at_tick=None))
+        asyncio.run(_run_r7_1_research_case("g1_r7_1_recover_tick3", restore_at_tick=3))
+
+
+def _make_real_market_calendar_for_j8(
+    case_dir: Path, clock: FakeLoopClock, *, stale_clock_ref: list[bool] | None = None
+):
+    from stock_agent.market_calendar import MarketCalendar
+
+    async def _get_clock():
+        day = clock.now_et.date()
+        closes_at = datetime(day.year, day.month, day.day, 16, 0, tzinfo=ET)
+        next_day = day + timedelta(days=3 if day.weekday() == 4 else 1)
+        next_open = datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=ET)
+        is_open_now = (
+            datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET)
+            <= clock.now_et
+            < closes_at
+        )
+        ts = (
+            clock.now_et - timedelta(seconds=90)
+            if (stale_clock_ref and stale_clock_ref[0])
+            else clock.now_et
+        )
+        return SimpleNamespace(
+            is_open=is_open_now,
+            timestamp=ts,
+            next_open=next_open,
+            next_close=closes_at,
+        )
+
+    async def _get_calendar(start, end):
+        days = []
+        cur = start
+        while cur <= end:
+            if cur.weekday() < 5:
+                days.append(SimpleNamespace(date=cur, open="09:30", close="16:00"))
+            cur += timedelta(days=1)
+        return days
+
+    return MarketCalendar(
+        SimpleNamespace(get_clock=_get_clock, get_calendar=_get_calendar),
+        case_dir / "market_cal_cache.json",
+        now=clock.now_utc,
+    )
+
+
+def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_declined_schedule_and_rollover(
+    tmp_path, monkeypatch, caplog
+):
+    """J8-1 (ae57ac7b line 8; Risk 12c2a881 lines 5-6; Test 1a4ef9aa line 41 + 4866a046):
+    (a) Decision leg UNKNOWN with real unpatched MarketCalendar.is_open made false via stale live
+        observed_at (>60s) in an open ET session then restored in the same session, and research
+        leg UNKNOWN (decision ACK) with _is_market_open false for one tick: episode unchanged
+        immediately after transient tick and across 6 recovered ticks; zero reconcile/admission/launch
+        on transient tick; protection advances every tick.
+    (b) Z7-b close-failure UNKNOWN leg -> transient stale MarketCalendar tick (zero reconcile) ->
+        recovered tick confirms UNKNOWN leg by positive exact read-back with no second append of
+        that leg, appends pending research leg once, then one alert admission and one schedule
+        that clears the episode.
+    (c) Bound gate satisfied, real _schedule_job('live_news', ...) declines because 'live_news' is
+        already in _job_tasks -> episode and receipts remain with no new launch; removing the
+        obstruction clears the episode on one successful schedule with zero further journal appends
+        or second admission.
+    (d) Z8-R rerun with one transient false tick on day 1 before real rollover keeps day-1 episode
+        and all existing Z8-R rollover assertions."""
+    import errno
+    import logging
+    import stock_agent.journal as journal_mod
+
+    async def _run_a(unknown_leg: str, *, use_real_stale_calendar: bool) -> None:
+        case_dir = tmp_path / f"j8_1a_{unknown_leg}"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        prot = [0]
+        sched, alerts_log = _make_r565_scheduler(
+            case_dir,
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            protection_counter=prot,
+        )
+        stale_clock = [False]
+        real_cal = None
+        if use_real_stale_calendar:
+            real_cal = _make_real_market_calendar_for_j8(
+                case_dir, clock, stale_clock_ref=stale_clock
+            )
+            await real_cal.refresh()
+            assert real_cal.is_open(clock.now_et) is True
+            sched.calendar = real_cal
+
+        real_write = journal_mod.os.write
+        with _RawRecordCaptureHandler("stock_agent.scheduler", logging.WARNING) as raw_sched:
+            try:
+                await _step_scheduler_tick(sched, clock)
+                ep_window = sched._news_deferral.first_window
+                await clock.advance(1500)
+                if real_cal is not None:
+                    await real_cal.refresh()
+                    assert real_cal.is_open(clock.now_et) is True
+                busy[0] = False
+
+                faulted = False
+                ao_calls: list[tuple[str, str]] = []
+                read_calls: list[set[str] | None] = []
+                orig_ao = sched.journal.append_outcome
+                orig_read = sched.journal.read
+
+                def _eio_target(fd: int, buf: bytes | memoryview) -> int:
+                    nonlocal faulted
+                    raw = bytes(buf)
+                    if not faulted:
+                        if unknown_leg == "decision" and b'"kind":"decision"' in raw:
+                            faulted = True
+                            raise OSError(errno.EIO, "j8_1a decision eio")
+                        if (
+                            unknown_leg == "research.news_deferral"
+                            and b'"status":"bound_exceeded"' in raw
+                        ):
+                            faulted = True
+                            raise OSError(errno.EIO, "j8_1a research eio")
+                    return real_write(fd, buf)
+
+                def _spy_read(kinds=None, since=None):
+                    read_calls.append(set(kinds) if kinds is not None else None)
+                    return orig_read(kinds=kinds, since=since)
+
+                monkeypatch.setattr(journal_mod.os, "write", _eio_target)
+                monkeypatch.setattr(
+                    sched.journal,
+                    "append_outcome",
+                    lambda kind, /, **kw: (r := orig_ao(kind, **kw), ao_calls.append((kind, repr(r))))[0],
+                )
+                monkeypatch.setattr(sched.journal, "read", _spy_read)
+
+                caplog.clear()
+                raw_sched.clear()
+
+                # Tick 1 (open): sets target leg UNKNOWN
+                p0 = prot[0]
+                await _step_scheduler_tick(sched, clock)
+                assert prot[0] == p0 + 1
+                ep_ref = sched._news_deferral
+                assert ep_ref is not None
+                ep_snap = replace(ep_ref)
+                assert ep_ref.first_window == ep_window
+                assert ep_ref.persisted_deferred_s == 1500.0
+                if unknown_leg == "decision":
+                    assert ep_ref.decision_state is sched_mod._DeferralLegState.UNKNOWN
+                else:
+                    assert ep_ref.decision_state is sched_mod._DeferralLegState.CONFIRMED
+                    assert ep_ref.deferral_state is sched_mod._DeferralLegState.UNKNOWN
+
+                ao_after_t1 = list(ao_calls)
+                reads_before_transient = len(read_calls)
+
+                # Transient same-day non-authorizing tick
+                if use_real_stale_calendar:
+                    # Fault broker clock to return 90s-stale timestamp during open ET session AND
+                    # verify stale live observed_at (>60s) makes unpatched MarketCalendar.is_open False
+                    await clock.advance(90)
+                    assert real_cal.state.source is MarketSource.LIVE
+                    assert real_cal.is_open(clock.now_et) is False
+                    stale_clock[0] = True
+                    p_tr = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p_tr + 1
+                    assert real_cal.is_open(clock.now_et) is False
+                    stale_clock[0] = False
+                else:
+                    await clock.advance(30)
+                    orig_is_open = sched._is_market_open
+                    monkeypatch.setattr(sched, "_is_market_open", lambda now_et: False)
+                    p_tr = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p_tr + 1
+                    monkeypatch.setattr(sched, "_is_market_open", orig_is_open)
+
+                # Immediately after transient tick: unchanged object + whole value, no reconcile/admit/launch
+                assert sched._news_deferral is ep_ref
+                assert sched._news_deferral == ep_snap
+                assert len(read_calls) == reads_before_transient
+                assert ao_calls == ao_after_t1
+                assert alerts_log == []
+                assert news_runs == []
+
+                # Restore fresh live evidence in the same ET session and run 6 recovered open ticks
+                for _ in range(6):
+                    await clock.advance(30)
+                    if real_cal is not None:
+                        await real_cal.refresh()
+                        assert real_cal.is_open(clock.now_et) is True
+                    p_rec = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p_rec + 1
+                    assert sched._news_deferral is ep_ref
+                    assert sched._news_deferral == ep_snap
+
+                assert [c for c in ao_calls[len(ao_after_t1) :] if c[0] == unknown_leg] == []
+                assert ao_calls == ao_after_t1
+                assert alerts_log == []
+                assert news_runs == []
+                assert len(raw_sched.records) == 1
+                assert raw_sched.records[0][2] == (ep_window, unknown_leg)
+            finally:
+                monkeypatch.setattr(journal_mod.os, "write", real_write)
+                sched.ledger.store.close()
+
+    async def _run_b() -> None:
+        case_dir = tmp_path / "j8_1b"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        events_order: list[str] = []
+        sched, _ = _make_r565_scheduler(
+            case_dir, monkeypatch, clock, busy_ref=busy, news_runs=news_runs
+        )
+        stale_b = [False]
+        real_cal = _make_real_market_calendar_for_j8(
+            case_dir, clock, stale_clock_ref=stale_b
+        )
+        await real_cal.refresh()
+        sched.calendar = real_cal
+
+        def _alert_sink(sev, title, body, key=None):
+            events_order.append(f"alert:{key}")
+            return True
+
+        sched.alerts = SimpleNamespace(alert=_alert_sink)
+        real_close = journal_mod.os.close
+        try:
+            await _step_scheduler_tick(sched, clock)
+            ep_window = sched._news_deferral.first_window
+            await clock.advance(1500)
+            await real_cal.refresh()
+            busy[0] = False
+
+            fail_close_once = True
+            ao_calls: list[str] = []
+            read_calls: list[set[str] | None] = []
+            orig_ao = sched.journal.append_outcome
+            orig_read = sched.journal.read
+
+            def _close_fail_once(fd: int) -> None:
+                nonlocal fail_close_once
+                real_close(fd)
+                if fail_close_once:
+                    fail_close_once = False
+                    raise OSError(errno.EIO, "j8_1b close fail")
+
+            def _spy_ao(kind, /, **kw):
+                events_order.append(f"ao:{kind}")
+                ao_calls.append(kind)
+                return orig_ao(kind, **kw)
+
+            def _spy_read(kinds=None, since=None):
+                tag = sorted(kinds)[0] if kinds else "all"
+                events_order.append(f"read:{tag}")
+                read_calls.append(set(kinds) if kinds is not None else None)
+                return orig_read(kinds=kinds, since=since)
+
+            monkeypatch.setattr(journal_mod.os, "close", _close_fail_once)
+            monkeypatch.setattr(sched.journal, "append_outcome", _spy_ao)
+            monkeypatch.setattr(sched.journal, "read", _spy_read)
+
+            # Tick 1: complete decision line written, close fails -> decision UNKNOWN
+            await _step_scheduler_tick(sched, clock)
+            ep_ref = sched._news_deferral
+            assert ep_ref is not None
+            assert ep_ref.decision_state is sched_mod._DeferralLegState.UNKNOWN
+            assert ep_ref.deferral_state is sched_mod._DeferralLegState.PENDING
+            ep_snap = replace(ep_ref)
+            assert ao_calls == ["decision"]
+            assert news_runs == []
+
+            # Transient stale clock tick: NO reconcile, NO admission, NO launch, episode unchanged
+            events_order.clear()
+            await clock.advance(90)
+            assert real_cal.is_open(clock.now_et) is False
+            stale_b[0] = True
+            await _step_scheduler_tick(sched, clock)
+            assert real_cal.is_open(clock.now_et) is False
+            stale_b[0] = False
+            assert events_order == []
+            assert sched._news_deferral is ep_ref
+            assert sched._news_deferral == ep_snap
+            assert news_runs == []
+
+            # Recovered open tick in same ET session: positive read-back of decision (no 2nd append),
+            # append research leg once, then 1 keyed alert admission, then 1 launch clearing episode
+            await clock.advance(30)
+            await real_cal.refresh()
+            assert real_cal.is_open(clock.now_et) is True
+            await _step_scheduler_tick(sched, clock)
+
+            assert sched._news_deferral is None
+            assert ao_calls == ["decision", "research.news_deferral"]
+            assert events_order == [
+                "read:decision",
+                "read:research.news_deferral",
+                "ao:research.news_deferral",
+                f"alert:news-deferral-bound:{ep_window}",
+            ]
+            assert len(news_runs) == 1
+            monkeypatch.setattr(sched.journal, "read", orig_read)
+            assert _count_z2_records(sched.journal, ep_window, 1500.0) == (1, 1)
+        finally:
+            monkeypatch.setattr(journal_mod.os, "close", real_close)
+            sched.ledger.store.close()
+
+    async def _run_c() -> None:
+        case_dir = tmp_path / "j8_1c"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        sched, _ = _make_r565_scheduler(
+            case_dir,
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            real_alerts=True,
+        )
+        hold_obstruction = asyncio.Event()
+        try:
+            await _step_scheduler_tick(sched, clock)
+            ep_window = sched._news_deferral.first_window
+            await clock.advance(1500)
+            busy[0] = False
+
+            ao_calls: list[str] = []
+            orig_ao = sched.journal.append_outcome
+            monkeypatch.setattr(
+                sched.journal,
+                "append_outcome",
+                lambda kind, /, **kw: (ao_calls.append(kind), orig_ao(kind, **kw))[1],
+            )
+            alert_calls = 0
+            orig_alert = sched.alerts.alert
+
+            def _spy_alert(*a, **kw):
+                nonlocal alert_calls
+                alert_calls += 1
+                return orig_alert(*a, **kw)
+
+            monkeypatch.setattr(sched.alerts, "alert", _spy_alert)
+
+            # Put an active 'live_news' task in _job_tasks so real _schedule_job declines
+            sched._job_tasks["live_news"] = asyncio.create_task(hold_obstruction.wait())
+            await sched._tick(clock.now_et)
+            if sched._order_task is not None:
+                await sched._order_task
+
+            ep_after = sched._news_deferral
+            assert ep_after is not None
+            assert ep_after.bound_latched is True
+            assert ep_after.bound_published is True
+            assert ep_after.decision_state is sched_mod._DeferralLegState.CONFIRMED
+            assert ep_after.deferral_state is sched_mod._DeferralLegState.CONFIRMED
+            assert ao_calls == ["decision", "research.news_deferral"]
+            assert alert_calls == 1
+            assert len(sched.alerts.outbox) == 1
+            assert news_runs == []
+            ep_snap = replace(ep_after)
+
+            # One more obstructed tick: same episode and receipts remain, zero new appends/admissions
+            await clock.advance(30)
+            await sched._tick(clock.now_et)
+            if sched._order_task is not None:
+                await sched._order_task
+            assert sched._news_deferral is ep_after
+            assert sched._news_deferral == ep_snap
+            assert ao_calls == ["decision", "research.news_deferral"]
+            assert alert_calls == 1
+            assert news_runs == []
+
+            # Remove obstruction and verify one successful schedule clears the episode
+            hold_obstruction.set()
+            await sched._job_tasks["live_news"]
+            await sched._collect_finished_jobs()
+            await clock.advance(30)
+            await _step_scheduler_tick(sched, clock)
+
+            assert sched._news_deferral is None
+            assert len(news_runs) == 1
+            assert ao_calls == ["decision", "research.news_deferral"]
+            assert alert_calls == 1
+            assert len(sched.alerts.outbox) == 1
+            assert _count_z2_records(sched.journal, ep_window, 1500.0) == (1, 1)
+        finally:
+            hold_obstruction.set()
+            if "live_news" in sched._job_tasks:
+                await asyncio.gather(sched._job_tasks["live_news"], return_exceptions=True)
+            sched.ledger.store.close()
+
+    async def _run_d(mode: str, *, day2_busy: bool, preopen_rollover: bool = False) -> None:
+        case_dir = tmp_path / f"j8_1d_{mode}_{day2_busy}_{preopen_rollover}"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        sched, _ = _make_r565_scheduler(
+            case_dir, monkeypatch, clock, busy_ref=busy, news_runs=news_runs
+        )
+        real_write = journal_mod.os.write
+        try:
+            await _step_scheduler_tick(sched, clock)
+            old_window = sched._news_deferral.first_window
+            await clock.advance(1500)
+            busy[0] = False
+
+            step = 0
+            ao_windows: list[str] = []
+            orig_ao = sched.journal.append_outcome
+
+            def _fault_write(fd: int, buf: bytes | memoryview) -> int:
+                nonlocal step
+                step += 1
+                if mode == "z7_c":
+                    if step == 1:
+                        return real_write(fd, bytes(buf)[:10])
+                    if step == 2:
+                        raise OSError(errno.ENOSPC, "enospc")
+                elif mode == "z7_d" and step == 1:
+                    raise OSError(errno.EIO, "eio")
+                return real_write(fd, buf)
+
+            monkeypatch.setattr(journal_mod.os, "write", _fault_write)
+            monkeypatch.setattr(
+                sched.journal,
+                "append_outcome",
+                lambda kind, /, **kw: (
+                    ao_windows.append(str(kw.get("window_key", ""))),
+                    orig_ao(kind, **kw),
+                )[1],
+            )
+
+            for _ in range(6):
+                await _step_scheduler_tick(sched, clock)
+                await clock.advance(30)
+            assert news_runs == []
+            assert ao_windows == [old_window]
+            monkeypatch.setattr(journal_mod.os, "write", real_write)
+
+            # One transient false tick on day 1 before real rollover: episode must NOT clear on day 1
+            ep_day1 = sched._news_deferral
+            assert ep_day1 is not None
+            ep_day1_snap = replace(ep_day1)
+            sched.calendar.state = MarketState(
+                MarketStatus.CLOSED, MarketSource.LIVE, sched.calendar.session
+            )
+            await _step_scheduler_tick(sched, clock)
+            assert sched._news_deferral is ep_day1
+            assert sched._news_deferral == ep_day1_snap
+            assert news_runs == []
+
+            if preopen_rollover:
+                preopen_et = datetime(2026, 11, 30, 9, 0, tzinfo=ET)
+                await clock.advance((preopen_et - clock.now_et).total_seconds())
+                await _step_scheduler_tick(sched, clock)
+                assert sched._news_deferral is None
+                assert news_runs == []
+
+            # Advance to next trading day (Monday 2026-11-30 10:00 ET) with open session
+            target_et = datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+            busy[0] = day2_busy
+            await clock.advance((target_et - clock.now_et).total_seconds())
+            sched.calendar.session = Session(
+                target_et.date(),
+                target_et.replace(hour=9, minute=30),
+                target_et.replace(hour=16, minute=0),
+            )
+            sched.calendar.state = MarketState(
+                MarketStatus.OPEN, MarketSource.LIVE, sched.calendar.session
+            )
+            seen_before_day2_drive: list[object] = []
+            orig_dln = sched._drive_live_news
+
+            async def _spy_dln(now_arg, day_arg, wkey_arg):
+                seen_before_day2_drive.append(sched._news_deferral)
+                return await orig_dln(now_arg, day_arg, wkey_arg)
+
+            sched._drive_live_news = _spy_dln
+            try:
+                await _step_scheduler_tick(sched, clock)
+            finally:
+                sched._drive_live_news = orig_dln
+            assert seen_before_day2_drive == [None]
+
+            assert ao_windows == [old_window]
+            if not day2_busy:
+                assert sched._news_deferral is None
+                assert len(news_runs) == 1
+            else:
+                ep2 = sched._news_deferral
+                assert ep2 is not None
+                assert ep2.day_key == "2026-11-30"
+                assert ep2.first_window.startswith("2026-11-30:")
+                assert ep2.persisted_deferred_s is None
+                assert ep2.decision_warned is False and ep2.deferral_warned is False
+        finally:
+            monkeypatch.setattr(journal_mod.os, "write", real_write)
+            sched.ledger.store.close()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run_a("decision", use_real_stale_calendar=True))
+        asyncio.run(_run_a("research.news_deferral", use_real_stale_calendar=False))
+        asyncio.run(_run_b())
+        asyncio.run(_run_c())
+        asyncio.run(_run_d("z7_c", day2_busy=False))
+        asyncio.run(_run_d("z7_d", day2_busy=False))
+        asyncio.run(_run_d("z7_d", day2_busy=False, preopen_rollover=True))
+        asyncio.run(_run_d("z7_d", day2_busy=True))
+
+
+def test_j8_2_unknown_leg_raised_read_no_extra_warning_and_cancel_propagates(
+    tmp_path, monkeypatch, caplog
+):
+    """J8-2 (1a4ef9aa lines 43-51):
+    (a) Set decision leg (and separately research.news_deferral leg) UNKNOWN by first-write EIO,
+        append b'\\xff\\xfe\\n' to the real journal file, run N = 6 ticks -> strictly one
+        stock_agent.scheduler WARNING across the whole episode with args (ep_window, leg), zero
+        append_outcome retries for that leg, no alert, no launch, protection advances every tick.
+    (b) Stub journal.read raising asyncio.CancelledError on an UNKNOWN leg propagates out of tick."""
+    import errno
+    import logging
+    import stock_agent.journal as journal_mod
+
+    async def _run_corrupt_read(unknown_leg: str) -> None:
+        case_dir = tmp_path / f"j8_2a_{unknown_leg}"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        prot = [0]
+        sched, alerts_log = _make_r565_scheduler(
+            case_dir,
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            protection_counter=prot,
+        )
+        real_write = journal_mod.os.write
+        with _RawRecordCaptureHandler("stock_agent.scheduler", logging.WARNING) as raw_sched:
+            try:
+                await _step_scheduler_tick(sched, clock)
+                ep_window = sched._news_deferral.first_window
+                await clock.advance(1500)
+                busy[0] = False
+
+                faulted = False
+                ao_calls: list[str] = []
+                orig_ao = sched.journal.append_outcome
+
+                def _eio_once(fd: int, buf: bytes | memoryview) -> int:
+                    nonlocal faulted
+                    raw = bytes(buf)
+                    if not faulted:
+                        if unknown_leg == "decision" and b'"kind":"decision"' in raw:
+                            faulted = True
+                            raise OSError(errno.EIO, "j8_2 decision eio")
+                        if (
+                            unknown_leg == "research.news_deferral"
+                            and b'"status":"bound_exceeded"' in raw
+                        ):
+                            faulted = True
+                            raise OSError(errno.EIO, "j8_2 research eio")
+                    return real_write(fd, buf)
+
+                monkeypatch.setattr(journal_mod.os, "write", _eio_once)
+                monkeypatch.setattr(
+                    sched.journal,
+                    "append_outcome",
+                    lambda kind, /, **kw: (ao_calls.append(kind), orig_ao(kind, **kw))[1],
+                )
+
+                caplog.clear()
+                raw_sched.clear()
+
+                # Transition tick -> sets target leg UNKNOWN and emits the single transition warning
+                p0 = prot[0]
+                await _step_scheduler_tick(sched, clock)
+                assert prot[0] == p0 + 1
+                ao_after_transition = list(ao_calls)
+
+                # Append invalid UTF-8 bytes to current real journal file so Journal.read raises UnicodeDecodeError
+                jpath = sched.journal.path_for(clock.now_utc())
+                with open(jpath, "ab") as f_corrupt:
+                    f_corrupt.write(b"\xff\xfe\n")
+                with pytest.raises(UnicodeDecodeError):
+                    list(sched.journal.read(kinds={unknown_leg}))
+
+                for _ in range(6):
+                    await clock.advance(30)
+                    p_tick = prot[0]
+                    await _step_scheduler_tick(sched, clock)
+                    assert prot[0] == p_tick + 1
+
+                assert ao_calls == ao_after_transition
+                assert ao_calls.count(unknown_leg) == 1
+                assert alerts_log == []
+                assert news_runs == []
+
+                assert len(raw_sched.records) == 1
+                lvl, _msg, args, exc_info, formatted = raw_sched.records[0]
+                assert lvl == logging.WARNING
+                assert args == (ep_window, unknown_leg)
+                assert exc_info is None
+                assert (
+                    formatted
+                    == f"live_news blocked: deferral journal leg unconfirmed: window={ep_window} leg={unknown_leg}"
+                )
+                sched_warns = [
+                    r
+                    for r in caplog.records
+                    if r.name == "stock_agent.scheduler" and r.levelno >= logging.WARNING
+                ]
+                assert len(sched_warns) == 1
+                if sched_warns[0].args:
+                    assert sched_warns[0].args == (ep_window, unknown_leg)
+            finally:
+                monkeypatch.setattr(journal_mod.os, "write", real_write)
+                sched.ledger.store.close()
+
+    async def _run_cancel_propagates() -> None:
+        case_dir = tmp_path / "j8_2b_cancel"
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        sched, _ = _make_r565_scheduler(
+            case_dir, monkeypatch, clock, busy_ref=busy, news_runs=news_runs
+        )
+        try:
+            await _step_scheduler_tick(sched, clock)
+            await clock.advance(1500)
+            busy[0] = False
+            sched._news_deferral.persisted_deferred_s = 1500.0
+            sched._news_deferral.decision_state = sched_mod._DeferralLegState.UNKNOWN
+            sched._news_deferral.decision_warned = True
+
+            def _cancel_read(*a, **kw):
+                raise asyncio.CancelledError()
+
+            monkeypatch.setattr(sched.journal, "read", _cancel_read)
+            with pytest.raises(asyncio.CancelledError):
+                await _step_scheduler_tick(sched, clock)
+        finally:
+            sched.ledger.store.close()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run_corrupt_read("decision"))
+        asyncio.run(_run_corrupt_read("research.news_deferral"))
+        asyncio.run(_run_cancel_propagates())
+
+
+def test_j8_3_same_finite_bound_lossless_int_and_forged_record_refusal(
+    tmp_path, monkeypatch, caplog
+):
+    """J8-3 (1a4ef9aa lines 52-60):
+    (a) Unit, both matchers: stored bound 9007199254740992.0 against record integer
+        9007199254740993 does NOT match; 9007199254740992 (int) and 9007199254740992.0 match;
+        True, False, NaN, inf, -inf, and -1 are rejected.
+    (b) Scheduler level: DB bound row at 9007199254740992.0 and UNKNOWN decision leg with a
+        forged decision record carrying 9007199254740993 on disk -> no confirmation, admission,
+        or launch, and no log record contains the forged value."""
+    import logging
+
+    ep_w = "2026-11-27:199"
+    stored = 9007199254740992.0
+    forged_int = 9007199254740993
+    exact_int = 9007199254740992
+
+    def _dec_rec(val: object) -> dict[str, object]:
+        return {
+            "kind": "decision",
+            "event": "job_finished",
+            "job": "live_news_deferral",
+            "window_key": ep_w,
+            "status": JobStatus.FAILED.value,
+            "intent_ids": [],
+            "detail": {"reason": "deferral_bound_exceeded", "deferred_s": val},
+        }
+
+    def _bound_rec(val: object) -> dict[str, object]:
+        return {
+            "kind": "research.news_deferral",
+            "status": "bound_exceeded",
+            "reason": "deferral_bound_exceeded",
+            "window_key": ep_w,
+            "deferred_s": val,
+        }
+
+    # (a) Unit checks on both matchers
+    assert sched_mod._matches_deferral_decision_record(_dec_rec(forged_int), ep_w, stored) is False
+    assert sched_mod._matches_deferral_bound_record(_bound_rec(forged_int), ep_w, stored) is False
+
+    assert sched_mod._matches_deferral_decision_record(_dec_rec(exact_int), ep_w, stored) is True
+    assert sched_mod._matches_deferral_bound_record(_bound_rec(exact_int), ep_w, stored) is True
+    assert sched_mod._matches_deferral_decision_record(_dec_rec(stored), ep_w, stored) is True
+    assert sched_mod._matches_deferral_bound_record(_bound_rec(stored), ep_w, stored) is True
+
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), -1, -1.0, 10**400):
+        assert sched_mod._matches_deferral_decision_record(_dec_rec(bad), ep_w, stored) is False
+        assert sched_mod._matches_deferral_bound_record(_bound_rec(bad), ep_w, stored) is False
+
+    # (b) Scheduler-level forged record on disk
+    async def _run_sched() -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        sched, alerts_log = _make_r565_scheduler(
+            tmp_path / "j8_3b", monkeypatch, clock, busy_ref=busy, news_runs=news_runs
+        )
+        try:
+            await _step_scheduler_tick(sched, clock)
+            ep_window = sched._news_deferral.first_window
+            now_iso = clock.now_utc().isoformat()
+            with sched.ledger.store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO job_runs "
+                    "(job, window_key, status, attempts, started_at, finished_at, eligible_retry_at, detail_json) "
+                    "VALUES ('live_news_deferral', ?, 'failed', 1, ?, ?, NULL, ?)",
+                    (
+                        ep_window,
+                        now_iso,
+                        now_iso,
+                        '{"reason":"deferral_bound_exceeded","deferred_s":9007199254740992.0}',
+                    ),
+                )
+            sched._news_deferral.persisted_deferred_s = stored
+            sched._news_deferral.decision_state = sched_mod._DeferralLegState.UNKNOWN
+            sched._news_deferral.decision_warned = True
+
+            # Write forged decision record carrying 9007199254740993 directly on disk
+            sched.journal.append(
+                "decision",
+                event="job_finished",
+                job="live_news_deferral",
+                window_key=ep_window,
+                status=JobStatus.FAILED.value,
+                intent_ids=[],
+                detail={"reason": "deferral_bound_exceeded", "deferred_s": forged_int},
+            )
+            disk_recs = [
+                r
+                for r in sched.journal.read(kinds={"decision"})
+                if r.get("job") == "live_news_deferral"
+            ]
+            assert len(disk_recs) == 1
+            assert type(disk_recs[0]["detail"]["deferred_s"]) is int
+            assert disk_recs[0]["detail"]["deferred_s"] == forged_int
+
+            await clock.advance(1500)
+            busy[0] = False
+            caplog.clear()
+            await _step_scheduler_tick(sched, clock)
+
+            assert sched._news_deferral is not None
+            assert sched._news_deferral.decision_state is sched_mod._DeferralLegState.UNKNOWN
+            assert sched._news_deferral.bound_published is False
+            assert sched._news_deferral.bound_latched is False
+            assert alerts_log == []
+            assert news_runs == []
+            for rec in caplog.records:
+                assert str(forged_int) not in rec.getMessage()
+                assert str(forged_int) not in repr(rec.args)
+        finally:
+            sched.ledger.store.close()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run_sched())
+
+
+def test_j8_4a_append_outcome_finally_close_semantics_and_ast(tmp_path, monkeypatch):
+    """J8-4a (1a4ef9aa lines 61-69):
+    (i) Full write, then close raises OSError -> UNKNOWN, seq burned, health errors +1, no ACK.
+    (ii) Write raises OSError(EIO) and close raises _CloseErr(Exception) -> UNKNOWN, logged err
+         class is 'OSError', not '_CloseErr'.
+    (iii) Write raises KeyboardInterrupt and close raises _CloseErr -> KeyboardInterrupt
+          propagates and journal._lock.acquire(blocking=False) is True.
+    (iv) close is called strictly once in each case.
+    (v) AST check: append_outcome has a Try whose finalbody calls os.close."""
+    import errno
+    import inspect
+    import logging
+    import stock_agent.journal as journal_mod
+    from stock_agent.journal import JournalAppendOutcome, JournalAppendStatus
+
+    class _CloseErr(Exception):
+        pass
+
+    fixed_now = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
+    j = Journal(tmp_path / "j8_4a", clock=lambda: fixed_now)
+    assert j.append("seed", x=1) == 1
+
+    real_write = journal_mod.os.write
+    real_close = journal_mod.os.close
+
+    # (i) Full write, then close raises OSError -> UNKNOWN, seq 2 burned, errors +1, close called once
+    close_calls_i = 0
+
+    def _close_i(fd: int) -> None:
+        nonlocal close_calls_i
+        close_calls_i += 1
+        real_close(fd)
+        raise OSError(errno.EIO, "close fail i")
+
+    err0 = j.health().errors
+    with monkeypatch.context() as mp:
+        mp.setattr(journal_mod.os, "close", _close_i)
+        out_i = j.append_outcome("decision", event="case_i")
+    assert out_i == JournalAppendOutcome(JournalAppendStatus.UNKNOWN, None)
+    assert close_calls_i == 1
+    assert j.health().errors == err0 + 1
+    assert j.health().ok is False
+    assert j.health().last_error == "OSError: UNKNOWN"
+    assert j.append("after_i", x=2) == 3  # seq 2 was burned
+
+    # (ii) Write raises OSError(EIO), close raises _CloseErr -> UNKNOWN, logged err is 'OSError'
+    close_calls_ii = 0
+
+    def _write_ii(fd: int, buf: bytes | memoryview) -> int:
+        raise OSError(errno.EIO, "write eio ii")
+
+    def _close_ii(fd: int) -> None:
+        nonlocal close_calls_ii
+        close_calls_ii += 1
+        real_close(fd)
+        raise _CloseErr("close err ii")
+
+    with _RawRecordCaptureHandler("stock_agent.journal", logging.ERROR) as raw_j:
+        with monkeypatch.context() as mp:
+            mp.setattr(journal_mod.os, "write", _write_ii)
+            mp.setattr(journal_mod.os, "close", _close_ii)
+            out_ii = j.append_outcome("decision", event="case_ii")
+    assert out_ii == JournalAppendOutcome(JournalAppendStatus.UNKNOWN, None)
+    assert close_calls_ii == 1
+    assert j.health().last_error == "OSError: UNKNOWN"
+    assert len(raw_j.records) == 1
+    assert raw_j.records[0][2] == ("decision", "UNKNOWN", "OSError")
+    assert "_CloseErr" not in raw_j.records[0][4]
+    assert j.append("after_ii", x=3) == 5  # seq 4 burned
+
+    # (iii) Write raises KeyboardInterrupt, close raises _CloseErr -> KeyboardInterrupt propagates, lock released
+    close_calls_iii = 0
+
+    def _write_iii(fd: int, buf: bytes | memoryview) -> int:
+        raise KeyboardInterrupt("kb int")
+
+    def _close_iii(fd: int) -> None:
+        nonlocal close_calls_iii
+        close_calls_iii += 1
+        real_close(fd)
+        raise _CloseErr("close err iii")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(journal_mod.os, "write", _write_iii)
+        mp.setattr(journal_mod.os, "close", _close_iii)
+        with pytest.raises(KeyboardInterrupt):
+            j.append_outcome("decision", event="case_iii")
+    assert close_calls_iii == 1
+    acquired = j._lock.acquire(blocking=False)
+    try:
+        assert acquired is True
+    finally:
+        if acquired:
+            j._lock.release()
+
+    # (v) AST check: append_outcome has an ast.Try whose finalbody calls os.close
+    mod_tree = ast.parse(Path(inspect.getsourcefile(Journal)).read_text(encoding="utf-8"))
+    ao_fn = None
+    for node in ast.walk(mod_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "append_outcome":
+            ao_fn = node
+            break
+    assert ao_fn is not None
+
+    def _calls_os_close(stmts: list[ast.stmt]) -> bool:
+        mod_tmp = ast.Module(body=stmts, type_ignores=[])
+        for sub in ast.walk(mod_tmp):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "close"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "os"
+            ):
+                return True
+        return False
+
+    assert any(
+        isinstance(sub, ast.Try) and sub.finalbody and _calls_os_close(sub.finalbody)
+        for sub in ast.walk(ao_fn)
+    ), "append_outcome must close fd inside a real try...finally finalbody"
+
+
+def test_j8_4b_append_outcome_kind_str_guard_sanitization_and_durable_fsync(
+    tmp_path, monkeypatch, caplog
+):
+    """J8-4b (1a4ef9aa lines 70-76):
+    - class K(str) whose __str__ raises ValueError carrying a synthetic marker: returns NO_BYTES with
+      seq None, next plain append gets unburned seq, health errors +1 and last_error ==
+      'ValueError: NO_BYTES', strictly one stock_agent.journal ERROR with args
+      ('<invalid>', 'NO_BYTES', 'ValueError') and no exc_info, marker absent from logs/health,
+      zero bytes written.
+    - Durable case: K('x') whose __str__ returns 'order' is fsynced strictly once."""
+    import logging
+    import stock_agent.journal as journal_mod
+    from stock_agent.journal import JournalAppendOutcome, JournalAppendStatus
+
+    marker_k = "SYNTHETIC" + "_MARKER_K"
+
+    class _RaisingK(str):
+        def __str__(self) -> str:
+            raise ValueError(marker_k)
+
+    class _DurableK(str):
+        def __str__(self) -> str:
+            return "order"
+
+    fixed_now = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
+    j = Journal(tmp_path / "j8_4b_bad", clock=lambda: fixed_now)
+    assert j.append("seed", n=1) == 1
+    jpath = j.path_for(fixed_now)
+    bytes_before = jpath.read_bytes()
+    err0 = j.health().errors
+
+    with caplog.at_level(logging.DEBUG):
+        with _RawRecordCaptureHandler("stock_agent.journal", logging.ERROR) as raw_j:
+            caplog.clear()
+            out_bad = j.append_outcome(_RaisingK("ignored"), payload="x")
+
+            assert out_bad == JournalAppendOutcome(JournalAppendStatus.NO_BYTES, None)
+            assert jpath.read_bytes() == bytes_before  # zero bytes written
+            assert j.health().errors == err0 + 1
+            assert j.health().ok is False
+            assert j.health().last_error == "ValueError: NO_BYTES"
+            assert marker_k not in repr(j.health())
+
+            assert len(raw_j.records) == 1
+            lvl, _msg, args, exc_info, formatted = raw_j.records[0]
+            assert lvl == logging.ERROR
+            assert args == ("<invalid>", "NO_BYTES", "ValueError")
+            assert exc_info is None
+            assert (
+                formatted
+                == "journal append_outcome failed: kind=<invalid> outcome=NO_BYTES err=ValueError"
+            )
+            j_recs = [r for r in caplog.records if r.name == "stock_agent.journal"]
+            assert len(j_recs) == 1
+            if j_recs[0].args:
+                assert j_recs[0].args == ("<invalid>", "NO_BYTES", "ValueError")
+            assert j_recs[0].exc_info is None
+            for rec in caplog.records:
+                assert marker_k not in rec.getMessage()
+                assert marker_k not in repr(rec.args)
+
+    # Next plain append gets the unburned seq (2)
+    assert j.append("after", n=2) == 2
+
+    # Durable case: _DurableK("x") is NOT in _DURABLE_KINDS by str equality/hash, but str(kind) == "order"
+    dk = _DurableK("x")
+    assert dk not in journal_mod._DURABLE_KINDS
+    j_dur = Journal(tmp_path / "j8_4b_durable", clock=lambda: fixed_now, fsync_all=False)
+    fsync_fds: list[int] = []
+    real_fsync = journal_mod.os.fsync
+    monkeypatch.setattr(
+        journal_mod.os,
+        "fsync",
+        lambda fd: fsync_fds.append(fd) or real_fsync(fd),
+    )
+    out_dur = j_dur.append_outcome(dk, symbol="AAPL")
+    assert out_dur == JournalAppendOutcome(JournalAppendStatus.ACK, 1)
+    assert len(fsync_fds) == 1
+    written_recs = list(j_dur.read())
+    assert len(written_recs) == 1 and written_recs[0]["kind"] == "order"
+
+
+def test_j8_5_injected_alert_property_raising_guarded_and_cancel_propagates(
+    tmp_path, monkeypatch, caplog
+):
+    """J8-5 (1a4ef9aa lines 77-83):
+    Full tick with both journal legs confirmed and an injected sink whose .alert property raises
+    RuntimeError carrying a synthetic marker:
+    - Tick returns normally; bound_published and bound_latched stay False; no launch; zero _report_exception.
+    - Strictly one scheduler WARNING with args (ep_window, 'alert', 'RuntimeError') and no exc_info.
+    - Protection advances; marker absent from logs, journal file, and health; next tick looks up
+      the property again (count == 2).
+    - Property raising asyncio.CancelledError propagates out of the tick."""
+    import logging
+
+    marker_a = "SYNTHETIC" + "_MARKER_ALERT"
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = [True]
+        news_runs: list[datetime] = []
+        prot = [0]
+        sched, _ = _make_r565_scheduler(
+            tmp_path / "j8_5",
+            monkeypatch,
+            clock,
+            busy_ref=busy,
+            news_runs=news_runs,
+            protection_counter=prot,
+        )
+        reported: list[object] = []
+        monkeypatch.setattr(
+            sched,
+            "_report_exception",
+            lambda *a, **kw: asyncio.sleep(0, result=reported.append(a)),
+        )
+
+        lookup_count = 0
+
+        class _RaisingAlertSink:
+            @property
+            def alert(self):
+                nonlocal lookup_count
+                lookup_count += 1
+                raise RuntimeError(marker_a)
+
+        class _CancelAlertSink:
+            @property
+            def alert(self):
+                raise asyncio.CancelledError()
+
+        sched.alerts = _RaisingAlertSink()
+
+        with _RawRecordCaptureHandler("stock_agent.scheduler", logging.WARNING) as raw_sched:
+            try:
+                await _step_scheduler_tick(sched, clock)
+                ep_window = sched._news_deferral.first_window
+                await clock.advance(1500)
+                busy[0] = False
+
+                caplog.clear()
+                raw_sched.clear()
+                p0 = prot[0]
+                await _step_scheduler_tick(sched, clock)
+                assert prot[0] == p0 + 1
+                assert lookup_count == 1
+                assert sched._news_deferral.decision_state is sched_mod._DeferralLegState.CONFIRMED
+                assert sched._news_deferral.deferral_state is sched_mod._DeferralLegState.CONFIRMED
+                assert sched._news_deferral.bound_published is False
+                assert sched._news_deferral.bound_latched is False
+                assert news_runs == []
+                assert reported == []
+
+                assert len(raw_sched.records) == 1
+                lvl, _msg, args, exc_info, formatted = raw_sched.records[0]
+                assert lvl == logging.WARNING
+                assert args == (ep_window, "alert", "RuntimeError")
+                assert exc_info is None
+                assert (
+                    formatted
+                    == f"live_news deferral leg unconfirmed: window={ep_window} leg=alert err=RuntimeError"
+                )
+                sched_warns = [
+                    r
+                    for r in caplog.records
+                    if r.name == "stock_agent.scheduler" and r.levelno >= logging.WARNING
+                ]
+                assert len(sched_warns) == 1
+                if sched_warns[0].args:
+                    assert sched_warns[0].args == (ep_window, "alert", "RuntimeError")
+                assert sched_warns[0].exc_info is None
+
+                # Next tick looks up the property again (count == 2) and protection advances
+                await clock.advance(30)
+                p1 = prot[0]
+                await _step_scheduler_tick(sched, clock)
+                assert prot[0] == p1 + 1
+                assert lookup_count == 2
+                assert sched._news_deferral.bound_published is False
+                assert sched._news_deferral.bound_latched is False
+                assert news_runs == []
+                assert reported == []
+
+                for rec in caplog.records:
+                    assert marker_a not in rec.getMessage()
+                    assert marker_a not in repr(rec.args)
+                for p in sched.journal.files():
+                    assert marker_a not in p.read_text(encoding="utf-8")
+                assert marker_a not in repr(sched.journal.health())
+
+                # Cancellation propagates out of the tick
+                sched.alerts = _CancelAlertSink()
+                await clock.advance(30)
+                with pytest.raises(asyncio.CancelledError):
+                    await _step_scheduler_tick(sched, clock)
+            finally:
+                sched.ledger.store.close()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_run())
+
+
+def test_ng1_parse_verified_deferral_detail_direct_unit():
+    """NG-1 (1a4ef9aa lines 98-101; 12c2a881 line 8): direct unit test of
+    _parse_verified_deferral_detail over BLOB bytes, 1e999, NaN/Infinity tokens, duplicate
+    reason, duplicate deferred_s, and canonical text."""
+    fn = rs_mod._parse_verified_deferral_detail
+
+    assert fn(b'{"reason":"deferral_bound_exceeded","deferred_s":1500.0}') is None
+    assert fn('{"reason":"deferral_bound_exceeded","deferred_s":1e999}') is None
+    assert fn('{"reason":"deferral_bound_exceeded","deferred_s":NaN}') is None
+    assert fn('{"reason":"deferral_bound_exceeded","deferred_s":Infinity}') is None
+    assert fn('{"reason":"deferral_bound_exceeded","deferred_s":-Infinity}') is None
+    assert (
+        fn('{"reason":"other","reason":"deferral_bound_exceeded","deferred_s":1500.0}')
+        is None
+    )
+    assert (
+        fn(
+            '{"reason":"deferral_bound_exceeded","reason":"deferral_bound_exceeded","deferred_s":1500.0}'
+        )
+        is None
+    )
+    assert (
+        fn('{"reason":"deferral_bound_exceeded","deferred_s":10.0,"deferred_s":1500.0}')
+        is None
+    )
+    assert (
+        fn('{"reason":"deferral_bound_exceeded","deferred_s":1500.0,"deferred_s":1500.0}')
+        is None
+    )
+
+    canonical = fn('{"reason":"deferral_bound_exceeded","deferred_s":1500.0}')
+    assert canonical == ({"reason": "deferral_bound_exceeded", "deferred_s": 1500.0}, 1500.0)
+    assert canonical is not None and type(canonical[1]) is float

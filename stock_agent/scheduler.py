@@ -135,11 +135,11 @@ class _NewsDeferral:
 def _same_finite_bound(val: object, expected: float) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return False
-    try:
-        fval = float(val)
-    except OverflowError:
+    if not (math.isfinite(expected) and expected >= 0.0):
         return False
-    return math.isfinite(fval) and fval >= 0.0 and fval == expected
+    if isinstance(val, float):
+        return math.isfinite(val) and val >= 0.0 and val == expected
+    return val >= 0 and val == expected
 
 
 def _matches_deferral_decision_record(rec: object, ep_window: str, persisted_s: float) -> bool:
@@ -1091,11 +1091,11 @@ class StockAgentScheduler:
             self._schedule_research_catchup(now_et)
         except (ValueError, StateUnavailable, sqlite3.Error) as exc:
             await self._report_exception("Research catch-up", exc)
+        if self._news_deferral is not None and self._news_deferral.day_key != day_key:
+            self._news_deferral = None
         if self._is_market_open(now_et):
             if self._shutdown:
                 return
-            if self._news_deferral is not None and self._news_deferral.day_key != day_key:
-                self._news_deferral = None
             self._schedule_market_move_sample(now_et)
             if self.research is not None:
                 slot = str(int(now_et.timestamp()) // NEWS_SECONDS)
@@ -1111,8 +1111,6 @@ class StockAgentScheduler:
             self._drive_options_rescans(now_et)
             if self.options is not None:
                 await self._drive_options_monitor(now_et)
-        else:
-            self._news_deferral = None
 
         # Re-read the clock after the protection lane and schedule by actual session.
         now_et = _now_et()
@@ -1438,7 +1436,14 @@ class StockAgentScheduler:
         return JobOutcome(JobStatus.FAILED if missing else JobStatus.DONE,
                           detail={"shadow_rows": report.shadow_rows, "warnings": missing})
 
-    def _has_matching_deferral_journal_leg(self, leg: str, ep_window: str, persisted_s: float) -> bool:
+    def _has_matching_deferral_journal_leg(
+        self,
+        leg: str,
+        ep_window: str,
+        persisted_s: float,
+        *,
+        warn_on_error: bool = True,
+    ) -> bool:
         matcher = (
             _matches_deferral_decision_record
             if leg == "decision"
@@ -1449,12 +1454,13 @@ class StockAgentScheduler:
                 if matcher(rec, ep_window, persisted_s):
                     return True
         except Exception as exc:
-            logger.warning(
-                "live_news deferral journal read failed: window=%s leg=%s err=%s",
-                ep_window,
-                leg,
-                type(exc).__name__,
-            )
+            if warn_on_error:
+                logger.warning(
+                    "live_news deferral journal read failed: window=%s leg=%s err=%s",
+                    ep_window,
+                    leg,
+                    type(exc).__name__,
+                )
         return False
 
     def _confirm_deferral_journal_leg(self, ep: _NewsDeferral, leg: str) -> bool:
@@ -1466,7 +1472,12 @@ class StockAgentScheduler:
         persisted_s = ep.persisted_deferred_s
         if persisted_s is None:
             return False
-        if self._has_matching_deferral_journal_leg(leg, ep_window, persisted_s):
+        if self._has_matching_deferral_journal_leg(
+            leg,
+            ep_window,
+            persisted_s,
+            warn_on_error=state is not _DeferralLegState.UNKNOWN,
+        ):
             if is_decision:
                 ep.decision_state = _DeferralLegState.CONFIRMED
             else:
@@ -1587,15 +1598,15 @@ class StockAgentScheduler:
                 "alert",
             )
             return False
-        alert_fn = getattr(svc, "alert", None)
-        if not callable(alert_fn):
-            logger.warning(
-                "live_news deferral leg unconfirmed: window=%s leg=%s",
-                ep_window,
-                "alert",
-            )
-            return False
         try:
+            alert_fn = getattr(svc, "alert", None)
+            if not callable(alert_fn):
+                logger.warning(
+                    "live_news deferral leg unconfirmed: window=%s leg=%s",
+                    ep_window,
+                    "alert",
+                )
+                return False
             result = alert_fn("warning", title, body, key=exact_key)
             if inspect.isawaitable(result):
                 async with asyncio.timeout(2):
