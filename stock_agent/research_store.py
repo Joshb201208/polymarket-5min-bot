@@ -231,6 +231,47 @@ def _run_isolated_tx(
     return _IsolatedTxResult("committed", value=expected[0] if isinstance(expected, tuple) else expected)
 
 
+class _VerifiedJsonObject(dict):
+    pairs: list[tuple[str, object]]
+
+
+def _parse_verified_deferral_detail(raw: object) -> tuple[dict[str, object], float] | None:
+    if not isinstance(raw, str):
+        return None
+
+    def _pairs_hook(pairs: list[tuple[str, object]]) -> _VerifiedJsonObject:
+        obj = _VerifiedJsonObject()
+        obj.pairs = pairs
+        for key, value in pairs:
+            obj[key] = value
+        return obj
+
+    def _reject_constant(_const: str) -> object:
+        raise ValueError("non-finite json constant")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_pairs_hook, parse_constant=_reject_constant)
+    except ValueError:
+        return None
+    if not isinstance(parsed, _VerifiedJsonObject):
+        return None
+    if len(parsed.pairs) != 2 or {k for k, _ in parsed.pairs} != {"reason", "deferred_s"}:
+        return None
+    if parsed.get("reason") != "deferral_bound_exceeded":
+        return None
+    bound_val = parsed.get("deferred_s")
+    if isinstance(bound_val, bool) or not isinstance(bound_val, (int, float)):
+        return None
+    try:
+        fval = float(bound_val)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval) or fval < 0:
+        return None
+    clean_fval = 0.0 if fval == 0.0 else fval
+    return ({"reason": "deferral_bound_exceeded", "deferred_s": clean_fval}, clean_fval)
+
+
 def _record_news_deferral_bound_verified(
     store: StateStore,
     window_key: str,
@@ -246,7 +287,8 @@ def _record_news_deferral_bound_verified(
     ):
         raise StateUnavailable("invalid deferral bound")
     now_iso = now.isoformat()
-    expected_detail = {"reason": "deferral_bound_exceeded", "deferred_s": float(deferred_s)}
+    clean_input = 0.0 if float(deferred_s) == 0.0 else float(deferred_s)
+    expected_detail = {"reason": "deferral_bound_exceeded", "deferred_s": clean_input}
     detail_json = json.dumps(expected_detail, default=str)
 
     def mutator(conn: sqlite3.Connection) -> tuple[str, bool]:
@@ -266,7 +308,8 @@ def _record_news_deferral_bound_verified(
                    eligible_retry_at=NULL,
                    detail_json=excluded.detail_json
                WHERE CASE
-                   WHEN job_runs.status = 'failed'
+                   WHEN typeof(job_runs.status) = 'text'
+                    AND job_runs.status = 'failed'
                     AND typeof(job_runs.attempts) = 'integer'
                     AND job_runs.attempts >= 1
                     AND typeof(job_runs.started_at) = 'text'
@@ -274,13 +317,24 @@ def _record_news_deferral_bound_verified(
                     AND typeof(job_runs.finished_at) = 'text'
                     AND length(job_runs.finished_at) > 0
                     AND job_runs.eligible_retry_at IS NULL
+                    AND typeof(job_runs.detail_json) = 'text'
                     AND json_valid(job_runs.detail_json) = 1
-                    AND json_type(job_runs.detail_json) = 'object'
-                    AND json_type(job_runs.detail_json, '$.reason') = 'text'
-                    AND json_extract(job_runs.detail_json, '$.reason') IS 'deferral_bound_exceeded'
-                    AND json_type(job_runs.detail_json, '$.deferred_s') IN ('integer', 'real')
-                    AND json_extract(job_runs.detail_json, '$.deferred_s') >= 0
-                   THEN 1
+                   THEN CASE
+                       WHEN json_type(job_runs.detail_json) = 'object'
+                        AND (SELECT COUNT(*) FROM json_each(job_runs.detail_json)) = 2
+                        AND (
+                            SELECT COUNT(DISTINCT key)
+                            FROM json_each(job_runs.detail_json)
+                            WHERE key IN ('reason', 'deferred_s')
+                        ) = 2
+                        AND json_type(job_runs.detail_json, '$.reason') = 'text'
+                        AND json_extract(job_runs.detail_json, '$.reason') IS 'deferral_bound_exceeded'
+                        AND json_type(job_runs.detail_json, '$.deferred_s') IN ('integer', 'real')
+                        AND json_extract(job_runs.detail_json, '$.deferred_s') >= 0
+                        AND json_extract(job_runs.detail_json, '$.deferred_s') < 9e999
+                       THEN 1
+                       ELSE 0
+                   END
                    ELSE 0
                END = 0""",
             (window_key, now_iso, now_iso, detail_json),
@@ -289,11 +343,41 @@ def _record_news_deferral_bound_verified(
 
     def verify(ro: sqlite3.Connection, expected: tuple[str, bool]) -> tuple[bool, bool, float] | None:
         row = ro.execute(
-            """SELECT status, attempts, started_at, finished_at, eligible_retry_at, detail_json
+            """SELECT status, attempts, started_at, finished_at, eligible_retry_at, detail_json,
+                      CASE
+                          WHEN typeof(job_runs.status) = 'text'
+                           AND job_runs.status = 'failed'
+                           AND typeof(job_runs.attempts) = 'integer'
+                           AND job_runs.attempts >= 1
+                           AND typeof(job_runs.started_at) = 'text'
+                           AND length(job_runs.started_at) > 0
+                           AND typeof(job_runs.finished_at) = 'text'
+                           AND length(job_runs.finished_at) > 0
+                           AND job_runs.eligible_retry_at IS NULL
+                           AND typeof(job_runs.detail_json) = 'text'
+                           AND json_valid(job_runs.detail_json) = 1
+                          THEN CASE
+                              WHEN json_type(job_runs.detail_json) = 'object'
+                               AND (SELECT COUNT(*) FROM json_each(job_runs.detail_json)) = 2
+                               AND (
+                                   SELECT COUNT(DISTINCT key)
+                                   FROM json_each(job_runs.detail_json)
+                                   WHERE key IN ('reason', 'deferred_s')
+                               ) = 2
+                               AND json_type(job_runs.detail_json, '$.reason') = 'text'
+                               AND json_extract(job_runs.detail_json, '$.reason') IS 'deferral_bound_exceeded'
+                               AND json_type(job_runs.detail_json, '$.deferred_s') IN ('integer', 'real')
+                               AND json_extract(job_runs.detail_json, '$.deferred_s') >= 0
+                               AND json_extract(job_runs.detail_json, '$.deferred_s') < 9e999
+                              THEN 1
+                              ELSE 0
+                          END
+                          ELSE 0
+                      END AS sql_complete
                FROM job_runs WHERE job='live_news_deferral' AND window_key=?""",
             (window_key,),
         ).fetchone()
-        if row is None:
+        if row is None or row["sql_complete"] != 1:
             return None
         attempts_val = row["attempts"]
         if (
@@ -306,27 +390,15 @@ def _record_news_deferral_bound_verified(
             or not isinstance(row["finished_at"], str)
             or not row["finished_at"]
             or row["eligible_retry_at"] is not None
-            or not isinstance(row["detail_json"], str)
         ):
             return None
-        try:
-            parsed = json.loads(row["detail_json"])
-        except ValueError:
+        detail_ok = _parse_verified_deferral_detail(row["detail_json"])
+        if detail_ok is None:
             return None
-        if not isinstance(parsed, dict):
+        canonical_parsed, bound_float = detail_ok
+        if expected[1] and canonical_parsed != expected_detail:
             return None
-        bound_val = parsed.get("deferred_s")
-        if (
-            parsed.get("reason") != "deferral_bound_exceeded"
-            or isinstance(bound_val, bool)
-            or not isinstance(bound_val, (int, float))
-            or not math.isfinite(bound_val)
-            or bound_val < 0
-        ):
-            return None
-        if expected[1] and parsed != expected_detail:
-            return None
-        return (True, bool(expected[1]), float(bound_val))
+        return (True, bool(expected[1]), bound_float)
 
     res = _run_isolated_tx(store, mutator, verify, verify_always=True)
     if res.status == "committed" and isinstance(res.value, tuple):

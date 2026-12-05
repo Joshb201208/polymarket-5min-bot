@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from stock_agent.fundamentals_service import UNIVERSE_CATALOGUE, FundamentalsSer
 from stock_agent.heartbeat import HeartbeatClient
 from stock_agent.health import ProviderHealthRegistry
 from stock_agent.http_safety import DataHttpClient
+from stock_agent.journal import JournalAppendStatus
 from stock_agent.ledger import JobStatus, NewIntent, filled_thesis_grade
 from stock_agent.llm_client import LLMClient
 from stock_agent.market_calendar import GateDecision, MarketCalendar, MarketSource, MarketStatus, Session
@@ -48,7 +50,6 @@ from stock_agent.research_sources import ResearchSources
 from stock_agent.research_store import (
     ResearchStore,
     _record_news_deferral_bound_verified,
-    record_news_deferral_bound,
     week_key,
 )
 from stock_agent.risk_manager import (
@@ -107,7 +108,11 @@ class _PrescanLaunch:
     deadline: tuple[float, datetime]
 
 
-_ORIG_RECORD_NEWS_DEFERRAL_BOUND = record_news_deferral_bound
+class _DeferralLegState(str, Enum):
+    PENDING = "PENDING"
+    NO_BYTES = "NO_BYTES"
+    UNKNOWN = "UNKNOWN"
+    CONFIRMED = "CONFIRMED"
 
 
 @dataclass
@@ -116,9 +121,60 @@ class _NewsDeferral:
     first_window: str
     started_mono: float
     started_at: datetime
-    bound_latched: bool = False
-    bound_journaled: bool = False
+    persisted_deferred_s: float | None = None
+    decision_state: _DeferralLegState = _DeferralLegState.PENDING
+    decision_seq: int | None = None
+    decision_warned: bool = False
+    deferral_state: _DeferralLegState = _DeferralLegState.PENDING
+    deferral_seq: int | None = None
+    deferral_warned: bool = False
     bound_published: bool = False
+    bound_latched: bool = False
+
+
+def _same_finite_bound(val: object, expected: float) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        fval = float(val)
+    except OverflowError:
+        return False
+    return math.isfinite(fval) and fval >= 0.0 and fval == expected
+
+
+def _matches_deferral_decision_record(rec: object, ep_window: str, persisted_s: float) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if (
+        rec.get("kind") != "decision"
+        or rec.get("event") != "job_finished"
+        or rec.get("job") != "live_news_deferral"
+        or rec.get("window_key") != ep_window
+        or rec.get("status") != JobStatus.FAILED.value
+    ):
+        return False
+    intent_ids = rec.get("intent_ids")
+    if not isinstance(intent_ids, list) or len(intent_ids) != 0:
+        return False
+    detail = rec.get("detail")
+    if not isinstance(detail, dict) or set(detail.keys()) != {"reason", "deferred_s"}:
+        return False
+    if detail.get("reason") != "deferral_bound_exceeded":
+        return False
+    return _same_finite_bound(detail.get("deferred_s"), persisted_s)
+
+
+def _matches_deferral_bound_record(rec: object, ep_window: str, persisted_s: float) -> bool:
+    if not isinstance(rec, dict) or "detail" in rec:
+        return False
+    if (
+        rec.get("kind") != "research.news_deferral"
+        or rec.get("status") != "bound_exceeded"
+        or rec.get("reason") != "deferral_bound_exceeded"
+        or rec.get("window_key") != ep_window
+    ):
+        return False
+    return _same_finite_bound(rec.get("deferred_s"), persisted_s)
 
 
 DRAWDOWN_CLOSE_CAUSES = {
@@ -1382,70 +1438,231 @@ class StockAgentScheduler:
         return JobOutcome(JobStatus.FAILED if missing else JobStatus.DONE,
                           detail={"shadow_rows": report.shadow_rows, "warnings": missing})
 
-    async def _maybe_record_news_deferral_bound(self, deferred_s: float) -> bool:
-        ep = self._news_deferral
-        if (
-            ep is None
-            or (ep.bound_latched and ep.bound_published)
-            or deferred_s < NEWS_MAX_DEFERRAL_SECONDS
-        ):
-            return True
-        ep_window = ep.first_window
-        persisted_deferred_s = deferred_s
+    def _has_matching_deferral_journal_leg(self, leg: str, ep_window: str, persisted_s: float) -> bool:
+        matcher = (
+            _matches_deferral_decision_record
+            if leg == "decision"
+            else _matches_deferral_bound_record
+        )
         try:
-            if record_news_deferral_bound is _ORIG_RECORD_NEWS_DEFERRAL_BOUND:
-                committed, _newly_transitioned, persisted_deferred_s = _record_news_deferral_bound_verified(
-                    self.ledger.store,
-                    ep_window,
-                    now=self.ledger.now(),
-                    deferred_s=deferred_s,
-                )
-            else:
-                committed, _newly_transitioned = record_news_deferral_bound(
-                    self.ledger.store,
-                    ep_window,
-                    now=self.ledger.now(),
-                    deferred_s=deferred_s,
-                )
-            if not committed:
-                raise StateUnavailable("deferral bound persistence unconfirmed")
-        except (ValueError, OSError, StateUnavailable, sqlite3.Error) as exc:
-            if isinstance(exc, OSError) and not isinstance(exc, StateUnavailable):
-                exc = StateUnavailable("state database file unavailable")
+            for rec in self.journal.read(kinds={leg}):
+                if matcher(rec, ep_window, persisted_s):
+                    return True
+        except Exception as exc:
             logger.warning(
-                "live_news_deferral persistence failed: window=%s err=%s",
+                "live_news deferral journal read failed: window=%s leg=%s err=%s",
                 ep_window,
+                leg,
                 type(exc).__name__,
             )
-            await self._report_exception("live_news_deferral", exc)
+        return False
+
+    def _confirm_deferral_journal_leg(self, ep: _NewsDeferral, leg: str) -> bool:
+        is_decision = leg == "decision"
+        state = ep.decision_state if is_decision else ep.deferral_state
+        if state is _DeferralLegState.CONFIRMED:
+            return True
+        ep_window = ep.first_window
+        persisted_s = ep.persisted_deferred_s
+        if persisted_s is None:
             return False
-        detail = {"reason": "deferral_bound_exceeded", "deferred_s": persisted_deferred_s}
-        if not ep.bound_journaled:
-            ep.bound_journaled = True
-            self.journal.append(
+        if self._has_matching_deferral_journal_leg(leg, ep_window, persisted_s):
+            if is_decision:
+                ep.decision_state = _DeferralLegState.CONFIRMED
+            else:
+                ep.deferral_state = _DeferralLegState.CONFIRMED
+            return True
+        if state is _DeferralLegState.UNKNOWN:
+            return False
+        if is_decision:
+            outcome = self.journal.append_outcome(
                 "decision",
                 event="job_finished",
                 job="live_news_deferral",
                 window_key=ep_window,
                 status=JobStatus.FAILED.value,
                 intent_ids=[],
-                detail=detail,
+                detail={"reason": "deferral_bound_exceeded", "deferred_s": persisted_s},
             )
-            self.journal.append(
+        else:
+            outcome = self.journal.append_outcome(
                 "research.news_deferral",
                 status="bound_exceeded",
                 reason="deferral_bound_exceeded",
                 window_key=ep_window,
-                deferred_s=persisted_deferred_s,
+                deferred_s=persisted_s,
             )
-        if not ep.bound_published:
-            await self._alert(
-                "warning",
-                "live_news deferral bound exceeded",
-                f"reason=deferral_bound_exceeded deferred_s={persisted_deferred_s}",
-                key=f"news-deferral-bound:{ep_window}",
+        status = outcome.status
+        seq = outcome.seq
+        if status is JournalAppendStatus.ACK:
+            if is_decision:
+                ep.decision_state = _DeferralLegState.CONFIRMED
+                ep.decision_seq = seq
+            else:
+                ep.deferral_state = _DeferralLegState.CONFIRMED
+                ep.deferral_seq = seq
+            return True
+        if status is JournalAppendStatus.NO_BYTES:
+            if is_decision:
+                ep.decision_state = _DeferralLegState.NO_BYTES
+            else:
+                ep.deferral_state = _DeferralLegState.NO_BYTES
+            logger.warning(
+                "live_news deferral journal leg retry pending: window=%s leg=%s outcome=%s",
+                ep_window,
+                leg,
+                status.value,
             )
+            return False
+        if is_decision:
+            ep.decision_state = _DeferralLegState.UNKNOWN
+            if not ep.decision_warned:
+                ep.decision_warned = True
+                logger.warning(
+                    "live_news blocked: deferral journal leg unconfirmed: window=%s leg=%s",
+                    ep_window,
+                    leg,
+                )
+        else:
+            ep.deferral_state = _DeferralLegState.UNKNOWN
+            if not ep.deferral_warned:
+                ep.deferral_warned = True
+                logger.warning(
+                    "live_news blocked: deferral journal leg unconfirmed: window=%s leg=%s",
+                    ep_window,
+                    leg,
+                )
+        return False
+
+    async def _admit_news_deferral_bound_alert(self, ep: _NewsDeferral) -> bool:
+        if ep.bound_published:
+            return True
+        ep_window = ep.first_window
+        persisted_s = ep.persisted_deferred_s
+        if persisted_s is None:
+            return False
+        exact_key = f"news-deferral-bound:{ep_window}"
+        title = "live_news deferral bound exceeded"
+        body = f"reason=deferral_bound_exceeded deferred_s={persisted_s}"
+        svc = self.alerts
+        if svc is None:
+            logger.warning(
+                "live_news deferral leg unconfirmed: window=%s leg=%s",
+                ep_window,
+                "alert",
+            )
+            return False
+        if isinstance(svc, AlertService):
+            if any(item.event.key == exact_key for item in svc.outbox):
+                ep.bound_published = True
+                return True
+            had_active_before = exact_key in svc.active_keys
+            try:
+                res = svc.alert("warning", title, body, key=exact_key)
+            except Exception as exc:
+                if any(item.event.key == exact_key for item in svc.outbox):
+                    logger.warning(
+                        "live_news deferral leg post-enqueue error: window=%s leg=%s err=%s",
+                        ep_window,
+                        "alert",
+                        type(exc).__name__,
+                    )
+                    ep.bound_published = True
+                    return True
+                if not had_active_before and exact_key in svc.active_keys:
+                    svc.active_keys.pop(exact_key, None)
+                logger.warning(
+                    "live_news deferral leg unconfirmed: window=%s leg=%s err=%s",
+                    ep_window,
+                    "alert",
+                    type(exc).__name__,
+                )
+                return False
+            if res is True or any(item.event.key == exact_key for item in svc.outbox):
+                ep.bound_published = True
+                return True
+            logger.warning(
+                "live_news deferral leg unconfirmed: window=%s leg=%s",
+                ep_window,
+                "alert",
+            )
+            return False
+        alert_fn = getattr(svc, "alert", None)
+        if not callable(alert_fn):
+            logger.warning(
+                "live_news deferral leg unconfirmed: window=%s leg=%s",
+                ep_window,
+                "alert",
+            )
+            return False
+        try:
+            result = alert_fn("warning", title, body, key=exact_key)
+            if inspect.isawaitable(result):
+                async with asyncio.timeout(2):
+                    result = await result
+                if self._shutdown:
+                    if result is True:
+                        ep.bound_published = True
+                    raise asyncio.CancelledError() from None
+        except Exception as exc:
+            logger.warning(
+                "live_news deferral leg unconfirmed: window=%s leg=%s err=%s",
+                ep_window,
+                "alert",
+                type(exc).__name__,
+            )
+            return False
+        if result is True:
             ep.bound_published = True
+            return True
+        logger.warning(
+            "live_news deferral leg unconfirmed: window=%s leg=%s",
+            ep_window,
+            "alert",
+        )
+        return False
+
+    async def _maybe_record_news_deferral_bound(self, deferred_s: float) -> bool:
+        ep = self._news_deferral
+        if ep is None:
+            return True
+        if (
+            ep.bound_latched
+            and ep.decision_state is _DeferralLegState.CONFIRMED
+            and ep.deferral_state is _DeferralLegState.CONFIRMED
+            and ep.bound_published
+        ):
+            return True
+        if ep.persisted_deferred_s is None and deferred_s < NEWS_MAX_DEFERRAL_SECONDS:
+            return True
+        ep_window = ep.first_window
+        if ep.persisted_deferred_s is None:
+            try:
+                committed, _newly_transitioned, persisted_s = _record_news_deferral_bound_verified(
+                    self.ledger.store,
+                    ep_window,
+                    now=self.ledger.now(),
+                    deferred_s=deferred_s,
+                )
+                if not committed:
+                    raise StateUnavailable("deferral bound persistence unconfirmed")
+            except (ValueError, OSError, StateUnavailable, sqlite3.Error) as exc:
+                if isinstance(exc, OSError) and not isinstance(exc, StateUnavailable):
+                    exc = StateUnavailable("state database file unavailable")
+                logger.warning(
+                    "live_news_deferral persistence failed: window=%s err=%s",
+                    ep_window,
+                    type(exc).__name__,
+                )
+                await self._report_exception("live_news_deferral", exc)
+                return False
+            ep.persisted_deferred_s = float(persisted_s)
+        if not self._confirm_deferral_journal_leg(ep, "decision"):
+            return False
+        if not self._confirm_deferral_journal_leg(ep, "research.news_deferral"):
+            return False
+        if not await self._admit_news_deferral_bound_alert(ep):
+            return False
         ep.bound_latched = True
         return True
 

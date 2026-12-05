@@ -509,13 +509,14 @@ class ResearchPipeline:
             )
         if not news_state.unresolved_journaled:
             try:
-                self.ledger.journal.append(
+                seq = self.ledger.journal.append(
                     "research.news_expiry",
                     status="warning",
                     reason=reason,
                     work_key=key,
                 )
-                news_state.unresolved_journaled = True
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    news_state.unresolved_journaled = True
             except Exception:
                 logger.warning("live_news cancel journal append failed: reason=%s", reason)
         news_state.cancel_diag_recorded = True
@@ -549,13 +550,13 @@ class ResearchPipeline:
             logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
         if news_state is None or not news_state.unresolved_journaled:
             try:
-                self.ledger.journal.append(
+                seq = self.ledger.journal.append(
                     "research.news_expiry",
                     status="warning",
                     reason=reason,
                     work_key=work_key,
                 )
-                if news_state is not None:
+                if isinstance(seq, int) and not isinstance(seq, bool) and news_state is not None:
                     news_state.unresolved_journaled = True
                     news_state.cancel_diag_recorded = True
             except Exception:
