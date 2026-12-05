@@ -6901,6 +6901,8 @@ def test_a6_alert_exception_diagnostics_never_leak_marker_title_body_or_key(
 def test_s1_awaitable_alert_timeout_2s_blocks_and_recalls(tmp_path, monkeypatch):
     """S1 (51b0e12c): awaitable alert that never resolves times out after 2s virtual time,
     leaves leg unconfirmed with no launch, and next tick re-calls it (call_count == 2)."""
+    import threading
+
     async def _run() -> None:
         loop = asyncio.get_running_loop()
         clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
@@ -6909,8 +6911,32 @@ def test_s1_awaitable_alert_timeout_2s_blocks_and_recalls(tmp_path, monkeypatch)
         sched, _ = _make_r565_scheduler(
             tmp_path / "s1", monkeypatch, clock, busy_ref=busy, news_runs=news_runs
         )
+
+        async def _await_with_real_watchdog(aw, *, limit_s: float = 5.0):
+            task = aw if isinstance(aw, asyncio.Task) else asyncio.create_task(aw)
+            watchdog_fired = False
+
+            def _expire() -> None:
+                nonlocal watchdog_fired
+                watchdog_fired = True
+                loop.call_soon_threadsafe(task.cancel)
+
+            timer = threading.Timer(limit_s, _expire)
+            timer.daemon = True
+            timer.start()
+            try:
+                result = await task
+            except asyncio.CancelledError as exc:
+                if watchdog_fired:
+                    raise AssertionError("S1 real-time watchdog expired") from exc
+                raise
+            finally:
+                timer.cancel()
+            assert watchdog_fired is False, "S1 real-time watchdog expired"
+            return result
+
         try:
-            await _step_scheduler_tick(sched, clock)
+            await _await_with_real_watchdog(_step_scheduler_tick(sched, clock))
             await clock.advance(1500)
             busy[0] = False
 
@@ -6926,20 +6952,17 @@ def test_s1_awaitable_alert_timeout_2s_blocks_and_recalls(tmp_path, monkeypatch)
 
             sched.alerts = SimpleNamespace(alert=_hang_alert)
 
-            async def _bounded_real_wait(aw, limit_s: float = 2.0):
-                loop.time = clock._orig_time
-                try:
-                    return await asyncio.wait_for(aw, timeout=limit_s)
-                finally:
-                    loop.time = clock.time
-
             for expected_calls in (1, 2):
                 entered.clear()
                 t = asyncio.create_task(_step_scheduler_tick(sched, clock))
                 try:
-                    await _bounded_real_wait(entered.wait(), limit_s=2.0)
-                    await clock.advance(2.1)
-                    await _bounded_real_wait(t, limit_s=2.0)
+                    await _await_with_real_watchdog(entered.wait())
+                    await clock.advance(1.9)
+                    for _ in range(4):
+                        await asyncio.sleep(0)
+                    assert not t.done()
+                    await clock.advance(0.2)
+                    await _await_with_real_watchdog(t)
                 finally:
                     if not t.done():
                         t.cancel()
@@ -8348,9 +8371,7 @@ def test_g1_research_leg_unknown_variants_z7_c_z7_d_and_r7_1(tmp_path, monkeypat
         asyncio.run(_run_r7_1_research_case("g1_r7_1_recover_tick3", restore_at_tick=3))
 
 
-def _make_real_market_calendar_for_j8(
-    case_dir: Path, clock: FakeLoopClock, *, stale_clock_ref: list[bool] | None = None
-):
+def _make_real_market_calendar_for_j8(case_dir: Path, clock: FakeLoopClock):
     from stock_agent.market_calendar import MarketCalendar
 
     async def _get_clock():
@@ -8363,14 +8384,9 @@ def _make_real_market_calendar_for_j8(
             <= clock.now_et
             < closes_at
         )
-        ts = (
-            clock.now_et - timedelta(seconds=90)
-            if (stale_clock_ref and stale_clock_ref[0])
-            else clock.now_et
-        )
         return SimpleNamespace(
             is_open=is_open_now,
-            timestamp=ts,
+            timestamp=clock.now_et,
             next_open=next_open,
             next_close=closes_at,
         )
@@ -8389,6 +8405,49 @@ def _make_real_market_calendar_for_j8(
         case_dir / "market_cal_cache.json",
         now=clock.now_utc,
     )
+
+
+async def _run_aged_real_cal_tick(
+    sched,
+    real_cal,
+    clock: FakeLoopClock,
+    monkeypatch,
+    *,
+    age_s: float = 90.0,
+) -> list[tuple[MarketSource, MarketStatus, float | None, bool]]:
+    orig_refresh = real_cal.refresh
+    aged_once = False
+
+    async def _aged_refresh(*a, **kw):
+        nonlocal aged_once
+        st = await orig_refresh(*a, **kw)
+        assert st.source is MarketSource.LIVE
+        assert st.status is MarketStatus.OPEN
+        if not aged_once and age_s > 0.0:
+            aged_once = True
+            clock.mono_offset += age_s
+            clock.now_et = clock.now_et + timedelta(seconds=age_s)
+        return st
+
+    gate_obs: list[tuple[MarketSource, MarketStatus, float | None, bool]] = []
+    orig_gate = sched._is_market_open
+
+    def _spy_gate(now_arg: datetime) -> bool:
+        res = orig_gate(now_arg)
+        st = real_cal.state
+        obs_age = (
+            (now_arg - st.observed_at).total_seconds()
+            if st.observed_at is not None
+            else None
+        )
+        gate_obs.append((st.source, st.status, obs_age, res))
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(real_cal, "refresh", _aged_refresh)
+        mp.setattr(sched, "_is_market_open", _spy_gate)
+        await _step_scheduler_tick(sched, clock)
+    return gate_obs
 
 
 def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_declined_schedule_and_rollover(
@@ -8429,12 +8488,9 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
             news_runs=news_runs,
             protection_counter=prot,
         )
-        stale_clock = [False]
         real_cal = None
         if use_real_stale_calendar:
-            real_cal = _make_real_market_calendar_for_j8(
-                case_dir, clock, stale_clock_ref=stale_clock
-            )
+            real_cal = _make_real_market_calendar_for_j8(case_dir, clock)
             await real_cal.refresh()
             assert real_cal.is_open(clock.now_et) is True
             sched.calendar = real_cal
@@ -8506,17 +8562,23 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
 
                 # Transient same-day non-authorizing tick
                 if use_real_stale_calendar:
-                    # Fault broker clock to return 90s-stale timestamp during open ET session AND
-                    # verify stale live observed_at (>60s) makes unpatched MarketCalendar.is_open False
+                    # Real refresh succeeds with fresh LIVE/OPEN, then virtual clock ages 90s before
+                    # scheduler re-reads _now_et() -> every in-tick gate observes stale LIVE (>60s) -> False
                     await clock.advance(90)
                     assert real_cal.state.source is MarketSource.LIVE
                     assert real_cal.is_open(clock.now_et) is False
-                    stale_clock[0] = True
                     p_tr = prot[0]
-                    await _step_scheduler_tick(sched, clock)
+                    gate_obs_a = await _run_aged_real_cal_tick(
+                        sched, real_cal, clock, monkeypatch, age_s=90.0
+                    )
                     assert prot[0] == p_tr + 1
+                    assert len(gate_obs_a) >= 1
+                    for src, st, obs_age, res in gate_obs_a:
+                        assert src is MarketSource.LIVE
+                        assert st is MarketStatus.OPEN
+                        assert obs_age is not None and obs_age > 60.0
+                        assert res is False
                     assert real_cal.is_open(clock.now_et) is False
-                    stale_clock[0] = False
                 else:
                     await clock.advance(30)
                     orig_is_open = sched._is_market_open
@@ -8537,11 +8599,20 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
                 # Restore fresh live evidence in the same ET session and run 6 recovered open ticks
                 for _ in range(6):
                     await clock.advance(30)
+                    p_rec = prot[0]
                     if real_cal is not None:
                         await real_cal.refresh()
                         assert real_cal.is_open(clock.now_et) is True
-                    p_rec = prot[0]
-                    await _step_scheduler_tick(sched, clock)
+                        rec_obs_a = await _run_aged_real_cal_tick(
+                            sched, real_cal, clock, monkeypatch, age_s=0.0
+                        )
+                        assert len(rec_obs_a) >= 1
+                        assert all(
+                            src is MarketSource.LIVE and st is MarketStatus.OPEN and res is True
+                            for src, st, _age, res in rec_obs_a
+                        )
+                    else:
+                        await _step_scheduler_tick(sched, clock)
                     assert prot[0] == p_rec + 1
                     assert sched._news_deferral is ep_ref
                     assert sched._news_deferral == ep_snap
@@ -8566,10 +8637,7 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
         sched, _ = _make_r565_scheduler(
             case_dir, monkeypatch, clock, busy_ref=busy, news_runs=news_runs
         )
-        stale_b = [False]
-        real_cal = _make_real_market_calendar_for_j8(
-            case_dir, clock, stale_clock_ref=stale_b
-        )
+        real_cal = _make_real_market_calendar_for_j8(case_dir, clock)
         await real_cal.refresh()
         sched.calendar = real_cal
 
@@ -8624,14 +8692,20 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
             assert ao_calls == ["decision"]
             assert news_runs == []
 
-            # Transient stale clock tick: NO reconcile, NO admission, NO launch, episode unchanged
+            # Transient stale LIVE tick: NO reconcile, NO admission, NO launch, episode unchanged
             events_order.clear()
             await clock.advance(90)
             assert real_cal.is_open(clock.now_et) is False
-            stale_b[0] = True
-            await _step_scheduler_tick(sched, clock)
+            gate_obs_b = await _run_aged_real_cal_tick(
+                sched, real_cal, clock, monkeypatch, age_s=90.0
+            )
+            assert len(gate_obs_b) >= 1
+            for src, st, obs_age, res in gate_obs_b:
+                assert src is MarketSource.LIVE
+                assert st is MarketStatus.OPEN
+                assert obs_age is not None and obs_age > 60.0
+                assert res is False
             assert real_cal.is_open(clock.now_et) is False
-            stale_b[0] = False
             assert events_order == []
             assert sched._news_deferral is ep_ref
             assert sched._news_deferral == ep_snap
@@ -8642,7 +8716,14 @@ def test_j8_1_same_day_non_open_preserves_episode_real_stale_calendar_recovery_d
             await clock.advance(30)
             await real_cal.refresh()
             assert real_cal.is_open(clock.now_et) is True
-            await _step_scheduler_tick(sched, clock)
+            rec_obs_b = await _run_aged_real_cal_tick(
+                sched, real_cal, clock, monkeypatch, age_s=0.0
+            )
+            assert len(rec_obs_b) >= 1
+            assert all(
+                src is MarketSource.LIVE and st is MarketStatus.OPEN and res is True
+                for src, st, _age, res in rec_obs_b
+            )
 
             assert sched._news_deferral is None
             assert ao_calls == ["decision", "research.news_deferral"]
@@ -9221,7 +9302,7 @@ def test_j8_4a_append_outcome_finally_close_semantics_and_ast(tmp_path, monkeypa
         if acquired:
             j._lock.release()
 
-    # (v) AST check: append_outcome has an ast.Try whose finalbody calls os.close
+    # (v) AST check: append_outcome has an ast.Try whose body calls os.open and finalbody calls os.close
     mod_tree = ast.parse(Path(inspect.getsourcefile(Journal)).read_text(encoding="utf-8"))
     ao_fn = None
     for node in ast.walk(mod_tree):
@@ -9230,23 +9311,197 @@ def test_j8_4a_append_outcome_finally_close_semantics_and_ast(tmp_path, monkeypa
             break
     assert ao_fn is not None
 
-    def _calls_os_close(stmts: list[ast.stmt]) -> bool:
+    def _calls_os_attr(stmts: list[ast.stmt], attr_name: str) -> bool:
         mod_tmp = ast.Module(body=stmts, type_ignores=[])
         for sub in ast.walk(mod_tmp):
             if (
                 isinstance(sub, ast.Call)
                 and isinstance(sub.func, ast.Attribute)
-                and sub.func.attr == "close"
+                and sub.func.attr == attr_name
                 and isinstance(sub.func.value, ast.Name)
                 and sub.func.value.id == "os"
             ):
                 return True
         return False
 
+    def _calls_os_close(stmts: list[ast.stmt]) -> bool:
+        return _calls_os_attr(stmts, "close")
+
     assert any(
-        isinstance(sub, ast.Try) and sub.finalbody and _calls_os_close(sub.finalbody)
+        isinstance(sub, ast.Try)
+        and _calls_os_attr(sub.body, "open")
+        and sub.finalbody
+        and _calls_os_close(sub.finalbody)
         for sub in ast.walk(ao_fn)
-    ), "append_outcome must close fd inside a real try...finally finalbody"
+    ), "append_outcome must place os.open inside the body of the same try...finally whose finalbody calls os.close"
+
+
+def test_j8_4a_ai_post_open_pre_write_line_interrupt_closes_fd(tmp_path, monkeypatch):
+    """A3 / (A-i) (Test 7839e4b2 lines 19-25, Security f068ae7a line 87, Risk 06d3d79a line 11):
+    Line-event KeyboardInterrupt injection across every non-NOP line event in Journal.append_outcome
+    from frame.f_locals.get('fd') is not None up to the first call of os.write:
+    - Non-vacuity: >= 1 injection point, covering every non-NOP statement line between fd binding and os.write.
+    - At every point on a fresh Journal: KeyboardInterrupt propagates, os.fstat(fd) raises EBADF,
+      journal._lock.acquire(blocking=False) is True, and the target file holds 0 bytes."""
+    import dis
+    import errno
+    import inspect
+    import os
+    import sys
+    import stock_agent.journal as journal_mod
+
+    ao_code = Journal.append_outcome.__code__
+    instructions = list(dis.get_instructions(ao_code))
+    op_by_offset = {ins.offset: ins.opname for ins in instructions}
+
+    src_path = Path(inspect.getsourcefile(Journal))
+    mod_tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    ao_fn = next(
+        node
+        for node in ast.walk(mod_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "append_outcome"
+    )
+    open_line = next(
+        sub.lineno
+        for sub in ast.walk(ao_fn)
+        if isinstance(sub, ast.Call)
+        and isinstance(sub.func, ast.Attribute)
+        and sub.func.attr == "open"
+        and isinstance(sub.func.value, ast.Name)
+        and sub.func.value.id == "os"
+    )
+    write_line = next(
+        sub.lineno
+        for sub in ast.walk(ao_fn)
+        if isinstance(sub, ast.Call)
+        and isinstance(sub.func, ast.Attribute)
+        and sub.func.attr == "write"
+        and isinstance(sub.func.value, ast.Name)
+        and sub.func.value.id == "os"
+    )
+    cur_lineno: int | None = None
+    non_nop_by_line: dict[int, bool] = {}
+    for ins in instructions:
+        if ins.starts_line is not None:
+            cur_lineno = ins.starts_line
+        if cur_lineno is not None and open_line < cur_lineno <= write_line:
+            non_nop_by_line.setdefault(cur_lineno, False)
+            if ins.opname != "NOP":
+                non_nop_by_line[cur_lineno] = True
+    expected_non_nop_lines = {ln for ln, has_non_nop in non_nop_by_line.items() if has_non_nop}
+    assert len(expected_non_nop_lines) >= 1
+
+    fixed_now = datetime(2026, 11, 27, 15, 0, tzinfo=UTC)
+    real_open = journal_mod.os.open
+    real_write = journal_mod.os.write
+    real_close = journal_mod.os.close
+
+    # Discovery pass to enumerate every eligible non-NOP line event k = 0 .. N-1
+    discovered_lines: list[int] = []
+    disc_write_entered = False
+    disc_j = Journal(tmp_path / "ai_discover", clock=lambda: fixed_now)
+
+    def _disc_write(fd: int, buf: bytes | memoryview) -> int:
+        nonlocal disc_write_entered
+        disc_write_entered = True
+        return real_write(fd, buf)
+
+    def _disc_trace(frame, event, arg):
+        if frame.f_code is not ao_code:
+            return None
+        frame.f_trace_opcodes = False
+        if (
+            event == "line"
+            and not disc_write_entered
+            and frame.f_locals.get("fd") is not None
+            and op_by_offset.get(frame.f_lasti) != "NOP"
+        ):
+            discovered_lines.append(frame.f_lineno)
+        return _disc_trace
+
+    prev_trace = sys.gettrace()
+    with monkeypatch.context() as mp:
+        mp.setattr(journal_mod.os, "write", _disc_write)
+        sys.settrace(_disc_trace)
+        try:
+            disc_j.append_outcome("decision", probe="discover")
+        finally:
+            sys.settrace(prev_trace)
+
+    assert len(discovered_lines) >= 1
+    assert set(discovered_lines) == expected_non_nop_lines
+
+    for k, expected_lineno in enumerate(discovered_lines):
+        j_k = Journal(tmp_path / f"ai_k_{k}", clock=lambda: fixed_now)
+        opened_fds: list[int] = []
+        write_entered = False
+        seen_idx = 0
+        injected_lineno: int | None = None
+
+        def _spy_open(path_arg, flags, mode=0o777):
+            fd_val = real_open(path_arg, flags, mode)
+            opened_fds.append(fd_val)
+            return fd_val
+
+        def _spy_write(fd_arg: int, buf: bytes | memoryview) -> int:
+            nonlocal write_entered
+            write_entered = True
+            return real_write(fd_arg, buf)
+
+        def _inject_trace(frame, event, arg):
+            nonlocal seen_idx, injected_lineno
+            if frame.f_code is not ao_code:
+                return None
+            frame.f_trace_opcodes = False
+            if (
+                event == "line"
+                and not write_entered
+                and frame.f_locals.get("fd") is not None
+                and op_by_offset.get(frame.f_lasti) != "NOP"
+            ):
+                cur_idx = seen_idx
+                seen_idx += 1
+                if cur_idx == k:
+                    injected_lineno = frame.f_lineno
+                    raise KeyboardInterrupt(f"ai_inject_{k}")
+            return _inject_trace
+
+        fstat_errno: int | None = None
+        try:
+            prev_t = sys.gettrace()
+            with monkeypatch.context() as mp:
+                mp.setattr(journal_mod.os, "open", _spy_open)
+                mp.setattr(journal_mod.os, "write", _spy_write)
+                sys.settrace(_inject_trace)
+                try:
+                    with pytest.raises(KeyboardInterrupt):
+                        j_k.append_outcome("decision", probe=f"k_{k}")
+                finally:
+                    sys.settrace(prev_t)
+
+            assert injected_lineno == expected_lineno
+            assert len(opened_fds) == 1
+            try:
+                os.fstat(opened_fds[0])
+            except OSError as exc:
+                fstat_errno = exc.errno
+            assert fstat_errno == errno.EBADF, (
+                f"fd leaked open at k={k} line={injected_lineno}"
+            )
+            acquired = j_k._lock.acquire(blocking=False)
+            try:
+                assert acquired is True
+            finally:
+                if acquired:
+                    j_k._lock.release()
+            target_path = j_k.path_for(fixed_now)
+            assert not target_path.exists() or target_path.stat().st_size == 0
+        finally:
+            for fd_rem in opened_fds:
+                try:
+                    real_close(fd_rem)
+                except OSError:
+                    pass
 
 
 def test_j8_4b_append_outcome_kind_str_guard_sanitization_and_durable_fsync(

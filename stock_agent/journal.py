@@ -267,12 +267,13 @@ class Journal:
                 line = json.dumps(rec, default=_default, ensure_ascii=False, separators=(",", ":")) + "\n"
                 path = self.path_for(now)
                 data = line.encode("utf-8")
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                outcome_status = JournalAppendStatus.UNKNOWN
+                fd: int | None = None
                 in_flight = False
                 try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                     written = 0
                     while written < len(data):
+                        outcome_status = JournalAppendStatus.UNKNOWN
                         try:
                             n = os.write(fd, data[written:])
                         except OSError as write_err:
@@ -292,12 +293,13 @@ class Journal:
                     in_flight = True
                     raise
                 finally:
-                    try:
-                        os.close(fd)
-                    except Exception:
-                        outcome_status = JournalAppendStatus.UNKNOWN
-                        if not in_flight:
-                            raise
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except Exception:
+                            outcome_status = JournalAppendStatus.UNKNOWN
+                            if not in_flight:
+                                raise
                 self._seq = reserved_seq
                 outcome_status = JournalAppendStatus.UNKNOWN
                 self._maybe_compress(now)
