@@ -159,6 +159,8 @@ class _NewsRunState:
     swallowed_or_replaced: bool = False
     force_cancel: bool = False
     cancel_diag_recorded: bool = False
+    unresolved_logged: bool = False
+    unresolved_journaled: bool = False
     timer_b: _NewsWorkTimer | None = None
     task: asyncio.Task[Any] | None = None
     pre_cancels: int = 0
@@ -478,27 +480,45 @@ class ResearchPipeline:
             news_state.swallowed_or_replaced = True
             raise _NewsInterrupted
 
-    def _record_cancel_unresolved_sync(self, news_state: _NewsRunState) -> None:
-        if news_state.cancel_diag_recorded:
-            return
-        key = news_state.active_key()
+    def _news_cancel_requested(self, news_state: _NewsRunState | None) -> bool:
+        if news_state is None:
+            return self._is_shutting_down()
+        task = news_state.task
+        return (
+            news_state.force_cancel
+            or self._is_shutting_down()
+            or (task is not None and task.cancelling() > 0)
+        )
+
+    def _record_cancel_unresolved_sync(
+        self,
+        news_state: _NewsRunState,
+        *,
+        reason: str = "work_time_budget_unresolved",
+        work_key: str | None = None,
+    ) -> None:
+        key = work_key if work_key is not None else news_state.active_key()
         if key is None:
             return
-        news_state.cancel_diag_recorded = True
-        logger.warning(
-            "live_news cancelled with active claim: reason=%s work_key=%s",
-            "work_time_budget_unresolved",
-            key,
-        )
-        try:
-            self.ledger.journal.append(
-                "research.news_expiry",
-                status="warning",
-                reason="work_time_budget_unresolved",
-                work_key=key,
+        if not news_state.unresolved_logged:
+            news_state.unresolved_logged = True
+            logger.warning(
+                "live_news cancelled with active claim: reason=%s work_key=%s",
+                reason,
+                key,
             )
-        except Exception:
-            logger.warning("live_news cancel journal append failed: reason=%s", "work_time_budget_unresolved")
+        if not news_state.unresolved_journaled:
+            try:
+                self.ledger.journal.append(
+                    "research.news_expiry",
+                    status="warning",
+                    reason=reason,
+                    work_key=key,
+                )
+                news_state.unresolved_journaled = True
+            except Exception:
+                logger.warning("live_news cancel journal append failed: reason=%s", reason)
+        news_state.cancel_diag_recorded = True
 
     def _recover_proven_committed(self) -> tuple[tuple[NewIntent, ...], tuple[OptionIdea, ...]]:
         try:
@@ -516,14 +536,32 @@ class ResearchPipeline:
             )
         return intents, ideas
 
-    async def _warn_expiry_issue(self, reason: str, work_key: str) -> None:
-        logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
-        self.ledger.journal.append(
-            "research.news_expiry",
-            status="warning",
-            reason=reason,
-            work_key=work_key,
-        )
+    async def _warn_expiry_issue(
+        self,
+        reason: str,
+        work_key: str,
+        *,
+        news_state: _NewsRunState | None = None,
+    ) -> None:
+        if news_state is None or not news_state.unresolved_logged:
+            if news_state is not None:
+                news_state.unresolved_logged = True
+            logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
+        if news_state is None or not news_state.unresolved_journaled:
+            try:
+                self.ledger.journal.append(
+                    "research.news_expiry",
+                    status="warning",
+                    reason=reason,
+                    work_key=work_key,
+                )
+                if news_state is not None:
+                    news_state.unresolved_journaled = True
+                    news_state.cancel_diag_recorded = True
+            except Exception:
+                logger.warning("live_news expiry journal append failed: reason=%s", reason)
+        if news_state is not None and self._news_cancel_requested(news_state):
+            raise asyncio.CancelledError() from None
         alert = getattr(self.alerts, "alert", None)
         if alert is not None:
             try:
@@ -539,86 +577,138 @@ class ResearchPipeline:
                 logger.warning("live_news expiry alert delivery failed: reason=%s", reason)
 
     async def _handle_news_work_expiry(self, news_state: _NewsRunState, *, clean_expiry: bool) -> JobOutcome:
-        if news_state.overlap_fault:
-            await self._warn_expiry_issue(
-                "work_time_budget_unresolved", news_state.overlap_work_key or ""
-            )
-            intents, ideas = self._recover_proven_committed()
-            return JobOutcome(
-                JobStatus.FAILED, intents, {"reason": "work_time_budget_unresolved", "requeued": 0}, ideas
-            )
+        own_cas_resolved = False
+        diag_reason = "work_time_budget_unresolved"
+        diag_key: str | None = (
+            (news_state.overlap_work_key or "")
+            if news_state.overlap_fault
+            else news_state.active_key()
+        )
+        try:
+            if self._news_cancel_requested(news_state):
+                raise asyncio.CancelledError() from None
 
-        if not clean_expiry:
-            key = news_state.active_key()
-            if key is not None:
-                await self._warn_expiry_issue("work_time_budget_unresolved", key)
-                reason = "work_time_budget_unresolved"
+            if news_state.overlap_fault:
+                await self._warn_expiry_issue(
+                    "work_time_budget_unresolved",
+                    news_state.overlap_work_key or "",
+                    news_state=news_state,
+                )
+                if self._news_cancel_requested(news_state):
+                    raise asyncio.CancelledError() from None
+                intents, ideas = self._recover_proven_committed()
+                return JobOutcome(
+                    JobStatus.FAILED, intents, {"reason": "work_time_budget_unresolved", "requeued": 0}, ideas
+                )
+
+            if not clean_expiry:
+                key = news_state.active_key()
+                if key is not None:
+                    await self._warn_expiry_issue(
+                        "work_time_budget_unresolved", key, news_state=news_state
+                    )
+                    reason = "work_time_budget_unresolved"
+                else:
+                    reason = "work_time_budget"
+                if self._news_cancel_requested(news_state):
+                    raise asyncio.CancelledError() from None
+                intents, ideas = self._recover_proven_committed()
+                return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": 0}, ideas)
+
+            requeued = 0
+            if news_state.active_work is not None:
+                claim, story_payload, option_idea_id = news_state.active_work
+                diag_key = claim.work_key
+                try:
+                    cas_result = self.store.requeue_expired_work(
+                        claim,
+                        now=self.clock(),
+                        story_payload=story_payload,
+                        option_idea_id=option_idea_id,
+                    )
+                except Exception as exc:
+                    diag_reason = "work_time_budget_cas_error"
+                    logger.warning(
+                        "live_news CAS call failed: work_key=%s err=%s",
+                        claim.work_key,
+                        type(exc).__name__,
+                    )
+                    await self._warn_expiry_issue(
+                        "work_time_budget_cas_error", claim.work_key, news_state=news_state
+                    )
+                    reason = "work_time_budget_cas_error"
+                else:
+                    if cas_result == "requeued":
+                        own_cas_resolved = True
+                        reason = "work_time_budget_requeued"
+                        requeued = 1
+                    elif cas_result == "exhausted":
+                        own_cas_resolved = True
+                        reason = "work_time_budget_exhausted"
+                    elif cas_result == "cas_error":
+                        diag_reason = "work_time_budget_cas_error"
+                        await self._warn_expiry_issue(
+                            "work_time_budget_cas_error", claim.work_key, news_state=news_state
+                        )
+                        reason = "work_time_budget_cas_error"
+                    else:
+                        await self._warn_expiry_issue(
+                            "work_time_budget_unresolved", claim.work_key, news_state=news_state
+                        )
+                        reason = "work_time_budget_unresolved"
+            elif news_state.active_confirm is not None:
+                c_claim = news_state.active_confirm
+                diag_key = c_claim.work_key
+                try:
+                    cas_result = self.store.requeue_expired_confirmation(c_claim, now=self.clock())
+                except Exception as exc:
+                    diag_reason = "work_time_budget_cas_error"
+                    logger.warning(
+                        "live_news CAS call failed: work_key=%s err=%s",
+                        c_claim.work_key,
+                        type(exc).__name__,
+                    )
+                    await self._warn_expiry_issue(
+                        "work_time_budget_cas_error", c_claim.work_key, news_state=news_state
+                    )
+                    reason = "work_time_budget_cas_error"
+                else:
+                    if cas_result == "requeued":
+                        own_cas_resolved = True
+                        reason = "work_time_budget_requeued"
+                        requeued = 1
+                    elif cas_result == "no_retry_before_expiry":
+                        own_cas_resolved = True
+                        reason = CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON
+                    elif cas_result == "exhausted":
+                        own_cas_resolved = True
+                        reason = "work_time_budget_exhausted"
+                    elif cas_result == "cas_error":
+                        diag_reason = "work_time_budget_cas_error"
+                        await self._warn_expiry_issue(
+                            "work_time_budget_cas_error", c_claim.work_key, news_state=news_state
+                        )
+                        reason = "work_time_budget_cas_error"
+                    else:
+                        await self._warn_expiry_issue(
+                            "work_time_budget_unresolved", c_claim.work_key, news_state=news_state
+                        )
+                        reason = "work_time_budget_unresolved"
             else:
                 reason = "work_time_budget"
+
+            if self._news_cancel_requested(news_state):
+                raise asyncio.CancelledError() from None
             intents, ideas = self._recover_proven_committed()
-            return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": 0}, ideas)
-
-        requeued = 0
-        if news_state.active_work is not None:
-            claim, story_payload, option_idea_id = news_state.active_work
-            try:
-                cas_result = self.store.requeue_expired_work(
-                    claim,
-                    now=self.clock(),
-                    story_payload=story_payload,
-                    option_idea_id=option_idea_id,
+            return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": requeued}, ideas)
+        except asyncio.CancelledError as cancel_exc:
+            if not own_cas_resolved:
+                self._record_cancel_unresolved_sync(
+                    news_state, reason=diag_reason, work_key=diag_key
                 )
-            except Exception as exc:
-                logger.warning(
-                    "live_news CAS call failed: work_key=%s err=%s",
-                    claim.work_key,
-                    type(exc).__name__,
-                )
-                await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
-                reason = "work_time_budget_cas_error"
-            else:
-                if cas_result == "requeued":
-                    reason = "work_time_budget_requeued"
-                    requeued = 1
-                elif cas_result == "exhausted":
-                    reason = "work_time_budget_exhausted"
-                elif cas_result == "cas_error":
-                    await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
-                    reason = "work_time_budget_cas_error"
-                else:
-                    await self._warn_expiry_issue("work_time_budget_unresolved", claim.work_key)
-                    reason = "work_time_budget_unresolved"
-        elif news_state.active_confirm is not None:
-            c_claim = news_state.active_confirm
-            try:
-                cas_result = self.store.requeue_expired_confirmation(c_claim, now=self.clock())
-            except Exception as exc:
-                logger.warning(
-                    "live_news CAS call failed: work_key=%s err=%s",
-                    c_claim.work_key,
-                    type(exc).__name__,
-                )
-                await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
-                reason = "work_time_budget_cas_error"
-            else:
-                if cas_result == "requeued":
-                    reason = "work_time_budget_requeued"
-                    requeued = 1
-                elif cas_result == "no_retry_before_expiry":
-                    reason = CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON
-                elif cas_result == "exhausted":
-                    reason = "work_time_budget_exhausted"
-                elif cas_result == "cas_error":
-                    await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
-                    reason = "work_time_budget_cas_error"
-                else:
-                    await self._warn_expiry_issue("work_time_budget_unresolved", c_claim.work_key)
-                    reason = "work_time_budget_unresolved"
-        else:
-            reason = "work_time_budget"
-
-        intents, ideas = self._recover_proven_committed()
-        return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": requeued}, ideas)
+            if news_state.timer_b is not None and news_state.timer_b.contains_token(cancel_exc):
+                raise asyncio.CancelledError() from None
+            raise
 
     def has_fresh_thesis_set(self, now: datetime) -> bool:
         stamp = utc_datetime(self.store.store.kv_get(_FRESH_SET))
@@ -661,6 +751,7 @@ class ResearchPipeline:
                 if deadline is None and started_at is not None and started_at < session.opens_at:
                     runtime = prescan_runtime_seconds(started_at, session.opens_at)
                     deadline = started + runtime, started_at + timedelta(seconds=runtime)
+                news_state: _NewsRunState | None = None
                 try:
                     if kind == "news":
                         task = asyncio.current_task()
@@ -719,11 +810,13 @@ class ResearchPipeline:
                     else:
                         outcome = await self._run(kind, snapshot, session, funnel, work_scope, deadline=deadline)
                 except SourceUnavailable:
-                    if kind == "news" and self._is_shutting_down():
+                    if kind == "news" and self._news_cancel_requested(news_state):
                         raise asyncio.CancelledError() from None
                     intents, ideas = self._recover_proven_committed() if kind == "news" else self._recover()
                     funnel.rejected_by_reason["required_source_unavailable"] += 1
                     outcome = JobOutcome(JobStatus.FAILED, intents, {"reason": "required_source_unavailable"}, ideas)
+                if kind == "news" and self._news_cancel_requested(news_state):
+                    raise asyncio.CancelledError() from None
                 info = funnel.payload()
                 universe_sources = getattr(self.sources, "last_universe_sources", None)
                 extra = {"universe_sources": dict(universe_sources)} if universe_sources else {}
@@ -761,7 +854,7 @@ class ResearchPipeline:
                     news_state.clear_active_confirm()
         self._check_news_interrupted(news_state)
         if kind == "news" and not self._within_session_bounds(session, self.clock()):
-            collected, ideas = self._recover()
+            collected, ideas = self._recover_proven_committed()
             return JobOutcome(
                 JobStatus.DONE, collected, {"reviewed": 0, "unavailable": 0, "deferred": 0}, ideas
             )
@@ -773,7 +866,7 @@ class ResearchPipeline:
         universe = await self.sources.universe(now)
         self._check_news_interrupted(news_state)
         if kind == "news" and not self._within_session_bounds(session, self.clock()):
-            collected, ideas = self._recover()
+            collected, ideas = self._recover_proven_committed()
             return JobOutcome(
                 JobStatus.DONE, collected, {"reviewed": 0, "unavailable": 0, "deferred": 0}, ideas
             )
@@ -959,7 +1052,8 @@ class ResearchPipeline:
             else:
                 if news_state is not None:
                     news_state.clear_active_work()
-        collected, ideas = self._recover()
+        self._check_news_interrupted(news_state)
+        collected, ideas = self._recover_proven_committed() if kind == "news" else self._recover()
         incomplete = (attempted and failed == attempted and not collected and not ideas) or (deferred and kind != "news")
         if time_deferred:
             funnel.rejected_by_reason["prescan_time_budget"] += time_deferred

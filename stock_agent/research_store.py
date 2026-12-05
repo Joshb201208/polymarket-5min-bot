@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import urllib.parse
 from dataclasses import asdict, dataclass
@@ -46,12 +47,17 @@ def _is_sqlite_busy(exc: BaseException) -> bool:
 
 
 def _sqlite_file_uri(db_path: Path, mode: str) -> str:
-    candidate = Path(db_path)
-    if candidate.is_symlink() or not candidate.is_file():
-        raise StateUnavailable("invalid state database file")
-    resolved = candidate.resolve(strict=True)
-    if not resolved.is_file():
-        raise StateUnavailable("invalid state database file")
+    try:
+        candidate = Path(db_path)
+        if candidate.is_symlink() or not candidate.is_file():
+            raise StateUnavailable("invalid state database file")
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_file():
+            raise StateUnavailable("invalid state database file")
+    except StateUnavailable:
+        raise
+    except OSError:
+        raise StateUnavailable("state database file unavailable") from None
     return f"file:{urllib.parse.quote(str(resolved), safe='/')}?mode={mode}"
 
 
@@ -99,7 +105,10 @@ def _verify_on_independent_reader(db_path: Path, verify_committed, expected):
     try:
         return verify_committed(ro, expected)
     finally:
-        ro.close()
+        try:
+            ro.close()
+        except Exception:
+            pass
 
 
 def _run_isolated_tx(
@@ -192,7 +201,10 @@ def _run_isolated_tx(
                     conn.execute("ROLLBACK")
             except Exception:
                 pass
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
             try:
                 verified = _verify_on_independent_reader(db_path, verify_committed, expected)
             except Exception:
@@ -202,7 +214,10 @@ def _run_isolated_tx(
             err = commit_exc if isinstance(commit_exc, Exception) else RuntimeError("commit failed")
             return _IsolatedTxResult("unconfirmed_fault", exc_type=type(commit_exc).__name__, exc=err)
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     if still_open or verify_always:
         try:
@@ -214,6 +229,118 @@ def _run_isolated_tx(
             return _IsolatedTxResult("unconfirmed_fault", exc_type=type(err).__name__, exc=err)
         return _IsolatedTxResult("committed", value=verified)
     return _IsolatedTxResult("committed", value=expected[0] if isinstance(expected, tuple) else expected)
+
+
+def _record_news_deferral_bound_verified(
+    store: StateStore,
+    window_key: str,
+    *,
+    now: datetime,
+    deferred_s: float,
+) -> tuple[bool, bool, float]:
+    if (
+        isinstance(deferred_s, bool)
+        or not isinstance(deferred_s, (int, float))
+        or not math.isfinite(deferred_s)
+        or deferred_s < 0
+    ):
+        raise StateUnavailable("invalid deferral bound")
+    now_iso = now.isoformat()
+    expected_detail = {"reason": "deferral_bound_exceeded", "deferred_s": float(deferred_s)}
+    detail_json = json.dumps(expected_detail, default=str)
+
+    def mutator(conn: sqlite3.Connection) -> tuple[str, bool]:
+        cur = conn.execute(
+            """INSERT INTO job_runs(
+                   job, window_key, status, attempts, started_at, finished_at, eligible_retry_at, detail_json
+               ) VALUES ('live_news_deferral', ?, 'failed', 1, ?, ?, NULL, ?)
+               ON CONFLICT(job, window_key) DO UPDATE SET
+                   status='failed',
+                   attempts=CASE WHEN typeof(job_runs.attempts)='integer' AND job_runs.attempts >= 1 THEN job_runs.attempts ELSE 1 END,
+                   started_at=CASE
+                       WHEN typeof(job_runs.started_at)='text' AND length(job_runs.started_at) > 0
+                       THEN job_runs.started_at
+                       ELSE excluded.started_at
+                   END,
+                   finished_at=excluded.finished_at,
+                   eligible_retry_at=NULL,
+                   detail_json=excluded.detail_json
+               WHERE CASE
+                   WHEN job_runs.status = 'failed'
+                    AND typeof(job_runs.attempts) = 'integer'
+                    AND job_runs.attempts >= 1
+                    AND typeof(job_runs.started_at) = 'text'
+                    AND length(job_runs.started_at) > 0
+                    AND typeof(job_runs.finished_at) = 'text'
+                    AND length(job_runs.finished_at) > 0
+                    AND job_runs.eligible_retry_at IS NULL
+                    AND json_valid(job_runs.detail_json) = 1
+                    AND json_type(job_runs.detail_json) = 'object'
+                    AND json_type(job_runs.detail_json, '$.reason') = 'text'
+                    AND json_extract(job_runs.detail_json, '$.reason') IS 'deferral_bound_exceeded'
+                    AND json_type(job_runs.detail_json, '$.deferred_s') IN ('integer', 'real')
+                    AND json_extract(job_runs.detail_json, '$.deferred_s') >= 0
+                   THEN 1
+                   ELSE 0
+               END = 0""",
+            (window_key, now_iso, now_iso, detail_json),
+        )
+        return ("committed", cur.rowcount == 1)
+
+    def verify(ro: sqlite3.Connection, expected: tuple[str, bool]) -> tuple[bool, bool, float] | None:
+        row = ro.execute(
+            """SELECT status, attempts, started_at, finished_at, eligible_retry_at, detail_json
+               FROM job_runs WHERE job='live_news_deferral' AND window_key=?""",
+            (window_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        attempts_val = row["attempts"]
+        if (
+            row["status"] != "failed"
+            or isinstance(attempts_val, bool)
+            or not isinstance(attempts_val, int)
+            or attempts_val < 1
+            or not isinstance(row["started_at"], str)
+            or not row["started_at"]
+            or not isinstance(row["finished_at"], str)
+            or not row["finished_at"]
+            or row["eligible_retry_at"] is not None
+            or not isinstance(row["detail_json"], str)
+        ):
+            return None
+        try:
+            parsed = json.loads(row["detail_json"])
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        bound_val = parsed.get("deferred_s")
+        if (
+            parsed.get("reason") != "deferral_bound_exceeded"
+            or isinstance(bound_val, bool)
+            or not isinstance(bound_val, (int, float))
+            or not math.isfinite(bound_val)
+            or bound_val < 0
+        ):
+            return None
+        if expected[1] and parsed != expected_detail:
+            return None
+        return (True, bool(expected[1]), float(bound_val))
+
+    res = _run_isolated_tx(store, mutator, verify, verify_always=True)
+    if res.status == "committed" and isinstance(res.value, tuple):
+        return res.value
+    if res.status == "shared_in_tx":
+        raise StateUnavailable("shared state store transaction active")
+    if res.exc is not None:
+        if isinstance(res.exc, sqlite3.Error):
+            raise type(res.exc)("deferral bound database error") from None
+        if isinstance(res.exc, OSError):
+            raise StateUnavailable("state database file unavailable") from None
+        if isinstance(res.exc, StateUnavailable):
+            raise StateUnavailable("deferral bound persistence unconfirmed") from None
+    raise StateUnavailable("deferral bound persistence unconfirmed")
 
 
 def record_news_deferral_bound(
@@ -228,69 +355,10 @@ def record_news_deferral_bound(
     Returns ``(committed, newly_transitioned)`` after independent read-back verification.
     Raises a sanitized ``StateUnavailable`` or ``sqlite3.Error`` (by original class) on fault.
     """
-    now_iso = now.isoformat()
-    expected_detail = {"reason": "deferral_bound_exceeded", "deferred_s": deferred_s}
-    detail_json = json.dumps(expected_detail, default=str)
-
-    def mutator(conn: sqlite3.Connection) -> tuple[str, bool]:
-        cur = conn.execute(
-            """INSERT INTO job_runs(
-                   job, window_key, status, attempts, started_at, finished_at, eligible_retry_at, detail_json
-               ) VALUES ('live_news_deferral', ?, 'failed', 1, ?, ?, NULL, ?)
-               ON CONFLICT(job, window_key) DO UPDATE SET
-                   status='failed',
-                   attempts=MAX(1, job_runs.attempts),
-                   started_at=COALESCE(job_runs.started_at, excluded.started_at),
-                   finished_at=excluded.finished_at,
-                   eligible_retry_at=NULL,
-                   detail_json=excluded.detail_json
-               WHERE NOT (
-                   job_runs.status='failed'
-                   AND job_runs.finished_at IS NOT NULL
-                   AND job_runs.eligible_retry_at IS NULL
-                   AND json_valid(job_runs.detail_json)=1
-                   AND json_extract(job_runs.detail_json, '$.reason')='deferral_bound_exceeded'
-               )""",
-            (window_key, now_iso, now_iso, detail_json),
-        )
-        return ("committed", cur.rowcount == 1)
-
-    def verify(ro: sqlite3.Connection, expected: tuple[str, bool]) -> tuple[bool, bool] | None:
-        row = ro.execute(
-            """SELECT status, attempts, started_at, finished_at, eligible_retry_at, detail_json
-               FROM job_runs WHERE job='live_news_deferral' AND window_key=?""",
-            (window_key,),
-        ).fetchone()
-        if row is None:
-            return None
-        if (
-            row["status"] != "failed"
-            or int(row["attempts"]) < 1
-            or not row["started_at"]
-            or not row["finished_at"]
-            or row["eligible_retry_at"] is not None
-        ):
-            return None
-        try:
-            parsed = json.loads(row["detail_json"] or "{}")
-        except ValueError:
-            return None
-        if parsed.get("reason") != "deferral_bound_exceeded" or not isinstance(
-            parsed.get("deferred_s"), (int, float)
-        ):
-            return None
-        if expected[1] and parsed != expected_detail:
-            return None
-        return (True, bool(expected[1]))
-
-    res = _run_isolated_tx(store, mutator, verify, verify_always=True)
-    if res.status == "committed" and isinstance(res.value, tuple):
-        return res.value
-    if res.status == "shared_in_tx":
-        raise StateUnavailable("shared state store transaction active")
-    if res.exc is not None:
-        raise res.exc
-    raise StateUnavailable("deferral bound persistence unconfirmed")
+    committed, newly_transitioned, _ = _record_news_deferral_bound_verified(
+        store, window_key, now=now, deferred_s=deferred_s
+    )
+    return (committed, newly_transitioned)
 
 
 @dataclass(frozen=True)

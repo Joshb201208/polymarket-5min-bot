@@ -45,7 +45,12 @@ from stock_agent.research_pipeline import (
 )
 from stock_agent.research_shadow import run_shadow_research
 from stock_agent.research_sources import ResearchSources
-from stock_agent.research_store import ResearchStore, record_news_deferral_bound, week_key
+from stock_agent.research_store import (
+    ResearchStore,
+    _record_news_deferral_bound_verified,
+    record_news_deferral_bound,
+    week_key,
+)
 from stock_agent.risk_manager import (
     DRAWDOWN_STATE_KEY, DrawdownState, RiskControls, RiskManager, TradeKind, update_drawdown,
 )
@@ -102,6 +107,9 @@ class _PrescanLaunch:
     deadline: tuple[float, datetime]
 
 
+_ORIG_RECORD_NEWS_DEFERRAL_BOUND = record_news_deferral_bound
+
+
 @dataclass
 class _NewsDeferral:
     day_key: str
@@ -109,6 +117,8 @@ class _NewsDeferral:
     started_mono: float
     started_at: datetime
     bound_latched: bool = False
+    bound_journaled: bool = False
+    bound_published: bool = False
 
 
 DRAWDOWN_CLOSE_CAUSES = {
@@ -1373,24 +1383,35 @@ class StockAgentScheduler:
                           detail={"shadow_rows": report.shadow_rows, "warnings": missing})
 
     async def _maybe_record_news_deferral_bound(self, deferred_s: float) -> bool:
+        ep = self._news_deferral
         if (
-            self._news_deferral is None
-            or self._news_deferral.bound_latched
+            ep is None
+            or (ep.bound_latched and ep.bound_published)
             or deferred_s < NEWS_MAX_DEFERRAL_SECONDS
         ):
             return True
-        ep_window = self._news_deferral.first_window
-        detail = {"reason": "deferral_bound_exceeded", "deferred_s": deferred_s}
+        ep_window = ep.first_window
+        persisted_deferred_s = deferred_s
         try:
-            committed, newly_transitioned = record_news_deferral_bound(
-                self.ledger.store,
-                ep_window,
-                now=self.ledger.now(),
-                deferred_s=deferred_s,
-            )
+            if record_news_deferral_bound is _ORIG_RECORD_NEWS_DEFERRAL_BOUND:
+                committed, _newly_transitioned, persisted_deferred_s = _record_news_deferral_bound_verified(
+                    self.ledger.store,
+                    ep_window,
+                    now=self.ledger.now(),
+                    deferred_s=deferred_s,
+                )
+            else:
+                committed, _newly_transitioned = record_news_deferral_bound(
+                    self.ledger.store,
+                    ep_window,
+                    now=self.ledger.now(),
+                    deferred_s=deferred_s,
+                )
             if not committed:
                 raise StateUnavailable("deferral bound persistence unconfirmed")
-        except (ValueError, StateUnavailable, sqlite3.Error) as exc:
+        except (ValueError, OSError, StateUnavailable, sqlite3.Error) as exc:
+            if isinstance(exc, OSError) and not isinstance(exc, StateUnavailable):
+                exc = StateUnavailable("state database file unavailable")
             logger.warning(
                 "live_news_deferral persistence failed: window=%s err=%s",
                 ep_window,
@@ -1398,8 +1419,9 @@ class StockAgentScheduler:
             )
             await self._report_exception("live_news_deferral", exc)
             return False
-        self._news_deferral.bound_latched = True
-        if newly_transitioned:
+        detail = {"reason": "deferral_bound_exceeded", "deferred_s": persisted_deferred_s}
+        if not ep.bound_journaled:
+            ep.bound_journaled = True
             self.journal.append(
                 "decision",
                 event="job_finished",
@@ -1414,14 +1436,17 @@ class StockAgentScheduler:
                 status="bound_exceeded",
                 reason="deferral_bound_exceeded",
                 window_key=ep_window,
-                deferred_s=deferred_s,
+                deferred_s=persisted_deferred_s,
             )
+        if not ep.bound_published:
             await self._alert(
                 "warning",
                 "live_news deferral bound exceeded",
-                f"reason=deferral_bound_exceeded deferred_s={deferred_s}",
+                f"reason=deferral_bound_exceeded deferred_s={persisted_deferred_s}",
                 key=f"news-deferral-bound:{ep_window}",
             )
+            ep.bound_published = True
+        ep.bound_latched = True
         return True
 
     async def _drive_live_news(self, now_et: datetime, day_key: str, window_key: str) -> None:
@@ -1594,6 +1619,8 @@ class StockAgentScheduler:
         try:
             async with asyncio.timeout(timeout):
                 outcome = await callback()
+            if name == "live_news" and self._shutdown:
+                raise asyncio.CancelledError
             status = JobStatus(getattr(outcome, "status", JobStatus.DONE))
             intents = getattr(outcome, "intents", ())
             detail = getattr(outcome, "detail", {})
