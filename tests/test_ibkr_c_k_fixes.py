@@ -1,0 +1,683 @@
+"""Risk BLOCK on C e5c749a, items K1-K4. Synthetic fixtures only; real files, real write-
+interlock CAS / fsync / flock, real fence, real scheduler run and the real entrypoint.
+
+K1  a spent (burned) bootstrap clear is never an ordinary hold: own cancels refused at
+    both fence callers (``_send_fenced`` and the wire sink); its boot page says so.
+K2  once close has decided (any outcome, the outer timeout included) no owner-thread
+    path writes the interlock record (Risk's reproduction; teardown generation change;
+    late clock fault; late fill evidence kept).
+K3  ``_post_probe_lost``'s HELD failing (exception or a read-back that is not exact)
+    sets ``_hold_unsaved``: close writes nothing, 75.
+K4  the typed exit survives ``StockAgentScheduler.run`` raising.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import logging
+import threading
+from datetime import datetime, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from stock_agent.broker import BrokerError
+from stock_agent.ibkr import client as cl
+from stock_agent.ibkr import write_interlock as wil
+from tests.test_ibkr_bootstrap_interlock import DB, _epoch, _phase_marker, dress  # noqa: F401
+from tests.test_ibkr_c_retire import (PAGE_KEY, _armed_client, _body, _eio_interlock_temp, _exit_code, _fresh,
+                                      _path, _peer_rewrites_after_the_cas, _rec, _row_ordinary_hold, _row_sell_latch_failed, _says)
+from tests.test_ibkr_equity import _MARKER, _gateway_marker, make, run  # noqa: F401
+from tests.test_ibkr_hold_all_writes import _inflight, frame
+
+INTERLOCK_TITLE = "IBKR order writes held: write interlock"
+POST_PROBE_TITLE = "IBKR probe: connection changed, all writes held"
+
+
+def _held_lock(c):
+    """The close-request lock (``_retry_cv``) really held by another thread until released."""
+    held, release = threading.Event(), threading.Event()
+
+    def worker():
+        with c._retry_cv:
+            held.set()
+            release.wait(20)
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    assert held.wait(5)
+    return th, release
+
+
+# ================================================================== K1: a burned record
+
+async def _burned(data):
+    """The never-armed burn row: an exact CLEARED candidate, a transport-only connect
+    failure, a graceful close: the record carries bootstrap_burned."""
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    ib, c = make()
+    ib.now = datetime.now(timezone.utc)
+    ib.positions = []
+    ib.fail_connect = 99
+    c.orders = SqliteOrderStore(data / DB)
+    _says(c)
+    assert not await c.connect()
+    await c.aclose()
+    c.orders.close()
+    rec = wil.read_record(data / (DB + ".write-interlock"))[0]
+    assert rec.get("bootstrap_burned") is True, rec
+    return data
+
+
+async def _ordinary_held(tmp_path, mp):
+    """Control: a genuine ordinary HELD left by close (C9 (iii))."""
+    _ib, c = await _armed_client(tmp_path)
+    _says(c)
+    _row_ordinary_hold(c, mp)
+    await c.aclose()
+    c.orders.close()
+    rec = wil.read_record(_path(c))[0]
+    assert rec["state"] == wil.HELD and not rec.get("bootstrap_burned")
+    return tmp_path
+
+
+def _own_cancel_at_both_callers(c):
+    """(fence verdict, _send_fenced reached the SDK call, the wire sink handed the frame)."""
+    why = c._fence_why(own_cancel=True)
+    called: list = []
+    try:
+        c._send_fenced("cancel", lambda *a: called.append(a), token={"msg": 4})
+    except BrokerError:
+        pass
+    c._all_writes_latch = c._post_probe_hold = None           # the sink is judged on its own
+    sent: list = []
+    _inflight(c, frame(4, 1, 7, ""), op="cancel", msg=4)
+    c._wire_fence(frame(4, 1, 7, ""), sent.append)
+    return why, bool(called), bool(sent)
+
+
+@pytest.mark.parametrize("part", ["arm_and_page", "own_cancel_at_both_callers"])
+def test_k1_a_fresh_client_on_a_burned_record_refuses_to_arm_and_refuses_own_cancel(tmp_path, dress, part):
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+
+    async def go():
+        await _burned(data)
+        from stock_agent.ibkr.orders_store import SqliteOrderStore
+        ib, c2 = make()
+        ib.now = datetime.now(timezone.utc)
+        ib.positions = []
+        c2.orders = SqliteOrderStore(data / DB)
+        said = _says(c2)
+        try:
+            if part == "arm_and_page":
+                await c2.connect()
+                assert c2._interlock_armed is False
+                bodies = [b for _l, t, b, _k in said if t == INTERLOCK_TITLE]
+                assert bodies and all("own cancels are held too" in b and "own cancels still go" not in b
+                                      for b in bodies), said
+                rec = wil.read_record(data / (DB + ".write-interlock"))[0]
+                assert all(rec["why"] not in b and rec["epoch_id"] not in b for b in bodies), said   # G2
+            else:
+                (why, latch), called, sent = _own_cancel_at_both_callers(c2)
+                assert why == "own cancel refused: a spent bootstrap clear is not an ordinary hold"
+                assert latch is False and not called and not sent      # neither caller lets it out
+        finally:
+            await c2.aclose()
+            c2.orders.close()
+    run(go())
+
+
+def test_k1_control_a_genuine_ordinary_hold_keeps_its_own_cancel_exemption(tmp_path, monkeypatch):
+    async def go():
+        await _ordinary_held(tmp_path, monkeypatch)
+        monkeypatch.undo()
+        _ib2, c2 = await _fresh(tmp_path)
+        said = _says(c2)
+        try:
+            await c2.connect()
+            assert c2._interlock_armed is False
+            (why, latch), called, sent = _own_cancel_at_both_callers(c2)
+            assert (why, latch) == (None, False) and called and sent
+            c2._wire_inflight = None
+        finally:
+            await c2.aclose()
+            c2.orders.close()
+    run(go())
+
+
+# ================================================================== K2: nothing after the decision
+
+def test_k2_risk_repro_a_live_suspended_proof_in_the_supervisors_admit_on_the_timeout_path(
+        tmp_path, dress, monkeypatch):
+    """Risk K2's reproduction: the start proof is live and suspended inside the SUPERVISOR's
+    ``_admit`` (a reconnect after a transport-only failure), the close-request lock is held
+    by another thread: close times out (75). ``session.aclose()`` then cancels the
+    supervisor; its cancelled ``_admit`` must not CAS the record or page again."""
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        ib, c = make()
+        ib.now = datetime.now(timezone.utc)
+        ib.positions = []
+        ib.fail_connect = 1                                   # the first attempt: transport-only
+        c.orders = SqliteOrderStore(data / DB)
+        said = _says(c)
+        entered = asyncio.Event()
+        real_sleep = asyncio.sleep
+        c.session._sleep = lambda s: real_sleep(0.01)          # the supervisor's backoff, short
+        _phase_marker(data)                                    # start A: the read_only Gateway
+
+        async def suspended_inventory(self):
+            entered.set()
+            await asyncio.Event().wait()                      # the proof read never answers
+        monkeypatch.setattr(cl.IbkrClient, "bootstrap_inventory", suspended_inventory)
+        assert not await c.connect()
+        await asyncio.wait_for(entered.wait(), 10)
+        sup = c.session._supervisor
+        assert sup is not None and not sup.done()
+        assert c._proof_begun and c._bootstrap_pending is not None and _rec(c).get("proof_started")
+        th, release = _held_lock(c)
+        c.CLOSE_RETRY_BOUND_S = 0.3
+        n = len(said)
+        before = path.read_bytes()
+        try:
+            await c.aclose()
+        finally:
+            release.set()
+            th.join(5)
+        assert sup.done()                                      # the supervisor's _admit was cancelled
+        assert path.read_bytes() == before                     # byte-identical across the whole aclose
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        late = said[n:]
+        assert [b for _l, _t, b, k in late if k == PAGE_KEY] == [_body(cl._CAUSE_TIMEOUT)], late
+        assert not [t for _l, t, _b, _k in late if t == INTERLOCK_TITLE], late   # no second page
+        assert c._bootstrap_pending is None and c._interlock_armed is False
+        c.orders.close()
+    run(go())
+
+
+def test_k2_a_no_write_75_row_with_a_post_probe_generation_change_during_teardown(tmp_path, monkeypatch):
+    """W8 (no write, 75) after the probe; the gateway reports 1100 while the socket is torn
+    down (and a status read asks again after close): no CAS, no post-probe page."""
+    from tests.test_ibkr_probe_stop_proof import _filled_probe, _stop
+
+    async def go():
+        ib, c = await _filled_probe(tmp_path)
+        await _stop(c)
+        said = _says(c)
+        _row_sell_latch_failed(c, monkeypatch)
+        real_disconnect = ib.disconnect
+
+        def disconnect():
+            ib.errorEvent.emit(-1, 1100, "lost", None)        # a generation change at teardown
+            real_disconnect()
+        ib.disconnect = disconnect
+        before = _path(c).read_bytes()
+        n = len(said)
+        gen0 = c.session.connection_generation
+        await c.aclose()
+        assert c.session.connection_generation != gen0       # the change really happened
+        assert c.post_probe_held                               # an observer after close: held in-process
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        late = said[n:]
+        assert [b for _l, _t, b, k in late if k == PAGE_KEY] == [_body(cl._CAUSE_SELL_UNSAVED)], late
+        assert not [t for _l, t, _b, _k in late if t in (POST_PROBE_TITLE, INTERLOCK_TITLE)], late
+        assert c._post_probe_verified is not True
+    run(go())
+
+
+def test_k2_a_late_clock_fault_after_the_decision_writes_nothing_and_claims_nothing(tmp_path, caplog):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_CLEAN and _rec(c)["state"] == wil.CLEAN
+        before = _path(c).read_bytes()
+        n = len(said)
+        with caplog.at_level(logging.WARNING, logger="stock_agent.ibkr.client"):
+            c.session.on_clock_fault("synthetic step")          # the real session callback
+        assert c._all_writes_latch is not None                 # in-memory latch: fail closed
+        assert _path(c).read_bytes() == before
+        assert c._latch_retry_task is None and c.durable_hold_verified() is False
+        assert said[n:] == []                                  # Risk K7: log only, no page at all
+        assert ("IBKR write interlock: a hold after close was kept in-process only (no write, no page)"
+                in [r.getMessage() for r in caplog.records])
+        assert c.shutdown_outcome == cl.SHUTDOWN_CLEAN       # the decision stands
+        c.orders.close()
+    run(go())
+
+
+def test_k7_once_close_began_no_write_or_pacing_admission_reaches_the_sdk(tmp_path, monkeypatch):
+    """Risk K7 positive pin. In the window where close has decided but the session is not
+    yet closed, and again after aclose: a new order, stop, replace, cancel and a pacing
+    admission are refused before any SDK call (no frame, no cancel, no token spent)."""
+    from tests.test_ibkr_entry_fence import _client
+    from tests.test_ibkr_equity import req
+
+    def stop(cid):
+        return req(side="sell", type="stop", stop_price=30.0, limit_price=None, time_in_force="gtc",
+                   position_intent="sell_to_close", client_order_id=cid)
+
+    async def go():
+        ib, c = await _client(tmp_path, stage=3, lot=1)
+        o = await c.submit_order(stop("sa-0000000000000002"))
+        said = _says(c)
+        refused: dict[str, list[str]] = {}
+        sdk: list[str] = []
+
+        async def attempts(when):
+            placed, cancelled = len(ib.placed), list(ib.cancelled)
+            tokens = (c.session._tokens, c.session._token_t)
+
+            async def read():
+                sdk.append(when)
+            for name, call in (("order", lambda: c.submit_order(req(client_order_id="sa-0000000000000003"))),
+                               ("stop", lambda: c.submit_order(stop("sa-0000000000000004"))),
+                               ("replace", lambda: c.replace_order(o.id, stop_price=31.0)),
+                               ("cancel", lambda: c.cancel_order(o.id)),
+                               ("pacing", lambda: c._req(read, "reqPositions"))):
+                with pytest.raises(BrokerError) as e:
+                    await call()
+                refused.setdefault(name, []).append(str(e.value))
+            assert len(ib.placed) == placed and ib.cancelled == cancelled and sdk == []
+            assert (c.session._tokens, c.session._token_t) == tokens          # no pacing token spent
+
+        real_session_aclose = c.session.aclose
+
+        async def inside_close():                # close decided, the session not yet closed
+            assert c.shutdown_outcome == cl.SHUTDOWN_CLEAN and not c.session._closed
+            await attempts("window")
+            await real_session_aclose()
+        monkeypatch.setattr(c.session, "aclose", inside_close)
+        await c.aclose()
+        await attempts("after")
+        assert all(len(v) == 2 for v in refused.values()), refused
+        assert all("the client is closing; not sent" in w for w in refused["pacing"]), refused
+        # no latch / interlock / shutdown page; the pre-existing order-gate refusal page for a
+        # new order attempted after close is unchanged (reported, not in K7's scope)
+        assert {t for _l, t, _b, _k in said} <= {"IBKR orders refused: rollback / quarantine"}, said
+        c.orders.close()
+    run(go())
+
+
+def test_k7_a_read_waiting_for_pacing_when_close_begins_never_reaches_the_sdk(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0                   # the bucket is empty (as after a burst): the read waits
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        await asyncio.sleep(0)
+        assert not task.done()
+        await c.aclose()
+        with pytest.raises(BrokerError) as e:
+            await task
+        assert "the client is closing; not sent" in str(e.value) and sdk == []
+        c.orders.close()
+    run(go())
+
+
+def test_k2_a_late_fill_after_the_timeout_decision_keeps_its_evidence_and_writes_no_record(tmp_path, monkeypatch):
+    """Timeout decision (75): the file still says this process's RUNNING. A late fill's
+    evidence is still saved (orders DB); a late W8 write-ahead failure holds in-process
+    and does not FAULT the record (byte-identical)."""
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        at = datetime.now(timezone.utc)
+        cid = c.settings.client_id
+        c.orders.record_send("sa-0000000000000001", client_id=cid, submitted_at=at, qty=1,
+                             sell=("SPYX", 1, 756733), symbol="SPYX", con_id=756733)
+        c.orders.record_ids("sa-0000000000000001", order_id=101, perm_id=900101)
+        said = _says(c)
+        th, release = _held_lock(c)
+        c.CLOSE_RETRY_BOUND_S = 0.3
+        try:
+            await c.aclose()
+        finally:
+            release.set()
+            th.join(5)
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED
+        assert _rec(c)["state"] == wil.RUNNING
+        before = _path(c).read_bytes()
+        n = len(said)
+        got = c._latch(perm=900101, client_id=cid, order_id=101, filled=Decimal(1), terminal=True,
+                       ref="sa-0000000000000001", con_id=756733)
+        assert got and got["ref"] == "sa-0000000000000001"
+        assert c.orders.sell_cum_latch("sa-0000000000000001")["max"] == 1       # the evidence is kept
+
+        def wal_fails(ev):
+            raise OSError(5, "Input/output error (test)")
+        monkeypatch.setattr(c.orders, "_latch_wal_write", wal_fails)
+        assert c._latch(perm=900101, client_id=cid, order_id=101, filled=Decimal(1), terminal=True,
+                        ref="sa-0000000000000001", con_id=756733) is None
+        monkeypatch.undo()
+        assert c._latch_failed is True and c._interlock_hold
+        assert _path(c).read_bytes() == before                 # no FAULT CAS after the decision
+        late = said[n:]
+        assert not [t for _l, t, _b, _k in late if t == INTERLOCK_TITLE], late
+        assert not [b for _l, _t, b, k in late if k == PAGE_KEY], late
+        c.orders.close()
+    run(go())
+
+
+def test_k2_the_owner_writes_go_through_the_close_gate():
+    """Static pin (optional, welcome): every interlock-record CAS / provisioned HELD in
+    client.py goes through the gate helpers; the retry worker's replace is not a CAS."""
+    import inspect
+    import re
+    src = inspect.getsource(cl)
+    raw = [m.start() for m in re.finditer(r"\bwil\.(cas|provision_held)\(", src)]
+    gate = inspect.getsource(cl.IbkrClient._owner_cas) + inspect.getsource(cl.IbkrClient._owner_provision_held)
+    assert len(raw) == 2 and gate.count("wil.cas(") == 1 and gate.count("wil.provision_held(") == 1, raw
+
+
+# ================================================================== K3: the post-probe HELD
+
+@pytest.mark.parametrize("form", ["temp_fsync_eio", "readback_not_exact"])
+def test_k3_a_failed_post_probe_hold_is_unsaved_and_close_writes_nothing(tmp_path, monkeypatch, form):
+    from tests.test_ibkr_probe_stop_proof import _filled_probe, _stop
+
+    async def go():
+        ib, c = await _filled_probe(tmp_path)
+        await _stop(c)
+        said = _says(c)
+        (_eio_interlock_temp if form == "temp_fsync_eio" else _peer_rewrites_after_the_cas)(monkeypatch)
+        ib.errorEvent.emit(-1, 1100, "lost", None)              # the real generation change
+        monkeypatch.undo()
+        assert c._post_probe_hold and c._hold_unsaved is True
+        assert c._own_hold_rec is None or not c._own_hold_rec.get("post_probe")
+        before = _path(c).read_bytes()
+        n = len(said)
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said[n:] if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)], said[n:]
+    run(go())
+
+
+def test_k3_control_the_exact_post_probe_hold_is_unchanged(tmp_path):
+    from tests.test_ibkr_probe_stop_proof import _filled_probe, _stop
+
+    async def go():
+        ib, c = await _filled_probe(tmp_path)
+        await _stop(c)
+        _says(c)
+        ib.errorEvent.emit(-1, 1100, "lost", None)
+        assert c._hold_unsaved is False and c._own_hold_rec == _rec(c) and _rec(c).get("post_probe")
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+    run(go())
+
+
+# ================================================================== K4: the typed exit on a raise
+
+class _Startup(RuntimeError):
+    pass
+
+
+def _entry(world, monkeypatch, tmp_path, *, w8, exc):
+    """The REAL entrypoint main() -> _serve -> the REAL StockAgentScheduler.run (its real
+    _cleanup closes the real IbkrClient). Only startup() is replaced: it connects the
+    client, optionally fails a real W8 write, then raises ``exc``."""
+    from stock_agent import __main__ as entrypoint
+    from stock_agent.config import Config
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    from stock_agent.scheduler import StockAgentScheduler
+    from tests.options_support import main_config
+
+    conf = main_config()
+    conf.BROKER = "ibkr"
+    box = {}
+
+    def factory(config):
+        ib, c = make()
+        ib.positions = []
+        c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
+        box["c"] = c
+        return StockAgentScheduler(config, services=SimpleNamespace(broker=c))
+
+    async def startup(self):
+        c = self.broker
+        assert await c.connect() and c._interlock_armed
+        if w8:
+            _row_sell_latch_failed(c, pytest.MonkeyPatch())
+        raise exc
+    monkeypatch.setattr(StockAgentScheduler, "startup", startup)
+    monkeypatch.setattr(entrypoint, "StockAgentScheduler", factory)
+    monkeypatch.setattr(entrypoint, "load_settings", lambda **k: object())
+    monkeypatch.setattr(entrypoint, "configure_logging", lambda s: None)
+    monkeypatch.setattr(Config, "from_settings", classmethod(lambda cls, s: conf))
+    return entrypoint, conf, box
+
+
+def _lock_free(conf):
+    with (conf.DATA_DIR / "agent.lock").open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)           # raises if still held
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    return True
+
+
+@pytest.mark.parametrize("exc", [_Startup("synthetic startup failure"), SystemExit(3), asyncio.CancelledError()],
+                         ids=["runtime_error", "system_exit_3", "cancelled"])
+def test_k4_a_failed_run_after_a_w8_failure_still_exits_75(world, monkeypatch, tmp_path, caplog, capsys, exc):
+    entrypoint, conf, box = _entry(world, monkeypatch, tmp_path, w8=True, exc=exc)
+    capsys.readouterr()
+    with caplog.at_level(logging.ERROR, logger="stock_agent.__main__"), pytest.raises(SystemExit) as got:
+        entrypoint.main()
+    assert got.value.code == 75 and type(got.value.code) is int          # G1: the integer only
+    assert "synthetic startup failure" not in capsys.readouterr().err   # G1: no exception text printed
+    assert all("synthetic startup failure" not in r.getMessage() for r in caplog.records)
+    assert box["c"].shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED
+    msgs = [r.getMessage() for r in caplog.records if r.name == "stock_agent.__main__"]
+    assert msgs == [f"the run ended with {type(exc).__name__} after the broker's close could not confirm its "
+                    "durable HOLD; exiting with the typed code"], msgs
+    assert _lock_free(conf)
+
+
+@pytest.mark.parametrize("exc", [_Startup("synthetic startup failure"), SystemExit(3)],
+                         ids=["runtime_error", "system_exit_3"])
+def test_k4_control_without_a_typed_failure_the_original_exception_is_unchanged(world, monkeypatch, tmp_path, exc):
+    entrypoint, conf, box = _entry(world, monkeypatch, tmp_path, w8=False, exc=exc)
+    with pytest.raises(type(exc)) as got:
+        entrypoint.main()
+    assert got.value is exc
+    assert box["c"].shutdown_outcome == cl.SHUTDOWN_CLEAN
+    assert _lock_free(conf)
+
+
+# ================================================================== S1: in-session own holds
+
+def _armed_a(data):
+    """Bot start A, armed by its own re-proof of the real dress clear (start-A phase)."""
+    from tests.test_ibkr_bootstrap_interlock import _boot
+    return _boot(data)
+
+
+async def _reproof(c):
+    """A pre-probe generation change, reconciled: the real armed re-proof runs."""
+    c.session.connection_generation += 1
+    c.session.reconciled_generation = c.session.connection_generation
+    await c._on_reconciled_admission(c.session.connection_generation)
+
+
+def _fresh_refuses_own_cancel(path):
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    _ib2, c2 = make()
+    c2.orders = SqliteOrderStore(path.parent / DB)
+    try:
+        why, latch = c2._fence_why(own_cancel=True)
+        assert why and "own cancel refused" in why and latch is False, (why, latch)
+    finally:
+        c2.orders.close()
+
+
+def test_s1_a_successful_pre_probe_fault_is_retired_as_fault_with_its_why(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")      # the real origin
+        fault = _rec(c)
+        assert fault["state"] == wil.FAULT and c._own_hold_rec == fault and c._hold_unsaved is False
+        await c.aclose()
+        rec = _rec(c)
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.FAULT and rec["retired"] is True and rec["why"] == fault["why"]
+        assert ("prior" in rec) == ("prior" in fault) and rec.get("prior") == fault.get("prior")   # K8
+        assert not rec.get("post_probe")
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        assert c._interlock_hold == "an IBKR execution could not be journaled (OSError)"   # fixed text in memory
+        c.orders.close()
+        _fresh_refuses_own_cancel(_path(c))
+    run(go())
+
+
+def test_s1_a_successful_post_probe_fault_is_retired_fault_with_the_post_probe_stamp(tmp_path):
+    from tests.test_ibkr_probe_stop_proof import _filled_probe, _stop
+
+    async def go():
+        _ib, c = await _filled_probe(tmp_path)
+        await _stop(c)
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        fault = _rec(c)
+        assert fault["state"] == wil.FAULT and c._own_hold_rec == fault
+        await c.aclose()
+        rec = _rec(c)
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.FAULT and rec["retired"] is True and rec["why"] == fault["why"]
+        assert ("prior" in rec) == ("prior" in fault) and rec.get("prior") == fault.get("prior")   # K8
+        assert rec["post_probe"] is True and rec["post_probe_proof"] in ("historical", "unproved")
+        assert rec["post_probe_proof_current"] is False
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        assert c.durable_hold_verified() is not True                 # no receipt upgraded
+    run(go())
+
+
+def test_s1_an_armed_re_proof_failure_is_retired_held_with_its_markers(tmp_path, dress):
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        from tests.ibkr_mini_fake import Position
+        from tests.test_ibkr_equity import LIVE, stock
+        ib, c, _seen = await _armed_a(data)
+        assert c._interlock_armed
+        said = _says(c)
+        ib.positions = [Position(LIVE, stock(), 1, 40.0)]       # the account is no longer empty
+        await _reproof(c)
+        held = wil.read_record(path)[0]
+        assert not c._interlock_armed and held["state"] == wil.HELD and c._own_hold_rec == held
+        assert held.get("proof_started")
+        await c.aclose()
+        c.orders.close()
+        rec = wil.read_record(path)[0]
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.HELD and rec["retired"] is True
+        assert rec["proof_started"] == held["proof_started"]                       # (e) marker kept
+        assert rec["why"] == held["why"] and rec["prior"] == held["prior"] == wil.RUNNING      # K8
+        assert all(rec.get(k) == held.get(k) for k in wil.IMMUTABLE)
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        _fresh_refuses_own_cancel(path)                                            # stamped-proof HELD
+    run(go())
+
+
+def test_s1_a_cancelled_armed_re_proof_is_retired_held_with_its_markers(tmp_path, dress, monkeypatch):
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        _ib, c, _seen = await _armed_a(data)
+        said = _says(c)
+        entered = asyncio.Event()
+
+        async def suspended_inventory(self):
+            entered.set()
+            await asyncio.Event().wait()
+        monkeypatch.setattr(cl.IbkrClient, "bootstrap_inventory", suspended_inventory)
+        task = asyncio.ensure_future(_reproof(c))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert c._proof_begun
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        monkeypatch.undo()
+        held = wil.read_record(path)[0]
+        assert held["state"] == wil.HELD and held.get("proof_started") and c._own_hold_rec == held
+        await c.aclose()
+        c.orders.close()
+        rec = wil.read_record(path)[0]
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.HELD and rec["retired"] is True and rec["proof_started"] == held["proof_started"]
+        assert rec["why"] == held["why"] and rec["prior"] == held["prior"] == wil.RUNNING      # K8
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        _fresh_refuses_own_cancel(path)
+    run(go())
+
+
+def test_s1_a_wrong_read_back_at_the_origin_is_unsaved_and_close_writes_nothing(tmp_path, monkeypatch):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        _peer_rewrites_after_the_cas(monkeypatch)                  # a real peer write after the FAULT CAS
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        monkeypatch.undo()
+        assert c._hold_unsaved is True and c._own_hold_rec is None
+        before = _path(c).read_bytes()
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_s1_a_record_changed_before_close_is_not_retired(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        cur = _rec(c)
+        assert c._own_hold_rec == cur
+        wil.cas(_path(c), cur["nonce"], wil.FAULT, expect=wil.FAULT)         # another writer, real CAS
+        before = _path(c).read_bytes()
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_NO_EVIDENCE)]
+        c.orders.close()
+    run(go())
+
+
+def test_k8_a_first_retirement_from_own_running_keeps_the_generic_ordinary_text(tmp_path, dress):
+    """Risk K8 control: the generic ordinary-hold text is for a first retirement from this
+    process's own RUNNING record (a re-proof scheduled, not yet begun, when close runs)."""
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        _ib, c, _seen = await _armed_a(data)
+        running = wil.read_record(path)[0]
+        c.session.connection_generation += 1
+        c.session.reconciled_generation = c.session.connection_generation
+        task = asyncio.ensure_future(c._on_reconciled_admission(c.session.connection_generation))
+        assert c._interlock_hold and not c._proof_begun and c._own_hold_rec is None
+        await c.aclose()
+        await task                                              # K2: finds nothing to admit
+        c.orders.close()
+        rec = wil.read_record(path)[0]
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert rec["state"] == wil.HELD and rec["retired"] is True and rec["prior"] == wil.RUNNING
+        assert rec["why"] == "closed while bot writes were held in this process (an ordinary in-process hold)"
+        assert running["state"] == wil.RUNNING and not rec.get("proof_started")
+    run(go())

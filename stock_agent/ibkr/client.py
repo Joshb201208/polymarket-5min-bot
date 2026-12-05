@@ -390,6 +390,12 @@ SHUTDOWN_UNCHANGED = "unchanged"                      # no record of this proces
 SHUTDOWN_CLEAN_WRITE_FAILED = "clean_write_failed"    # nothing owed; never a success outcome
 SHUTDOWN_HELD_WRITE_FAILED = "held_write_failed"
 HELD_WRITE_FAILED_EXIT = 75
+
+
+class _CloseDecided(RuntimeError):
+    """Risk K2: an owner-thread interlock write attempted after close decided (refused)."""
+
+
 # Security C8: the ONLY causes the shutdown page may show (typed, closed, static text)
 _CAUSE_TIMEOUT, _CAUSE_WRITE, _CAUSE_NO_EVIDENCE, _CAUSE_HOLD_UNSAVED = "timeout", "write", "no_evidence", "hold_unsaved"
 _CAUSE_AW_UNSAVED = "all_writes_unsaved"     # lead C9 (final)
@@ -727,10 +733,14 @@ class IbkrClient:
         path = wil.interlock_path(self.orders)
         if path is None or self._interlock_armed:
             return
+        if self._after_close("the client closed: a reconnect is not armed"):     # Risk K2
+            return
         if self._interlock_hold == "the client is closing":     # a reconnect after a clean close
             self._interlock_hold = None
         self._hooks_missing = self._hooks_missing or self._hook_gaps()   # lead R4: at connect, too
         rec, why = wil.read_record(path)
+        # Risk K1: a spent bootstrap clear refuses own cancels too (the page says so)
+        self.__dict__["_burned_record"] = bool(isinstance(rec, dict) and rec.get("bootstrap_burned"))
         # security S-B3-1a: the record's error / stored hold text is disk-sourced: page-safe
         # before it reaches the in-process hold, a page or a provisioned record
         why = None if why is None else _page_safe(why, default=_HELD_DEFAULT)
@@ -743,14 +753,14 @@ class IbkrClient:
                     _page_safe(wil.read_state(path)[1] or _HELD_DEFAULT, default=_HELD_DEFAULT)
             try:
                 if rec is None:                  # risk on 3179d2b (7): a provisioned record carries it too
-                    wil.provision_held(path, why=f"{why}; {post_probe}"[:300], post_probe=True)
+                    self._owner_provision_held(path, why=f"{why}; {post_probe}"[:300], post_probe=True)
                 elif rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING):
                     # a stale RUNNING (a dead process) is held durably too
-                    wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=post_probe[:300],
+                    self._owner_cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=post_probe[:300],
                             prior=rec["state"], post_probe=True)
                 elif not rec.get("post_probe"):  # (7): HELD / FAULT / BOOTSTRAP: same state, evidence kept
                     keep = {k: v for k, v in rec.items() if k not in ("v", "state", "at", "nonce", "pid")}
-                    wil.cas(path, rec["nonce"], rec["state"], expect=rec["state"],
+                    self._owner_cas(path, rec["nonce"], rec["state"], expect=rec["state"],
                             **{**keep, "post_probe": True, "post_probe_why": wil.clean_text(post_probe),
                                "prior_nonce": rec["nonce"]})
             except Exception as e:  # noqa: BLE001 - still held in-process
@@ -763,7 +773,7 @@ class IbkrClient:
             pass
         elif rec is None:
             try:
-                wil.provision_held(path, why=str(why))
+                self._owner_provision_held(path, why=str(why))
             except Exception as e:  # noqa: BLE001 - still held in-process
                 self._hold_unsaved = True
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
@@ -776,7 +786,7 @@ class IbkrClient:
                    if rec.get("proof_started") is None else
                    f"an earlier start proof began at {started} and never finished (hard stop): not retryable")
             try:
-                wil.cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
+                self._owner_cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=why[:300], prior=rec["state"])
             except Exception as e:  # noqa: BLE001 - still held in-process; a changed record is never overwritten
                 self._hold_unsaved = True
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
@@ -876,7 +886,7 @@ class IbkrClient:
                               "write-interlock")
             return
         cancels = ("own cancels are held too" if getattr(self, "_post_probe_hold", None) is not None
-                   else "own cancels still go")
+                   or self.__dict__.get("_burned_record") else "own cancels still go")
         self.session._say("critical", "IBKR order writes held: write interlock",
                           f"{why}. No new orders, stops or replaces are sent ({cancels}; resting "
                           "stops at IBKR stay). No tool clears this in this release except the bootstrap of a new "
@@ -1207,7 +1217,7 @@ class IbkrClient:
         rec = self._bootstrap_pending
         assert rec is not None
         self._proof_marked = True                     # from here a failure is never transport-only
-        self._proof_rec = wil.cas(wil.interlock_path(self.orders), rec["nonce"], rec["state"],
+        self._proof_rec = self._owner_cas(wil.interlock_path(self.orders), rec["nonce"], rec["state"],
                                   expect=rec["state"], proof_started=datetime.now(timezone.utc).isoformat(),
                                   **({"why": rec["why"]} if "why" in rec else {}))
         if rec["state"] == wil.RUNNING:               # a pre-probe re-proof keeps owning its record
@@ -1237,6 +1247,10 @@ class IbkrClient:
         now, synchronously, by CAS on the proof-in-progress record (never a foreign one).
         Commit C: returns the record the CAS wrote (None = not written)."""
         why = _page_safe(why, default="the admission ended after the proof began")  # security S-B4-3
+        if self._after_close(why):                                     # Risk K2
+            self._bootstrap_pending = None
+            self._interlock_armed = False
+            return None
         rec = self._proof_rec or self._bootstrap_pending
         self._bootstrap_pending = None
         self._interlock_armed = False
@@ -1244,8 +1258,9 @@ class IbkrClient:
         wrote = None
         if rec is not None:
             try:
-                wrote = wil.cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"],
-                                why=why[:300], prior=rec["state"])
+                wrote = self._owner_cas(wil.interlock_path(self.orders), rec["nonce"], wil.HELD, expect=rec["state"],
+                                        why=why[:300], prior=rec["state"])
+                self._note_own_hold(wil.interlock_path(self.orders), wrote)        # S1 (a)
             except Exception:  # noqa: BLE001 - the proof_started record (or a foreign one) stays: held
                 self._hold_unsaved = True
                 logger.exception("IBKR write interlock: HELD not saved after an interrupted proof")
@@ -1272,6 +1287,9 @@ class IbkrClient:
             why = f"the admission proof failed ({type(e).__name__})"
         if self._bootstrap_pending is not rec:     # closed or replaced meanwhile
             return
+        if self._after_close("the client closed during the start proof"):   # Risk K2: never arms
+            self._bootstrap_pending = None
+            return
         self._bootstrap_pending = None
         cur = self._proof_rec if self._proof_begun and self._proof_rec is not None else rec
         try:
@@ -1284,7 +1302,7 @@ class IbkrClient:
             elif why is None:
                 why = "the admission returned no proof"
             if why is None:
-                self._interlock_nonce = wil.cas(path, cur["nonce"], wil.RUNNING, expect=cur["state"])["nonce"]
+                self._interlock_nonce = self._owner_cas(path, cur["nonce"], wil.RUNNING, expect=cur["state"])["nonce"]
                 self._interlock_armed = True
                 self._interlock_hold = None
                 self._armed_gen = int(inv["generation"])
@@ -1295,7 +1313,9 @@ class IbkrClient:
                 return
             self._interlock_armed = False
             why = _page_safe(why, default="admission re-proved")     # security S-B4-3: page-safe
-            wil.cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300], prior=rec["state"])
+            wrote = self._owner_cas(path, cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300],
+                                    prior=rec["state"])
+            self._note_own_hold(path, wrote)                                       # S1 (a)
         except Exception as e:  # noqa: BLE001 - stays held
             self._hold_unsaved = True
             why = f"{why or 'admission re-proved'}; the interlock write failed or changed ({type(e).__name__})"
@@ -1311,6 +1331,9 @@ class IbkrClient:
         anything else is durable HELD."""
         rec = self._bootstrap_pending
         if rec is None:
+            return
+        if self._after_close("the client closed before its start proof"):   # Risk K2
+            self._bootstrap_pending = None
             return
         s = self.session
         reason = _page_safe(str(s.status_reason or ""), default="not reconciled")     # security S-B3-1a: record, status and page
@@ -1333,8 +1356,9 @@ class IbkrClient:
         cur = self._proof_rec if self._proof_begun and self._proof_rec is not None else rec
         self._interlock_armed = False
         try:
-            wil.cas(wil.interlock_path(self.orders), cur["nonce"], wil.HELD, expect=cur["state"], why=why[:300],
-                    prior=rec["state"])
+            wrote = self._owner_cas(wil.interlock_path(self.orders), cur["nonce"], wil.HELD, expect=cur["state"],
+                                    why=why[:300], prior=rec["state"])
+            self._note_own_hold(wil.interlock_path(self.orders), wrote)            # S1 (a), uniformity
         except Exception:  # noqa: BLE001 - stays held in-process; a changed record is never overwritten
             self._hold_unsaved = True              # Risk R6: close never ends unchanged / 0 over this
             logger.exception("IBKR write interlock: HELD not saved (the record changed)")
@@ -1351,12 +1375,14 @@ class IbkrClient:
         why = _page_safe(why, default="the write interlock faulted")  # security S3 / S-B3-1a: no ids / paths / amounts
         self._interlock_hold = self._interlock_hold or why
         path = wil.interlock_path(self.orders)
-        if path is None:
+        if path is None or self._after_close(why):                    # Risk K2
             return
         try:
             if wil.own_running(path, self._interlock_nonce):
-                wil.cas(path, str(self._interlock_nonce), wil.FAULT, expect=wil.RUNNING, why=why[:300])
+                wrote = self._owner_cas(path, str(self._interlock_nonce), wil.FAULT, expect=wil.RUNNING,
+                                        why=why[:300])
                 self._interlock_armed = False
+                self._note_own_hold(path, wrote)                                   # S1 (a)
         except Exception:  # noqa: BLE001 - the armed "running" state already holds the next boot
             # commit C: never retired as an ordinary HELD later (it would weaken the FAULT's fence)
             self._hold_unsaved = True
@@ -1430,6 +1456,9 @@ class IbkrClient:
         holds afterwards is not known to this process."""
         self.__dict__["_close_join_failed"] = True          # first: no receipt from here on
         self._closing = self._retry_closed = self._retry_pinned = True
+        # Risk K2: synchronously invalidate the pending admission: a cancelled _admit /
+        # connect / start path finds no record to hold or arm (and _close_decided refuses)
+        self._bootstrap_pending = None
         self._latch_durable = False
         self._interlock_hold = self._interlock_hold or "close could not join a write-interlock worker"
         logger.error("IBKR write interlock: close did not join a retry worker within %.1f s; "
@@ -1458,6 +1487,7 @@ class IbkrClient:
             logger.exception("IBKR write interlock: retire on shutdown failed")
             out, cause = SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE
         self.shutdown_outcome = out
+        self._bootstrap_pending = None      # Risk K2: decided; no admission survives the decision
         if out == SHUTDOWN_HELD_WRITE_FAILED:
             self._say_held_not_saved(cause or _CAUSE_WRITE)
         return out
@@ -1476,14 +1506,62 @@ class IbkrClient:
         except Exception:  # noqa: BLE001 - the typed exit code still reports it
             logger.exception("IBKR write interlock: shutdown page failed")
 
+    @property
+    def _close_decided(self) -> bool:
+        """Risk K2: close has decided this process's interlock end state (any outcome, the
+        outer-timeout path included). From here on NO owner-thread path writes the record;
+        the only residual is a retry-worker replace already admitted before close."""
+        return self.shutdown_outcome is not None
+
+    def _owner_cas(self, path: Any, *a: Any, **k: Any) -> dict[str, Any]:
+        """Risk K2, the ONE gate of every owner-thread interlock-record CAS in this module."""
+        if self._close_decided:
+            raise _CloseDecided("close has decided: no interlock write")
+        return wil.cas(path, *a, **k)
+
+    def _owner_provision_held(self, path: Any, **k: Any) -> dict[str, Any]:
+        """Risk K2, the ONE gate of every owner-thread provisioned HELD record."""
+        if self._close_decided:
+            raise _CloseDecided("close has decided: no interlock write")
+        return wil.provision_held(path, **k)
+
+    def _after_close(self, why: str) -> bool:
+        """Risk K2: True once close has decided; the caller keeps its in-memory hold (fail
+        closed) and writes / pages nothing. Fixed-text log only."""
+        if not self._close_decided:
+            return False
+        self._interlock_hold = self._interlock_hold or _page_safe(why, default=_HELD_DEFAULT)
+        logger.warning("IBKR write interlock: a hold after close was kept in-process only (no write, no page)")
+        return True
+
+    def _note_own_hold(self, path: Any, wrote: Any) -> None:
+        """Risk/Security S1 (a): right after an in-session owner hold CAS, the read-back.
+        ``_own_hold_rec`` is cached ONLY for this process's own dict CAS result read back
+        exactly; anything else (no dict, unreadable, a different record) is the sticky
+        ``_hold_unsaved`` (close then writes nothing, 75). Raises nothing."""
+        try:
+            back = wil.read_record(path)[0] if path is not None else None
+        except Exception:  # noqa: BLE001 - unreadable = not confirmed
+            back = None
+        if isinstance(wrote, dict) and isinstance(back, dict) and back == wrote:
+            self._own_hold_rec = back
+        else:
+            self._hold_unsaved = True
+            logger.error("IBKR write interlock: a hold write was not confirmed by its read-back")
+
     def _retire_held(self, path: Path, cur: dict[str, Any], why: str, *, keep_state: bool = False,
-                     **extra: Any) -> tuple[str, str | None]:
+                     keep_prior: bool = False, **extra: Any) -> tuple[str, str | None]:
         """CAS from exactly ``cur`` (its nonce and state) to HELD (``keep_state``: a FAULT stays
-        FAULT, Risk C9 precision 2), then the exact read-back. Sticky fields only via _cas_fields."""
+        FAULT, Risk C9 precision 2), then the exact read-back. Sticky fields only via _cas_fields.
+        ``keep_prior`` (Risk K8, a verified own cached hold): ``prior`` stays the originating
+        record's exactly (absent when it had none); otherwise ``prior`` is ``cur``'s state."""
         to = wil.FAULT if keep_state and cur.get("state") == wil.FAULT else wil.HELD
         try:
-            wrote = wil.cas(path, cur["nonce"], to, expect=cur["state"], why=why[:300], prior=cur["state"],
-                            retired=True, **extra)
+            if not keep_prior:
+                extra.setdefault("prior", cur["state"])
+            elif "prior" in cur:
+                extra["prior"] = cur["prior"]          # Risk K8: the originating prior, exactly
+            wrote = self._owner_cas(path, cur["nonce"], to, expect=cur["state"], why=why[:300], retired=True, **extra)
             back, _ = wil.read_record(path)
         except Exception:  # noqa: BLE001 - not written, or its fsync did not complete = unverified
             logger.exception("IBKR write interlock: HELD not saved at shutdown")
@@ -1519,13 +1597,26 @@ class IbkrClient:
         |                                                     |                                   |   evidence unsaved)|      |
         | a hold this process needed was never saved (a       | none (a stamped proof record left | held_write_failed  | 75   |
         |   failed admission / transport-failure HELD / boot  |   as it is)                       |                    |      |
-        |   / FAULT / dispatch write)                         |                                   |                    |      |
+        |   / FAULT / dispatch write; K3: a post-probe loss   |                                   |                    |      |
+        |   not written or not read back exact; S1: any own  |                                   |                    |      |
+        |   in-session hold CAS whose read-back is inexact)   |                                   |                    |      |
         | start proof in flight                               | CAS proof record -> HELD          | held / h_w_failed  | 0/75 |
         | owed, no path / missing / corrupt / unreadable /    | none (foreign files untouched)    | held_write_failed  | 75   |
         |   foreign / changed record                          |                                   |                    |      |
         | owed, probe handed, own RUNNING or own hold record  | ONE CAS -> HELD retired=True,     | held               | 0    |
         |                                                     |   post_probe                      |                    |      |
+        | owed, probe handed, own FAULT (S1 c/d)              | ONE CAS -> FAULT retired=True,    | held               | 0    |
+        |                                                     |   its why kept, post_probe stamps |                    |      |
+        |                                                     |   (cached: originating prior kept)|                    |      |
         | owed, ordinary in-process hold only, own RUNNING    | ONE CAS -> plain HELD retired     | held               | 0    |
+        |                                                     |   (the generic ordinary-hold why) |                    |      |
+        | owed, ordinary in-process hold only, own cached     | ONE CAS -> HELD retired: its      | held               | 0    |
+        |   HELD (S1: re-proof failure / its cancellation /   |   exact original why and its      |                    |      |
+        |   transport failure, exact read-back) (K8)          |   originating prior kept;         |                    |      |
+        |                                                     |   proof_started / a-w carried     |                    |      |
+        | owed, ordinary in-process hold only, own FAULT (S1) | ONE CAS -> FAULT retired, its why | held               | 0    |
+        |                                                     |   and carried provenance kept;    |                    |      |
+        |                                                     |   cached: originating prior kept  |                    |      |
         |   ... any CAS above: CAS / fsync / read-back fails  | (as far as it got)                | held_write_failed  | 75   |
         | armed, nothing owed, not own RUNNING                | none                              | held_write_failed  | 75   |
         | armed, nothing owed, own RUNNING                    | CAS -> CLEAN                      | clean              | 0    |
@@ -1533,6 +1624,14 @@ class IbkrClient:
         | never armed, exact CLEARED pre-proof candidate      | CAS -> HELD bootstrap_burned      | held / h_w_failed  | 0/75 |
         | never armed, candidate changed / unreadable         | none                              | unchanged          | 0    |
         | never armed, nothing owed or unsaved                | none                              | unchanged          | 0    |
+
+        "Own" for an in-session hold is ONLY ``_own_hold_rec``, set by ``_note_own_hold`` after
+        an own CAS and an exact read-back (S1 a); the file at close must equal it exactly (S1 b).
+        A cache never creates "owed": owed needs a handed probe or ``_armed_once`` (S1 g).
+        Risk K8: retiring a cached own hold keeps its ``prior`` exactly (absent if it had none);
+        a cached HELD keeps its exact why outside the post-probe branch, whose HELD gets the
+        approved post-probe close text. Risk K7: once close began nothing new is admitted
+        (``_refuse_after_close_began``); after the decision ``_latch_all_writes`` pages nothing.
 
         A held outcome classifies the disk retirement only: an unverified all-writes receipt
         stays unverified (no "verified" page, no staffed text, no readiness)."""
@@ -1593,7 +1692,7 @@ class IbkrClient:
             if not owed:
                 self._interlock_hold = "the client is closing"
                 try:
-                    wrote = wil.cas(path, cur["nonce"], wil.CLEAN, expect=wil.RUNNING)
+                    wrote = self._owner_cas(path, cur["nonce"], wil.CLEAN, expect=wil.RUNNING)
                     back, _ = wil.read_record(path)
                 except Exception:  # noqa: BLE001 - never a success outcome
                     logger.exception("IBKR write interlock not set clean on close")
@@ -1620,7 +1719,15 @@ class IbkrClient:
             else:
                 why = "closed while bot writes were held in this process (an ordinary in-process hold)"
             self._interlock_hold = self._interlock_hold or "the client is closing while held"
-            out = self._retire_held(path, cur, why, **extra)
+            # S1 (c): a FAULT is never downgraded: state FAULT and its original why kept on
+            # disk (its carried provenance via wil._cas_fields); post-probe stamps added (d).
+            # Risk K8: a verified own cached HELD keeps its exact original why outside the
+            # post-probe branch, and any own cached hold keeps its originating ``prior``
+            cached = self._own_hold_rec is not None and cur == self._own_hold_rec \
+                and cur.get("state") in (wil.HELD, wil.FAULT)
+            if cur.get("state") == wil.FAULT or (cached and not self._probe_sent):
+                why = str(cur.get("why") or "") or why
+            out = self._retire_held(path, cur, why, keep_state=True, keep_prior=cached, **extra)
             self._interlock_armed = False
             return out
         if pending is not None and pending.get("state") == wil.CLEARED and pending.get("proof_started") is None \
@@ -1712,8 +1819,17 @@ class IbkrClient:
         acct = getattr(order, "account", "") or ""
         return not acct or acct == self.account
 
+    def _refuse_after_close_began(self, what: str) -> None:
+        """Risk K7: once aclose began (``_raw_off``, set first and synchronously), no new
+        pacing admission and no new broker request or write: refused before the throttle and
+        before any SDK call. No latch, no page (log only after the terminal decision)."""
+        if self.__dict__.get("_raw_off"):
+            raise BrokerError("guard", f"IBKR {what}: the client is closing; not sent", path=f"ibkr:{what}")
+
     async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
+        self._refuse_after_close_began(what)
         await self.session.throttle()
+        self._refuse_after_close_began(what)        # close may have begun during the wait
         try:
             return await asyncio.wait_for(aw_fn(), timeout=self.settings.request_timeout)
         except BrokerError:
@@ -1906,6 +2022,10 @@ class IbkrClient:
                 return wil.read_state(path)[1] or "the write interlock holds every write after the probe", False
             if rec.get("proof_started") is not None:
                 return "own cancel refused: an interrupted start proof is not an ordinary hold", False
+            if rec.get("bootstrap_burned"):
+                # Risk K1: a burned bootstrap clear was CLEARED (own cancel refused) before close
+                # burned it; the burn never opens a cancel that was refused before
+                return "own cancel refused: a spent bootstrap clear is not an ordinary hold", False
             if rec["state"] == wil.HELD or (rec["state"] == wil.RUNNING and self._interlock_nonce is not None
                                             and rec["nonce"] == self._interlock_nonce):
                 return None, False
@@ -1945,6 +2065,7 @@ class IbkrClient:
         Unit P: once the probe went out, only the bound fill-protection lane's one-share GTC
         SELL STOP of the probe contract is admitted, once (spent here, even if the call then
         raises); any other call is refused and latches every write."""
+        self._refuse_after_close_began(op)          # Risk K7: nothing new once close began
         path = wil.interlock_path(self.orders)
         latch = False
         tok: dict[str, Any] | None = None
@@ -2500,7 +2621,8 @@ class IbkrClient:
         # the record this process last read under the flock: the only one a retry may replace
         self._latch_basis = dict(self._fence_rec) if isinstance(self._fence_rec, dict) else None
         path = wil.interlock_path(self.orders)
-        if path is not None:
+        closed = self._after_close(self._all_writes_latch)            # Risk K2: in-memory only
+        if path is not None and not closed:
             try:
                 with wil.mutex(path):
                     rec, _ = wil.read_record(path)
@@ -2508,7 +2630,7 @@ class IbkrClient:
                     if rec is not None and not rec.get("all_writes"):
                         target = rec["state"] if rec["state"] in (wil.HELD, wil.FAULT) else wil.HELD
                         pp = self._probe_sent or wil.ever_bound(rec)
-                        wrote = wil.cas(path, rec["nonce"], target, expect=rec["state"], all_writes=True,
+                        wrote = self._owner_cas(path, rec["nonce"], target, expect=rec["state"], all_writes=True,
                                         **({"post_probe": True} if pp else {}), prior=rec["state"],
                                         held_from={k: rec.get(k) for k in ("state", "nonce", "pid", "at", "why")},
                                         operator_hold={"writer": "bot", "at": datetime.now(timezone.utc).isoformat(),
@@ -2523,6 +2645,8 @@ class IbkrClient:
             except Exception:  # noqa: BLE001 - held in-process regardless; the next boot holds too
                 logger.exception("IBKR all-writes latch: durable HELD not saved")
         self._interlock_armed = False
+        if closed:
+            return                  # Risk K7: after the terminal decision, log only: no page at all
         if not self._latch_durable:
             self._schedule_durable_hold_retry()
         try:
@@ -2943,11 +3067,14 @@ class IbkrClient:
         why = _page_safe(why, 200, default="the connection changed after the probe")
         why = f"{why}: every write held for the staffed broker route"
         self._post_probe_hold = self._interlock_hold = why
+        if self._after_close(why):                                     # Risk K2: no write, no page
+            self._interlock_armed = False
+            return why
         path = wil.interlock_path(self.orders)
         verified = False
         if path is not None and self._interlock_armed:
             try:
-                wrote = wil.cas(path, str(self._interlock_nonce), wil.HELD, expect=wil.RUNNING, why=why[:300],
+                wrote = self._owner_cas(path, str(self._interlock_nonce), wil.HELD, expect=wil.RUNNING, why=why[:300],
                                 prior=wil.RUNNING, post_probe=True)
                 back, _ = wil.read_record(path)
                 # lead ruling on B3: verified only by a read-back equal to the record this CAS wrote
@@ -2955,7 +3082,10 @@ class IbkrClient:
                     back.get("post_probe")) and back.get("state") == wil.HELD
                 if verified:
                     self._own_hold_rec = back
+                else:
+                    self._hold_unsaved = True      # Risk K3: a read-back that is not exact
             except Exception:  # noqa: BLE001 - a changed record is never overwritten; held in-process
+                self._hold_unsaved = True          # Risk K3: the HELD write failed
                 logger.exception("IBKR write interlock: post-probe HELD not saved")
         # an all-writes latch whose durable HOLD this process already read back also counts
         verified = verified or self.durable_hold_verified() is True
@@ -3234,8 +3364,10 @@ class IbkrClient:
     async def _capture(self, what: str, gen: int, send: Callable[[int], None],
                        cancel: Callable[[int], None]) -> Any:
         """One request-scoped read: rows for this reqId only, until its own end marker."""
+        self._refuse_after_close_began(what)
         self._rows.install(self.ib.wrapper)
         await self.session.throttle()
+        self._refuse_after_close_began(what)        # close may have begun during the wait
         req_id = self.ib.client.getReqId()
         cap = self._rows.open(req_id, gen)
         try:

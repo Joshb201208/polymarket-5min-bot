@@ -1,10 +1,13 @@
 import asyncio
 import fcntl
+import logging
 import signal
 
 from stock_agent.config import Config, Settings, SettingsError, load_settings
 from stock_agent.logging_setup import configure_logging
 from stock_agent.scheduler import StockAgentScheduler
+
+logger = logging.getLogger(__name__)
 
 
 def _shutdown_exit_code(scheduler: object) -> int | None:
@@ -34,6 +37,16 @@ async def _serve(config: Config | Settings) -> int | None:
             loop.add_signal_handler(signum, scheduler.shutdown)
         try:
             await scheduler.run()
+        except BaseException as exc:
+            # Risk K4: a typed close failure (IBKR: the durable HOLD not confirmed saved)
+            # exits with its code on EVERY path out, a failed run included; otherwise the
+            # original exception is unchanged
+            code = _shutdown_exit_code(scheduler)
+            if code is None:
+                raise
+            logger.error("the run ended with %s after the broker's close could not confirm its durable "
+                         "HOLD; exiting with the typed code", type(exc).__name__)
+            return code
         finally:
             for signum in signals:
                 loop.remove_signal_handler(signum)

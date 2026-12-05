@@ -134,19 +134,24 @@ def _row_routine(c, mp):
     pass
 
 
-def _row_routine_clean_readback_mismatch(c, mp):
-    real_cas, real_read, wrote = wil.cas, wil.read_record, {}
+def _peer_rewrites_after_the_cas(mp):
+    """Test K5: a REAL peer write lands right after this process's next real CAS (before its
+    read-back): the same state re-written by the real CAS, so a well-formed record with a
+    different valid nonce. Once; every read is the real parser."""
+    real_cas, done = wil.cas, {}
 
-    def cas(*a, **k):
-        out = real_cas(*a, **k)
-        wrote["x"] = True
+    def cas(path, *a, **k):
+        out = real_cas(path, *a, **k)
+        if not done:
+            done["peer"] = real_cas(path, out["nonce"], out["state"], expect=out["state"])
+            assert done["peer"]["nonce"] != out["nonce"]
         return out
-
-    def read_record(p, *a, **k):                       # the read-back after the CLEAN CAS differs
-        rec, why = real_read(p, *a, **k)
-        return ({**rec, "nonce": "0" * 32}, why) if wrote and rec else (rec, why)
     mp.setattr(wil, "cas", cas)
-    mp.setattr(wil, "read_record", read_record)
+    return done
+
+
+def _row_routine_clean_readback_mismatch(c, mp):
+    _peer_rewrites_after_the_cas(mp)                   # the read-back after the CLEAN CAS differs
 
 
 def _row_ordinary_hold(c, mp):
@@ -171,18 +176,7 @@ def _row_hold_failed_cas(c, mp):
 
 def _row_hold_failed_readback(c, mp):
     _row_ordinary_hold(c, mp)
-    real_cas, real_read, wrote = wil.cas, wil.read_record, {}
-
-    def cas(*a, **k):
-        out = real_cas(*a, **k)
-        wrote["x"] = True
-        return out
-
-    def read_record(p, *a, **k):                       # the read-back after the CAS differs
-        rec, why = real_read(p, *a, **k)
-        return ({**rec, "nonce": "0" * 32}, why) if wrote and rec else (rec, why)
-    mp.setattr(wil, "cas", cas)
-    mp.setattr(wil, "read_record", read_record)
+    _peer_rewrites_after_the_cas(mp)                   # the read-back after the HELD CAS differs
 
 
 def _row_hold_missing(c, mp):
