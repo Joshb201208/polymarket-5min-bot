@@ -35,7 +35,14 @@ from stock_agent.price_service import PriceService
 from stock_agent.research_gate import ResearchGate
 from stock_agent.research_focus import focus_symbols
 from stock_agent.research_health import ResearchInputHealth
-from stock_agent.research_pipeline import JobOutcome, OptionIdea, ResearchPipeline, prescan_runtime_seconds
+from stock_agent.research_pipeline import (
+    NEWS_LOCK_WAIT_TIMEOUT_SECONDS,
+    NEWS_WORK_TIMEOUT_SECONDS,
+    JobOutcome,
+    OptionIdea,
+    ResearchPipeline,
+    prescan_runtime_seconds,
+)
 from stock_agent.research_shadow import run_shadow_research
 from stock_agent.research_sources import ResearchSources
 from stock_agent.research_store import ResearchStore, week_key
@@ -65,6 +72,18 @@ except KeyError:
 
 TICK_SECONDS = 30
 NEWS_SECONDS = 180
+NEWS_JOB_TIMEOUT_SECONDS = NEWS_LOCK_WAIT_TIMEOUT_SECONDS + NEWS_WORK_TIMEOUT_SECONDS + 5
+NEWS_MAX_DEFERRAL_SECONDS = 1_500
+ANALYSIS_LOCK_JOBS: frozenset[str] = frozenset({
+    "live_news",
+    "entry_handoff",
+    "catchup",
+    "market_move_rescan",
+    "earnings",
+    "prescan",
+    "weekly",
+    "midweek",
+})
 MARKET_MOVE_SLOT_SECONDS = 30 * 60
 MARKET_MOVE_STATE_KEY = "scheduler.market_move"
 MAX_JOB_ATTEMPTS = 3
@@ -81,6 +100,15 @@ SHUTDOWN_DRAIN_SECONDS = 75
 class _PrescanLaunch:
     session: Session
     deadline: tuple[float, datetime]
+
+
+@dataclass
+class _NewsDeferral:
+    day_key: str
+    first_window: str
+    started_mono: float
+    started_at: datetime
+    bound_latched: bool = False
 
 
 DRAWDOWN_CLOSE_CAUSES = {
@@ -208,7 +236,10 @@ class StockAgentScheduler:
             self.config, self.ledger, self.calendar, self.analyst, self.research_store,
             self.research_sources, self.research_gate, clock=_now_utc, focus=self._pollable_focus,
             daily_focus=self._daily_focus, alerts=self.alerts,
+            shutting_down=lambda: self._shutdown,
         ))
+        if isinstance(self.research, ResearchPipeline) and self.research._shutting_down is None:
+            self.research._shutting_down = lambda: self._shutdown
         self.capital_lock = asyncio.Lock()
         self._asset_lock = asyncio.Lock()
         self.engine = service("engine", lambda: ExecutionEngine(
@@ -245,6 +276,8 @@ class StockAgentScheduler:
         self._reconciled = False
         self._needs_rebuild = False
         self._last_news_at: datetime | None = None
+        self._last_regime_at: datetime | None = None
+        self._news_deferral: _NewsDeferral | None = None
         self._last_reconcile_at: datetime | None = None
         self._last_close_report = None
         self._job_tasks: dict[str, asyncio.Task] = {}
@@ -271,6 +304,7 @@ class StockAgentScheduler:
         if not self._shutdown:
             logger.info("Shutdown requested")
             self._shutdown = True
+            self._news_deferral = None
             self._stop_event.set()
 
     async def _alert(self, severity: str, title: str, body: str, *, key: str | None = None):
@@ -994,18 +1028,25 @@ class StockAgentScheduler:
         if self._is_market_open(now_et):
             if self._shutdown:
                 return
+            if self._news_deferral is not None and self._news_deferral.day_key != day_key:
+                self._news_deferral = None
             self._schedule_market_move_sample(now_et)
-            if self.research is not None and self._should_check_events():
-                self._last_news_at = now_et
+            if self.research is not None:
                 slot = str(int(now_et.timestamp()) // NEWS_SECONDS)
-                self._schedule_job("live_news", f"{day_key}:{slot}", self._run_news_slot, timeout=150)
-                if "catchup" not in self._job_tasks:
-                    self._schedule_job("market_regime", f"{day_key}:{slot}", self._check_for_market_event, timeout=90)
+                window_key = f"{day_key}:{slot}"
+                if self._should_check_regime():
+                    self._last_regime_at = now_et
+                    if "catchup" not in self._job_tasks:
+                        self._schedule_job("market_regime", window_key, self._check_for_market_event, timeout=90)
+                if self._should_check_events():
+                    await self._drive_live_news(now_et, day_key, window_key)
             if self._should_run_options_scan(now_et):
                 self._schedule_job("options", day_key, self._run_options_job, timeout=180)
             self._drive_options_rescans(now_et)
             if self.options is not None:
                 await self._drive_options_monitor(now_et)
+        else:
+            self._news_deferral = None
 
         # Re-read the clock after the protection lane and schedule by actual session.
         now_et = _now_et()
@@ -1050,7 +1091,7 @@ class StockAgentScheduler:
                 })
 
     async def _run_news_slot(self):
-        return await self._run_held_news_check(self.ledger.snapshot())
+        return await self._run_held_news_check()
 
     async def _close_drawdown(self):
         now = _now_et()
@@ -1331,9 +1372,105 @@ class StockAgentScheduler:
         return JobOutcome(JobStatus.FAILED if missing else JobStatus.DONE,
                           detail={"shadow_rows": report.shadow_rows, "warnings": missing})
 
-    def _schedule_job(self, name, window_key, callback, *, timeout, replay=True):
-        if self._shutdown or name in self._job_tasks:
+    async def _maybe_record_news_deferral_bound(self, deferred_s: float) -> bool:
+        if (
+            self._news_deferral is None
+            or self._news_deferral.bound_latched
+            or deferred_s < NEWS_MAX_DEFERRAL_SECONDS
+        ):
+            return True
+        ep_window = self._news_deferral.first_window
+        try:
+            self.ledger.start_job("live_news_deferral", ep_window)
+            self.ledger.finish_job(
+                "live_news_deferral",
+                ep_window,
+                JobStatus.FAILED,
+                detail={"reason": "deferral_bound_exceeded", "deferred_s": deferred_s},
+            )
+        except (ValueError, StateUnavailable, sqlite3.Error) as exc:
+            logger.warning(
+                "live_news_deferral persistence failed: window=%s err=%s",
+                ep_window,
+                type(exc).__name__,
+            )
+            await self._report_exception("live_news_deferral", exc)
+            return False
+        self._news_deferral.bound_latched = True
+        self.journal.append(
+            "research.news_deferral",
+            status="bound_exceeded",
+            reason="deferral_bound_exceeded",
+            window_key=ep_window,
+            deferred_s=deferred_s,
+        )
+        await self._alert(
+            "warning",
+            "live_news deferral bound exceeded",
+            f"reason=deferral_bound_exceeded deferred_s={deferred_s}",
+            key=f"news-deferral-bound:{ep_window}",
+        )
+        return True
+
+    async def _drive_live_news(self, now_et: datetime, day_key: str, window_key: str) -> None:
+        mono_now = asyncio.get_running_loop().time()
+        if self.research.analysis_busy() or bool(ANALYSIS_LOCK_JOBS & self._job_tasks.keys()):
+            if self._news_deferral is None:
+                self._news_deferral = _NewsDeferral(
+                    day_key=day_key,
+                    first_window=window_key,
+                    started_mono=mono_now,
+                    started_at=now_et,
+                )
+                self.journal.append(
+                    "research.news_deferral",
+                    status="deferred",
+                    reason="analysis_busy",
+                    window_key=window_key,
+                    deferred_s=0.0,
+                )
+            deferred_s = round(
+                max(
+                    0.0,
+                    mono_now - self._news_deferral.started_mono,
+                    (now_et - self._news_deferral.started_at).total_seconds(),
+                ),
+                3,
+            )
+            await self._maybe_record_news_deferral_bound(deferred_s)
             return
+
+        deferred_s = 0.0
+        if self._news_deferral is not None:
+            deferred_s = round(
+                max(
+                    0.0,
+                    mono_now - self._news_deferral.started_mono,
+                    (now_et - self._news_deferral.started_at).total_seconds(),
+                ),
+                3,
+            )
+            if not await self._maybe_record_news_deferral_bound(deferred_s):
+                return
+
+        if self._schedule_job(
+            "live_news", window_key, self._run_news_slot, timeout=NEWS_JOB_TIMEOUT_SECONDS,
+        ):
+            self._last_news_at = now_et
+            if self._news_deferral is not None:
+                self.journal.append(
+                    "research.news_deferral",
+                    status="launched",
+                    reason="analysis_ready",
+                    first_window=self._news_deferral.first_window,
+                    window_key=window_key,
+                    deferred_s=deferred_s,
+                )
+                self._news_deferral = None
+
+    def _schedule_job(self, name, window_key, callback, *, timeout, replay=True) -> bool:
+        if self._shutdown or name in self._job_tasks:
+            return False
         row = self.ledger.job_status(name, window_key)
         if row is not None:
             if (name == "drawdown_close" and row.status is JobStatus.FAILED
@@ -1342,22 +1479,23 @@ class StockAgentScheduler:
                 # The terminal outcome is durable before alert dispatch. If a process
                 # stopped between them, recover the notice, not the close or any orders.
                 self._job_tasks[name] = asyncio.create_task(self._warn_missed_close(window_key, row.detail))
-                return
+                return False
             if row.status in {JobStatus.DONE, JobStatus.SKIPPED} or row.attempts >= MAX_JOB_ATTEMPTS:
-                return
+                return False
             if row.status is JobStatus.STARTED and not replay:
                 # An external notification/order may have succeeded before the crash.
                 self.ledger.finish_job(name, window_key, JobStatus.SKIPPED, detail={"reason": "interrupted"})
                 if isinstance(self.alerts, AlertService):
                     self.alerts.alert_skipped_cycle(name, "interrupted; replay would risk a duplicate notification")
-                return
+                return False
             if row.eligible_retry_at and row.eligible_retry_at > _now_utc():
-                return
+                return False
         attempt = self.ledger.start_job(name, window_key).attempts
         self._job_tasks[name] = asyncio.create_task(
             self._run_scheduled_job(name, window_key, callback, timeout, attempt),
             name=f"stock-agent:{name}",
         )
+        return True
 
     def _terminal_close_failure(self, window_key, detail):
         day = date.fromisoformat(window_key)
@@ -1837,7 +1975,7 @@ class StockAgentScheduler:
     async def _run_earnings_reactive(self):
         return await self._run_research("earnings")
 
-    async def _run_held_news_check(self, snapshot):
+    async def _run_held_news_check(self, snapshot=None):
         return await self._run_research("news", snapshot)
 
     async def _run_research(self, kind, snapshot=None):
@@ -1866,6 +2004,12 @@ class StockAgentScheduler:
         now = _now_et()
         return self._is_market_open(now) and (
             self._last_news_at is None or now.timestamp() - self._last_news_at.timestamp() >= NEWS_SECONDS
+        )
+
+    def _should_check_regime(self) -> bool:
+        now = _now_et()
+        return self._is_market_open(now) and (
+            self._last_regime_at is None or now.timestamp() - self._last_regime_at.timestamp() >= NEWS_SECONDS
         )
 
     # ── Daily summary ────────────────────────────────────────────────

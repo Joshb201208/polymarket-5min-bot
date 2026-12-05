@@ -3,15 +3,40 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from stock_agent.llm_client import ModelRoute
-from stock_agent.state_store import StateStore
+from stock_agent.state_store import StateStore, StateUnavailable
 
 NY = ZoneInfo("America/New_York")
+CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON = "work_time_budget_no_retry_before_expiry"
+
+
+class _CasRollback(Exception):
+    """Internal sentinel to roll back partial terminal CAS updates."""
+
+
+class CasTransactionPoisonedError(StateUnavailable):
+    """CAS transaction could not confirm clean rollback; connection state is untrusted."""
+
+
+@dataclass(frozen=True)
+class WorkClaim:
+    work_key: str
+    symbol: str
+    claimed_at: str
+    attempts: int
+
+
+@dataclass(frozen=True)
+class ConfirmationClaim:
+    work_key: str
+    claimed_attempts: int
+    thesis_id: str
 
 
 def week_key(now: datetime) -> str:
@@ -152,17 +177,266 @@ class ResearchStore:
                 (route.provider, "" if provider_wide else route.model, until.astimezone(UTC).isoformat()),
             )
 
-    def claim_work(self, work_key: str, symbol: str, now: datetime) -> bool:
+    def claim_work(self, work_key: str, symbol: str, now: datetime) -> WorkClaim | None:
         # An observed retryable failure can reopen work, with a hard cap.
         # An ambiguous process crash leaves 'started' and is never redrawn.
         with self.store.transaction() as conn:
-            return bool(conn.execute(
+            row = conn.execute(
                 """INSERT INTO research_work(work_key,symbol,claimed_at,status)
                 VALUES(?,?,?,'started') ON CONFLICT(work_key) DO UPDATE SET
                     claimed_at=excluded.claimed_at,status='started',retry_after_s=NULL,attempts=attempts+1
-                WHERE status='retry' AND attempts<3 AND retry_after_s<=?""",
+                WHERE status='retry' AND attempts<3 AND retry_after_s<=?
+                RETURNING work_key, symbol, claimed_at, attempts""",
                 (work_key, symbol, now.isoformat(), int(now.timestamp())),
-            ).rowcount)
+            ).fetchone()
+            if row is None:
+                return None
+            return WorkClaim(row["work_key"], row["symbol"], row["claimed_at"], int(row["attempts"]))
+
+    @contextmanager
+    def _cas_transaction(self):
+        with self.store._lock:
+            conn = self.store.conn
+            try:
+                already_open = bool(conn.in_transaction)
+            except Exception as exc:
+                self.store.close()
+                raise CasTransactionPoisonedError("cannot inspect CAS connection transaction state") from exc
+            if already_open:
+                raise _CasRollback
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+                if conn.in_transaction:
+                    raise CasTransactionPoisonedError("connection still in transaction after COMMIT")
+            except BaseException as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    still_open = bool(conn.in_transaction)
+                except Exception as rb_exc:
+                    self.store.close()
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise exc from rb_exc
+                    raise CasTransactionPoisonedError("CAS rollback failed; connection closed") from rb_exc
+                if still_open:
+                    self.store.close()
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    raise CasTransactionPoisonedError(
+                        "CAS rollback did not clear transaction; connection closed"
+                    ) from exc
+                raise
+
+    def requeue_expired_work(
+        self,
+        claim: WorkClaim,
+        *,
+        now: datetime,
+        story_payload: dict | None,
+        option_idea_id: str,
+    ) -> str:
+        """Atomically transition an unmodified 'started' news claim on own-work expiry."""
+        if claim.attempts < 3 and story_payload is None:
+            return "unresolved"
+        can_retry = claim.attempts < 3
+        target_status = "retry" if can_retry else "unavailable"
+        retry_after_s = int((now + timedelta(minutes=2)).timestamp()) if can_retry else None
+        detail: dict[str, object] = {"kind": "news", "reason": "work_time_budget"}
+        if can_retry:
+            detail["story"] = story_payload
+        details_json = json.dumps(detail, default=str)
+        try:
+            with self._cas_transaction() as conn:
+                updated = conn.execute(
+                    """UPDATE research_work
+                       SET status=?, details_json=?, retry_after_s=?
+                       WHERE work_key=?
+                         AND status='started'
+                         AND thesis_id IS NULL
+                         AND claimed_at=?
+                         AND attempts=?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM theses WHERE decision_id=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM order_intents
+                             WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM research_pending_buys WHERE work_key=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM research_confirmations WHERE work_key=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM research_option_ideas
+                             WHERE story_id IN (?, 'research:' || ?)
+                         )""",
+                    (
+                        target_status,
+                        details_json,
+                        retry_after_s,
+                        claim.work_key,
+                        claim.claimed_at,
+                        claim.attempts,
+                        claim.work_key,
+                        claim.work_key,
+                        claim.work_key,
+                        claim.work_key,
+                        claim.work_key,
+                        claim.work_key,
+                        option_idea_id,
+                        claim.work_key,
+                    ),
+                ).rowcount
+        except _CasRollback:
+            return "unresolved"
+        if updated != 1:
+            return "unresolved"
+        return "requeued" if can_retry else "exhausted"
+
+    def requeue_expired_confirmation(
+        self,
+        claim: ConfirmationClaim,
+        *,
+        now: datetime,
+    ) -> str:
+        """Atomically transition an unmodified 'checking' confirmation on own-work expiry."""
+        due_at_s = int((now + timedelta(minutes=2)).timestamp())
+        key = claim.work_key
+        try:
+            with self._cas_transaction() as conn:
+                conf_row = conn.execute(
+                    """SELECT expires_at_s FROM research_confirmations
+                       WHERE work_key=? AND status='checking' AND attempts=?""",
+                    (key, claim.claimed_attempts),
+                ).fetchone()
+                if conf_row is None:
+                    return "unresolved"
+                expires_at_s = int(conf_row["expires_at_s"])
+                if claim.claimed_attempts < 3 and due_at_s < expires_at_s:
+                    updated = conn.execute(
+                        """UPDATE research_confirmations
+                           SET status='waiting', due_at_s=?
+                           WHERE work_key=?
+                             AND status='checking'
+                             AND attempts=?
+                             AND ? < expires_at_s
+                             AND EXISTS (
+                                 SELECT 1 FROM research_work
+                                 WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM theses
+                                 WHERE decision_id=? AND role='exit_confirmation'
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM order_intents
+                                 WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                             )""",
+                        (
+                            due_at_s,
+                            key,
+                            claim.claimed_attempts,
+                            due_at_s,
+                            key,
+                            claim.thesis_id,
+                            key,
+                            key,
+                            key,
+                            key,
+                        ),
+                    ).rowcount
+                    if updated != 1:
+                        raise _CasRollback
+                    return "requeued"
+                if claim.claimed_attempts < 3:
+                    c_updated = conn.execute(
+                        """UPDATE research_confirmations
+                           SET status='unavailable'
+                           WHERE work_key=?
+                             AND status='checking'
+                             AND attempts=?
+                             AND ? >= expires_at_s
+                             AND EXISTS (
+                                 SELECT 1 FROM research_work
+                                 WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM theses
+                                 WHERE decision_id=? AND role='exit_confirmation'
+                             )
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM order_intents
+                                 WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                             )""",
+                        (
+                            key,
+                            claim.claimed_attempts,
+                            due_at_s,
+                            key,
+                            claim.thesis_id,
+                            key,
+                            key,
+                            key,
+                            key,
+                        ),
+                    ).rowcount
+                    w_updated = conn.execute(
+                        """UPDATE research_work
+                           SET status='confirmation_unavailable', details_json=?, retry_after_s=NULL
+                           WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?""",
+                        (
+                            json.dumps({"reason": CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON}),
+                            key,
+                            claim.thesis_id,
+                        ),
+                    ).rowcount
+                    if c_updated != 1 or w_updated != 1:
+                        raise _CasRollback
+                    return "no_retry_before_expiry"
+                c_updated = conn.execute(
+                    """UPDATE research_confirmations
+                       SET status='unavailable'
+                       WHERE work_key=?
+                         AND status='checking'
+                         AND attempts=?
+                         AND EXISTS (
+                             SELECT 1 FROM research_work
+                             WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM theses
+                             WHERE decision_id=? AND role='exit_confirmation'
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM order_intents
+                             WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                         )""",
+                    (
+                        key,
+                        claim.claimed_attempts,
+                        key,
+                        claim.thesis_id,
+                        key,
+                        key,
+                        key,
+                        key,
+                    ),
+                ).rowcount
+                w_updated = conn.execute(
+                    """UPDATE research_work
+                       SET status='confirmation_unavailable', details_json=?, retry_after_s=NULL
+                       WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?""",
+                    (json.dumps({"reason": "work_time_budget"}), key, claim.thesis_id),
+                ).rowcount
+                if c_updated != 1 or w_updated != 1:
+                    raise _CasRollback
+                return "exhausted"
+        except _CasRollback:
+            return "unresolved"
 
     def ready(self, work_key: str, now: datetime) -> bool:
         row = self.work_state(work_key)
@@ -227,10 +501,28 @@ class ResearchStore:
         return False
 
     def has_pending_confirmation(self, symbol: str, now: datetime) -> bool:
+        at = int(now.timestamp())
         return bool(self.store.query(
-            """SELECT 1 FROM research_confirmations
-            WHERE symbol=? AND status IN ('waiting','checking') AND expires_at_s>? LIMIT 1""",
-            (symbol, int(now.timestamp())),
+            """SELECT 1 FROM research_confirmations c
+            WHERE c.symbol=?
+              AND c.expires_at_s>?
+              AND (
+                  c.status IN ('waiting','checking')
+                  OR (
+                      c.status='unavailable'
+                      AND c.attempts<3
+                      AND EXISTS (
+                          SELECT 1 FROM research_work w
+                          WHERE w.work_key=c.work_key
+                            AND w.status='confirmation_unavailable'
+                            AND w.details_json IS NOT NULL
+                            AND json_valid(w.details_json)=1
+                            AND json_extract(w.details_json, '$.reason')=?
+                      )
+                  )
+              )
+            LIMIT 1""",
+            (symbol, at, CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON),
         ))
 
     def schedule_confirmation(self, work_key: str, symbol: str, position_id: str, now: datetime,

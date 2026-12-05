@@ -1,0 +1,3168 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import socket
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import stock_agent.research_pipeline as rp_mod
+import stock_agent.research_store as rs_mod
+import stock_agent.scheduler as sched_mod
+from stock_agent.analyst import Analyst
+from stock_agent.config import Config
+from stock_agent.journal import Journal
+from stock_agent.ledger import (
+    BookSnapshot,
+    Holding,
+    IntentStatus,
+    JobStatus,
+    Ledger,
+    NewIntent,
+    PositionMeta,
+    ThesisRole,
+)
+from stock_agent.llm_client import LLMClient
+from stock_agent.market_calendar import MarketSource, MarketState, MarketStatus, Session
+from stock_agent.research_focus import FocusItem
+from stock_agent.research_gate import ResearchGate
+from stock_agent.research_pipeline import (
+    JobOutcome,
+    NewsEvent,
+    OptionIdea,
+    ResearchPipeline,
+    SecurityInputs,
+)
+from stock_agent.research_schemas import Direction, Evidence
+from stock_agent.research_shadow import run_shadow_research
+from stock_agent.research_sources import ResearchSources
+from stock_agent.research_store import ResearchStore
+from stock_agent.state_store import StateStore
+
+NEWS_LOCK_WAIT_TIMEOUT_SECONDS = getattr(rp_mod, "NEWS_LOCK_WAIT_TIMEOUT_SECONDS", 150)
+NEWS_WORK_TIMEOUT_SECONDS = getattr(rp_mod, "NEWS_WORK_TIMEOUT_SECONDS", 150)
+NEWS_CONFIRM_MIN_REMAINING_SECONDS = getattr(rp_mod, "NEWS_CONFIRM_MIN_REMAINING_SECONDS", 35)
+WorkClaim = getattr(rs_mod, "WorkClaim", None)
+ConfirmationClaim = getattr(rs_mod, "ConfirmationClaim", None)
+
+ET = sched_mod.ET
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class FakeLoopClock:
+    """Drives real asyncio.timeout(150) / loop.time() and UTC/ET wall clocks without wall sleep."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, start_et: datetime):
+        self.loop = loop
+        self._orig_time = loop.time
+        self._base_mono = self._orig_time()
+        self.mono_offset = 0.0
+        self.now_et = start_et.astimezone(ET)
+        loop.time = self.time
+
+    def time(self) -> float:
+        return self._base_mono + self.mono_offset
+
+    def now_utc(self) -> datetime:
+        return self.now_et.astimezone(UTC)
+
+    async def advance(self, seconds: float) -> None:
+        target = self.time() + seconds
+        while True:
+            due = [
+                h._when for h in getattr(self.loop, "_scheduled", ())
+                if not h.cancelled() and h._when <= target
+            ]
+            if not due:
+                break
+            nxt = max(self.time(), min(due))
+            delta = nxt - self.time()
+            if delta > 0:
+                self.mono_offset += delta
+                self.now_et = self.now_et + timedelta(seconds=delta)
+            for _ in range(4):
+                await asyncio.sleep(0)
+        rem = target - self.time()
+        if rem > 0:
+            self.mono_offset += rem
+            self.now_et = self.now_et + timedelta(seconds=rem)
+        for _ in range(4):
+            await asyncio.sleep(0)
+
+
+async def await_done(task: asyncio.Task):
+    for _ in range(4):
+        if task.done():
+            return await task
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    raise AssertionError("ResearchPipeline.run('news') did not enforce 150s own-work timeout")
+
+
+class OfflineCalendar:
+    def __init__(self, now_et: datetime, *, open_market: bool = True):
+        day = now_et.date()
+        self.session = Session(
+            day,
+            datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET),
+            datetime(day.year, day.month, day.day, 16, 0, tzinfo=ET),
+        )
+        next_day = day + timedelta(days=1)
+        self.next_sess = Session(
+            next_day,
+            datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=ET),
+            datetime(next_day.year, next_day.month, next_day.day, 16, 0, tzinfo=ET),
+        )
+        self.state = MarketState(
+            MarketStatus.OPEN if open_market else MarketStatus.CLOSED,
+            MarketSource.LIVE,
+            self.session,
+        )
+
+    async def refresh(self, force: bool = False):
+        return self.state
+
+    def current_state(self):
+        return self.state
+
+    def session_on(self, day):
+        if day == self.session.date:
+            return self.session
+        if day == self.next_sess.date:
+            return self.next_sess
+        return Session(
+            day,
+            datetime(day.year, day.month, day.day, 9, 30, tzinfo=ET),
+            datetime(day.year, day.month, day.day, 16, 0, tzinfo=ET),
+        )
+
+    def next_session(self, after_day):
+        if after_day < self.session.date:
+            return self.session
+        return self.next_sess
+
+    def previous_session(self, before_day):
+        prev = before_day - timedelta(days=1)
+        return self.session_on(prev)
+
+    def is_open(self, now=None) -> bool:
+        return self.state.status is MarketStatus.OPEN
+
+
+def make_settings(**overrides):
+    values = {
+        "RESEARCH_PROVIDER_ORDER": ("openai",),
+        "PERPLEXITY_API_KEY": "",
+        "OPENAI_API_KEY": "fixture-key",
+        "ANTHROPIC_API_KEY": "",
+        "RESEARCH_PERPLEXITY_MODEL": "anthropic/claude-sonnet-5-5",
+        "RESEARCH_OPENAI_MODEL": "gpt-6-luna",
+        "RESEARCH_OPENAI_CONFIRM_MODEL": "gpt-5.6-luna",
+        "RESEARCH_THESIS_MAX_AGE_H": 96,
+        "RESEARCH_MAX_ADJUSTMENT": 1,
+        "RESEARCH_WEEKLY_BUDGET_USD": 25,
+        "RESEARCH_EXIT_RESERVE_PCT": 20,
+        "RESEARCH_MAX_MODEL_EXITS_PER_SESSION": 4,
+        "RESEARCH_SHARE_NOTES": False,
+        "MIN_CONVICTION": 6,
+    }
+    return SimpleNamespace(**(values | overrides))
+
+
+def make_story(story_id: str, symbol: str, now_utc: datetime, *, materiality: int = 8) -> NewsEvent:
+    ev = Evidence(
+        evidence_id=f"ev-{story_id}",
+        title=f"{symbol} material filing {story_id}",
+        url=f"https://www.sec.gov/archives/edgar/data/1000/{story_id}.htm",
+        publisher="SEC",
+        published_at=now_utc - timedelta(minutes=10),
+        retrieved_at=now_utc,
+        snippet=f"{symbol} material filing update {story_id}",
+    )
+    return NewsEvent(symbol, story_id, ev, materiality)
+
+
+def make_security(symbol: str, now_utc: datetime, *, price: str = "100") -> SecurityInputs:
+    return SecurityInputs(symbol, f"{symbol} Corp", "Technology", Decimal(price), now_utc, True)
+
+
+def make_confirm_inputs(symbol: str, now_utc: datetime) -> dict:
+    return {
+        "symbol": symbol,
+        "AS_OF": now_utc.isoformat(),
+        "company_name": f"{symbol} Corp",
+        "canonical_sector": "Technology",
+        "reference_price": 100.0,
+        "quote_at": now_utc.isoformat(),
+        "metrics": {},
+        "evidence": [],
+        "trigger_evidence_ids": [],
+        "entry_thesis": None,
+        "current_thesis": None,
+        "holding": {"held": True},
+        "context": {},
+    }
+
+
+def make_book(now_utc: datetime, holdings=()) -> BookSnapshot:
+    return BookSnapshot(
+        now_utc,
+        "run-1",
+        Decimal("100000"),
+        Decimal("100000"),
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("100000"),
+        Decimal("100000"),
+        tuple(holdings),
+        (),
+        (),
+        (),
+    )
+
+
+def make_ledger(state: StateStore, journal: Journal, clock: FakeLoopClock, holdings=()) -> Ledger:
+    led = Ledger(state, journal, clock=clock.now_utc)
+    led.snapshot = lambda: make_book(clock.now_utc(), holdings)
+    return led
+
+
+def openai_response_json(model: str, payload: dict, *, grounded_url: str | None = None) -> dict:
+    tools = []
+    if grounded_url:
+        tools.append({
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"sources": [{"url": grounded_url, "title": "Filing"}]},
+        })
+    return {
+        "status": "completed",
+        "model": model,
+        "output": [
+            *tools,
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
+        ],
+    }
+
+
+def draft_payload(
+    symbol: str,
+    evidence_id: str,
+    *,
+    direction: str = "BUY",
+    conviction: int = 9,
+    held: bool = False,
+) -> dict:
+    return {
+        "symbol": symbol,
+        "direction": direction,
+        "conviction": conviction,
+        "summary": f"{symbol} summary",
+        "bull_case": "Upside",
+        "bear_case": "Downside",
+        "claims": [{"text": f"{symbol} reported filing update.", "evidence_ids": [evidence_id]}],
+        "catalysts": [],
+        "risks": [],
+        "thesis_break": "Guidance withdrawn",
+        "target_price": None,
+        "thesis_change": "broken" if held and direction == "EXIT_PROPOSED" else ("unchanged" if held else "new"),
+        "horizon_days": 15,
+    }
+
+
+def build_offline_scheduler(tmp_path: Path, monkeypatch, clock: FakeLoopClock, *, research):
+    monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(sched_mod, "_now_et", lambda: clock.now_et)
+    monkeypatch.setattr(sched_mod, "_now_utc", clock.now_utc)
+    calendar = OfflineCalendar(clock.now_et, open_market=True)
+    alerts_log: list[tuple[str, str, str, str | None]] = []
+
+    class DummyAlertService:
+        def alert(self, severity, title, body, key=None, **kw):
+            alerts_log.append((str(severity), title, body, key))
+            return True
+
+        def handle_health_transition(self, *a, **kw):
+            return None
+
+        def flush_blocked_buy_overflow(self, *a, **kw):
+            return None
+
+    async def noop_async(*a, **kw):
+        return None
+
+    broker = SimpleNamespace(
+        close=noop_async,
+        get_account=noop_async,
+        get_positions=lambda: asyncio.sleep(0, result=[]),
+        get_orders=lambda **kw: asyncio.sleep(0, result=[]),
+    )
+    options = SimpleNamespace(
+        monitor=noop_async,
+        scan=noop_async,
+        handled_story_ids=lambda ids: set(),
+        load_state=lambda: None,
+        close=noop_async,
+    )
+    engine = SimpleNamespace(
+        monitor_tick=noop_async,
+        drain=lambda timeout: asyncio.sleep(0, result=True),
+        resume_pending=noop_async,
+        execute_due=lambda: asyncio.sleep(0, result=()),
+    )
+    http = SimpleNamespace(close=noop_async)
+    discord = SimpleNamespace(enabled=False, send_alert=noop_async, close=noop_async)
+    telegram = SimpleNamespace(enabled=False, send_alert=noop_async, close=noop_async)
+    heartbeat = SimpleNamespace(beat=noop_async, close=noop_async)
+    macro = SimpleNamespace(check=noop_async)
+    assets = SimpleNamespace(refresh=noop_async, get_asset_meta=lambda sym: None)
+    prices = SimpleNamespace(get_quotes=lambda syms, **kw: asyncio.sleep(0, result={}))
+    fundamentals = SimpleNamespace(
+        fetch_company=lambda sym: asyncio.sleep(0, result=None),
+        cached_company=lambda sym: None,
+        fetch_releases=lambda syms, now: asyncio.sleep(0, result=()),
+    )
+    news_svc = SimpleNamespace(close=noop_async)
+    tipranks = SimpleNamespace(poll=noop_async)
+    runtime = SimpleNamespace(publish=lambda *a, **kw: None)
+
+    sched = sched_mod.StockAgentScheduler(
+        services=SimpleNamespace(
+            broker=broker,
+            calendar=calendar,
+            pause_file=tmp_path / "pause-trading",
+            runtime=runtime,
+            engine=engine,
+            options=options,
+            http=http,
+            discord=discord,
+            telegram=telegram,
+            alerts=DummyAlertService(),
+            heartbeat=heartbeat,
+            macro=macro,
+            assets=assets,
+            prices=prices,
+            fundamentals=fundamentals,
+            news=news_svc,
+            tipranks=tipranks,
+            research=research,
+        ),
+    )
+    sched.store.open()
+    sched.ledger.snapshot = lambda: make_book(clock.now_utc())
+    sched.ledger.last_snapshot = lambda: make_book(clock.now_utc())
+    sched._normalised = True
+    sched._reconciled = True
+    sched._engine_resumed = True
+    sched._state_ready = True
+    sched._last_reconcile_at = clock.now_utc()
+
+    async def fake_reconcile(*_a, **_kw):
+        sched._last_reconcile_at = clock.now_utc()
+        sched._reconciled = True
+
+    monkeypatch.setattr(sched, "_reconcile_scheduler", fake_reconcile)
+    monkeypatch.setattr(sched, "_evaluate_margin_guard", noop_async)
+    monkeypatch.setattr(sched, "_drive_order_lane", noop_async)
+    monkeypatch.setattr(sched, "_drive_options_monitor", noop_async)
+    monkeypatch.setattr(sched, "_alert_entry_locks", noop_async)
+    for pred in (
+        "_should_refresh_assets",
+        "_should_run_macro_check",
+        "_should_run_earnings_check",
+        "_should_run_daily_prescan",
+        "_should_send_morning_brief",
+        "_should_send_daily_summary",
+        "_summary_ready",
+        "_should_run_shadow_close",
+        "_should_run_research_shadow",
+        "_should_run_weekly",
+        "_should_run_midweek",
+        "_should_run_options_scan",
+    ):
+        monkeypatch.setattr(sched, pred, lambda *_a, **_kw: False)
+    return sched, calendar, alerts_log
+
+
+@pytest.fixture(autouse=True)
+def _forbid_network_in_new_tests(monkeypatch):
+    """Scratch-level network guard: every new test in this module must make 0 socket calls."""
+    attempts: list[tuple] = []
+
+    def blocked_connect(self, address):
+        attempts.append(("connect", address))
+        raise AssertionError(f"Forbidden network connect attempt: {address!r}")
+
+    def blocked_connect_ex(self, address):
+        attempts.append(("connect_ex", address))
+        raise AssertionError(f"Forbidden network connect_ex attempt: {address!r}")
+
+    def blocked_getaddrinfo(*args, **kwargs):
+        attempts.append(("getaddrinfo", args[:2]))
+        raise AssertionError(f"Forbidden DNS getaddrinfo attempt: {args[:2]!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", blocked_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked_connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", blocked_getaddrinfo)
+    yield attempts
+    assert attempts == []
+
+
+def test_no_getattr_fallback_on_analysis_busy(tmp_path, monkeypatch):
+    """Lead Condition 1: StockAgentScheduler calls self.research.analysis_busy() directly."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 9, 30, tzinfo=ET))
+        bad_stub = SimpleNamespace(
+            entry_handoff_due=lambda now: False,
+            has_fresh_thesis_set=lambda now: True,
+            unqueued_proposals=lambda: ((), ()),
+            run=lambda *a, **kw: asyncio.sleep(0, result=JobOutcome(JobStatus.DONE)),
+        )
+        sched, _, _ = build_offline_scheduler(tmp_path, monkeypatch, clock, research=bad_stub)
+        monkeypatch.setattr(sched, "_schedule_research_catchup", lambda now_et: None)
+        monkeypatch.setattr(sched, "_schedule_market_move_sample", lambda now_et: None)
+        monkeypatch.setattr(sched, "_should_check_regime", lambda *_: False)
+        try:
+            with pytest.raises(AttributeError, match="analysis_busy"):
+                await sched._tick(clock.now_et)
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
+
+
+def test_analysis_lock_jobs_derived_from_scheduler_and_source_scan():
+    """L3, L4, SN-c: derive lock-taking jobs from scheduler AST and scan pipeline/llm/sources for threads/tasks."""
+    sched_tree = ast.parse((REPO_ROOT / "stock_agent/scheduler.py").read_text())
+    sched_class = next(
+        node for node in sched_tree.body if isinstance(node, ast.ClassDef) and node.name == "StockAgentScheduler"
+    )
+    methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        node.name: node
+        for node in sched_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    direct_lock_methods: set[str] = {"_run_research"}
+    method_calls: dict[str, set[str]] = {name: set() for name in methods}
+
+    def walk_sync_or_awaited_body(node: ast.AST, out_calls: set[str], out_direct: bool) -> bool:
+        hit_direct = out_direct
+        for child in ast.iter_child_nodes(node):
+            # Do not cross into a deferred task spawn self._run_scheduled_job(..., lambda: ...)
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id == "self"
+                and child.func.attr in {"_schedule_job", "_run_scheduled_job"}
+            ):
+                continue
+            if isinstance(child, ast.Attribute):
+                if (
+                    isinstance(child.value, ast.Attribute)
+                    and isinstance(child.value.value, ast.Name)
+                    and child.value.value.id == "self"
+                    and child.value.attr == "research"
+                    and child.attr in {"run", "run_entry_handoff"}
+                ):
+                    hit_direct = True
+                elif isinstance(child.value, ast.Name) and child.value.id == "self" and child.attr in methods:
+                    out_calls.add(child.attr)
+            hit_direct = walk_sync_or_awaited_body(child, out_calls, hit_direct)
+        return hit_direct
+
+    for name, fn in methods.items():
+        if walk_sync_or_awaited_body(fn, method_calls[name], False):
+            direct_lock_methods.add(name)
+
+    lock_methods = set(direct_lock_methods)
+    changed = True
+    while changed:
+        changed = False
+        for name, callees in method_calls.items():
+            if name not in lock_methods and (callees & lock_methods):
+                lock_methods.add(name)
+                changed = True
+
+    def resolve_str(expr: ast.AST, local_consts: dict[str, str]) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name):
+            return local_consts.get(expr.id)
+        return None
+
+    def callback_uses_lock(cb_node: ast.AST) -> bool:
+        for node in ast.walk(cb_node):
+            if isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in lock_methods:
+                    return True
+                if (
+                    isinstance(node.value, ast.Attribute)
+                    and isinstance(node.value.value, ast.Name)
+                    and node.value.value.id == "self"
+                    and node.value.attr == "research"
+                    and node.attr in {"run", "run_entry_handoff"}
+                ):
+                    return True
+        return False
+
+    derived_jobs: set[str] = set()
+    for fn in methods.values():
+        local_consts: dict[str, str] = {}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Tuple):
+                if isinstance(sub.value, ast.Tuple):
+                    for tgt, val in zip(sub.targets[0].elts, sub.value.elts):
+                        if isinstance(tgt, ast.Name) and isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            local_consts[tgt.id] = val.value
+        for sub in ast.walk(fn):
+            # self._schedule_job(name, ..., cb, ...) or self._run_scheduled_job(name, ..., cb, ...)
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "self"
+                and sub.func.attr in {"_schedule_job", "_run_scheduled_job"}
+                and len(sub.args) >= 3
+            ):
+                jname = resolve_str(sub.args[0], local_consts)
+                if jname and callback_uses_lock(sub.args[2]):
+                    derived_jobs.add(jname)
+            # Tuple table in _tick: ("prescan", self._should_..., self._run_..., timeout)
+            if (
+                isinstance(sub, ast.Tuple)
+                and len(sub.elts) == 4
+                and isinstance(sub.elts[0], ast.Constant)
+                and isinstance(sub.elts[0].value, str)
+                and callback_uses_lock(sub.elts[2])
+            ):
+                derived_jobs.add(sub.elts[0].value)
+
+    assert derived_jobs == {
+        "live_news",
+        "entry_handoff",
+        "catchup",
+        "market_move_rescan",
+        "earnings",
+        "prescan",
+        "weekly",
+        "midweek",
+    }
+    assert frozenset(derived_jobs) == sched_mod.ANALYSIS_LOCK_JOBS
+    assert sched_mod.NEWS_JOB_TIMEOUT_SECONDS == 305
+
+    # L3 + SN-c source scan over research_pipeline.py, llm_client.py, research_sources.py
+    forbidden_calls = {"to_thread", "run_in_executor", "create_task"}
+    scanned_files = (
+        "stock_agent/research_pipeline.py",
+        "stock_agent/llm_client.py",
+        "stock_agent/research_sources.py",
+    )
+    for rel in scanned_files:
+        tree = ast.parse((REPO_ROOT / rel).read_text())
+        hits = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr in forbidden_calls:
+                    hits.append((rel, node.lineno, node.func.attr))
+                elif isinstance(node.func, ast.Name) and node.func.id in forbidden_calls:
+                    hits.append((rel, node.lineno, node.func.id))
+        assert not hits, f"Forbidden background concurrency primitive found: {hits}"
+
+
+def test_prescan_contention_defers_live_news_then_grants_full_150s_work_budget(tmp_path, monkeypatch):
+    """R1, R2, R3, R6(a), RN1, RN2, RN5a, K-b: real prescan lock contention >130s + 80s own work succeeds."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 9, 0, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state_pipe.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=False)
+
+        prescan_entered = asyncio.Event()
+        release_prescan = asyncio.Event()
+        news_eval_started = asyncio.Event()
+        release_news_eval = asyncio.Event()
+        regime_calls: list[datetime] = []
+
+        story = make_story("nvda-1", "NVDA", clock.now_utc() + timedelta(minutes=30))
+
+        class Sources:
+            async def universe(self, now):
+                return ("NVDA",)
+
+            async def securities(self, symbols, now, **kw):
+                if kw.get("prescan"):
+                    prescan_entered.set()
+                    await release_prescan.wait()
+                    return {}
+                await clock.advance(60)
+                return {sym: make_security(sym, now) for sym in symbols}
+
+            async def news(self, symbols, now):
+                return (story,)
+
+        async def endpoint(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            news_eval_started.set()
+            await release_news_eval.wait()
+            payload = draft_payload("NVDA", story.evidence.evidence_id, direction="BUY", conviction=9)
+            return httpx.Response(
+                200,
+                json=openai_response_json(body["model"], payload, grounded_url=story.evidence.url),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, Sources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            sched, sched_cal, _ = build_offline_scheduler(tmp_path, monkeypatch, clock, research=pipe)
+            monkeypatch.setattr(
+                sched, "_check_for_market_event",
+                lambda: asyncio.sleep(0, result=regime_calls.append(clock.now_et) or JobOutcome(JobStatus.DONE)),
+            )
+            monkeypatch.setattr(sched, "_schedule_research_catchup", lambda now_et: None)
+            monkeypatch.setattr(sched, "_schedule_market_move_sample", lambda now_et: None)
+
+            try:
+                # Start real prescan holding pipe._analysis_lock at 09:00 ET
+                prescan_task = asyncio.create_task(pipe.run("prescan"))
+                await prescan_entered.wait()
+
+                # Cross into regular open at 09:30 ET while prescan still holds _analysis_lock
+                await clock.advance(1800)  # 09:30:00 ET
+                cal.state = MarketState(MarketStatus.OPEN, MarketSource.LIVE, cal.session)
+                sched_cal.state = MarketState(MarketStatus.OPEN, MarketSource.LIVE, sched_cal.session)
+
+                # Tick at 09:30:00, 09:31:00, 09:32:10 (130s of open contention while prescan holds lock)
+                await sched._tick(clock.now_et)
+                assert "live_news" not in sched._job_tasks
+                assert pipe.analysis_busy() is True
+                assert sched._last_news_at is None
+                if "market_regime" in sched._job_tasks:
+                    await sched._job_tasks["market_regime"]
+                    await sched._collect_finished_jobs()
+                assert len(regime_calls) == 1
+
+                await clock.advance(60)   # 09:31:00 ET
+                await sched._tick(clock.now_et)
+                assert "live_news" not in sched._job_tasks
+                assert sched._last_news_at is None
+                assert len(regime_calls) == 1  # <180s so market_regime does NOT replay early
+
+                await clock.advance(70)   # 09:32:10 ET (130s deferred)
+                await sched._tick(clock.now_et)
+                assert "live_news" not in sched._job_tasks
+                assert sched._last_news_at is None
+                # Zero live_news job_runs rows written while deferred
+                with sched.store.transaction() as conn:
+                    rows = conn.execute("SELECT * FROM job_runs WHERE job='live_news'").fetchall()
+                assert rows == []
+
+                # Release prescan at 09:32:10 ET
+                release_prescan.set()
+                await prescan_task
+                assert pipe.analysis_busy() is False
+
+                # Next regular tick at 09:32:40 ET: live_news launches immediately on first eligible tick!
+                await clock.advance(30)   # 09:32:40 ET
+                await sched._tick(clock.now_et)
+                assert "live_news" in sched._job_tasks
+                assert sched._last_news_at == clock.now_et
+
+                await news_eval_started.wait()
+                # Spend 20s in LLM (+60s in securities = 80s own work; 130s contention + 80s own = 210s > 150s!)
+                await clock.advance(20)
+                release_news_eval.set()
+                await sched._job_tasks["live_news"]
+                await sched._collect_finished_jobs()
+
+                with sched.store.transaction() as conn:
+                    news_rows = conn.execute("SELECT status, detail_json FROM job_runs WHERE job='live_news'").fetchall()
+                assert len(news_rows) == 1
+                assert news_rows[0]["status"] == JobStatus.DONE.value
+                work_row = rstore.work_state(pipe._story_key(story))
+                assert work_row is not None and work_row["status"] != "started"
+            finally:
+                release_prescan.set()
+                release_news_eval.set()
+                await asyncio.gather(prescan_task, return_exceptions=True)
+                await sched._cleanup()
+                state.close()
+
+    asyncio.run(check())
+
+
+def test_fifo_waiter_counter_balance_and_entry_handoff(tmp_path):
+    """RN2, SN-a: asyncio.Lock preserves FIFO, counter covers run() and run_entry_handoff() and balances on cancel/timeout."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 9, 0, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+
+        order: list[str] = []
+        hold_first = asyncio.Event()
+        first_in = asyncio.Event()
+        hold_second = asyncio.Event()
+        second_in = asyncio.Event()
+
+        class Sources:
+            async def universe(self, now):
+                return ("AAPL",)
+
+            async def releases(self, symbols, now):
+                order.append("earnings")
+                second_in.set()
+                await hold_second.wait()
+                return ()
+
+            async def news(self, symbols, now):
+                order.append("news")
+                return ()
+
+            async def securities(self, symbols, now, **kw):
+                if kw.get("prescan"):
+                    order.append("prescan")
+                    first_in.set()
+                    await hold_first.wait()
+                return {}
+
+        pipe = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(), rstore, Sources(), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+        )
+        try:
+            assert pipe.analysis_busy() is False
+            t1 = asyncio.create_task(pipe.run("prescan"))
+            await first_in.wait()
+            assert pipe.analysis_busy() is True
+            assert pipe._analysis_waiters_or_holders == 1
+
+            # Queue earnings waiter behind prescan, then news waiter behind earnings
+            t2 = asyncio.create_task(pipe.run("earnings"))
+            await asyncio.sleep(0)
+            t3 = asyncio.create_task(pipe.run("news"))
+            await asyncio.sleep(0)
+            assert pipe._analysis_waiters_or_holders == 3
+
+            # Same-tick entry_handoff sees lock held and skips cleanly without corrupting counter
+            ho_while_locked = await pipe.run_entry_handoff()
+            assert ho_while_locked.status is JobStatus.DONE
+            assert pipe._analysis_waiters_or_holders == 3
+
+            # Release prescan: before t2 even finishes, analysis_busy() stays True (no race gap) and FIFO holds!
+            hold_first.set()
+            await t1
+            assert pipe.analysis_busy() is True
+            await second_in.wait()
+            assert order == ["prescan", "earnings"]
+
+            # Advance 151s while earnings still holds lock -> t3 (news) hits 150s lock-acquisition timeout!
+            await clock.advance(NEWS_LOCK_WAIT_TIMEOUT_SECONDS + 1)
+            news_out = await t3
+            assert news_out.status is JobStatus.FAILED
+            assert news_out.detail == {"reason": "analysis_lock_timeout", "requeued": 0}
+            assert pipe._analysis_waiters_or_holders == 1
+
+            # Cancel earnings while holding lock -> counter decrements cleanly to 0
+            t2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t2
+            assert pipe._analysis_waiters_or_holders == 0
+            assert pipe.analysis_busy() is False
+
+            # Now test run_entry_handoff() counter wrapping when lock is free (normal + cancelled)
+            handoff_entered = asyncio.Event()
+            release_handoff = asyncio.Event()
+
+            async def slow_sweep(funnel, outcomes):
+                assert pipe.analysis_busy() is True
+                assert pipe._analysis_waiters_or_holders == 1
+                handoff_entered.set()
+                await release_handoff.wait()
+
+            pipe._sweep_handoffs = slow_sweep
+            ho_task = asyncio.create_task(pipe.run_entry_handoff())
+            await handoff_entered.wait()
+            assert pipe.analysis_busy() is True
+            ho_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ho_task
+            assert pipe._analysis_waiters_or_holders == 0
+            assert pipe.analysis_busy() is False
+        finally:
+            hold_first.set()
+            hold_second.set()
+            state.close()
+
+    asyncio.run(check())
+
+
+def test_story_own_work_expiry_requeues_active_story_recovers_earlier_proposal_and_caps_at_3(tmp_path):
+    """R4, R5, R6(c)(d)(f), RN3, RN5c, S-N1, S-N3, S-N4, SN-b, K-c: story CAS + recovery + 3-attempt cap + historical rows."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+
+        # Seed the two exact historical 'started' AMD rows from server facts (R4, R6(d))
+        hist_rows = (
+            ("news:dd225e0000000000000000000000000000000000000000000000000000000001", "AMD", "2026-11-30T14:30:01+00:00"),
+            ("news:48f9a10000000000000000000000000000000000000000000000000000000002", "AMD", "2026-12-03T14:30:02+00:00"),
+        )
+        with state.transaction() as conn:
+            for wkey, sym, c_at in hist_rows:
+                conn.execute(
+                    "INSERT INTO research_work(work_key, symbol, claimed_at, status, attempts) VALUES(?, ?, ?, 'started', 1)",
+                    (wkey, sym, c_at),
+                )
+        before_hist = [dict(rstore.work_state(wkey)) for wkey, _, _ in hist_rows]
+
+        # SN-b: check truthiness compatibility with research_shadow.py
+        shadow_claim = rstore.claim_work("shadow:compat", "MSFT", clock.now_utc())
+        assert bool(shadow_claim) is True
+        assert rstore.claim_work("shadow:compat", "MSFT", clock.now_utc()) is None
+
+        story_fast = make_story("fast-1", "AAPL", clock.now_utc(), materiality=9)
+        story_slow = make_story("slow-1", "AMD", clock.now_utc(), materiality=8)
+        feed_stories: list[NewsEvent] = [story_fast, story_slow]
+        slow_should_hang = True
+        slow_started = asyncio.Event()
+
+        class Sources:
+            async def universe(self, now):
+                return ("AAPL", "AMD")
+
+            async def news(self, symbols, now):
+                if slow_should_hang:
+                    await clock.advance(130)
+                return tuple(feed_stories)
+
+            async def securities(self, symbols, now, **kw):
+                return {sym: make_security(sym, now) for sym in symbols}
+
+        async def endpoint(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            prompt_text = json.dumps(body["input"])
+            if "AAPL" in prompt_text:
+                payload = draft_payload("AAPL", story_fast.evidence.evidence_id, direction="BUY", conviction=9)
+                return httpx.Response(
+                    200,
+                    json=openai_response_json(body["model"], payload, grounded_url=story_fast.evidence.url),
+                )
+            if slow_should_hang:
+                slow_started.set()
+                await asyncio.Event().wait()
+            payload = draft_payload("AMD", story_slow.evidence.evidence_id, direction="BUY", conviction=9)
+            return httpx.Response(
+                200,
+                json=openai_response_json(body["model"], payload, grounded_url=story_slow.evidence.url),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, Sources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+
+            # Attempt 1: story_fast completes a BUY proposal; story_slow hangs past 150s timer_b (130s + 21s > 150s)!
+            run1 = asyncio.create_task(pipe.run("news"))
+            await slow_started.wait()
+            # LLM spend reservation was created before POST; verify it stays charged after cancel (S-N4)
+            await clock.advance(20)
+            out1 = await await_done(run1)
+            assert isinstance(shadow_claim, WorkClaim)
+            assert out1.status is JobStatus.FAILED
+            assert out1.detail["reason"] == "work_time_budget_requeued"
+            assert out1.detail["requeued"] == 1
+            # Story 1's completed proposal WAS recovered!
+            assert len(out1.intents) == 1 and out1.intents[0].symbol == "AAPL"
+            ledger.enqueue_intents(out1.intents)
+            if out1.option_candidates:
+                pipe.acknowledge_options(tuple(c.story_id for c in out1.option_candidates))
+
+            slow_key = pipe._story_key(story_slow)
+            st1 = rstore.work_state(slow_key)
+            assert st1["status"] == "retry"
+            assert st1["attempts"] == 1
+            assert st1["retry_after_s"] == int((clock.now_utc() + timedelta(minutes=2)).timestamp())
+            assert json.loads(st1["details_json"])["story"]["story_id"] == "slow-1"
+
+            # Conservative LLM spend stays charged (settled_microusd IS NULL, reserved_microusd > 0)
+            with state.transaction() as conn:
+                unsettled = conn.execute(
+                    "SELECT COUNT(*) AS n FROM research_usage WHERE settled_microusd IS NULL AND reserved_microusd > 0",
+                ).fetchone()["n"]
+            assert unsettled >= 1
+
+            # Next slot (+125s): feed no longer returns story_slow, so ONLY retry_story_payloads redraws it!
+            feed_stories = []
+            slow_started.clear()
+            await clock.advance(125)
+            run2 = asyncio.create_task(pipe.run("news"))
+            await slow_started.wait()
+            assert rstore.work_state(slow_key)["attempts"] == 2
+            await clock.advance(20)
+            out2 = await run2
+            assert out2.detail["reason"] == "work_time_budget_requeued"
+            assert out2.detail["requeued"] == 1
+            assert rstore.work_state(slow_key)["status"] == "retry"
+
+            # Attempt 3 (+125s): hits attempt cap -> 'unavailable', retry_after_s NULL, no story payload!
+            slow_started.clear()
+            await clock.advance(125)
+            run3 = asyncio.create_task(pipe.run("news"))
+            await slow_started.wait()
+            assert rstore.work_state(slow_key)["attempts"] == 3
+            await clock.advance(20)
+            out3 = await run3
+            assert out3.status is JobStatus.FAILED
+            assert out3.detail["reason"] == "work_time_budget_exhausted"
+            assert out3.detail["requeued"] == 0
+            st3 = rstore.work_state(slow_key)
+            assert st3["status"] == "unavailable"
+            assert st3["retry_after_s"] is None
+            assert "story" not in json.loads(st3["details_json"])
+
+            # Subsequent slot (+180s): capped story is never redrawn
+            slow_should_hang = False
+            await clock.advance(180)
+            out4 = await pipe.run("news")
+            assert out4.status is JobStatus.DONE
+            assert rstore.work_state(slow_key)["status"] == "unavailable"
+
+            # Historical 'started' AMD rows remain byte-for-byte identical (R4, R6(d))
+            after_hist = [dict(rstore.work_state(wkey)) for wkey, _, _ in hist_rows]
+            assert after_hist == before_hist
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_story_requeued_on_attempt_1_succeeds_on_attempt_2(tmp_path):
+    """R6(c): timed-out story transitions 'started' -> 'retry' (+2m) and completes cleanly on next slot."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 30, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+
+        story = make_story("msft-win", "MSFT", clock.now_utc(), materiality=9)
+        hang = True
+        entered = asyncio.Event()
+        feed = [story]
+
+        class Sources:
+            async def universe(self, now):
+                return ("MSFT",)
+
+            async def news(self, symbols, now):
+                if hang:
+                    await clock.advance(130)
+                return tuple(feed)
+
+            async def securities(self, symbols, now, **kw):
+                return {sym: make_security(sym, now) for sym in symbols}
+
+        async def endpoint(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if hang:
+                entered.set()
+                await asyncio.Event().wait()
+            payload = draft_payload("MSFT", story.evidence.evidence_id, direction="BUY", conviction=9)
+            return httpx.Response(
+                200,
+                json=openai_response_json(body["model"], payload, grounded_url=story.evidence.url),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, Sources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            t1 = asyncio.create_task(pipe.run("news"))
+            await entered.wait()
+            await clock.advance(20)
+            res1 = await await_done(t1)
+            assert res1.detail["reason"] == "work_time_budget_requeued"
+
+            feed = []
+            hang = False
+            await clock.advance(125)
+            res2 = await pipe.run("news")
+            assert res2.status is JobStatus.DONE
+            assert len(res2.intents) == 1 and res2.intents[0].symbol == "MSFT"
+            row = rstore.work_state(pipe._story_key(story))
+            assert row["attempts"] == 2 and row["thesis_id"] is not None
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_story_cas_all_negative_guards_and_error_codes(tmp_path):
+    """RN5c, SN-d, SN-e, SN-f, K-a, K-c: every negative story CAS guard, post-commit scope, cancel/shutdown/DB error."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 11, 0, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        now = clock.now_utc()
+
+        # 1. Direct SQLite negative predicates on requeue_expired_work:
+        def fresh_claim(tag: str) -> tuple[WorkClaim, NewsEvent]:
+            st = make_story(f"raw-story-{tag}", "AAPL", now)
+            key = ResearchPipeline._story_key(st)
+            claim = rstore.claim_work(key, "AAPL", now)
+            assert claim is not None
+            return claim, st
+
+        # (a) Mismatched claimed_at or attempts -> unresolved, untouched
+        c_mis, st_mis = fresh_claim("mismatch")
+        assert rstore.requeue_expired_work(
+            WorkClaim(c_mis.work_key, "AAPL", "1999-01-01T00:00:00+00:00", 1),
+            now=now, story_payload=st_mis.payload(), option_idea_id=st_mis.story_id,
+        ) == "unresolved"
+        assert rstore.requeue_expired_work(
+            WorkClaim(c_mis.work_key, "AAPL", c_mis.claimed_at, 2),
+            now=now, story_payload=st_mis.payload(), option_idea_id=st_mis.story_id,
+        ) == "unresolved"
+        assert rstore.work_state(c_mis.work_key)["status"] == "started"
+
+        # (b) Downstream thesis exists -> unresolved, untouched
+        c_th, st_th = fresh_claim("thesis")
+        ledger.record_thesis("AAPL", {"x": 1}, ThesisRole.ENTRY_CANDIDATE, source="openai/gpt", decision_id=c_th.work_key)
+        assert rstore.requeue_expired_work(
+            c_th, now=now, story_payload=st_th.payload(), option_idea_id=st_th.story_id,
+        ) == "unresolved"
+        assert rstore.work_state(c_th.work_key)["status"] == "started"
+
+        # (c) Downstream order_intents by raw dedupe_key, 'handoff:' dedupe_key, AND decision_id (K-c)
+        for mode in ("raw_dedupe", "handoff_dedupe", "decision_id"):
+            c_int, st_int = fresh_claim(f"intent-{mode}")
+            dkey = (
+                c_int.work_key if mode == "raw_dedupe"
+                else f"handoff:{c_int.work_key}" if mode == "handoff_dedupe"
+                else f"other:{mode}"
+            )
+            dec_id = c_int.work_key if mode == "decision_id" else "other-decision"
+            with state.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO order_intents(
+                        intent_id, client_order_id, dedupe_key, symbol, side, status, created_at, updated_at, decision_id
+                    ) VALUES(?, ?, ?, 'AAPL', 'buy', 'queued', ?, ?, ?)""",
+                    (f"id-{mode}", f"cid-{mode}", dkey, now.isoformat(), now.isoformat(), dec_id),
+                )
+            assert rstore.requeue_expired_work(
+                c_int, now=now, story_payload=st_int.payload(), option_idea_id=st_int.story_id,
+            ) == "unresolved"
+            assert rstore.work_state(c_int.work_key)["status"] == "started"
+
+        # (d) Downstream research_pending_buys -> unresolved
+        c_pb, st_pb = fresh_claim("pending-buy")
+        with state.transaction() as conn:
+            conn.execute(
+                """INSERT INTO research_pending_buys(
+                    work_key, symbol, session_date, thesis_id, due_at_s, expires_at_s, status, details_json
+                ) VALUES(?, 'AAPL', '2026-11-27', 'th-1', 1, 2, 'waiting', '{}')""",
+                (c_pb.work_key,),
+            )
+        assert rstore.requeue_expired_work(
+            c_pb, now=now, story_payload=st_pb.payload(), option_idea_id=st_pb.story_id,
+        ) == "unresolved"
+
+        # (e) Downstream research_confirmations -> unresolved
+        c_cf, st_cf = fresh_claim("conf")
+        with state.transaction() as conn:
+            conn.execute(
+                """INSERT INTO research_confirmations(
+                    work_key, symbol, position_id, due_at_s, expires_at_s, status, payload_json
+                ) VALUES(?, 'AAPL', 'p-1', 1, 2, 'waiting', '{}')""",
+                (c_cf.work_key,),
+            )
+        assert rstore.requeue_expired_work(
+            c_cf, now=now, story_payload=st_cf.payload(), option_idea_id=st_cf.story_id,
+        ) == "unresolved"
+
+        # (f) SN-d: UNHASHED story.story_id in research_option_ideas blocks requeue!
+        c_opt, st_opt = fresh_claim("option-unhashed")
+        idea = OptionIdea("AAPL", Direction.BUY, st_opt.story_id, "th-opt", 8, 9, now, ("ev",))
+        rstore.record_option_idea(st_opt.story_id, idea, now + timedelta(minutes=30))
+        assert rstore.requeue_expired_work(
+            c_opt, now=now, story_payload=st_opt.payload(), option_idea_id=st_opt.story_id,
+        ) == "unresolved"
+        assert rstore.work_state(c_opt.work_key)["status"] == "started"
+
+        # 2. Pipeline runtime checks:
+        alerts_seen: list[tuple] = []
+        alert_sink = SimpleNamespace(alert=lambda sev, title, body, key=None: alerts_seen.append((sev, title, body, key)))
+
+        # (g) Zero-claim work timeout (expires in sources.news before any claim_work) -> 'work_time_budget', requeued=0
+        news_in = asyncio.Event()
+
+        class SlowNewsSources:
+            async def universe(self, now):
+                return ("AAPL",)
+
+            async def news(self, symbols, now):
+                news_in.set()
+                await asyncio.Event().wait()
+
+            async def securities(self, symbols, now, **kw):
+                return {}
+
+        pipe_zero = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(), rstore, SlowNewsSources(), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {}, alerts=alert_sink,
+        )
+        tz = asyncio.create_task(pipe_zero.run("news"))
+        await news_in.wait()
+        await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+        out_zero = await tz
+        assert out_zero.status is JobStatus.FAILED
+        assert out_zero.detail["reason"] == "work_time_budget"
+        assert out_zero.detail["requeued"] == 0
+        assert alerts_seen == []
+
+        # (h) SN-e: Timer B expires during post-commit alert (:1105-1110) AFTER synchronous commit (:1089)
+        post_commit_story = make_story("post-commit-1", "NVDA", clock.now_utc())
+        alert_hang = asyncio.Event()
+        blocker_gate = ResearchGate(
+            ledger, SimpleNamespace(research_entry_blockers=lambda *_: ("quote_stale_or_unavailable",)), cfg,
+        )
+
+        async def slow_alert(sev, title, body, key=None):
+            alert_hang.set()
+            await asyncio.Event().wait()
+
+        class OneStorySources:
+            def __init__(self, st):
+                self.st = st
+
+            async def universe(self, now):
+                return (self.st.symbol,)
+
+            async def news(self, symbols, now):
+                return (self.st,)
+
+            async def securities(self, symbols, now, **kw):
+                return {self.st.symbol: make_security(self.st.symbol, now)}
+
+        async def fast_endpoint(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            payload = draft_payload("NVDA", post_commit_story.evidence.evidence_id, direction="BUY", conviction=9)
+            return httpx.Response(
+                200, json=openai_response_json(body["model"], payload, grounded_url=post_commit_story.evidence.url),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fast_endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe_post = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, OneStorySources(post_commit_story), blocker_gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+                alerts=SimpleNamespace(alert=slow_alert),
+            )
+            tp = asyncio.create_task(pipe_post.run("news"))
+            await alert_hang.wait()
+            # At this point synchronous commit finished and active_work was cleared!
+            await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+            out_post = await tp
+            assert out_post.detail["reason"] == "work_time_budget"
+            assert out_post.detail["requeued"] == 0
+            pc_row = rstore.work_state(pipe_post._story_key(post_commit_story))
+            assert pc_row["status"] == "no_action" and pc_row["thesis_id"] is not None
+
+        # (i) K-a: Downstream plain TimeoutError when timer_b did NOT expire -> propagates, no CAS!
+        plain_to_story = make_story("plain-timeout", "GOOG", clock.now_utc())
+        bad_analyst = SimpleNamespace(evaluate=lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("provider_bug")))
+        pipe_plain = ResearchPipeline(
+            cfg, ledger, cal, bad_analyst, rstore, OneStorySources(plain_to_story), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+        )
+        with pytest.raises(TimeoutError, match="provider_bug"):
+            await pipe_plain.run("news")
+        assert rstore.work_state(pipe_plain._story_key(plain_to_story))["status"] == "started"
+
+        # (j) K-a: Child catches CancelledError and raises replacement TimeoutError as timer_b expires -> unresolved, DB untouched!
+        rep_story = make_story("replaced-cancel", "META", clock.now_utc())
+        rep_in = asyncio.Event()
+
+        async def replace_cancel_eval(*a, **kw):
+            rep_in.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise TimeoutError("replaced_without_cause") from None
+
+        pipe_rep = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(evaluate=replace_cancel_eval), rstore,
+            OneStorySources(rep_story), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {}, alerts=alert_sink,
+        )
+        alerts_seen.clear()
+        tr = asyncio.create_task(pipe_rep.run("news"))
+        await rep_in.wait()
+        await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+        out_rep = await tr
+        assert out_rep.detail["reason"] == "work_time_budget_unresolved"
+        assert out_rep.detail["requeued"] == 0
+        assert rstore.work_state(pipe_rep._story_key(rep_story))["status"] == "started"
+        assert len(alerts_seen) == 1
+
+        # (k) SN-f: shutting_down() True when timer_b expires -> unresolved, DB untouched!
+        sd_story = make_story("shutting-down", "AMZN", clock.now_utc())
+        sd_in = asyncio.Event()
+
+        async def hang_eval(*a, **kw):
+            sd_in.set()
+            await asyncio.Event().wait()
+
+        pipe_sd = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(evaluate=hang_eval), rstore,
+            OneStorySources(sd_story), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            alerts=alert_sink, shutting_down=lambda: True,
+        )
+        alerts_seen.clear()
+        tsd = asyncio.create_task(pipe_sd.run("news"))
+        await sd_in.wait()
+        await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+        out_sd = await tsd
+        assert out_sd.detail["reason"] == "work_time_budget_unresolved"
+        assert out_sd.detail["requeued"] == 0
+        assert rstore.work_state(pipe_sd._story_key(sd_story))["status"] == "started"
+        assert len(alerts_seen) == 1
+
+        # (l) RN1 + K-a: External/outer cancel colliding at exact tick timer_b expires -> CancelledError, DB untouched!
+        col_story = make_story("collide-cancel", "TSLA", clock.now_utc())
+        sd_in.clear()
+        pipe_col = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(evaluate=hang_eval), rstore,
+            OneStorySources(col_story), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {}, alerts=alert_sink,
+        )
+        tcol = asyncio.create_task(pipe_col.run("news"))
+        await sd_in.wait()
+        # Advance past 150s AND issue external task.cancel() on the same turn so both cancels collide!
+        clock.mono_offset += NEWS_WORK_TIMEOUT_SECONDS + 1
+        tcol.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tcol
+        assert rstore.work_state(pipe_col._story_key(col_story))["status"] == "started"
+
+        # (m) RN5c: CAS database error -> 'work_time_budget_cas_error' + warning alert!
+        err_story = make_story("cas-db-err", "NFLX", clock.now_utc())
+        sd_in.clear()
+        pipe_err = ResearchPipeline(
+            cfg, ledger, cal, SimpleNamespace(evaluate=hang_eval), rstore,
+            OneStorySources(err_story), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {}, alerts=alert_sink,
+        )
+        orig_requeue = rstore.requeue_expired_work
+        rstore.requeue_expired_work = lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O"))
+        alerts_seen.clear()
+        try:
+            terr = asyncio.create_task(pipe_err.run("news"))
+            await sd_in.wait()
+            await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+            out_err = await terr
+            assert out_err.detail["reason"] == "work_time_budget_cas_error"
+            assert out_err.detail["requeued"] == 0
+            assert len(alerts_seen) == 1
+            # Fixed reason codes only — raw exception text "disk I/O" must NOT leak into alert body (S-N5)
+            assert "disk I/O" not in alerts_seen[0][2]
+        finally:
+            rstore.requeue_expired_work = orig_requeue
+
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_confirmations_floor_multi_due_same_slot_cap_expiry_and_races(tmp_path):
+    """C1-C6, SC1-SC4: >35s floor (due & same-slot), multi-due requeue, attempt 3, expiry race, atomic rollback, cancel races."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        cfg = make_settings(
+            RESEARCH_PROVIDER_ORDER=("openai", "perplexity"),
+            PERPLEXITY_API_KEY="fixture-pplx",
+            RESEARCH_PERPLEXITY_CONFIRM_MODEL="",
+        )
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+
+        holding_a = Holding(
+            "AAA", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-a", "AAA", opened_at=clock.now_utc()),
+        )
+        holding_b = Holding(
+            "BBB", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-b", "BBB", opened_at=clock.now_utc()),
+        )
+        holding_c = Holding(
+            "CCC", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-c", "CCC", opened_at=clock.now_utc()),
+        )
+        snapshot = SimpleNamespace(holdings=(holding_a, holding_b, holding_c))
+
+        # Step 1 (C1 + C6 same-slot post-story confirmation):
+        # Held story on AAA takes 120s in evaluate() -> only 30s (<=35s floor) left when _confirm(:1113) is reached!
+        story_a = make_story("aaa-exit-1", "AAA", clock.now_utc())
+        story_b = make_story("bbb-exit-1", "BBB", clock.now_utc())
+        feed_stories = [story_a]
+        confirm_calls: list[str] = []
+
+        class Sources:
+            async def universe(self, now):
+                return ("AAA", "BBB", "CCC")
+
+            async def news(self, symbols, now):
+                if mode.get("news_delay"):
+                    await clock.advance(mode["news_delay"])
+                return tuple(feed_stories)
+
+            async def securities(self, symbols, now, **kw):
+                return {sym: make_security(sym, now) for sym in symbols}
+
+        mode = {"news_delay": 100.0, "eval_delay": 20.0, "hang_confirm_sym": None}
+        confirm_hang_entered = asyncio.Event()
+
+        async def on_route_fail(_err) -> None:
+            if mode["hang_confirm_sym"] is not None:
+                await clock.advance(130)
+
+        async def endpoint(request: httpx.Request) -> httpx.Response:
+            if "perplexity" in str(request.url):
+                return httpx.Response(503)
+            body = json.loads(request.content)
+            prompt_text = json.dumps(body["input"])
+            if body["model"] == "gpt-5.6-luna":
+                sym = "AAA" if "AAA Corp" in prompt_text else "BBB" if "BBB Corp" in prompt_text else "CCC"
+                confirm_calls.append(sym)
+                if mode["hang_confirm_sym"] == sym:
+                    confirm_hang_entered.set()
+                    await asyncio.Event().wait()
+                if mode.get("confirm_delay_a") and sym == "AAA":
+                    await clock.advance(mode["confirm_delay_a"])
+                val = {
+                    "symbol": sym,
+                    "verdict": "CONFIRM_BREAK",
+                    "conviction": 8,
+                    "reason": "Confirmed break",
+                    "evidence_ids": [f"ev-{sym.lower()}-exit-1"],
+                }
+                return httpx.Response(
+                    200,
+                    json=openai_response_json(
+                        body["model"], val, grounded_url=f"https://example.com/{sym.lower()}-exit-1",
+                    ),
+                )
+
+            # Story evaluation
+            sym = "AAA" if "AAA" in prompt_text else "BBB"
+            ev_id = story_a.evidence.evidence_id if sym == "AAA" else story_b.evidence.evidence_id
+            url = story_a.evidence.url if sym == "AAA" else story_b.evidence.url
+            if mode["eval_delay"]:
+                await clock.advance(mode["eval_delay"])
+            payload = draft_payload(sym, ev_id, direction="EXIT_PROPOSED", conviction=9, held=True)
+            return httpx.Response(200, json=openai_response_json(body["model"], payload, grounded_url=url))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(
+                LLMClient(cfg, client=http, spend=rstore, on_failure=on_route_fail, now=clock.now_utc),
+            )
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, Sources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+
+            # Slot 1: AAA evaluate uses 120s -> 30s left (<=35s), so same-slot _confirm(:1113) does NOT claim AAA!
+            out_slot1 = await pipe.run("news", snapshot)
+            assert out_slot1.status is JobStatus.DONE
+            assert confirm_calls == []
+            key_a = pipe._story_key(story_a)
+            with state.transaction() as conn:
+                conf_a = conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (key_a,)).fetchone()
+            assert conf_a["status"] == "waiting" and conf_a["attempts"] == 0
+            assert rstore.work_state(key_a)["status"] == "confirmation_pending"
+
+            # Slot 2: schedule BBB confirmation too so TWO confirmations (AAA and BBB) are due at once (C6)!
+            feed_stories = [story_b]
+            mode["news_delay"] = 100.0
+            mode["eval_delay"] = 0.0
+            mode["confirm_delay_a"] = 20.0  # 100s news + 20s AAA confirm = 120s -> leaves 30s (<=35s), so BBB due confirm is deferred by C1 floor!
+            await clock.advance(10)
+            out_slot2 = await pipe.run("news", snapshot)
+            assert out_slot2.status is JobStatus.DONE
+            assert confirm_calls == ["AAA"]  # AAA confirmed; BBB same-slot confirm skipped because <=35s remained!
+            assert len(out_slot2.intents) == 1 and out_slot2.intents[0].symbol == "AAA" and out_slot2.intents[0].side == "sell"
+            ledger.enqueue_intents(out_slot2.intents)
+            key_b = pipe._story_key(story_b)
+            with state.transaction() as conn:
+                conf_b = conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (key_b,)).fetchone()
+            assert conf_b["status"] == "waiting" and conf_b["attempts"] == 0
+
+            # Slot 3 (C2 + C5 + SC1-SC3): BBB due confirmation claimed (>35s left), hangs past 150s timer_b!
+            # Note SC2: BBB ALREADY has a 'held_review' thesis with decision_id = key_b in theses!
+            with state.transaction() as conn:
+                held_th = conn.execute(
+                    "SELECT role FROM theses WHERE decision_id=?", (key_b,),
+                ).fetchall()
+            assert [r["role"] for r in held_th] == [ThesisRole.HELD_REVIEW.value]
+
+            feed_stories = []
+            mode["news_delay"] = 0.0
+            mode["confirm_delay_a"] = 0.0
+            mode["hang_confirm_sym"] = "BBB"
+            confirm_calls.clear()
+            confirm_hang_entered.clear()
+            await clock.advance(70)
+            t_conf1 = asyncio.create_task(pipe.run("news", snapshot))
+            await confirm_hang_entered.wait()
+            # Advance past 150s timer_b (130s + 21s > 150s) -> 'checking' -> 'waiting', due_at = now + 120s!
+            await clock.advance(20)
+            out_conf1 = await await_done(t_conf1)
+            assert out_conf1.status is JobStatus.FAILED
+            assert out_conf1.detail["reason"] == "work_time_budget_requeued"
+            assert out_conf1.detail["requeued"] == 1
+            with state.transaction() as conn:
+                conf_b1 = conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (key_b,)).fetchone()
+            assert conf_b1["status"] == "waiting"
+            assert conf_b1["attempts"] == 1
+            assert conf_b1["due_at_s"] == int((clock.now_utc() + timedelta(minutes=2)).timestamp())
+            assert rstore.work_state(key_b)["status"] == "confirmation_pending"
+
+            # Attempt 2 (+125s): hangs again -> 'waiting', attempts == 2
+            confirm_hang_entered.clear()
+            await clock.advance(125)
+            t_conf2 = asyncio.create_task(pipe.run("news", snapshot))
+            await confirm_hang_entered.wait()
+            await clock.advance(20)
+            out_conf2 = await t_conf2
+            assert out_conf2.detail["reason"] == "work_time_budget_requeued"
+            assert out_conf2.detail["requeued"] == 1
+
+            # Attempt 3 (+125s, C3 + C6 + SC3): hits attempt cap -> atomic 'unavailable' + 'confirmation_unavailable'!
+            confirm_hang_entered.clear()
+            await clock.advance(125)
+            t_conf3 = asyncio.create_task(pipe.run("news", snapshot))
+            await confirm_hang_entered.wait()
+            await clock.advance(20)
+            out_conf3 = await t_conf3
+            assert out_conf3.status is JobStatus.FAILED
+            assert out_conf3.detail["reason"] == "work_time_budget_exhausted"
+            assert out_conf3.detail["requeued"] == 0
+            with state.transaction() as conn:
+                conf_b3 = conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (key_b,)).fetchone()
+            assert conf_b3["status"] == "unavailable"
+            wb3 = rstore.work_state(key_b)
+            assert wb3["status"] == "confirmation_unavailable"
+            assert wb3["retry_after_s"] is None
+            assert wb3["thesis_id"] is not None
+            assert json.loads(wb3["details_json"]) == {"reason": "work_time_budget"}
+            assert rstore.due_confirmations(clock.now_utc() + timedelta(hours=1)) == []
+
+            # Step 4 (C4 + C6 + SC3 expiry race): attempt 1 where now + 120s >= expires_at_s -> treated as cap case!
+            story_c = make_story("ccc-exp-race", "CCC", clock.now_utc())
+            key_c = pipe._story_key(story_c)
+            c_claim = rstore.claim_work(key_c, "CCC", clock.now_utc())
+            assert c_claim is not None
+            th_c = ledger.record_thesis("CCC", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=key_c)
+            # Expires in 60s (< 120s retry backoff)
+            rstore.schedule_confirmation(
+                key_c, "CCC", "pos-c", clock.now_utc(), clock.now_utc() + timedelta(seconds=60),
+                {"thesis_id": th_c, "inputs": {}, "provider": "openai", "model": "gpt-6-luna",
+                 "evidence_ids": [], "kind": "news", "story_id": story_c.story_id},
+            )
+            claimed_c = rstore.claim_confirmation(key_c, clock.now_utc())
+            assert claimed_c is not None and claimed_c["attempts"] == 1
+            res_exp = rstore.requeue_expired_confirmation(
+                ConfirmationClaim(key_c, 1, th_c), now=clock.now_utc(),
+            )
+            assert res_exp == "no_retry_before_expiry"
+            with state.transaction() as conn:
+                conf_c = conn.execute("SELECT status FROM research_confirmations WHERE work_key=?", (key_c,)).fetchone()
+            assert conf_c["status"] == "unavailable"
+            assert rstore.work_state(key_c)["status"] == "confirmation_unavailable"
+            assert json.loads(rstore.work_state(key_c)["details_json"]) == {
+                "reason": "work_time_budget_no_retry_before_expiry"
+            }
+
+            # Step 5 (C3 atomic rollback pin): if research_work thesis_id mismatches at cap, BOTH tables stay untouched!
+            key_rb = "news:rollback-pin"
+            rstore.claim_work(key_rb, "CCC", clock.now_utc())
+            rstore.schedule_confirmation(
+                key_rb, "CCC", "pos-c", clock.now_utc(), clock.now_utc() + timedelta(minutes=20),
+                {"thesis_id": "th-real", "inputs": {}, "provider": "openai", "model": "gpt-6-luna",
+                 "evidence_ids": [], "kind": "news", "story_id": "rb"},
+            )
+            with state.transaction() as conn:
+                conn.execute(
+                    "UPDATE research_confirmations SET status='checking', attempts=3 WHERE work_key=?",
+                    (key_rb,),
+                )
+            # Pass wrong thesis_id so research_work guard fails -> must roll back research_confirmations too!
+            assert rstore.requeue_expired_confirmation(
+                ConfirmationClaim(key_rb, 3, "th-wrong"), now=clock.now_utc(),
+            ) == "unresolved"
+            with state.transaction() as conn:
+                rb_conf = conn.execute("SELECT status, attempts FROM research_confirmations WHERE work_key=?", (key_rb,)).fetchone()
+            assert rb_conf["status"] == "checking" and rb_conf["attempts"] == 3
+            assert rstore.work_state(key_rb)["status"] == "confirmation_pending"
+
+            # Step 6 (SC2 exit_confirmation thesis guard + C6 external cancel race):
+            key_ec = "news:exit-conf-guard"
+            rstore.claim_work(key_ec, "CCC", clock.now_utc())
+            rstore.schedule_confirmation(
+                key_ec, "CCC", "pos-c", clock.now_utc(), clock.now_utc() + timedelta(minutes=20),
+                {"thesis_id": "th-ec", "inputs": {}, "provider": "openai", "model": "gpt-6-luna",
+                 "evidence_ids": [], "kind": "news", "story_id": "ec"},
+            )
+            rstore.claim_confirmation(key_ec, clock.now_utc())
+            ledger.record_thesis("CCC", {"v": 1}, ThesisRole.EXIT_CONFIRMATION, source="openai/gpt", decision_id=key_ec)
+            assert rstore.requeue_expired_confirmation(
+                ConfirmationClaim(key_ec, 1, "th-ec"), now=clock.now_utc(),
+            ) == "unresolved"
+            with state.transaction() as conn:
+                ec_conf = conn.execute("SELECT status FROM research_confirmations WHERE work_key=?", (key_ec,)).fetchone()
+            assert ec_conf["status"] == "checking"
+
+            # Step 7 (C6 + SC4 cancellation race during confirm_exit): colliding external cancel leaves 'checking'!
+            await clock.advance(70)
+            story_can = make_story("ccc-cancel-race", "CCC", clock.now_utc())
+            key_can = pipe._story_key(story_can)
+            rstore.claim_work(key_can, "CCC", clock.now_utc())
+            th_can = ledger.record_thesis("CCC", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=key_can)
+            rstore.schedule_confirmation(
+                key_can, "CCC", "pos-c", clock.now_utc(), clock.now_utc() + timedelta(minutes=20),
+                {
+                    "thesis_id": th_can,
+                    "inputs": make_confirm_inputs("CCC", clock.now_utc()),
+                    "provider": "openai", "model": "gpt-6-luna",
+                    "evidence_ids": [], "kind": "news", "story_id": story_can.story_id,
+                },
+            )
+            mode["hang_confirm_sym"] = "CCC"
+            confirm_hang_entered.clear()
+            t_can = asyncio.create_task(pipe.run("news", snapshot))
+            await confirm_hang_entered.wait()
+            clock.mono_offset += 21
+            t_can.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_can
+            with state.transaction() as conn:
+                can_conf = conn.execute("SELECT status FROM research_confirmations WHERE work_key=?", (key_can,)).fetchone()
+            assert can_conf["status"] == "checking"
+
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_runtime_no_late_effect_after_cancellation_and_sibling_gather_exception(tmp_path):
+    """L3, RN4, C5: runtime proof that cancelled story/confirm LLM calls and gather sibling exceptions leave zero late DB writes."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 11, 30, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        ledger = make_ledger(state, journal, clock)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+
+        # Part A (RN4): Real ResearchSources.securities() (:774 asyncio.gather) where child 1 raises while sibling finishes later
+        sibling_finished = asyncio.Event()
+
+        async def failing_company(symbol: str):
+            raise RuntimeError("company_boom")
+
+        async def slow_quotes(symbols, **kw):
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            sibling_finished.set()
+            return {sym: SimpleNamespace(price=Decimal("100"), as_of=clock.now_utc()) for sym in symbols}
+
+        real_sources = ResearchSources(
+            SimpleNamespace(get_quotes=slow_quotes),
+            SimpleNamespace(),
+            list_universe=lambda: asyncio.sleep(0, result=("AAPL",)),
+            fetch_company=failing_company,
+            fetch_releases=lambda syms, now: asyncio.sleep(0, result=()),
+            asset_for=lambda sym: None,
+            health=SimpleNamespace(record_success=lambda *a, **kw: None, record_failure=lambda *a, **kw: None),
+        )
+        with pytest.raises(RuntimeError, match="company_boom"):
+            await real_sources.securities(("AAPL",), clock.now_utc())
+        await sibling_finished.wait()
+        with state.transaction() as conn:
+            for tbl in ("research_work", "theses", "order_intents", "research_pending_buys", "research_confirmations"):
+                assert conn.execute(f"SELECT COUNT(*) AS n FROM {tbl}").fetchone()["n"] == 0
+
+        # Part B (L3, RN4, C5): Cancelled story refresh_entry_inputs / evaluate AND cancelled confirm_exit -> zero late writes!
+        story = make_story("late-pin-1", "AAPL", clock.now_utc())
+        in_transport = asyncio.Event()
+        unwound = asyncio.Event()
+
+        async def cancellable_endpoint(request: httpx.Request) -> httpx.Response:
+            if "perplexity" in str(request.url):
+                return httpx.Response(503)
+            in_transport.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unwound.set()
+
+        class PinSources:
+            async def universe(self, now):
+                return ("AAPL",)
+
+            async def news(self, symbols, now):
+                await clock.advance(130)
+                return (story,)
+
+            async def securities(self, symbols, now, **kw):
+                return {"AAPL": make_security("AAPL", now)}
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cancellable_endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, PinSources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            key = pipe._story_key(story)
+            task = asyncio.create_task(pipe.run("news"))
+            await in_transport.wait()
+            await clock.advance(20)
+            out = await await_done(task)
+            assert unwound.is_set()
+            assert out.detail["reason"] == "work_time_budget_requeued"
+            snap_work = dict(rstore.work_state(key))
+            # Let event loop cycle 10 turns to prove nothing writes late for key
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert dict(rstore.work_state(key)) == snap_work
+            with state.transaction() as conn:
+                assert conn.execute("SELECT COUNT(*) AS n FROM theses WHERE decision_id=?", (key,)).fetchone()["n"] == 0
+                assert conn.execute("SELECT COUNT(*) AS n FROM order_intents WHERE dedupe_key=?", (key,)).fetchone()["n"] == 0
+
+            # Part C (C5): Extend cancellation, conservative LLM spend, and no-late-effect pin through confirm_exit -> llm.complete!
+            in_transport.clear()
+            unwound.clear()
+            holding = Holding(
+                "AAPL", Decimal("5"), Decimal("5"), Decimal("100"), Decimal("100"), True,
+                Decimal("500"), Decimal("500"), meta=PositionMeta("pos-pin", "AAPL", opened_at=clock.now_utc()),
+            )
+            snap_hold = SimpleNamespace(holdings=(holding,))
+            ckey = "news:confirm-late-pin"
+            rstore.claim_work(ckey, "AAPL", clock.now_utc())
+            th_hold = ledger.record_thesis("AAPL", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=ckey)
+            rstore.schedule_confirmation(
+                ckey, "AAPL", "pos-pin", clock.now_utc(), clock.now_utc() + timedelta(minutes=25),
+                {
+                    "thesis_id": th_hold,
+                    "inputs": make_confirm_inputs("AAPL", clock.now_utc()),
+                    "provider": "openai", "model": "gpt-6-luna",
+                    "evidence_ids": [], "kind": "news", "story_id": "confirm-pin",
+                },
+            )
+            with state.transaction() as conn:
+                spend_before = conn.execute("SELECT COUNT(*) AS n FROM research_usage").fetchone()["n"]
+
+            class EmptyNewsSources:
+                async def universe(self, now):
+                    return ("AAPL",)
+
+                async def news(self, symbols, now):
+                    return ()
+
+                async def securities(self, symbols, now, **kw):
+                    return {"AAPL": make_security("AAPL", now)}
+
+            cfg_c5 = make_settings(
+                RESEARCH_PROVIDER_ORDER=("openai", "perplexity"),
+                PERPLEXITY_API_KEY="fixture-pplx",
+                RESEARCH_PERPLEXITY_CONFIRM_MODEL="",
+            )
+
+            async def fail_advance(_err) -> None:
+                await clock.advance(130)
+
+            analyst_c5 = Analyst(
+                LLMClient(cfg_c5, client=http, spend=rstore, on_failure=fail_advance, now=clock.now_utc),
+            )
+            pipe_c5 = ResearchPipeline(
+                cfg_c5, ledger, cal, analyst_c5, rstore, EmptyNewsSources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            tc5 = asyncio.create_task(pipe_c5.run("news", snap_hold))
+            await in_transport.wait()
+            await clock.advance(20)
+            out_c5 = await tc5
+            assert unwound.is_set()
+            assert out_c5.detail["reason"] == "work_time_budget_requeued"
+            with state.transaction() as conn:
+                spend_after = conn.execute(
+                    "SELECT COUNT(*) AS n FROM research_usage WHERE settled_microusd IS NULL AND reserved_microusd > 0",
+                ).fetchone()["n"]
+                conf_snap = dict(conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (ckey,)).fetchone())
+            assert spend_after > 0 and spend_before >= 1
+            assert conf_snap["status"] == "waiting"
+            for _ in range(10):
+                await asyncio.sleep(0)
+            with state.transaction() as conn:
+                assert dict(conn.execute("SELECT * FROM research_confirmations WHERE work_key=?", (ckey,)).fetchone()) == conf_snap
+                assert conn.execute(
+                    "SELECT COUNT(*) AS n FROM theses WHERE decision_id=? AND role='exit_confirmation'", (ckey,),
+                ).fetchone()["n"] == 0
+                assert conn.execute("SELECT COUNT(*) AS n FROM order_intents WHERE dedupe_key=?", (ckey,)).fetchone()["n"] == 0
+
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_scheduler_regime_boundary_admission_stamp_close_recheck_and_1500s_latch(tmp_path, monkeypatch):
+    """RN5a, K-b, SN-g, SC5: regime boundary/catchup rules, admission-only stamp, after-close lock recheck, 1500s single latch."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        # Start at 09:32:50 ET — 10s before a 180s slot boundary (09:33:00 ET)!
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 9, 32, 50, tzinfo=ET))
+        busy = True
+        regime_runs: list[datetime] = []
+        news_runs: list[datetime] = []
+
+        stub_research = SimpleNamespace(
+            analysis_busy=lambda: busy,
+            entry_handoff_due=lambda now: False,
+            has_fresh_thesis_set=lambda now: True,
+            run=lambda kind, *a, **kw: asyncio.sleep(0, result=news_runs.append(clock.now_et) or JobOutcome(JobStatus.DONE)),
+        )
+        sched, sched_cal, alerts_log = build_offline_scheduler(tmp_path, monkeypatch, clock, research=stub_research)
+        monkeypatch.setattr(
+            sched, "_check_for_market_event",
+            lambda: asyncio.sleep(0, result=regime_runs.append(clock.now_et) or JobOutcome(JobStatus.DONE)),
+        )
+        monkeypatch.setattr(sched, "_schedule_research_catchup", lambda now_et: None)
+        monkeypatch.setattr(sched, "_schedule_market_move_sample", lambda now_et: None)
+
+        try:
+            # 1. K-b: Tick at 09:32:50 ET fires market_regime; tick 10s later at 09:33:00 ET crosses slot bucket
+            #    boundary but MUST NOT fire market_regime again (<180s)!
+            await sched._tick(clock.now_et)
+            if "market_regime" in sched._job_tasks:
+                await sched._job_tasks["market_regime"]
+                await sched._collect_finished_jobs()
+            assert len(regime_runs) == 1
+
+            await clock.advance(10)  # 09:33:00 ET — new 180s slot bucket, only 10s elapsed!
+            await sched._tick(clock.now_et)
+            assert "market_regime" not in sched._job_tasks
+            assert len(regime_runs) == 1
+
+            # 2. K-b: At +180s (09:35:50 ET), if catchup is active, market_regime is excluded AND does NOT replay 30s later!
+            await clock.advance(170)  # 09:35:50 ET (180s since 09:32:50)
+            catchup_gate = asyncio.Event()
+            sched._job_tasks["catchup"] = asyncio.create_task(catchup_gate.wait())
+            await sched._tick(clock.now_et)
+            assert "market_regime" not in sched._job_tasks
+            assert len(regime_runs) == 1
+            catchup_gate.set()
+            await sched._job_tasks.pop("catchup")
+            await clock.advance(30)  # 09:36:20 ET — catchup done, missed slot must NOT replay!
+            await sched._tick(clock.now_et)
+            assert "market_regime" not in sched._job_tasks
+            assert len(regime_runs) == 1
+
+            # 3. SC5: Advance across MANY ticks past 1500s while busy=True -> latches AT MOST ONCE!
+            # Episode started at 09:32:50 ET; advance to 09:58:00 ET (>1500s) then tick 6 more times every 30s!
+            await clock.advance(1300)  # now >1510s deferred
+            for _ in range(6):
+                await sched._tick(clock.now_et)
+                await clock.advance(30)
+
+            with sched.store.transaction() as conn:
+                def_rows = conn.execute(
+                    "SELECT status, attempts, detail_json FROM job_runs WHERE job='live_news_deferral'",
+                ).fetchall()
+            assert len(def_rows) == 1
+            assert def_rows[0]["status"] == JobStatus.FAILED.value
+            assert def_rows[0]["attempts"] == 1
+            assert json.loads(def_rows[0]["detail_json"])["reason"] == "deferral_bound_exceeded"
+            bound_events = [
+                ev for ev in sched.journal.read()
+                if ev.get("kind") == "research.news_deferral" and ev.get("status") == "bound_exceeded"
+            ]
+            assert len(bound_events) == 1
+
+            # 4. RN5a admission-only stamp: when busy=False, if current window_key is already DONE, _schedule_job
+            #    returns False and _last_news_at MUST NOT be stamped!
+            busy = False
+            cur_slot = str(int(clock.now_et.timestamp()) // sched_mod.NEWS_SECONDS)
+            cur_wkey = f"{clock.now_et.date().isoformat()}:{cur_slot}"
+            sched.ledger.start_job("live_news", cur_wkey)
+            sched.ledger.finish_job("live_news", cur_wkey, JobStatus.DONE)
+            await sched._tick(clock.now_et)
+            assert sched._last_news_at is None
+            assert sched._news_deferral is not None  # Still waiting for actual launch!
+
+            # Advance to next 180s window -> live_news launches, stamps _last_news_at, and resets _news_deferral!
+            await clock.advance(180)
+            await sched._tick(clock.now_et)
+            assert sched._last_news_at == clock.now_et
+            assert sched._news_deferral is None
+            if "live_news" in sched._job_tasks:
+                await sched._job_tasks["live_news"]
+                await sched._collect_finished_jobs()
+
+            # 5. SN-g: Deferral episode before 16:00 ET close is cleared when market closes (cannot carry overnight!)
+            busy = True
+            await clock.advance(180)
+            await sched._tick(clock.now_et)
+            assert sched._news_deferral is not None
+            await clock.advance(1400)  # 1400s deferred before close
+            sched_cal.state = MarketState(MarketStatus.CLOSED, MarketSource.LIVE, sched_cal.session)
+            await sched._tick(clock.now_et)
+            assert sched._news_deferral is None  # Cleared on market close!
+
+            # 6. RN5a after-close re-check inside ResearchPipeline.run("news") when lock wait crosses 16:00 ET close!
+            cfg = make_settings()
+            p_state = StateStore(tmp_path / "close_pipe.db", sched.journal, clock=clock.now_utc)
+            p_rstore = ResearchStore(p_state, cfg)
+            p_state.open()
+            p_ledger = make_ledger(p_state, sched.journal, clock)
+            p_gate = ResearchGate(p_ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+            # Set clock to 15:59:30 ET (30s before close)
+            clock.now_et = datetime(2026, 11, 27, 15, 59, 30, tzinfo=ET)
+            p_cal = OfflineCalendar(clock.now_et, open_market=True)
+            hold_lock = asyncio.Event()
+            holder_in = asyncio.Event()
+            news_fetched = False
+
+            class CloseSources:
+                async def universe(self, now):
+                    return ("AAPL",)
+
+                async def releases(self, symbols, now):
+                    holder_in.set()
+                    await hold_lock.wait()
+                    return ()
+
+                async def news(self, symbols, now):
+                    nonlocal news_fetched
+                    news_fetched = True
+                    return ()
+
+                async def securities(self, symbols, now, **kw):
+                    return {}
+
+            real_pipe = ResearchPipeline(
+                cfg, p_ledger, p_cal, SimpleNamespace(), p_rstore, CloseSources(), p_gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            t_hold = asyncio.create_task(real_pipe.run("earnings"))
+            await holder_in.wait()
+            t_news = asyncio.create_task(real_pipe.run("news"))
+            await asyncio.sleep(0)
+            # Cross 16:00 ET close while news is waiting on _analysis_lock!
+            await clock.advance(45)  # 16:00:15 ET
+            hold_lock.set()
+            await t_hold
+            close_out = await t_news
+            assert close_out.status is JobStatus.SKIPPED
+            assert close_out.detail == {"reason": "regular_session_unavailable"}
+            assert news_fetched is False
+            p_state.close()
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())
+
+
+def test_risk1_sec1_news_trusted_session_gate_stale_halt_close_and_direct_is_open(tmp_path, monkeypatch):
+    """Risk 1 + SEC-1 + Lead A/C: direct calendar.is_open, stale >60s vs close, no _recover on SKIPPED, single skip alert, direct enqueue."""
+    from stock_agent.alerts import AlertService
+    from stock_agent.market_calendar import MarketCalendar
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 11, 0, tzinfo=ET))
+        cfg = make_settings()
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        holding = Holding(
+            "AAPL", Decimal("5"), Decimal("5"), Decimal("100"), Decimal("100"), True,
+            Decimal("500"), Decimal("500"), meta=PositionMeta("pos-aapl", "AAPL", opened_at=clock.now_utc()),
+        )
+        ledger = make_ledger(state, journal, clock, holdings=(holding,))
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+
+        # (a) Fail-closed if calendar lacks .is_open (no getattr/callable fallback)
+        cal_missing = SimpleNamespace(
+            session_on=lambda d: Session(
+                d, datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET),
+                datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET),
+            ),
+            next_session=lambda _: None,
+        )
+        pipe_missing = ResearchPipeline(
+            cfg, ledger, cal_missing, SimpleNamespace(), rstore, SimpleNamespace(), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+        )
+        with pytest.raises(AttributeError):
+            await pipe_missing.run("news")
+
+        # Seed a real unqueued 'proposed' row + option idea so any _recover() call would be visible!
+        seed_sess = Session(
+            clock.now_et.date(),
+            datetime(2026, 11, 27, 9, 30, tzinfo=ET),
+            datetime(2026, 11, 27, 16, 0, tzinfo=ET),
+        )
+        seed_key = "news:seeded-proposal"
+        rstore.claim_work(seed_key, "AAPL", clock.now_utc())
+        seed_th = ledger.record_thesis("AAPL", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=seed_key)
+        seed_intent = ResearchPipeline._intent(
+            seed_key, "AAPL", "sell", "pos-aapl", (seed_th,), Decimal("100"), ("ev-1",), "news", seed_sess,
+        )
+        rstore.record_proposal(seed_key, seed_th, seed_intent)
+        proposal_before = dict(rstore.work_state(seed_key))
+
+        # (b) Real MarketCalendar where live state goes stale (>60s) DURING scheduled open hours (11:01:05 ET)
+        broker_clock_open = True
+        next_sess_open = datetime(2026, 11, 30, 9, 30, tzinfo=ET)
+
+        async def get_clock():
+            return SimpleNamespace(
+                is_open=broker_clock_open,
+                timestamp=clock.now_et,
+                next_open=next_sess_open,
+                next_close=seed_sess.closes_at,
+            )
+
+        async def get_calendar(start, end):
+            days = []
+            cur = start
+            while cur <= end:
+                if cur.weekday() < 5:
+                    days.append(SimpleNamespace(date=cur, open="09:30", close="16:00"))
+                cur += timedelta(days=1)
+            return days
+
+        real_cal = MarketCalendar(
+            SimpleNamespace(get_clock=get_clock, get_calendar=get_calendar),
+            tmp_path / "cal_cache.json",
+            now=clock.now_utc,
+        )
+        await real_cal.refresh()
+        assert real_cal.is_open(clock.now_et) is True
+
+        news_fetches = 0
+        hold_evt = asyncio.Event()
+        in_holder = asyncio.Event()
+
+        class GuardSources:
+            async def universe(self, now):
+                if in_holder.is_set():
+                    nonlocal news_fetches
+                    news_fetches += 1
+                    return ("AAPL",)
+                in_holder.set()
+                await hold_evt.wait()
+                return ()
+
+            async def releases(self, symbols, now):
+                return ()
+
+            async def news(self, symbols, now):
+                nonlocal news_fetches
+                news_fetches += 1
+                return ()
+
+            async def securities(self, symbols, now, **kw):
+                return {}
+
+        pipe = ResearchPipeline(
+            cfg, ledger, real_cal, SimpleNamespace(), rstore, GuardSources(), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+        )
+        sched, _, _ = build_offline_scheduler(tmp_path / "sched", monkeypatch, clock, research=pipe)
+        skipped_alerts: list[tuple[str, str]] = []
+        alert_svc = AlertService(journal=sched.journal, clock=clock.now_utc)
+        monkeypatch.setattr(
+            alert_svc, "alert_skipped_cycle",
+            lambda job, reason: skipped_alerts.append((job, reason)),
+        )
+        sched.alerts = alert_svc
+        sched.ledger = ledger
+        sched.store = state
+        sched.calendar = real_cal
+
+        try:
+            # Hold analysis lock for 65s (>60s live-state freshness ceiling) while still mid-session (11:01:05 ET)!
+            t_hold = asyncio.create_task(pipe.run("earnings"))
+            await in_holder.wait()
+            wkey_stale = f"{clock.now_et.date().isoformat()}:{int(clock.now_et.timestamp()) // sched_mod.NEWS_SECONDS}"
+            scheduled_ok = sched._schedule_job("live_news", wkey_stale, sched._run_news_slot, timeout=305)
+            assert "live_news" in sched._job_tasks
+            await asyncio.sleep(0)
+            await clock.advance(65)  # 11:01:05 ET: scheduled bounds OPEN, but live state is 65s old -> stale!
+            assert seed_sess.opens_at <= clock.now_utc() < seed_sess.closes_at
+            assert real_cal.is_open(clock.now_et) is False
+            hold_evt.set()
+            await t_hold
+            await sched._job_tasks["live_news"]
+            await sched._collect_finished_jobs()
+
+            stale_job = ledger.job_status("live_news", wkey_stale)
+            assert stale_job is not None and stale_job.status is JobStatus.SKIPPED
+            assert scheduled_ok is True
+            assert stale_job.detail == {"reason": "regular_session_unavailable"}
+            assert stale_job.eligible_retry_at is None
+            assert skipped_alerts == [("live_news", "regular_session_unavailable")]
+            assert news_fetches == 0
+            assert ledger.due_intents(now=clock.now_utc()) == []
+            assert dict(rstore.work_state(seed_key)) == proposal_before
+            # Same window_key is NOT re-admitted immediately
+            assert sched._schedule_job("live_news", wkey_stale, sched._run_news_slot, timeout=305) is False
+
+            # Also verify intraday halt (fresh observation with is_open=False mid-session) -> same SKIPPED contract
+            broker_clock_open = False
+            await real_cal.refresh()
+            assert real_cal.is_open(clock.now_et) is False
+            halt_out = await pipe.run("news")
+            assert halt_out.status is JobStatus.SKIPPED
+            assert halt_out.detail == {"reason": "regular_session_unavailable"}
+            assert halt_out.intents == () and halt_out.option_candidates == ()
+            assert news_fetches == 0
+
+            # (c) Distinct scheduled-close case (16:00:01 ET even with a calendar reporting is_open=True)
+            cal_close_only = SimpleNamespace(
+                session_on=lambda _: seed_sess,
+                next_session=lambda _: None,
+                is_open=lambda _: True,
+            )
+            clock_after = datetime(2026, 11, 27, 16, 0, 1, tzinfo=ET).astimezone(UTC)
+            pipe_close = ResearchPipeline(
+                cfg, ledger, cal_close_only, SimpleNamespace(), rstore, GuardSources(), gate,
+                clock=lambda: clock_after, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            close_out = await pipe_close.run("news")
+            assert close_out.status is JobStatus.SKIPPED
+            assert close_out.detail == {"reason": "regular_session_unavailable"}
+            assert close_out.intents == () and news_fetches == 0
+
+            # (d) Next eligible open window proceeds normally AND enqueues proposal directly via finish_job without replay!
+            broker_clock_open = True
+            await clock.advance(180)
+            await real_cal.refresh()
+            assert real_cal.is_open(clock.now_et) is True
+            wkey_next = f"{clock.now_et.date().isoformat()}:{int(clock.now_et.timestamp()) // sched_mod.NEWS_SECONDS}"
+            assert sched._schedule_job("live_news", wkey_next, sched._run_news_slot, timeout=305) is True
+            await sched._job_tasks["live_news"]
+            await sched._collect_finished_jobs()
+            next_job = ledger.job_status("live_news", wkey_next)
+            assert next_job is not None and next_job.status is JobStatus.DONE
+            assert [i.dedupe_key for i in ledger.due_intents(now=clock.now_utc())] == [seed_key]
+            # Subsequent run returns empty intents (already enqueued directly, no duplicate replay)
+            assert (await pipe.run("news")).intents == ()
+        finally:
+            await sched._cleanup()
+            state.close()
+
+    asyncio.run(check())
+
+
+def test_risk2_sec5c_news_post_close_horizon_no_claims_and_fresh_lock_snapshot(tmp_path, monkeypatch):
+    """Risk 2 + SEC-5c: fresh local ledger.snapshot() at lock acquisition; zero new claims after session.closes_at."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 15, 58, 30, tzinfo=ET))
+        cfg = make_settings(PERPLEXITY_API_KEY="")
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+
+        # Real Ledger.snapshot() (NOT monkeypatched!) seeded with pre-wait empty reconciled snapshot!
+        ledger = Ledger(state, journal, clock=clock.now_utc)
+        ledger._snapshot = make_book(clock.now_utc(), ())
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+
+        story_1 = make_story("close-cross-1", "NVDA", clock.now_utc())
+        story_2 = make_story("close-cross-2", "MSFT", clock.now_utc())
+        indirect_1 = NewsEvent("AMD", "ind-1", story_2.evidence, 8, issuer_specific=False)
+        indirect_2 = NewsEvent("AMD", "ind-2", story_2.evidence, 8, issuer_specific=False)
+
+        seen_held_at_live_news: list[tuple[str, ...]] = []
+        hold_lock = asyncio.Event()
+        holder_started = asyncio.Event()
+        cross_close_in_fetch = False
+
+        class Sources:
+            async def universe(self, now):
+                if not holder_started.is_set():
+                    holder_started.set()
+                    await hold_lock.wait()
+                    return ()
+                return ("NVDA", "MSFT", "AMD")
+
+            async def releases(self, symbols, now):
+                return ()
+
+            async def live_news(self, held_syms, focus_syms, universe_syms, now):
+                seen_held_at_live_news.append(tuple(held_syms))
+                if cross_close_in_fetch:
+                    clock.now_et = datetime(2026, 11, 27, 16, 0, 5, tzinfo=ET)
+                    return (story_1, story_2, indirect_1, indirect_2)
+                return (story_1, story_2)
+
+            async def securities(self, symbols, now, **kw):
+                return {s: make_security(s, now) for s in symbols}
+
+        def endpoint(request):
+            body = json.loads(request.content)
+            # Story 1 evaluation crosses 16:00 ET close while returning EXIT_PROPOSED -> must NOT schedule/claim confirm
+            clock.now_et = datetime(2026, 11, 27, 16, 0, 2, tzinfo=ET)
+            if body["model"] == "gpt-5.6-luna":
+                val = {"symbol": "NVDA", "verdict": "CONFIRM_BREAK", "conviction": 8,
+                       "reason": "Confirmed", "evidence_ids": [story_1.evidence.evidence_id]}
+                return httpx.Response(200, json=openai_response_json(body["model"], val))
+            val = draft_payload("NVDA", story_1.evidence.evidence_id, direction="EXIT_PROPOSED", conviction=9, held=True)
+            return httpx.Response(200, json=openai_response_json(body["model"], val, grounded_url=story_1.evidence.url))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore, Sources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            sched, _, _ = build_offline_scheduler(tmp_path / "sched", monkeypatch, clock, research=pipe)
+            sched.ledger = ledger
+            sched.store = state
+            # Forbid any broker call during _run_news_slot / ledger.snapshot()!
+            sched.broker = SimpleNamespace(
+                close=lambda: asyncio.sleep(0),
+                get_account=lambda: (_ for _ in ()).throw(AssertionError("unexpected broker call")),
+                get_positions=lambda: (_ for _ in ()).throw(AssertionError("unexpected broker call")),
+                get_orders=lambda **kw: (_ for _ in ()).throw(AssertionError("unexpected broker call")),
+            )
+
+            try:
+                # (a) Start lock holder; dispatch _run_news_slot BEFORE NVDA position exists in ledger!
+                t_hold = asyncio.create_task(pipe.run("earnings"))
+                await holder_started.wait()
+                t_slot = asyncio.create_task(sched._run_news_slot())
+                await asyncio.sleep(0)
+
+                # Update reconciled snapshot WHILE _run_news_slot is waiting on _analysis_lock!
+                nvda_holding = Holding(
+                    "NVDA", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+                    Decimal("1000"), Decimal("1000"),
+                    meta=PositionMeta("pos-nvda", "NVDA", opened_at=clock.now_utc()),
+                )
+                await clock.advance(10)  # 15:58:40 ET
+                ledger._snapshot = make_book(clock.now_utc(), (nvda_holding,))
+                hold_lock.set()
+                await t_hold
+                out_a = await t_slot
+                assert out_a.status is JobStatus.DONE
+                # Proof _run_news_slot read fresh holdings AT lock acquisition (not stale pre-wait empty book)!
+                assert seen_held_at_live_news == [("NVDA",)]
+                # Story 1 crossed 16:00 ET during evaluation -> finished live_session_closed, story_2 NEVER claimed!
+                assert rstore.work_state(pipe._story_key(story_1))["status"] == "no_action"
+                assert rstore.work_state(pipe._story_key(story_2)) is None
+
+                # (b) Rewind to 15:59:50 ET with cross_close_in_fetch=True -> live_news crosses close during fetch:
+                #     zero indirect-news-skip claims and zero story claims!
+                clock.now_et = datetime(2026, 11, 27, 15, 59, 50, tzinfo=ET)
+                ledger._snapshot = make_book(clock.now_utc(), (nvda_holding,))
+                cross_close_in_fetch = True
+                out_b = await pipe.run("news")
+                assert out_b.status is JobStatus.DONE
+                assert rstore.work_state(pipe._story_key(story_2)) is None
+                skip_rows = state.query("SELECT work_key FROM research_work WHERE work_key LIKE 'indirect-news-skip:%'")
+                assert skip_rows == []
+
+                # Also verify due confirmation is NOT claimed if clock crosses close before _confirm claims it!
+                clock.now_et = datetime(2026, 11, 27, 15, 59, 55, tzinfo=ET)
+                ledger._snapshot = make_book(clock.now_utc(), (nvda_holding,))
+                pre_key = "news:pre-waiting-conf"
+                rstore.claim_work(pre_key, "NVDA", clock.now_utc())
+                th_nvda = ledger.record_thesis("NVDA", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=pre_key)
+                rstore.schedule_confirmation(
+                    pre_key, "NVDA", "pos-nvda", clock.now_utc() - timedelta(seconds=5),
+                    clock.now_utc() + timedelta(minutes=20),
+                    {"thesis_id": th_nvda, "inputs": make_confirm_inputs("NVDA", clock.now_utc()),
+                     "provider": "openai", "model": "gpt-5.6-luna", "evidence_ids": [], "kind": "news", "story_id": "s0"},
+                )
+                # Advance clock past close right as due_confirmations is iterated via _confirm session guard
+                clock_seq = [
+                    datetime(2026, 11, 27, 15, 59, 55, tzinfo=ET).astimezone(UTC),  # now_in_lock (open)
+                    datetime(2026, 11, 27, 15, 59, 55, tzinfo=ET).astimezone(UTC),  # _run now
+                    datetime(2026, 11, 27, 16, 0, 1, tzinfo=ET).astimezone(UTC),    # post-close before _confirm!
+                ]
+                pipe.clock = lambda: clock_seq.pop(0) if clock_seq else datetime(2026, 11, 27, 16, 0, 1, tzinfo=ET).astimezone(UTC)
+                out_c = await pipe.run("news")
+                assert out_c.status is JobStatus.DONE
+                conf_row = state.query("SELECT status, attempts FROM research_confirmations WHERE work_key=?", (pre_key,))[0]
+                assert conf_row["status"] == "waiting" and conf_row["attempts"] == 0
+
+                # Risk Term A: when a confirmation IS admitted before close (15:59:55 ET) and completes across 16:00 ET
+                # inside a normal completed scheduled job, finish_job enqueues the next-session SELL proposal DIRECTLY
+                # without waiting for a next-open replay!
+                clock.now_et = datetime(2026, 11, 27, 15, 59, 55, tzinfo=ET)
+                pipe.clock = clock.now_utc
+                ledger._snapshot = make_book(clock.now_utc(), (nvda_holding,))
+                direct_key = "news:admitted-preclose-confirm"
+                rstore.claim_work(direct_key, "NVDA", clock.now_utc())
+                th_dir = ledger.record_thesis("NVDA", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=direct_key)
+                dir_inputs = make_confirm_inputs("NVDA", clock.now_utc())
+                dir_inputs["evidence"] = [story_1.evidence.model_dump(mode="json")]
+                dir_inputs["trigger_evidence_ids"] = [story_1.evidence.evidence_id]
+                rstore.schedule_confirmation(
+                    direct_key, "NVDA", "pos-nvda",
+                    datetime(2026, 11, 27, 15, 58, tzinfo=ET).astimezone(UTC),
+                    datetime(2026, 11, 27, 16, 20, tzinfo=ET).astimezone(UTC),
+                    {"thesis_id": th_dir, "inputs": dir_inputs,
+                     "provider": "openai", "model": "gpt-6-luna",
+                     "evidence_ids": [story_1.evidence.evidence_id], "kind": "news", "story_id": "s-dir"},
+                )
+                wkey_dir = "2026-11-27:direct-sell-across-close"
+                assert sched._schedule_job("live_news", wkey_dir, sched._run_news_slot, timeout=305) is True
+                await sched._job_tasks["live_news"]
+                await sched._collect_finished_jobs()
+                dir_job = ledger.job_status("live_news", wkey_dir)
+                assert dir_job is not None and dir_job.status is JobStatus.DONE
+                ready_next = cal.next_sess.opens_at + timedelta(minutes=5)
+                assert ledger.due_intents(now=ready_next - timedelta(seconds=1)) == []
+                due_next = ledger.due_intents(now=ready_next)
+                assert [i.dedupe_key for i in due_next] == [direct_key]
+                assert due_next[0].position_id == "pos-nvda" and due_next[0].next_attempt_at == ready_next
+                # Already enqueued directly on the first completed job -> next-open run needs zero replay!
+                clock.now_et = datetime(2026, 11, 30, 9, 31, tzinfo=ET)
+                cal.session = cal.next_sess
+                ledger._snapshot = make_book(clock.now_utc(), (nvda_holding,))
+                assert (await pipe.run("news")).intents == ()
+            finally:
+                await sched._cleanup()
+                state.close()
+
+    asyncio.run(check())
+
+
+async def _await_timer_b(task: asyncio.Task):
+    for _ in range(10):
+        if task.done():
+            return await task
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    raise AssertionError("live_news 150s timer B did not complete task")
+
+
+def test_risk3_sec5a_swallowed_and_converted_cancellation_matrix_story_and_confirm(tmp_path):
+    """Risk 3 + SEC-5a: {story, confirm} x {swallowed success, converted ProviderUnavailable} x {timer B, external cancel} + shutdown."""
+    from stock_agent.llm_client import ProviderError, ProviderUnavailable
+
+    async def run_cell(cell_dir: Path, *, target: str, behaviour: str, trigger: str):
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 30, tzinfo=ET))
+        cfg = make_settings(PERPLEXITY_API_KEY="")
+        journal = Journal(cell_dir / "journal", clock=clock.now_utc)
+        state = StateStore(cell_dir / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        holding = Holding(
+            "AAPL", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-1", "AAPL", opened_at=clock.now_utc()),
+        )
+        ledger = make_ledger(state, journal, clock, holdings=(holding,))
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        alerts_seen: list[tuple[str, str, str, str | None]] = []
+        alert_sink = SimpleNamespace(
+            alert=lambda sev, title, body, key=None: alerts_seen.append((sev, title, body, key))
+        )
+        shutting_down = False
+
+        # Seed an already-committed proposal row so timer B cells prove earlier proposals ARE recovered,
+        # while external/shutdown cancel cells prove _recover() is NOT called!
+        prior_key = "news:committed-earlier"
+        rstore.claim_work(prior_key, "NVDA", clock.now_utc())
+        prior_th = ledger.record_thesis("NVDA", {"ok": 1}, ThesisRole.ENTRY_CANDIDATE, source="openai/gpt", decision_id=prior_key)
+        prior_intent = ResearchPipeline._intent(
+            prior_key, "NVDA", "buy", None, (prior_th,), Decimal("100"), ("ev-p",), "news", cal.session,
+        )
+        rstore.record_proposal(prior_key, prior_th, prior_intent)
+
+        story_main = make_story("cell-main", "AAPL", clock.now_utc())
+        story_tail = make_story("cell-tail", "MSFT", clock.now_utc())
+        conf_key = "news:cell-conf"
+        if target == "confirm":
+            rstore.claim_work(conf_key, "AAPL", clock.now_utc())
+            th_c = ledger.record_thesis("AAPL", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=conf_key)
+            rstore.schedule_confirmation(
+                conf_key, "AAPL", "pos-1", clock.now_utc() - timedelta(minutes=3),
+                clock.now_utc() + timedelta(minutes=25),
+                {"thesis_id": th_c, "inputs": make_confirm_inputs("AAPL", clock.now_utc()),
+                 "provider": "openai", "model": "gpt-6-luna", "evidence_ids": [], "kind": "news", "story_id": "s-c"},
+            )
+
+        entered = asyncio.Event()
+        real_analyst = Analyst(
+            LLMClient(
+                cfg,
+                client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda req: httpx.Response(
+                            200,
+                            json=openai_response_json(
+                                json.loads(req.content)["model"],
+                                {"symbol": "AAPL", "verdict": "DISAGREE", "conviction": 8,
+                                 "reason": "Hold intact", "evidence_ids": []}
+                                if json.loads(req.content)["model"] == "gpt-5.6-luna"
+                                else draft_payload(
+                                    "AAPL", story_main.evidence.evidence_id,
+                                    direction="EXIT_PROPOSED", conviction=9, held=True,
+                                ),
+                                grounded_url=None
+                                if json.loads(req.content)["model"] == "gpt-5.6-luna"
+                                else story_main.evidence.url,
+                            ),
+                        )
+                    )
+                ),
+                spend=rstore,
+                now=clock.now_utc,
+            )
+        )
+
+        async def intercept_eval(*args, **kwargs):
+            valid = await real_analyst.evaluate(*args, **kwargs)
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if behaviour == "swallow":
+                    return valid
+                raise ProviderUnavailable(
+                    (ProviderError("openai", "gpt-6-luna", "transport", code="secret provider diagnostic text"),),
+                ) from None
+
+        async def intercept_confirm(*args, **kwargs):
+            valid = await real_analyst.confirm_exit(*args, **kwargs)
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if behaviour == "swallow":
+                    return valid
+                raise ProviderUnavailable(
+                    (ProviderError("openai", "gpt-5.6-luna", "transport", code="secret provider diagnostic text"),),
+                ) from None
+
+        analyst_stub = SimpleNamespace(
+            evaluate=intercept_eval if target == "story" else real_analyst.evaluate,
+            confirm_exit=intercept_confirm if target == "confirm" else real_analyst.confirm_exit,
+        )
+
+        class CellSources:
+            async def universe(self, now):
+                return ("AAPL", "MSFT")
+
+            async def news(self, symbols, now):
+                return (story_tail,) if target == "confirm" else (story_main, story_tail)
+
+            async def securities(self, symbols, now, **kw):
+                return {s: make_security(s, now) for s in symbols}
+
+        pipe = ResearchPipeline(
+            cfg, ledger, cal, analyst_stub, rstore, CellSources(), gate,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            alerts=alert_sink, shutting_down=lambda: shutting_down,
+        )
+        try:
+            task = asyncio.create_task(pipe.run("news"))
+            await entered.wait()
+            theses_before = len(state.query("SELECT thesis_id FROM theses"))
+            if trigger == "timer_b":
+                await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+                out = await _await_timer_b(task)
+                assert out.status is JobStatus.FAILED
+                assert out.detail["reason"] == "work_time_budget_unresolved"
+                assert out.detail["requeued"] == 0
+                assert "secret provider" not in json.dumps(out.detail)
+                # Earlier committed proposal recovered; tail story NEVER claimed; active claim untouched!
+                assert [i.dedupe_key for i in out.intents] == [prior_key]
+                assert rstore.work_state(pipe._story_key(story_tail)) is None
+                assert len(state.query("SELECT thesis_id FROM theses")) == theses_before
+                if target == "story":
+                    st = rstore.work_state(pipe._story_key(story_main))
+                    assert st["status"] == "started" and st["attempts"] == 1 and st["thesis_id"] is None
+                else:
+                    cf = state.query("SELECT status, attempts FROM research_confirmations WHERE work_key=?", (conf_key,))[0]
+                    assert cf["status"] == "checking" and cf["attempts"] == 1
+                    assert rstore.work_state(conf_key)["status"] == "confirmation_pending"
+                assert len(alerts_seen) == 1
+                assert alerts_seen[0][3] == "news-expiry:work_time_budget_unresolved"
+                assert alerts_seen[0][2] == "reason=work_time_budget_unresolved; see research.news_expiry journal."
+            else:
+                if trigger == "shutdown":
+                    shutting_down = True
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                # External / shutdown cancel: NO CAS, NO finish_work/finish_confirmation, NO tail claim!
+                assert rstore.work_state(pipe._story_key(story_tail)) is None
+                assert len(state.query("SELECT thesis_id FROM theses")) == theses_before
+                if target == "story":
+                    st = rstore.work_state(pipe._story_key(story_main))
+                    assert st["status"] == "started" and st["attempts"] == 1
+                else:
+                    cf = state.query("SELECT status, attempts FROM research_confirmations WHERE work_key=?", (conf_key,))[0]
+                    assert cf["status"] == "checking" and cf["attempts"] == 1
+                    assert rstore.work_state(conf_key)["status"] == "confirmation_pending"
+                assert alerts_seen == []
+        finally:
+            await real_analyst.close()
+            state.close()
+
+    idx = 0
+    for target in ("story", "confirm"):
+        for behaviour in ("swallow", "convert_provider_unavailable"):
+            for trigger in ("timer_b", "external_cancel", "shutdown"):
+                idx += 1
+                asyncio.run(run_cell(tmp_path / f"cell_{idx}", target=target, behaviour=behaviour, trigger=trigger))
+
+
+def test_risk4_sec2_sec3_active_marker_lifecycle_and_sticky_overlap_fault(tmp_path):
+    """Risk 4 + SEC-2 + SEC-3 + polish: post-commit clear_active_confirm, normal-return clears, sticky overlap skips CAS."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 11, 0, tzinfo=ET))
+        cfg = make_settings(PERPLEXITY_API_KEY="")
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        holding = Holding(
+            "AAPL", Decimal("5"), Decimal("5"), Decimal("100"), Decimal("100"), True,
+            Decimal("500"), Decimal("500"), meta=PositionMeta("pos-1", "AAPL", opened_at=clock.now_utc()),
+        )
+        ledger = make_ledger(state, journal, clock, holdings=(holding,))
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        alerts_seen: list[tuple[str, str, str, str | None]] = []
+        alert_sink = SimpleNamespace(
+            alert=lambda sev, title, body, key=None: alerts_seen.append((sev, title, body, key))
+        )
+
+        # (a) Prove active_confirm stays set THROUGH the commit transaction in _confirm (NOT cleared pre-tx!),
+        #     AND story -> trailing await -> confirmation in same slot keeps at most ONE active marker!
+        conf_key = "news:confirm-tx-window"
+        rstore.claim_work(conf_key, "AAPL", clock.now_utc())
+        th_id = ledger.record_thesis("AAPL", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=conf_key)
+        rstore.schedule_confirmation(
+            conf_key, "AAPL", "pos-1", clock.now_utc() - timedelta(minutes=3),
+            clock.now_utc() + timedelta(minutes=25),
+            {"thesis_id": th_id, "inputs": make_confirm_inputs("AAPL", clock.now_utc()),
+             "provider": "openai", "model": "gpt-6-luna", "evidence_ids": [], "kind": "news", "story_id": "s1"},
+        )
+        story_msft = make_story("story-normal-clear", "MSFT", clock.now_utc())
+        seen_during_tx: list[tuple[object, object]] = []
+        captured_states: list[object] = []
+
+        def endpoint(req):
+            body = json.loads(req.content)
+            if body["model"] == "gpt-5.6-luna":
+                return httpx.Response(
+                    200,
+                    json=openai_response_json(
+                        body["model"],
+                        {"symbol": "AAPL", "verdict": "DISAGREE", "conviction": 8,
+                         "reason": "Hold intact", "evidence_ids": []},
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json=openai_response_json(
+                    body["model"],
+                    draft_payload("MSFT", story_msft.evidence.evidence_id, direction="BUY", conviction=8),
+                    grounded_url=story_msft.evidence.url,
+                ),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst, rstore,
+                SimpleNamespace(universe=lambda now: asyncio.sleep(0, result=("AAPL", "MSFT")),
+                                news=lambda syms, now: asyncio.sleep(0, result=(story_msft,)),
+                                securities=lambda syms, now, **kw: asyncio.sleep(0, result={s: make_security(s, now) for s in syms})),
+                gate, clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (),
+                directives=lambda **_: {}, alerts=alert_sink,
+            )
+            orig_finish_conf = rstore.finish_confirmation
+            orig_run = pipe._run
+
+            async def spy_run(*args, **kwargs):
+                captured_states.append(kwargs.get("news_state"))
+                return await orig_run(*args, **kwargs)
+
+            def spy_finish_confirmation(key, status, *, retry_at=None):
+                ns_live = captured_states[-1]
+                seen_during_tx.append((ns_live.active_work, ns_live.active_confirm))
+                return orig_finish_conf(key, status, retry_at=retry_at)
+
+            pipe._run = spy_run
+            rstore.finish_confirmation = spy_finish_confirmation
+            try:
+                out_ok = await pipe.run("news")
+            finally:
+                pipe._run = orig_run
+                rstore.finish_confirmation = orig_finish_conf
+
+            assert out_ok.status is JobStatus.DONE
+            # Inside the normal _confirm commit tx, active_confirm MUST still be populated and active_work None!
+            assert len(seen_during_tx) == 1
+            assert seen_during_tx[0][0] is None
+            assert seen_during_tx[0][1] is not None and seen_during_tx[0][1].work_key == conf_key
+            # After normal completion of both confirmation and story, BOTH active markers are None!
+            ns_done = captured_states[-1]
+            assert ns_done.active_work is None and ns_done.active_confirm is None
+
+            # Also pin normal-return else-backstop when _review returns normally without hitting a commit branch
+            unclaimed_story = make_story("already-done", "MSFT", clock.now_utc())
+            rstore.claim_work(pipe._story_key(unclaimed_story), "MSFT", clock.now_utc())
+            rstore.finish_work(pipe._story_key(unclaimed_story), "no_action", detail={"reason": "done"})
+            out_noop = await pipe.run("news")
+            assert out_noop.status is JobStatus.DONE
+            assert captured_states[-1].active_work is None and captured_states[-1].active_confirm is None
+
+            # (b) SEC-3 sticky overlap fault: set_active_confirm while active_work is set (and vice versa)
+            cas_calls = 0
+            orig_rw = rstore.requeue_expired_work
+            orig_rc = rstore.requeue_expired_confirmation
+
+            def forbid_rw(*a, **kw):
+                nonlocal cas_calls
+                cas_calls += 1
+                return orig_rw(*a, **kw)
+
+            def forbid_rc(*a, **kw):
+                nonlocal cas_calls
+                cas_calls += 1
+                return orig_rc(*a, **kw)
+
+            rstore.requeue_expired_work = forbid_rw
+            rstore.requeue_expired_confirmation = forbid_rc
+            try:
+                ns_overlap1 = rp_mod._NewsRunState()
+                wclaim = WorkClaim("news:work-open", "AAPL", clock.now_utc().isoformat(), 1)
+                cclaim = ConfirmationClaim("news:conf-open", 1, "th-1")
+                ns_overlap1.set_active_work(wclaim, make_story("ov1", "AAPL", clock.now_utc()))
+                ns_overlap1.set_active_confirm(cclaim)
+                assert ns_overlap1.active_work is not None  # NOT silently nulled!
+                # Even if clear_active_work/clear_active_confirm are called later, overlap_fault is STICKY!
+                ns_overlap1.clear_active_work()
+                ns_overlap1.clear_active_confirm()
+                alerts_seen.clear()
+                out_ov1 = await pipe._handle_news_work_expiry(ns_overlap1, clean_expiry=True)
+                assert out_ov1.status is JobStatus.FAILED
+                assert out_ov1.detail["reason"] == "work_time_budget_unresolved"
+                assert out_ov1.detail["requeued"] == 0
+                assert cas_calls == 0
+                assert ns_overlap1.overlap_fault is True
+                assert len(alerts_seen) == 1
+                # Security optional polish: work_key NOT in alert body or key; fixed dedupe key only!
+                assert alerts_seen[0][2] == "reason=work_time_budget_unresolved; see research.news_expiry journal."
+                assert alerts_seen[0][3] == "news-expiry:work_time_budget_unresolved"
+                assert "news:work-open" not in alerts_seen[0][2]
+                assert "news:work-open" not in alerts_seen[0][3]
+                j_entries = [e for e in journal.read() if e.get("kind") == "research.news_expiry"]
+                assert j_entries[-1]["work_key"] == "news:work-open"
+
+                # Symmetric overlap: set_active_work while active_confirm is set!
+                ns_overlap2 = rp_mod._NewsRunState()
+                ns_overlap2.set_active_confirm(cclaim)
+                ns_overlap2.set_active_work(wclaim, make_story("ov2", "AAPL", clock.now_utc()))
+                assert ns_overlap2.overlap_fault is True
+                assert ns_overlap2.active_confirm is not None
+                out_ov2 = await pipe._handle_news_work_expiry(ns_overlap2, clean_expiry=True)
+                assert out_ov2.detail["reason"] == "work_time_budget_unresolved"
+                assert out_ov2.detail["requeued"] == 0
+                assert cas_calls == 0
+            finally:
+                rstore.requeue_expired_work = orig_rw
+                rstore.requeue_expired_confirmation = orig_rc
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_risk5_sec4_confirmation_b2_no_retry_before_expiry_and_scoped_symbol_block(tmp_path):
+    """Risk 5 (B2) + SEC-4: atomic terminal confirmation+work with distinct reason, original-expiry block, scoped exclusion."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 12, 0, tzinfo=ET))
+        cfg = make_settings(PERPLEXITY_API_KEY="")
+        journal = Journal(tmp_path / "journal", clock=clock.now_utc)
+        state = StateStore(tmp_path / "state.db", journal, clock=clock.now_utc)
+        rstore = ResearchStore(state, cfg)
+        state.open()
+        holding_a = Holding(
+            "AAPL", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-a", "AAPL", opened_at=clock.now_utc()),
+        )
+        holding_b = Holding(
+            "MSFT", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-b", "MSFT", opened_at=clock.now_utc()),
+        )
+        holding_c = Holding(
+            "NVDA", Decimal("10"), Decimal("10"), Decimal("100"), Decimal("100"), True,
+            Decimal("1000"), Decimal("1000"), meta=PositionMeta("pos-c", "NVDA", opened_at=clock.now_utc()),
+        )
+        ledger = make_ledger(state, journal, clock, holdings=(holding_a, holding_b, holding_c))
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        gate = ResearchGate(ledger, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+
+        # Schedule confirmation on AAPL expiring in 200s -> when timer B fires at +150s, only 50s (<120s) remain!
+        orig_expires = clock.now_utc() + timedelta(seconds=200)
+        key_b2 = "news:b2-aapl-1"
+        rstore.claim_work(key_b2, "AAPL", clock.now_utc())
+        th_b2 = ledger.record_thesis("AAPL", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=key_b2)
+        assert rstore.reserve("req-b2-1", clock.now_utc(), 50_000, exit_work=True) is True
+        rstore.schedule_confirmation(
+            key_b2, "AAPL", "pos-a", clock.now_utc() - timedelta(minutes=3), orig_expires,
+            {"thesis_id": th_b2, "inputs": make_confirm_inputs("AAPL", clock.now_utc()),
+             "provider": "openai", "model": "gpt-5.6-luna", "evidence_ids": [], "kind": "news", "story_id": "s-b2"},
+        )
+        spend_before = rstore.available_budget(clock.now_utc())
+
+        in_confirm = asyncio.Event()
+        hang_confirm = True
+        story_follow_1 = make_story("aapl-follow-before-exp", "AAPL", clock.now_utc() + timedelta(seconds=155))
+        story_follow_2 = make_story("aapl-follow-after-exp", "AAPL", clock.now_utc() + timedelta(seconds=205))
+        active_stories: tuple[NewsEvent, ...] = ()
+
+        def endpoint(req):
+            body = json.loads(req.content)
+            if body["model"] == "gpt-5.6-luna":
+                return httpx.Response(
+                    200,
+                    json=openai_response_json(
+                        body["model"],
+                        {"symbol": "AAPL", "verdict": "DISAGREE", "conviction": 7,
+                         "reason": "Hold", "evidence_ids": []},
+                    ),
+                )
+            sym = "AAPL"
+            ev_id = active_stories[0].evidence.evidence_id
+            url = active_stories[0].evidence.url
+            return httpx.Response(
+                200,
+                json=openai_response_json(
+                    body["model"],
+                    draft_payload(sym, ev_id, direction="EXIT_PROPOSED", conviction=9, held=True),
+                    grounded_url=url,
+                ),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
+            real_analyst = Analyst(LLMClient(cfg, client=http, spend=rstore, now=clock.now_utc))
+
+            async def confirm_switch(*a, **kw):
+                if hang_confirm:
+                    in_confirm.set()
+                    await asyncio.Event().wait()
+                return await real_analyst.confirm_exit(*a, **kw)
+
+            analyst_stub = SimpleNamespace(evaluate=real_analyst.evaluate, confirm_exit=confirm_switch)
+
+            class DynSources:
+                async def universe(self, now):
+                    return ("AAPL", "MSFT", "NVDA")
+
+                async def news(self, symbols, now):
+                    return active_stories
+
+                async def securities(self, symbols, now, **kw):
+                    return {s: make_security(s, now) for s in symbols}
+
+            pipe = ResearchPipeline(
+                cfg, ledger, cal, analyst_stub, rstore, DynSources(), gate,
+                clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+
+            # 1. Attempt 1 expires on Timer B at +150s with only 50s (<120s) before orig_expires!
+            t1 = asyncio.create_task(pipe.run("news"))
+            await in_confirm.wait()
+            await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)  # +151s; 49s before orig_expires
+            out1 = await _await_timer_b(t1)
+            assert out1.status is JobStatus.FAILED
+            assert out1.detail["reason"] == "work_time_budget_no_retry_before_expiry"
+            assert out1.detail["requeued"] == 0
+
+            c_row = state.query(
+                "SELECT status, attempts, expires_at_s FROM research_confirmations WHERE work_key=?", (key_b2,)
+            )[0]
+            w_row = rstore.work_state(key_b2)
+            assert c_row["status"] == "unavailable"
+            assert c_row["attempts"] == 1
+            assert c_row["expires_at_s"] == int(orig_expires.timestamp())
+            assert w_row["status"] == "confirmation_unavailable"
+            assert json.loads(w_row["details_json"]) == {"reason": "work_time_budget_no_retry_before_expiry"}
+            assert rstore.available_budget(clock.now_utc()) == spend_before
+            assert ledger.get_thesis(th_b2) is not None
+            # Never reclaimable at any timestamp!
+            assert rstore.due_confirmations(clock.now_utc()) == []
+            assert rstore.claim_confirmation(key_b2, clock.now_utc()) is None
+            assert rstore.due_confirmations(orig_expires + timedelta(minutes=5)) == []
+
+            # 2. Before orig_expires (t=+155s < +200s): has_pending_confirmation is True AND second AAPL story is blocked!
+            hang_confirm = False
+            await clock.advance(4)  # +155s (< +200s)
+            assert rstore.has_pending_confirmation("AAPL", clock.now_utc()) is True
+            active_stories = (story_follow_1,)
+            out_blocked = await pipe.run("news")
+            assert out_blocked.status is JobStatus.DONE
+            blocked_state = rstore.work_state(pipe._story_key(story_follow_1))
+            assert blocked_state["status"] == "no_action"
+            assert json.loads(blocked_state["details_json"]) == {"reason": "exit_already_pending"}
+            assert state.query(
+                "SELECT 1 FROM research_confirmations WHERE work_key=?", (pipe._story_key(story_follow_1),)
+            ) == []
+
+            # 3. At and after orig_expires (t=+200s and +205s): block lifts and a new AAPL story schedules confirmation!
+            await clock.advance(45)  # +200s == orig_expires
+            assert rstore.has_pending_confirmation("AAPL", clock.now_utc()) is False
+            await clock.advance(5)  # +205s > orig_expires
+            active_stories = (story_follow_2,)
+            out_unblocked = await pipe.run("news")
+            assert out_unblocked.status is JobStatus.DONE
+            new_conf = state.query(
+                "SELECT status, attempts FROM research_confirmations WHERE work_key=?",
+                (pipe._story_key(story_follow_2),),
+            )
+            assert len(new_conf) == 1 and new_conf[0]["status"] == "complete"
+
+            # 4. SEC-4 scoped exclusion:
+            #    (i) Real attempt-3 Timer B terminal confirmation on MSFT with future expires_at_s -> NO block!
+            key_att3 = "news:msft-att3"
+            rstore.claim_work(key_att3, "MSFT", clock.now_utc())
+            th_m = ledger.record_thesis("MSFT", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=key_att3)
+            rstore.schedule_confirmation(
+                key_att3, "MSFT", "pos-b", clock.now_utc(), clock.now_utc() + timedelta(minutes=25),
+                {"thesis_id": th_m, "inputs": make_confirm_inputs("MSFT", clock.now_utc()),
+                 "provider": "openai", "model": "gpt-5.6-luna", "evidence_ids": [], "kind": "news", "story_id": "sm"},
+            )
+            with state.transaction() as conn:
+                conn.execute("UPDATE research_confirmations SET status='checking', attempts=3 WHERE work_key=?", (key_att3,))
+            assert rstore.requeue_expired_confirmation(ConfirmationClaim(key_att3, 3, th_m), now=clock.now_utc()) == "exhausted"
+            assert rstore.has_pending_confirmation("MSFT", clock.now_utc()) is False
+
+            #    (ii) Non-retryable ProviderUnavailable terminal confirmation on NVDA (attempt 1, future expires_at_s) -> NO block!
+            from stock_agent.llm_client import ProviderError, ProviderUnavailable
+
+            key_pu = "news:nvda-pu"
+            rstore.claim_work(key_pu, "NVDA", clock.now_utc())
+            th_n = ledger.record_thesis("NVDA", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=key_pu)
+            rstore.schedule_confirmation(
+                key_pu, "NVDA", "pos-c", clock.now_utc() - timedelta(minutes=3),
+                clock.now_utc() + timedelta(minutes=25),
+                {"thesis_id": th_n, "inputs": make_confirm_inputs("NVDA", clock.now_utc()),
+                 "provider": "openai", "model": "gpt-5.6-luna", "evidence_ids": [], "kind": "news", "story_id": "sn"},
+            )
+            async def fail_pu(*_a, **_kw):
+                raise ProviderUnavailable(
+                    (ProviderError("openai", "gpt-5.6-luna", "invalid_output", code="schema_invalid"),),
+                )
+
+            pipe_pu = ResearchPipeline(
+                cfg, ledger, cal,
+                SimpleNamespace(
+                    evaluate=real_analyst.evaluate,
+                    confirm_exit=fail_pu,
+                ),
+                rstore,
+                SimpleNamespace(universe=lambda now: asyncio.sleep(0, result=()),
+                                news=lambda syms, now: asyncio.sleep(0, result=()),
+                                securities=lambda syms, now, **kw: asyncio.sleep(0, result={})),
+                gate, clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            )
+            await pipe_pu.run("news")
+            pu_conf = state.query("SELECT status, attempts, expires_at_s FROM research_confirmations WHERE work_key=?", (key_pu,))[0]
+            assert pu_conf["status"] == "unavailable" and pu_conf["attempts"] == 1
+            assert pu_conf["expires_at_s"] > int(clock.now_utc().timestamp())
+            assert rstore.has_pending_confirmation("NVDA", clock.now_utc()) is False
+
+        state.close()
+
+    asyncio.run(check())
+
+
+def test_risk6_sec5b_cas_real_commit_failure_rollback_poisoned_close_and_reentrant_guard(tmp_path, monkeypatch):
+    """Risk 6 + SEC-5b: real SQLite COMMIT authorizer failure (rollback OK vs rollback fail -> close()), re-entrant tx guard."""
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 13, 0, tzinfo=ET))
+        cfg = make_settings()
+
+        # --- Part (a): Real SQLite COMMIT failure where ROLLBACK succeeds ---
+        journal_a = Journal(tmp_path / "journal_a", clock=clock.now_utc)
+        db_a = tmp_path / "state_a.db"
+        state_a = StateStore(db_a, journal_a, clock=clock.now_utc)
+        rstore_a = ResearchStore(state_a, cfg)
+        state_a.open()
+        ledger_a = make_ledger(state_a, journal_a, clock)
+        cal = OfflineCalendar(clock.now_et, open_market=True)
+        gate_a = ResearchGate(ledger_a, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+        alerts_a: list[tuple[str, str, str, str | None]] = []
+        sink_a = SimpleNamespace(alert=lambda sev, title, body, key=None: alerts_a.append((sev, title, body, key)))
+
+        story_a = make_story("commit-deny-ok-rb", "AAPL", clock.now_utc())
+        in_eval_a = asyncio.Event()
+
+        async def hang_eval_a(*args, **kwargs):
+            # Install real SQLite authorizer denying COMMIT once story_a is already claimed in 'started'!
+            def deny_commit(action, arg1, arg2, dbname, source):
+                if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            state_a.conn.set_authorizer(deny_commit)
+            in_eval_a.set()
+            await asyncio.Event().wait()
+
+        class OneStory:
+            def __init__(self, st):
+                self.st = st
+
+            async def universe(self, now):
+                return (self.st.symbol,)
+
+            async def news(self, symbols, now):
+                return (self.st,)
+
+            async def securities(self, symbols, now, **kw):
+                return {self.st.symbol: make_security(self.st.symbol, now)}
+
+        pipe_a = ResearchPipeline(
+            cfg, ledger_a, cal, SimpleNamespace(evaluate=hang_eval_a), rstore_a, OneStory(story_a), gate_a,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            alerts=sink_a,
+        )
+        t_a = asyncio.create_task(pipe_a.run("news"))
+        await in_eval_a.wait()
+        await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+        # Clear authorizer right after run("news") finishes so post-CAS writes can be verified!
+        out_a = await _await_timer_b(t_a)
+        state_a.conn.set_authorizer(None)
+
+        assert state_a.conn.in_transaction is False
+        assert out_a.status is JobStatus.FAILED
+        assert out_a.detail["reason"] == "work_time_budget_cas_error"
+        assert out_a.detail["requeued"] == 0
+        # Zero dirty uncommitted 'retry' state on shared connection OR independent on-disk reader!
+        assert rstore_a.work_state(pipe_a._story_key(story_a))["status"] == "started"
+        with sqlite3.connect(db_a) as ext_conn:
+            disk_status = ext_conn.execute(
+                "SELECT status FROM research_work WHERE work_key=?", (pipe_a._story_key(story_a),)
+            ).fetchone()[0]
+        assert disk_status == "started"
+        # Raw SQLite "not authorized" text MUST NOT appear in detail, journal, or alert!
+        assert "not authorized" not in json.dumps(out_a.detail)
+        assert "not authorized" not in json.dumps(list(journal_a.read()))
+        assert len(alerts_a) == 1
+        assert "not authorized" not in alerts_a[0][2]
+        assert alerts_a[0][3] == "news-expiry:work_time_budget_cas_error"
+        # Shared connection remains healthy for subsequent transactions!
+        state_a.kv_set("health_after_rb", "ok")
+        assert state_a.kv_get("health_after_rb") == "ok"
+
+        # --- Part (c): Re-entrant already-open transaction on shared connection -> return "unresolved", no CAS! ---
+        re_story = make_story("reentrant-tx", "MSFT", clock.now_utc())
+        re_key = pipe_a._story_key(re_story)
+        re_claim = rstore_a.claim_work(re_key, "MSFT", clock.now_utc())
+        assert re_claim is not None
+        re_conf_key = "news:reentrant-conf"
+        rstore_a.claim_work(re_conf_key, "MSFT", clock.now_utc())
+        th_re = ledger_a.record_thesis("MSFT", {"h": 1}, ThesisRole.HELD_REVIEW, source="openai/gpt", decision_id=re_conf_key)
+        rstore_a.schedule_confirmation(
+            re_conf_key, "MSFT", "pos-m", clock.now_utc() - timedelta(minutes=3),
+            clock.now_utc() + timedelta(minutes=20),
+            {"thesis_id": th_re, "inputs": {}, "provider": "openai", "model": "gpt-5.6-luna",
+             "evidence_ids": [], "kind": "news", "story_id": "sre"},
+        )
+        rstore_a.claim_confirmation(re_conf_key, clock.now_utc())
+        with state_a.transaction() as outer_conn:
+            state_a.kv_set("outer_tx", "1")
+            assert outer_conn.in_transaction is True
+            assert rstore_a.requeue_expired_work(
+                re_claim, now=clock.now_utc(), story_payload=re_story.payload(), option_idea_id=re_story.story_id,
+            ) == "unresolved"
+            assert rstore_a.requeue_expired_confirmation(
+                ConfirmationClaim(re_conf_key, 1, th_re), now=clock.now_utc(),
+            ) == "unresolved"
+            # Outer transaction was NOT rolled back or closed, and neither row was mutated!
+            assert outer_conn.in_transaction is True
+        assert state_a.kv_get("outer_tx") == "1"
+        assert rstore_a.work_state(re_key)["status"] == "started"
+        assert state_a.query("SELECT status FROM research_confirmations WHERE work_key=?", (re_conf_key,))[0]["status"] == "checking"
+        state_a.close()
+
+        # --- Part (b): Real SQLite COMMIT + ROLLBACK both denied -> StateStore.close() + CasTransactionPoisonedError ---
+        sched_dir = tmp_path / "sched_poison"
+        sched_dir.mkdir()
+        journal_b = Journal(sched_dir / "journal", clock=clock.now_utc)
+        db_b = sched_dir / "state_b.db"
+        state_b = StateStore(db_b, journal_b, clock=clock.now_utc)
+        rstore_b = ResearchStore(state_b, cfg)
+        state_b.open()
+        ledger_b = make_ledger(state_b, journal_b, clock)
+        gate_b = ResearchGate(ledger_b, SimpleNamespace(research_entry_blockers=lambda *_: ()), cfg)
+
+        # Seed a prior 'proposed' row to prove _recover() is NOT called when connection is poisoned!
+        seed_key = "news:prior-proposed"
+        rstore_b.claim_work(seed_key, "NVDA", clock.now_utc())
+        th_p = ledger_b.record_thesis("NVDA", {"p": 1}, ThesisRole.ENTRY_CANDIDATE, source="openai/gpt", decision_id=seed_key)
+        rstore_b.record_proposal(
+            seed_key, th_p,
+            ResearchPipeline._intent(
+                seed_key, "NVDA", "buy", None, (th_p,), Decimal("100"), ("ev-1",), "news", cal.session,
+            ),
+        )
+
+        story_b = make_story("commit-and-rb-deny", "AAPL", clock.now_utc())
+        in_eval_b = asyncio.Event()
+
+        async def hang_eval_b(*args, **kwargs):
+            def deny_commit_and_rollback(action, arg1, arg2, dbname, source):
+                if action == sqlite3.SQLITE_TRANSACTION and arg1 in {"COMMIT", "ROLLBACK"}:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            state_b.conn.set_authorizer(deny_commit_and_rollback)
+            in_eval_b.set()
+            await asyncio.Event().wait()
+
+        sched, _, alerts_log = build_offline_scheduler(sched_dir, monkeypatch, clock, research=None)
+        pipe_b = ResearchPipeline(
+            cfg, ledger_b, cal, SimpleNamespace(evaluate=hang_eval_b), rstore_b, OneStory(story_b), gate_b,
+            clock=clock.now_utc, focus=lambda **_: (), daily_focus=lambda **_: (), directives=lambda **_: {},
+            alerts=sched.alerts,
+        )
+        sched.research = pipe_b
+        sched.ledger = ledger_b
+        sched.store = state_b
+
+        try:
+            wkey_b = f"{clock.now_et.date().isoformat()}:{int(clock.now_et.timestamp()) // sched_mod.NEWS_SECONDS}"
+            assert sched._schedule_job("live_news", wkey_b, sched._run_news_slot, timeout=305) is True
+            await in_eval_b.wait()
+            await clock.advance(NEWS_WORK_TIMEOUT_SECONDS + 1)
+            job_task = sched._job_tasks["live_news"]
+            await asyncio.gather(job_task, return_exceptions=True)
+            assert state_b._conn is None  # Closed via public StateStore.close()!
+            assert db_b.exists()  # NOT quarantined/moved!
+            # Scheduler's job-finish path failed closed on closed StateStore and _collect_finished_jobs emits critical alert!
+            await sched._collect_finished_jobs()
+            crit = [a for a in alerts_log if a[3] == "job-write:live_news"]
+            assert len(crit) == 1
+            assert crit[0][0] == "critical"
+            assert crit[0][2] == "StateUnavailable"
+            # Verify on disk with a fresh SQLite connection: dirty 'retry' was discarded on close(), prior proposal not enqueued!
+            with sqlite3.connect(db_b) as check_conn:
+                row_status = check_conn.execute(
+                    "SELECT status FROM research_work WHERE work_key=?", (pipe_b._story_key(story_b),)
+                ).fetchone()[0]
+                intents_cnt = check_conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0]
+                job_row_status = check_conn.execute(
+                    "SELECT status FROM job_runs WHERE job='live_news' AND window_key=?", (wkey_b,)
+                ).fetchone()[0]
+            assert row_status == "started"
+            assert intents_cnt == 0
+            assert job_row_status == JobStatus.STARTED.value
+
+            # Also pin direct pipeline raise of CasTransactionPoisonedError
+            from stock_agent.research_store import CasTransactionPoisonedError
+
+            db_c = tmp_path / "state_c.db"
+            state_c = StateStore(db_c, journal_b, clock=clock.now_utc)
+            rstore_c = ResearchStore(state_c, cfg)
+            state_c.open()
+            claim_c = rstore_c.claim_work("news:direct-poison", "AAPL", clock.now_utc())
+            state_c.conn.set_authorizer(
+                lambda action, arg1, *_: (
+                    sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_TRANSACTION and arg1 in {"COMMIT", "ROLLBACK"}
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            with pytest.raises(CasTransactionPoisonedError):
+                rstore_c.requeue_expired_work(
+                    claim_c, now=clock.now_utc(), story_payload=story_b.payload(), option_idea_id="id-c",
+                )
+            assert state_c._conn is None
+        finally:
+            sched._shutdown = True
+
+    asyncio.run(check())
+
+
+def test_risk7_sec5d_deferral_bound_on_first_idle_tick_and_persistence_fault_retry(tmp_path, monkeypatch):
+    """Risk 7 + SEC-5d: >=1500s recorded even on first idle tick; persistence fault keeps bound_latched False & sanitizes alert."""
+    async def check():
+        loop = asyncio.get_running_loop()
+        clock = FakeLoopClock(loop, datetime(2026, 11, 27, 10, 0, tzinfo=ET))
+        busy = True
+        news_runs: list[datetime] = []
+
+        stub_research = SimpleNamespace(
+            analysis_busy=lambda: busy,
+            entry_handoff_due=lambda now: False,
+            has_fresh_thesis_set=lambda now: True,
+            run=lambda kind, *a, **kw: asyncio.sleep(0, result=news_runs.append(clock.now_et) or JobOutcome(JobStatus.DONE)),
+        )
+        sched, _, alerts_log = build_offline_scheduler(tmp_path, monkeypatch, clock, research=stub_research)
+        monkeypatch.setattr(sched, "_check_for_market_event", lambda: asyncio.sleep(0, result=JobOutcome(JobStatus.DONE)))
+        monkeypatch.setattr(sched, "_schedule_research_catchup", lambda now_et: None)
+        monkeypatch.setattr(sched, "_schedule_market_move_sample", lambda now_et: None)
+
+        try:
+            # --- Part (a): Deferral stays <1500s while busy, then crosses >=1500s on the FIRST idle tick! ---
+            first_ep_window = f"{clock.now_et.date().isoformat()}:{int(clock.now_et.timestamp()) // sched_mod.NEWS_SECONDS}"
+            await sched._tick(clock.now_et)  # t=0: episode starts, deferred_s=0
+            await clock.advance(1470)  # t=1470s (<1500s): still busy, NOT yet latched!
+            await sched._tick(clock.now_et)
+            assert sched.ledger.job_status("live_news_deferral", first_ep_window) is None
+
+            # At t=1500s, analysis lock is NOW IDLE on the very tick >=1500s is reached!
+            await clock.advance(30)  # t=1500s
+            busy = False
+            await sched._tick(clock.now_et)
+            if "live_news" in sched._job_tasks:
+                await sched._job_tasks["live_news"]
+                await sched._collect_finished_jobs()
+
+            def_row = sched.ledger.job_status("live_news_deferral", first_ep_window)
+            assert def_row is not None and def_row.status is JobStatus.FAILED
+            assert def_row.detail == {"reason": "deferral_bound_exceeded", "deferred_s": 1500.0}
+            bound_alerts = [a for a in alerts_log if a[3] == f"news-deferral-bound:{first_ep_window}"]
+            assert len(bound_alerts) == 1
+            bound_journal = [
+                e for e in sched.journal.read()
+                if e.get("kind") == "research.news_deferral"
+                and e.get("status") == "bound_exceeded"
+                and e.get("window_key") == first_ep_window
+            ]
+            assert len(bound_journal) == 1
+            assert len(news_runs) == 1
+            assert sched._news_deferral is None
+
+            # --- Part (b): Persistence fault on live_news_deferral keeps bound_latched False, reports only type(exc).__name__,
+            #               preserves protection lane, and retries cleanly on next tick! ---
+            busy = True
+            await clock.advance(180)
+            await sched._tick(clock.now_et)  # Start episode 2
+            ep2_window = sched._news_deferral.first_window
+            await clock.advance(1500)
+            busy = False
+
+            orig_start_job = sched.ledger.start_job
+            fail_once = True
+
+            def flaky_start_job(name, wkey):
+                nonlocal fail_once
+                if name == "live_news_deferral" and fail_once:
+                    fail_once = False
+                    raise sqlite3.OperationalError("database is locked: /private/secret/state.db")
+                return orig_start_job(name, wkey)
+
+            sched.ledger.start_job = flaky_start_job
+            alerts_log.clear()
+            try:
+                await sched._tick(clock.now_et)
+                # Persistence failed -> bound_latched MUST still be False, episode NOT cleared, live_news NOT launched yet!
+                assert sched._news_deferral is not None
+                assert sched._news_deferral.bound_latched is False
+                assert len(news_runs) == 1
+                exc_alerts = [a for a in alerts_log if a[3] == "exception:live_news_deferral"]
+                assert len(exc_alerts) == 1
+                assert exc_alerts[0][2] == "OperationalError"
+                assert "/private/secret" not in json.dumps(alerts_log)
+
+                # Next tick (+30s): persistence succeeds -> commits FAILED row once, emits bound alert, and launches live_news!
+                await clock.advance(30)
+                await sched._tick(clock.now_et)
+                if "live_news" in sched._job_tasks:
+                    await sched._job_tasks["live_news"]
+                    await sched._collect_finished_jobs()
+                ep2_row = sched.ledger.job_status("live_news_deferral", ep2_window)
+                assert ep2_row is not None and ep2_row.status is JobStatus.FAILED
+                assert len([a for a in alerts_log if a[3] == f"news-deferral-bound:{ep2_window}"]) == 1
+                assert len(news_runs) == 2
+                assert sched._news_deferral is None
+            finally:
+                sched.ledger.start_job = orig_start_job
+        finally:
+            await sched._cleanup()
+
+    asyncio.run(check())

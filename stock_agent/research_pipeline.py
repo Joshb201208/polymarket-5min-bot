@@ -6,8 +6,11 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import math
 from collections import Counter
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -21,8 +24,21 @@ from stock_agent.llm_client import ModelRoute, ProviderUnavailable, SCHEDULED_RE
 from stock_agent.research_focus import FocusItem, focus_symbols, owner_backed
 from stock_agent.research_notes import load_notes, research_notes_payload
 from stock_agent.research_schemas import Direction, Evidence, OwnerThesisDraft, ResearchTask, utc_datetime
-from stock_agent.research_store import NY, ResearchStore
+from stock_agent.research_store import (
+    CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON,
+    NY,
+    CasTransactionPoisonedError,
+    ConfirmationClaim,
+    ResearchStore,
+    WorkClaim,
+)
 from stock_agent.screener import Candidate, Screener
+
+logger = logging.getLogger(__name__)
+
+NEWS_LOCK_WAIT_TIMEOUT_SECONDS = 150
+NEWS_WORK_TIMEOUT_SECONDS = 150
+NEWS_CONFIRM_MIN_REMAINING_SECONDS = 35
 
 _RETRYABLE = {"auth", "quota", "model_unavailable", "rate_limit", "budget", "transport", "upstream"}
 _INPUT_BLOCKERS = {"broker_book_blocked", "broker_book_unavailable", "quote_stale_or_unavailable",
@@ -62,6 +78,69 @@ def prescan_runtime_seconds(now: datetime, opens_at: datetime) -> float:
 
 class _PrescanCutoff(Exception):
     """Prescan may not publish a decision after its time budget closes."""
+
+
+class _AnalysisLockTimeout(TimeoutError):
+    """Acquisition of _analysis_lock exceeded the news lock-wait budget."""
+
+
+class _NewsInterrupted(Exception):
+    """Internal sentinel when timer B, cancellation, or shutdown interrupts news."""
+
+
+@dataclass
+class _NewsRunState:
+    active_work: tuple[WorkClaim, dict | None, str] | None = None
+    active_confirm: ConfirmationClaim | None = None
+    overlap_fault: bool = False
+    overlap_work_key: str | None = None
+    swallowed_or_replaced: bool = False
+    force_cancel: bool = False
+    started_shutting_down: bool = False
+    timer_b: asyncio.Timeout | None = None
+    task: asyncio.Task[Any] | None = None
+    pre_cancels: int = 0
+
+    def set_active_work(self, claim: WorkClaim, story: NewsEvent | None) -> None:
+        if self.active_confirm is not None or self.active_work is not None:
+            self.overlap_fault = True
+            if self.overlap_work_key is None:
+                self.overlap_work_key = (
+                    self.active_confirm.work_key
+                    if self.active_confirm is not None
+                    else self.active_work[0].work_key
+                )
+            return
+        payload = story.payload() if story is not None else None
+        option_idea_id = story.story_id if story is not None else f"research:{claim.work_key}"
+        self.active_work = (claim, payload, option_idea_id)
+
+    def clear_active_work(self) -> None:
+        self.active_work = None
+
+    def set_active_confirm(self, claim: ConfirmationClaim) -> None:
+        if self.active_work is not None or self.active_confirm is not None:
+            self.overlap_fault = True
+            if self.overlap_work_key is None:
+                self.overlap_work_key = (
+                    self.active_work[0].work_key
+                    if self.active_work is not None
+                    else self.active_confirm.work_key
+                )
+            return
+        self.active_confirm = claim
+
+    def clear_active_confirm(self) -> None:
+        self.active_confirm = None
+
+    def active_key(self) -> str | None:
+        if self.overlap_work_key is not None:
+            return self.overlap_work_key
+        if self.active_work is not None:
+            return self.active_work[0].work_key
+        if self.active_confirm is not None:
+            return self.active_confirm.work_key
+        return None
 
 
 class SourceUnavailable(RuntimeError):
@@ -261,7 +340,8 @@ def _reconstitute(payload: dict) -> NewIntent:
 
 class ResearchPipeline:
     def __init__(self, config, ledger, calendar, analyst: Analyst, store: ResearchStore, sources: Sources, gate,
-                 *, clock=None, context=None, focus=None, daily_focus=None, directives=owner_backed, alerts=None):
+                 *, clock=None, context=None, focus=None, daily_focus=None, directives=owner_backed, alerts=None,
+                 shutting_down: Callable[[], bool] | None = None):
         self.config = config
         self.ledger = ledger
         self.calendar = calendar
@@ -275,7 +355,181 @@ class ResearchPipeline:
         self.daily_focus = daily_focus or (lambda *, now: focus_symbols(now=now, cadence="daily"))
         self.directives = directives
         self.alerts = alerts
+        self._shutting_down = shutting_down
         self._analysis_lock = asyncio.Lock()
+        self._analysis_waiters_or_holders = 0
+
+    def _is_shutting_down(self) -> bool:
+        return bool(self._shutting_down()) if self._shutting_down is not None else False
+
+    def analysis_busy(self) -> bool:
+        return self._analysis_waiters_or_holders > 0 or self._analysis_lock.locked()
+
+    @asynccontextmanager
+    async def _hold_analysis_lock(self, *, timeout: float | None = None):
+        self._analysis_waiters_or_holders += 1
+        acquired = False
+        try:
+            if timeout is None:
+                await self._analysis_lock.acquire()
+                acquired = True
+            else:
+                try:
+                    async with asyncio.timeout(timeout) as lock_timer:
+                        await self._analysis_lock.acquire()
+                        acquired = True
+                except TimeoutError as exc:
+                    if not acquired and lock_timer.expired():
+                        raise _AnalysisLockTimeout from exc
+                    raise
+            yield
+        finally:
+            if acquired:
+                self._analysis_lock.release()
+            self._analysis_waiters_or_holders -= 1
+
+    @staticmethod
+    def _within_session_bounds(session, at: datetime) -> bool:
+        return session is not None and session.opens_at <= at < session.closes_at
+
+    def _check_news_interrupted(self, news_state: _NewsRunState | None) -> None:
+        if news_state is None:
+            return
+        task = news_state.task
+        cancelling = task.cancelling() if task is not None else 0
+        b_expired = news_state.timer_b is not None and news_state.timer_b.expired()
+        shutting_down_triggered = (
+            self._is_shutting_down() and not news_state.started_shutting_down
+        )
+        if shutting_down_triggered or (not b_expired and cancelling > 0):
+            news_state.force_cancel = True
+            if not b_expired:
+                raise asyncio.CancelledError
+            raise _NewsInterrupted
+        if b_expired:
+            if (
+                news_state.pre_cancels > 0
+                or cancelling > news_state.pre_cancels + 1
+                or self._is_shutting_down()
+            ):
+                news_state.force_cancel = True
+                raise _NewsInterrupted
+            news_state.swallowed_or_replaced = True
+            raise _NewsInterrupted
+
+    async def _warn_expiry_issue(self, reason: str, work_key: str) -> None:
+        logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
+        self.ledger.journal.append(
+            "research.news_expiry",
+            status="warning",
+            reason=reason,
+            work_key=work_key,
+        )
+        alert = getattr(self.alerts, "alert", None)
+        if alert is not None:
+            try:
+                res = alert(
+                    "warning",
+                    "live_news work budget recovery issue",
+                    f"reason={reason}; see research.news_expiry journal.",
+                    key=f"news-expiry:{reason}",
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.warning("live_news expiry alert delivery failed: reason=%s", reason)
+
+    async def _handle_news_work_expiry(self, news_state: _NewsRunState, *, clean_expiry: bool) -> JobOutcome:
+        if news_state.overlap_fault:
+            await self._warn_expiry_issue(
+                "work_time_budget_unresolved", news_state.overlap_work_key or ""
+            )
+            intents, ideas = self._recover()
+            return JobOutcome(
+                JobStatus.FAILED, intents, {"reason": "work_time_budget_unresolved", "requeued": 0}, ideas
+            )
+
+        if not clean_expiry:
+            key = news_state.active_key()
+            if key is not None:
+                await self._warn_expiry_issue("work_time_budget_unresolved", key)
+                reason = "work_time_budget_unresolved"
+            else:
+                reason = "work_time_budget"
+            intents, ideas = self._recover()
+            return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": 0}, ideas)
+
+        requeued = 0
+        if news_state.active_work is not None:
+            claim, story_payload, option_idea_id = news_state.active_work
+            try:
+                cas_result = self.store.requeue_expired_work(
+                    claim,
+                    now=self.clock(),
+                    story_payload=story_payload,
+                    option_idea_id=option_idea_id,
+                )
+            except CasTransactionPoisonedError as exc:
+                logger.error(
+                    "live_news CAS transaction poisoned: work_key=%s err=%s",
+                    claim.work_key,
+                    type(exc).__name__,
+                )
+                await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "live_news CAS failed and rolled back: work_key=%s err=%s",
+                    claim.work_key,
+                    type(exc).__name__,
+                )
+                await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
+                reason = "work_time_budget_cas_error"
+            else:
+                if cas_result == "requeued":
+                    reason = "work_time_budget_requeued"
+                    requeued = 1
+                elif cas_result == "exhausted":
+                    reason = "work_time_budget_exhausted"
+                else:
+                    await self._warn_expiry_issue("work_time_budget_unresolved", claim.work_key)
+                    reason = "work_time_budget_unresolved"
+        elif news_state.active_confirm is not None:
+            c_claim = news_state.active_confirm
+            try:
+                cas_result = self.store.requeue_expired_confirmation(c_claim, now=self.clock())
+            except CasTransactionPoisonedError as exc:
+                logger.error(
+                    "live_news CAS transaction poisoned: work_key=%s err=%s",
+                    c_claim.work_key,
+                    type(exc).__name__,
+                )
+                await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "live_news CAS failed and rolled back: work_key=%s err=%s",
+                    c_claim.work_key,
+                    type(exc).__name__,
+                )
+                await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
+                reason = "work_time_budget_cas_error"
+            else:
+                if cas_result == "requeued":
+                    reason = "work_time_budget_requeued"
+                    requeued = 1
+                elif cas_result == "no_retry_before_expiry":
+                    reason = CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON
+                elif cas_result == "exhausted":
+                    reason = "work_time_budget_exhausted"
+                else:
+                    await self._warn_expiry_issue("work_time_budget_unresolved", c_claim.work_key)
+                    reason = "work_time_budget_unresolved"
+        else:
+            reason = "work_time_budget"
+
+        intents, ideas = self._recover()
+        return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": requeued}, ideas)
 
     def has_fresh_thesis_set(self, now: datetime) -> bool:
         stamp = utc_datetime(self.store.store.kv_get(_FRESH_SET))
@@ -289,42 +543,149 @@ class ResearchPipeline:
         # during its independent review. Broker protection has its own lane.
         started_at = self.clock() if kind == "prescan" and work_scope is None else None
         started = asyncio.get_running_loop().time() if started_at is not None else None
-        async with self._analysis_lock:
-            funnel = _EntryFunnel()
-            session = self._session(self.clock())
-            if session is None:
-                return JobOutcome(JobStatus.SKIPPED, detail={"reason": "no_execution_session"})
-            deadline = prescan_deadline
-            if deadline is None and started_at is not None and started_at < session.opens_at:
-                runtime = prescan_runtime_seconds(started_at, session.opens_at)
-                deadline = started + runtime, started_at + timedelta(seconds=runtime)
-            try:
-                outcome = await self._run(kind, snapshot, session, funnel, work_scope, deadline=deadline)
-            except SourceUnavailable:
-                intents, ideas = self._recover()
-                funnel.rejected_by_reason["required_source_unavailable"] += 1
-                outcome = JobOutcome(JobStatus.FAILED, intents, {"reason": "required_source_unavailable"}, ideas)
-            info = funnel.payload()
-            universe_sources = getattr(self.sources, "last_universe_sources", None)
-            extra = {"universe_sources": dict(universe_sources)} if universe_sources else {}
-            self.ledger.journal.append("research.entry_funnel", job=kind,
-                                       session_date=session.date.isoformat(), **info, **extra)
-            detail = {**outcome.detail, "entry_funnel": info}
-            if universe_sources:
-                detail["universe_sources"] = dict(universe_sources)
-            return replace(outcome, detail=detail)
+        lock_timeout = NEWS_LOCK_WAIT_TIMEOUT_SECONDS if kind == "news" else None
+        try:
+            async with self._hold_analysis_lock(timeout=lock_timeout):
+                funnel = _EntryFunnel()
+                now_in_lock = self.clock()
+                if kind == "news":
+                    now_ny = now_in_lock.astimezone(NY)
+                    today = self.calendar.session_on(now_ny.date())
+                    if (
+                        today is None
+                        or not (today.opens_at <= now_in_lock < today.closes_at)
+                        or not self.calendar.is_open(now_ny)
+                    ):
+                        return JobOutcome(
+                            JobStatus.SKIPPED, detail={"reason": "regular_session_unavailable"}
+                        )
+                    session = today
+                else:
+                    session = self._session(now_in_lock)
+                    if session is None:
+                        return JobOutcome(JobStatus.SKIPPED, detail={"reason": "no_execution_session"})
+                deadline = prescan_deadline
+                if deadline is None and started_at is not None and started_at < session.opens_at:
+                    runtime = prescan_runtime_seconds(started_at, session.opens_at)
+                    deadline = started + runtime, started_at + timedelta(seconds=runtime)
+                try:
+                    if kind == "news":
+                        task = asyncio.current_task()
+                        pre_cancels = task.cancelling() if task is not None else 0
+                        news_state = _NewsRunState(
+                            started_shutting_down=bool(self._is_shutting_down()),
+                            task=task,
+                            pre_cancels=pre_cancels,
+                        )
+                        loop_now = asyncio.get_running_loop().time()
+                        news_deadline = (
+                            loop_now + NEWS_WORK_TIMEOUT_SECONDS,
+                            now_in_lock + timedelta(seconds=NEWS_WORK_TIMEOUT_SECONDS),
+                        )
+                        delivered_cancel: asyncio.CancelledError | None = None
+                        swallowed_expiry = False
+                        try:
+                            async with asyncio.timeout(NEWS_WORK_TIMEOUT_SECONDS) as timer_b:
+                                news_state.timer_b = timer_b
+                                try:
+                                    outcome = await self._run(
+                                        kind, snapshot, session, funnel, work_scope,
+                                        deadline=deadline, news_deadline=news_deadline, news_state=news_state,
+                                    )
+                                except asyncio.CancelledError as cancel_exc:
+                                    delivered_cancel = cancel_exc
+                                    raise
+                                except _NewsInterrupted:
+                                    raise
+                                except Exception:
+                                    self._check_news_interrupted(news_state)
+                                    raise
+                                self._check_news_interrupted(news_state)
+                                if timer_b.expired():
+                                    swallowed_expiry = True
+                        except _NewsInterrupted:
+                            if news_state.force_cancel or (task is not None and task.cancelling() > 0):
+                                raise asyncio.CancelledError
+                            outcome = await self._handle_news_work_expiry(news_state, clean_expiry=False)
+                        except TimeoutError as exc:
+                            if not timer_b.expired():
+                                raise
+                            if news_state.force_cancel or (task is not None and task.cancelling() > 0):
+                                raise asyncio.CancelledError from exc
+                            clean_expiry = (
+                                pre_cancels == 0
+                                and not news_state.swallowed_or_replaced
+                                and delivered_cancel is not None
+                                and exc.__cause__ is delivered_cancel
+                                and task is not None
+                                and task.cancelling() == 0
+                                and not self._is_shutting_down()
+                            )
+                            outcome = await self._handle_news_work_expiry(news_state, clean_expiry=clean_expiry)
+                        else:
+                            if swallowed_expiry or news_state.overlap_fault:
+                                if news_state.force_cancel or (task is not None and task.cancelling() > 0):
+                                    raise asyncio.CancelledError
+                                outcome = await self._handle_news_work_expiry(news_state, clean_expiry=False)
+                    else:
+                        outcome = await self._run(kind, snapshot, session, funnel, work_scope, deadline=deadline)
+                except SourceUnavailable:
+                    intents, ideas = self._recover()
+                    funnel.rejected_by_reason["required_source_unavailable"] += 1
+                    outcome = JobOutcome(JobStatus.FAILED, intents, {"reason": "required_source_unavailable"}, ideas)
+                info = funnel.payload()
+                universe_sources = getattr(self.sources, "last_universe_sources", None)
+                extra = {"universe_sources": dict(universe_sources)} if universe_sources else {}
+                self.ledger.journal.append("research.entry_funnel", job=kind,
+                                           session_date=session.date.isoformat(), **info, **extra)
+                detail = {**outcome.detail, "entry_funnel": info}
+                if universe_sources:
+                    detail["universe_sources"] = dict(universe_sources)
+                return replace(outcome, detail=detail)
+        except _AnalysisLockTimeout as exc:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise asyncio.CancelledError from exc
+            if kind == "news":
+                return JobOutcome(JobStatus.FAILED, detail={"reason": "analysis_lock_timeout", "requeued": 0})
+            raise
 
-    async def _run(self, kind, snapshot, session, funnel, work_scope, *, deadline=None) -> JobOutcome:
+    async def _run(self, kind, snapshot, session, funnel, work_scope, *, deadline=None,
+                   news_deadline=None, news_state: _NewsRunState | None = None) -> JobOutcome:
         now = self.clock()
         held = {row.symbol: row for row in (snapshot or self.ledger.snapshot()).holdings if row.qty > 0}
         for pending in self.store.due_confirmations(now):
-            await self._confirm(pending["work_key"], held.get(pending["symbol"]), deadline=deadline)
+            self._check_news_interrupted(news_state)
+            if kind == "news" and not self._within_session_bounds(session, self.clock()):
+                break
+            try:
+                await self._confirm(
+                    pending["work_key"], held.get(pending["symbol"]),
+                    session=session, deadline=deadline, news_deadline=news_deadline, news_state=news_state,
+                )
+            except BaseException:
+                raise
+            else:
+                if news_state is not None:
+                    news_state.clear_active_confirm()
+        self._check_news_interrupted(news_state)
+        if kind == "news" and not self._within_session_bounds(session, self.clock()):
+            collected, ideas = self._recover()
+            return JobOutcome(
+                JobStatus.DONE, collected, {"reviewed": 0, "unavailable": 0, "deferred": 0}, ideas
+            )
         focus = tuple(self.focus(now=now))
         daily = tuple(dict.fromkeys(self.daily_focus(now=now)))
         preopen = now.astimezone(NY).date() == session.date and now < session.opens_at
         prescan = kind == "prescan" and work_scope is None and preopen
         directives = self.directives(now=now) if prescan else {}
         universe = await self.sources.universe(now)
+        self._check_news_interrupted(news_state)
+        if kind == "news" and not self._within_session_bounds(session, self.clock()):
+            collected, ideas = self._recover()
+            return JobOutcome(
+                JobStatus.DONE, collected, {"reviewed": 0, "unavailable": 0, "deferred": 0}, ideas
+            )
         symbols = tuple(dict.fromkeys((*held, *focus, *universe)))
         if kind in {"news", "earnings"}:
             retried = tuple(NewsEvent.from_payload(row) for row in self.store.retry_story_payloads(now, kind))
@@ -336,42 +697,50 @@ class ResearchPipeline:
                     gathered = await (self.sources.news(symbols, now) if kind == "news"
                                       else self.sources.releases(symbols, now))
             except SourceUnavailable:
+                self._check_news_interrupted(news_state)
                 if not retried:
                     raise
                 gathered = ()
+            self._check_news_interrupted(news_state)
             as_of = self.clock()
-            seen = set()
-            stories = []
-            for item in sorted((*gathered, *retried), key=lambda event: (
-                event.symbol not in held, -event.materiality, event.symbol, event.story_id,
-            )):
-                if item.symbol not in symbols or item.story_id in seen or not self._fresh_story(item, as_of):
-                    continue
-                seen.add(item.story_id)
-                stories.append(item)
-            # A live pass must remain bounded even with an exceptionally busy tape.
-            selected = []
-            for item in stories:
-                key = self._story_key(item)
-                if not self.store.ready(key, as_of):
-                    continue
-                if kind == "news" and item.symbol not in held and not item.issuer_specific:
-                    day = as_of.astimezone(NY).date().isoformat()
-                    if not self.store.reserve_indirect_news(day, item.symbol, item.story_id):
-                        # Count the suppressed story once per symbol/day without
-                        # consuming its ordinary work key (e.g. if it becomes held).
-                        skip_key = f"indirect-news-skip:{day}:{item.symbol}:{key}"
-                        if self.store.claim_work(skip_key, item.symbol, as_of):
-                            code = "indirect_news_symbol_cap"
-                            self.store.finish_work(skip_key, "no_action", detail={"reason": code})
-                            funnel.rejected_by_reason[code] += 1
+            if kind == "news" and not self._within_session_bounds(session, as_of):
+                stories = []
+                securities = {}
+                work = []
+            else:
+                seen = set()
+                stories = []
+                for item in sorted((*gathered, *retried), key=lambda event: (
+                    event.symbol not in held, -event.materiality, event.symbol, event.story_id,
+                )):
+                    if item.symbol not in symbols or item.story_id in seen or not self._fresh_story(item, as_of):
                         continue
-                selected.append(item)
-                if len(selected) == 4:
-                    break
-            stories = selected
-            securities = await self.sources.securities(tuple(dict.fromkeys(item.symbol for item in stories)), now)
-            work = [(item.symbol, self._story_key(item), item) for item in stories]
+                    seen.add(item.story_id)
+                    stories.append(item)
+                # A live pass must remain bounded even with an exceptionally busy tape.
+                selected = []
+                for item in stories:
+                    key = self._story_key(item)
+                    if not self.store.ready(key, as_of):
+                        continue
+                    if kind == "news" and item.symbol not in held and not item.issuer_specific:
+                        day = as_of.astimezone(NY).date().isoformat()
+                        if not self.store.reserve_indirect_news(day, item.symbol, item.story_id):
+                            # Count the suppressed story once per symbol/day without
+                            # consuming its ordinary work key (e.g. if it becomes held).
+                            skip_key = f"indirect-news-skip:{day}:{item.symbol}:{key}"
+                            if self.store.claim_work(skip_key, item.symbol, as_of):
+                                code = "indirect_news_symbol_cap"
+                                self.store.finish_work(skip_key, "no_action", detail={"reason": code})
+                                funnel.rejected_by_reason[code] += 1
+                            continue
+                    selected.append(item)
+                    if len(selected) == 4:
+                        break
+                stories = selected
+                securities = await self.sources.securities(tuple(dict.fromkeys(item.symbol for item in stories)), now)
+                self._check_news_interrupted(news_state)
+                work = [(item.symbol, self._story_key(item), item) for item in stories]
         else:
             if prescan:
                 symbols = tuple(dict.fromkeys((*held, *directives, *focus, *daily, *symbols)))
@@ -407,6 +776,9 @@ class ResearchPipeline:
 
         failed = attempted = deferred = time_deferred = 0
         for symbol, key, story in work:
+            self._check_news_interrupted(news_state)
+            if kind == "news" and not self._within_session_bounds(session, self.clock()):
+                break
             if (work_scope and work_scope.startswith("catchup-")
                     and self._has_scheduled_entry(symbol, session.date)):
                 # A fallback retry for some other symbol must not redraw this
@@ -416,6 +788,8 @@ class ResearchPipeline:
                 continue
             item = securities.get(symbol, SecurityInputs(symbol, symbol, "Unknown"))
             as_of = self.clock()
+            if kind == "news" and not self._within_session_bounds(session, as_of):
+                break
             directive = directives.get(symbol)
             owner = None
             held_owner_option = None
@@ -437,25 +811,34 @@ class ResearchPipeline:
                 if self.store.ready(key, as_of):
                     time_deferred += 1
                 continue
-            if not self.store.claim_work(key, symbol, as_of):
+            claim = self.store.claim_work(key, symbol, as_of)
+            if not claim:
                 state = self.store.work_state(key)
                 if state is not None and state["status"] == "retry":
                     deferred += 1
                 continue
+            if news_state is not None:
+                news_state.set_active_work(claim, story)
             attempted += 1
             try:
-                await self._review(kind, key, item, held.get(symbol), story, session, as_of, funnel,
-                                   owner=owner, held_owner_option=held_owner_option, deadline=deadline)
+                await self._review(
+                    kind, key, item, held.get(symbol), story, session, as_of, funnel,
+                    owner=owner, held_owner_option=held_owner_option, deadline=deadline,
+                    news_deadline=news_deadline, news_state=news_state,
+                )
             except (_PrescanCutoff, OwnerReviewUnavailable, ProviderUnavailable) as exc:
+                self._check_news_interrupted(news_state)
                 if isinstance(exc, _PrescanCutoff) or self._prescan_remaining(deadline) <= 0:
                     attempted -= 1
                     time_deferred += 1
                     self.store.finish_work(key, "retry", detail={"reason": "prescan_time_budget"},
                                            retry_at=self.clock() + timedelta(minutes=2))
+                    if news_state is not None:
+                        news_state.clear_active_work()
                     continue
                 failed += 1
                 if isinstance(exc, OwnerReviewUnavailable):
-                    await self._owner_unavailable(key, owner, str(exc), funnel)
+                    await self._owner_unavailable(key, owner, str(exc), funnel, news_state=news_state)
                     continue
                 failures = {error.kind for error in exc.attempts}
                 funnel.rejected_by_reason.update(f"llm_{reason}" for reason in failures or {"no_available_route"})
@@ -463,7 +846,7 @@ class ResearchPipeline:
                 if owner_review:
                     await self._owner_unavailable(
                         key, owner_review, ", ".join(sorted(failures)) or "no_available_route", funnel,
-                        failure_codes=exc.failure_codes,
+                        failure_codes=exc.failure_codes, news_state=news_state,
                     )
                     continue
                 state = self.store.work_state(key)
@@ -479,6 +862,11 @@ class ResearchPipeline:
                     },
                     retry_at=self.clock() + timedelta(minutes=2 if kind == "news" else 5) if can_retry else None,
                 )
+                if news_state is not None:
+                    news_state.clear_active_work()
+            else:
+                if news_state is not None:
+                    news_state.clear_active_work()
         collected, ideas = self._recover()
         incomplete = (attempted and failed == attempted and not collected and not ideas) or (deferred and kind != "news")
         if time_deferred:
@@ -574,7 +962,7 @@ class ResearchPipeline:
         funnel = _EntryFunnel()
         outcomes = Counter()
         if not self._analysis_lock.locked():
-            async with self._analysis_lock:
+            async with self._hold_analysis_lock():
                 await self._sweep_handoffs(funnel, outcomes)
         info = funnel.payload()
         if outcomes:
@@ -783,7 +1171,7 @@ class ResearchPipeline:
 
     async def _review(self, kind, key, security, holding, story, session, now, funnel, *,
                       reanchor=None, owner: FocusItem | None = None, held_owner_option: FocusItem | None = None,
-                      deadline=None) -> None:
+                      deadline=None, news_deadline=None, news_state: _NewsRunState | None = None) -> None:
         symbol = security.symbol
         position_id = holding.meta.position_id if holding and holding.meta else None
         entry = self.ledger.entry_thesis(position_id) if position_id else None
@@ -902,6 +1290,7 @@ class ResearchPipeline:
                 **({"scheduled_entry_update": True} if scheduled_entry_grade is not None else {}),
                 **search_policy,
             )
+        self._check_news_interrupted(news_state)
         self._require_prescan_time(deadline)
         record = result.record
         direction = record.draft.direction
@@ -934,6 +1323,7 @@ class ResearchPipeline:
             if (refresh is not None and fresh_quote and security.tradable
                     and session.opens_at <= current_time < session.closes_at):
                 await refresh(symbol, current_time)
+                self._check_news_interrupted(news_state)
         role = ThesisRole.HELD_REVIEW if holding else ThesisRole.ENTRY_CANDIDATE
         payload = record.model_dump(mode="json") | {
             "inputs": result.inputs, "job": kind, "fallbacks": [
@@ -961,6 +1351,7 @@ class ResearchPipeline:
             claim = record.draft.claims[record.draft.veto_claim_index]
             payload.update(owner_veto_claim_index=record.draft.veto_claim_index,
                            owner_veto_evidence_ids=claim.evidence_ids)
+            self._check_news_interrupted(news_state)
             with self.store.store.transaction():
                 self._require_prescan_time(deadline)
                 thesis_id = self.ledger.record_thesis(
@@ -970,6 +1361,8 @@ class ResearchPipeline:
                 first = self.ledger.latch_owner_directive_veto(symbol, owner.added)
                 self.store.finish_work(key, "no_action", thesis_id=thesis_id, detail={"reason": "owner_directive_veto"})
                 self._require_prescan_time(deadline)
+            if news_state is not None:
+                news_state.clear_active_work()
             funnel.rejected_by_reason["owner_directive_veto"] += 1
             self._owner_event(owner, "vetoed", raw_conviction=record.raw_conviction,
                               thesis_id=thesis_id, evidence_ids=claim.evidence_ids)
@@ -983,6 +1376,7 @@ class ResearchPipeline:
         entry_blockers = ()
         confirmation_requested = False
         new_owner_hold = False
+        self._check_news_interrupted(news_state)
         with self.store.store.transaction():
             self._require_prescan_time(deadline)
             checked_at = self.clock()
@@ -1087,6 +1481,8 @@ class ResearchPipeline:
             else:
                 self.store.finish_work(key, "no_action", thesis_id=thesis_id, detail={"reason": "exit_already_pending"})
             self._require_prescan_time(deadline)
+        if news_state is not None:
+            news_state.clear_active_work()
         if new_owner_hold:
             self.ledger.journal.append(
                 "research.owner_directive", symbol=symbol, reason="owner_directive", outcome="session_held",
@@ -1099,7 +1495,7 @@ class ResearchPipeline:
             )
         if direction is not Direction.EXIT_PROPOSED or not position_id:
             if owner and entry_blockers:
-                await self._owner_unavailable(key, owner, ", ".join(entry_blockers), funnel)
+                await self._owner_unavailable(key, owner, ", ".join(entry_blockers), funnel, news_state=news_state)
                 return
             if entry_blockers and self.alerts is not None:
                 alert = self.alerts.alert(
@@ -1110,7 +1506,16 @@ class ResearchPipeline:
                     await alert
             return
         if confirmation_requested:
-            await self._confirm(key, holding, deadline=deadline)
+            self._check_news_interrupted(news_state)
+            try:
+                await self._confirm(
+                    key, holding, session=session, deadline=deadline, news_deadline=news_deadline, news_state=news_state,
+                )
+            except BaseException:
+                raise
+            else:
+                if news_state is not None:
+                    news_state.clear_active_confirm()
 
     def _owner_event(self, owner: FocusItem, outcome: str, **detail) -> None:
         self.ledger.journal.append(
@@ -1141,10 +1546,13 @@ class ResearchPipeline:
             await result
         self.store.finish_work(key, "no_action")
 
-    async def _owner_unavailable(self, key, owner: FocusItem, reason: str, funnel, *, failure_codes=None) -> None:
+    async def _owner_unavailable(self, key, owner: FocusItem, reason: str, funnel, *, failure_codes=None,
+                                 news_state: _NewsRunState | None = None) -> None:
         self.store.finish_work(key, "unavailable", detail={
             "reason": "owner_directive_unavailable", "input": reason, **(failure_codes or {}),
         })
+        if news_state is not None:
+            news_state.clear_active_work()
         funnel.rejected_by_reason["owner_directive_unavailable"] += 1
         self._owner_event(owner, "unavailable", input=reason, **(failure_codes or {}))
         await self._owner_alert(owner, "unavailable", reason)
@@ -1158,27 +1566,44 @@ class ResearchPipeline:
                 self.store.finish_work(key, "confirmation_unavailable", thesis_id=thesis_id,
                                        detail={"reason": "prescan_time_budget"})
 
-    async def _confirm(self, key: str, holding, *, deadline=None) -> None:
-        if self._prescan_remaining(deadline) <= _PRESCAN_CONFIRM_BUDGET:
+    async def _confirm(self, key: str, holding, *, session=None, deadline=None, news_deadline=None,
+                       news_state: _NewsRunState | None = None) -> None:
+        self._check_news_interrupted(news_state)
+        now_confirm = self.clock()
+        if news_state is not None and not self._within_session_bounds(session, now_confirm):
+            return
+        if self._prescan_remaining(deadline, now_confirm) <= _PRESCAN_CONFIRM_BUDGET:
             return  # Leave for a later lane without claiming or starting a POST.
-        row = self.store.claim_confirmation(key, self.clock())
+        if (
+            news_deadline is not None
+            and self._prescan_remaining(news_deadline, now_confirm) <= NEWS_CONFIRM_MIN_REMAINING_SECONDS
+        ):
+            return  # News slot requires >35s remaining before claiming a confirmation.
+        row = self.store.claim_confirmation(key, now_confirm)
         if row is None:
             return
         request = json.loads(row["payload_json"])
         thesis_id, symbol, position_id = request["thesis_id"], row["symbol"], row["position_id"]
+        if news_state is not None:
+            news_state.set_active_confirm(ConfirmationClaim(key, int(row["attempts"]), thesis_id))
         if not holding or not holding.meta or holding.meta.position_id != position_id:
             with self.store.store.transaction():
                 self.store.finish_confirmation(key, "abandoned")
                 self.store.finish_work(key, "no_action", thesis_id=thesis_id, detail={"reason": "position_changed"})
+            if news_state is not None:
+                news_state.clear_active_confirm()
             return
         data = ResearchInput.from_payload(request["inputs"])
         primary = ModelRoute(request["provider"], request["model"])
         if self._prescan_remaining(deadline) <= 0:
             self._defer_prescan_confirmation(key, thesis_id, row["attempts"])
+            if news_state is not None:
+                news_state.clear_active_confirm()
             return
         try:
             confirmation = await self.analyst.confirm_exit(data, primary)
         except ProviderUnavailable as exc:
+            self._check_news_interrupted(news_state)
             with self.store.store.transaction():
                 if self._prescan_remaining(deadline) <= 0:
                     self._defer_prescan_confirmation(key, thesis_id, row["attempts"])
@@ -1190,8 +1615,11 @@ class ResearchPipeline:
                         "failures": [f"{err.provider}:{err.kind}" for err in exc.attempts],
                         **exc.failure_codes,
                     })
+            if news_state is not None:
+                news_state.clear_active_confirm()
             return
 
+        self._check_news_interrupted(news_state)
         try:
             with self.store.store.transaction():
                 self._require_prescan_time(deadline)
@@ -1221,7 +1649,11 @@ class ResearchPipeline:
                 self._require_prescan_time(deadline)
         except _PrescanCutoff:
             self._defer_prescan_confirmation(key, thesis_id, row["attempts"])
+            if news_state is not None:
+                news_state.clear_active_confirm()
             return
+        if news_state is not None:
+            news_state.clear_active_confirm()
         if request["story_id"]:
             self.ledger.journal.append(
                 "news_reaction", story_id=request["story_id"], symbol=symbol,
