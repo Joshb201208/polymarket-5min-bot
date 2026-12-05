@@ -1087,3 +1087,333 @@ def test_r3_path_none_after_the_decision_the_fault_stays_in_process_only():
         assert c.shutdown_outcome == cl.SHUTDOWN_UNCHANGED and c._hold_unsaved is False and said == []
         assert c._interlock_hold
     run(go())
+
+
+# ================================================================== T1-T4 (Risk on 399ec33)
+
+def test_t1_an_independent_inner_cancel_queued_before_close_still_propagates(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        faults = _clock_fault_spy(c)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        (inner,) = tuple(c._pacing_waiters)
+        bucket = (c.session._tokens, c.session._token_t)
+        inner.cancel()                                    # independent, not yet delivered ...
+        assert task.cancelling() == 0 and inner.cancelling() == 1
+        await c.aclose()                                  # ... when close runs (same loop turn)
+        assert inner.cancelling() == 1                    # close added no second cancel
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sdk == [] and faults == [] and (c.session._tokens, c.session._token_t) == bucket
+        assert not c._pacing_waiters and not c._pacing_cancelled
+        c.orders.close()
+    run(go())
+
+
+def test_t1_an_independent_inner_cancel_after_close_cancelled_still_propagates(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        (inner,) = tuple(c._pacing_waiters)
+        c._raw_off = True
+        c._cancel_pacing_waiters()                        # close's own cancel (aclose's first lines) ...
+        inner.cancel()                                    # ... then an independent one, before delivery
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sdk == [] and not c._pacing_waiters and not c._pacing_cancelled
+        await c.aclose()
+        c.orders.close()
+    run(go())
+
+
+def test_t1_a_repeated_close_relabels_nothing(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        faults = _clock_fault_spy(c)
+        sdk: list[int] = []
+
+        async def read():
+            sdk.append(1)
+        c.session._tokens = 0.0
+        task = asyncio.ensure_future(c._req(read, "reqPositions"))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        (inner,) = tuple(c._pacing_waiters)
+        bucket = (c.session._tokens, c.session._token_t)
+        await asyncio.gather(c.aclose(), c.aclose())      # the second close starts before delivery
+        assert inner.cancelling() == 1                    # cancelled once, by the first close only
+        with pytest.raises(BrokerError) as e:
+            await task
+        assert "the client is closing; not sent" in str(e.value)
+        assert sdk == [] and faults == [] and (c.session._tokens, c.session._token_t) == bucket
+        assert not c._pacing_waiters and not c._pacing_cancelled
+        await c.aclose()                                  # and a third, afterwards: no change
+        assert not c._pacing_waiters and not c._pacing_cancelled
+        c.orders.close()
+    run(go())
+
+
+async def _no_path_resting_stop():
+    """An in-memory orders store (no interlock path), connected, own shares and the bot's
+    own resting protective stop."""
+    from tests.test_ibkr_equity import _own_shares, connected, sell
+    ib, c = make()
+    await connected(c)
+    assert wil.interlock_path(c.orders) is None
+    await _own_shares(ib, c, 3)
+    stop = await c.submit_order(sell(3, cid="sa-stop-t2", typ="stop", time_in_force="gtc"))
+    return ib, c, stop
+
+
+def test_t2_no_path_an_unsaved_fault_refuses_the_own_cancel_and_sends_nothing():
+    async def go():
+        ib, c, stop = await _no_path_resting_stop()
+        said = _says(c)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")
+        assert c._fault_unsaved is True
+        assert c._fence_why(own_cancel=True) == (
+            "own cancel refused: a write-interlock fault this process owes was not saved", False)
+        c._interlock_hold = None                          # even with no in-process hold text left
+        assert c._fence_why(own_cancel=False) == ("a write-interlock fault this process owes was not saved", False)
+        with pytest.raises(BrokerError):
+            await c.cancel_order(stop.id)                 # before close
+        assert ib.cancelled == []                         # nothing reached the SDK
+        _wi_pages_hold_own_cancels(said)
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+    run(go())
+
+
+def test_t2_control_no_path_and_no_fault_the_own_cancel_still_goes():
+    async def go():
+        ib, c, stop = await _no_path_resting_stop()
+        assert c._fence_why(own_cancel=True) == (None, False)
+        await c.cancel_order(stop.id)
+        assert len(ib.cancelled) == 1
+        await c.aclose()
+        assert c.shutdown_outcome == cl.SHUTDOWN_UNCHANGED
+    run(go())
+
+
+def test_t3_a_a_verified_all_writes_hold_never_retires_a_later_unsaved_fault(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        c.hold_all_writes("synthetic proof failure")
+        aw = _rec(c)
+        assert c._latch_durable is True and aw["state"] == wil.HELD and wil.all_writes_held(aw)
+        assert c._own_hold_rec == aw
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # own non-FAULT state
+        assert c._hold_unsaved is True
+        n = len(said)
+        c._page_interlock("synthetic page after the unsaved fault")   # the receipt form (probe state: latched)
+        (page,) = _wi_pages_hold_own_cancels(said, n)
+        assert "durable HOLD verified" not in page and cl.LATCH_UNVERIFIED_TEXT in page
+        before = _path(c).read_bytes()
+        await c.aclose()
+        assert _path(c).read_bytes() == before                             # zero writes
+        assert wil.all_writes_held(_rec(c)) and not _rec(c).get("retired")
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_t3_b_an_unsaved_fault_then_a_verified_all_writes_hold_is_never_retired(tmp_path, monkeypatch):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        st = _interlock_read_fails_once_after(monkeypatch, _path(c), lambda: True)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # unsaved on RUNNING
+        monkeypatch.undo()
+        assert st["spent"] and c._hold_unsaved is True and _rec(c)["state"] == wil.RUNNING
+        c.hold_all_writes("synthetic proof failure")                         # the real latch, after
+        aw = _rec(c)
+        assert c._latch_durable is True and aw["state"] == wil.HELD and wil.all_writes_held(aw)
+        assert c._own_hold_rec == aw
+        before = _path(c).read_bytes()
+        await c.aclose()
+        assert _path(c).read_bytes() == before                             # zero writes
+        assert wil.all_writes_held(_rec(c)) and not _rec(c).get("retired")
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_t3_control_a_saved_fault_then_all_writes_still_retires(tmp_path):
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        c._interlock_fault("sell evidence write failed (synthetic)")
+        c.hold_all_writes("synthetic proof failure")
+        cur = _rec(c)
+        assert cur["state"] == wil.FAULT and wil.all_writes_held(cur) and c._hold_unsaved is False
+        await c.aclose()
+        rec = _rec(c)
+        assert rec["state"] == wil.FAULT and rec["retired"] is True and wil.all_writes_held(rec)
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD and _exit_code(c) is None
+        assert not [b for _l, _t, b, k in said if k == PAGE_KEY]
+        c.orders.close()
+    run(go())
+
+
+def test_t3_control_an_unverified_all_writes_hold_keeps_its_own_cause(tmp_path, monkeypatch):
+    from tests.test_ibkr_c_retire import _unverified_latch
+
+    async def go():
+        _ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        _unverified_latch(c)
+        st = _interlock_read_fails_once_after(monkeypatch, _path(c), lambda: True)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # unreadable: unsaved
+        monkeypatch.undo()
+        assert st["spent"] and c._hold_unsaved is True
+        before = _path(c).read_bytes()
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_AW_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def _wi_pages_hold_own_cancels(said, start=0):
+    """Security T4: every write-interlock page after the unsaved fault says own cancels are
+    held too, never that they still go."""
+    pages = [b for _l, _t, b, k in said[start:] if k == "write-interlock"]
+    assert all("own cancels still go" not in b for b in pages), pages
+    assert all("own cancels are held too" in b for b in pages), pages
+    return pages
+
+
+@pytest.mark.parametrize("ending", ["good_inventory", "cancelled_admit"])
+def test_t4_an_unsaved_fault_during_a_re_proof_never_re_arms(tmp_path, dress, monkeypatch, ending):
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+
+    async def go():
+        from tests.test_ibkr_equity import req
+        ib, c, _seen = await _armed_a(data)
+        said = _says(c)
+        entered, gate = asyncio.Event(), asyncio.Event()
+        real_inventory = cl.IbkrClient.bootstrap_inventory
+
+        async def suspended_inventory(self):
+            entered.set()
+            await gate.wait()
+            return await real_inventory(self)              # then the real, good proof
+        monkeypatch.setattr(cl.IbkrClient, "bootstrap_inventory", suspended_inventory)
+        task = asyncio.ensure_future(_reproof(c))
+        await asyncio.wait_for(entered.wait(), 10)
+        assert c._proof_begun and c._bootstrap_pending is not None
+        before = path.read_bytes()
+        st = _interlock_read_fails_once_after(monkeypatch, path, lambda: True)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # unreadable: unsaved
+        assert st["spent"] and path.read_bytes() == before
+        assert c._hold_unsaved is True
+        if ending == "good_inventory":
+            gate.set()
+            await asyncio.wait_for(task, 10)               # the real _admit runs to its end
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert path.read_bytes() == before                 # never CAS-moved to RUNNING (nor anything)
+        assert not c._interlock_armed and c._interlock_hold and c.__dict__["_armed_once"] is True
+        assert c._bootstrap_pending is None
+        c.session.connection_generation += 1               # a later reconciled generation: no proof
+        c.session.reconciled_generation = c.session.connection_generation
+        assert c._on_reconciled_admission(c.session.connection_generation) is None
+        assert path.read_bytes() == before and c._bootstrap_pending is None
+        why, _l = c._fence_why(own_cancel=True)
+        assert why and why.startswith("own cancel refused")        # (the stamped proof refuses first)
+        assert c._fence_why(own_cancel=False)[0]
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(client_order_id="sa-t4"))
+        c._page_interlock("synthetic page after the unsaved fault")
+        assert _wi_pages_hold_own_cancels(said)
+        await c.aclose()
+        c.orders.close()
+        assert path.read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l2, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+    run(go())
+
+
+def test_t4_a_reconnect_after_an_unsaved_fault_never_re_arms(tmp_path, monkeypatch):
+    async def go():
+        from tests.test_ibkr_equity import req
+        ib, c = await _armed_client(tmp_path)
+        said = _says(c)
+        before = _path(c).read_bytes()
+        st = _interlock_read_fails_once_after(monkeypatch, _path(c), lambda: True)
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # unreadable: unsaved
+        monkeypatch.undo()
+        assert st["spent"] and c._fault_unsaved is True and not c._interlock_armed
+        hold = c._interlock_hold
+        ib.disconnect()                                    # a gateway restart ...
+        assert await c.connect()                           # ... and the real reconnect (_arm_interlock + admission)
+        assert _path(c).read_bytes() == before and _rec(c)["state"] == wil.RUNNING
+        assert not c._interlock_armed and c._bootstrap_pending is None and c._interlock_hold == hold
+        assert c._fence_why(own_cancel=True) == (
+            "own cancel refused: a write-interlock fault this process owes was not saved", False)
+        with pytest.raises(BrokerError):
+            await c.submit_order(req(client_order_id="sa-t4b"))
+        _wi_pages_hold_own_cancels(said)
+        await c.aclose()
+        assert _path(c).read_bytes() == before
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+        c.orders.close()
+    run(go())
+
+
+def test_t4_the_transport_retry_never_admits_after_an_unsaved_fault(tmp_path, dress):
+    """The admission-transport-failure path keeps the pending record for a retry; an unsaved
+    fault lands; the retry (a real reconnect) never reaches an admission or a RUNNING CAS."""
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+    path = data / (DB + ".write-interlock")
+    before = path.read_bytes()
+
+    async def go():
+        ib, c = make()
+        ib.now = datetime.now(timezone.utc)
+        ib.positions = []
+        ib.fail_connect = 99
+        c.orders = SqliteOrderStore(data / DB)
+        said = _says(c)
+        assert not await c.connect()
+        assert path.read_bytes() == before and c._bootstrap_pending is not None     # kept for the retry
+        c._interlock_fault("an IBKR execution could not be journaled (OSError)")   # CLEARED: not own: unsaved
+        assert c._fault_unsaved is True and c._bootstrap_pending is None
+        ib.fail_connect = 0
+        await c.connect()                                                   # the retry
+        assert path.read_bytes() == before and not c._interlock_armed and c._interlock_hold
+        assert c._bootstrap_pending is None
+        assert c._fence_why(own_cancel=True)[0].startswith("own cancel refused")
+        assert c._fence_why(own_cancel=False)[0]
+        _wi_pages_hold_own_cancels(said)
+        await c.aclose()
+        c.orders.close()
+        assert path.read_bytes() == before                                  # not burned either
+        assert c.shutdown_outcome == cl.SHUTDOWN_HELD_WRITE_FAILED and _exit_code(c) == 75
+        assert [b for _l, _t, b, k in said if k == PAGE_KEY] == [_body(cl._CAUSE_HOLD_UNSAVED)]
+    run(go())

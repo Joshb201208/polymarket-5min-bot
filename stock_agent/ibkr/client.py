@@ -735,6 +735,13 @@ class IbkrClient:
             return
         if self._after_close("the client closed: a reconnect is not armed"):     # Risk K2
             return
+        if self.__dict__.get("_fault_unsaved") or self._hold_unsaved:
+            # Risk / Security T4: never armable again in this process: the hold stays, no
+            # admission is set up, no record is provisioned or rewritten (the durable entry
+            # freezes are still loaded)
+            self._interlock_hold = self._interlock_hold or "a write-interlock hold this process owes was not saved"
+            self._load_entry_freezes()
+            return
         if self._interlock_hold == "the client is closing":     # a reconnect after a clean close
             self._interlock_hold = None
         self._hooks_missing = self._hooks_missing or self._hook_gaps()   # lead R4: at connect, too
@@ -805,6 +812,9 @@ class IbkrClient:
             self._interlock_hold = why
             if rec is None or rec["state"] not in (wil.CLEAN, wil.CLEARED):
                 self._page_interlock(why)
+        self._load_entry_freezes()
+
+    def _load_entry_freezes(self) -> None:
         fpath = wil.freeze_path(self.orders)
         try:
             frozen = wil.read_freezes(fpath) if fpath is not None else {}
@@ -878,15 +888,19 @@ class IbkrClient:
         # sanitise first, then the post-probe receipt rule
         why = _page_safe(why, _PAGE_REASON_MAX, default=_HELD_DEFAULT)
         consumed = self._probe_consumed()
+        unsaved = bool(self.__dict__.get("_fault_unsaved"))
         if consumed is not False:
             # lead ruling on B4: once the probe was (or may have been) consumed, only the
-            # read-back-qualified receipt
+            # read-back-qualified receipt. Security / Test T4: after an unsaved FAULT the
+            # receipt form carries the cancel wording too and is never labelled verified
             self.session._say("critical", "IBKR order writes held: write interlock",
-                              self._hold_receipt(why, consumed is True and self.durable_hold_verified() is True),
+                              self._hold_receipt(f"{why}; own cancels are held too" if unsaved else why,
+                                                 consumed is True and not unsaved
+                                                 and self.durable_hold_verified() is True),
                               "write-interlock")
             return
         cancels = ("own cancels are held too" if getattr(self, "_post_probe_hold", None) is not None
-                   or self.__dict__.get("_burned_record") else "own cancels still go")
+                   or self.__dict__.get("_burned_record") or unsaved else "own cancels still go")
         self.session._say("critical", "IBKR order writes held: write interlock",
                           f"{why}. No new orders, stops or replaces are sent ({cancels}; resting "
                           "stops at IBKR stay). No tool clears this in this release except the bootstrap of a new "
@@ -1155,6 +1169,9 @@ class IbkrClient:
         """A reconciled connection: run a pending admission (first start, or a retry after a
         transport-only failure), or, before the probe, re-prove after a generation change
         (lead/risk (4): the earlier arm is void; the original 45 min still bound it)."""
+        if self.__dict__.get("_fault_unsaved"):        # Risk T4: no proof start or re-proof
+            self._bootstrap_pending = None
+            return None
         if self._bootstrap_pending is not None:
             return self._admit()
         if self._probe_sent and self._probe_gen != gen:
@@ -1274,6 +1291,9 @@ class IbkrClient:
         rec = self._bootstrap_pending
         if rec is None:
             return
+        if self.__dict__.get("_fault_unsaved"):        # Risk T4: no proof after an unsaved FAULT
+            self._bootstrap_pending = None
+            return
         path = wil.interlock_path(self.orders)
         why: str | None = None
         inv: dict[str, Any] = {}
@@ -1291,6 +1311,8 @@ class IbkrClient:
             self._bootstrap_pending = None
             return
         self._bootstrap_pending = None
+        if self.__dict__.get("_fault_unsaved"):        # Risk T4: never re-arms, writes nothing
+            return
         cur = self._proof_rec if self._proof_begun and self._proof_rec is not None else rec
         try:
             if why is None and inv:                 # no await from here to the CAS
@@ -1331,6 +1353,9 @@ class IbkrClient:
         anything else is durable HELD."""
         rec = self._bootstrap_pending
         if rec is None:
+            return
+        if self.__dict__.get("_fault_unsaved"):        # Risk T4: no transport retry, no write
+            self._bootstrap_pending = None
             return
         if self._after_close("the client closed before its start proof"):   # Risk K2
             self._bootstrap_pending = None
@@ -1417,6 +1442,7 @@ class IbkrClient:
         self._interlock_armed = False
         self._hold_unsaved = True
         self.__dict__["_fault_unsaved"] = True
+        self._bootstrap_pending = None      # Risk T4: the pending proof is void, synchronously
         logger.error(text)
 
     def _storage_unavailable(self) -> str | None:
@@ -1686,6 +1712,12 @@ class IbkrClient:
             if not (isinstance(cur, dict) and isinstance(mine, dict) and cur == mine and cur.get("all_writes")
                     and cur.get("state") in (wil.HELD, wil.FAULT)):
                 return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_AW_UNSAVED
+            if self._hold_unsaved or self.__dict__.get("_fault_unsaved"):
+                # Risk T3 / Security T3: a verified all-writes record never turns an unsaved
+                # FAULT or hold (either order) into a retirement: no write (the all-writes
+                # record stays intact, unretired), 75; the W8 latch keeps its own cause
+                return SHUTDOWN_HELD_WRITE_FAILED, (_CAUSE_SELL_UNSAVED if self._latch_failed
+                                                    else _CAUSE_HOLD_UNSAVED)
             self._interlock_hold = self._interlock_hold or "the client is closing while held"
             # Risk R2: a FAULT keeps its state AND its fault provenance (why; held_from and
             # operator_hold are carried by wil._cas_fields)
@@ -1883,7 +1915,10 @@ class IbkrClient:
             await t
         except asyncio.CancelledError:
             me = asyncio.current_task()
-            if t in closed and not (me is not None and me.cancelling()):    # close cancelled this wait
+            # Risk T1: only close's OWN cancel (tagged when it was the inner task's first and
+            # only cancel request) is normalised; any other request, before or after close's,
+            # leaves cancelling() > 1 or the task untagged and propagates as CancelledError
+            if t in closed and t.cancelling() == 1 and not (me is not None and me.cancelling()):
                 try:
                     self._refuse_after_close_began(what)
                 except BrokerError as refused:
@@ -1896,12 +1931,13 @@ class IbkrClient:
 
     def _cancel_pacing_waiters(self) -> None:
         """Risk R1: run first in aclose, synchronously (no await): every unfinished pacing
-        wait this client started is cancelled before it can acquire."""
+        wait this client started is cancelled before it can acquire. Risk T1: a wait that
+        already has a cancel request (independent, or close's own from an earlier aclose) is
+        neither tagged nor cancelled again, so a repeated close relabels nothing."""
         closed = self.__dict__.setdefault("_pacing_cancelled", set())
         for t in list(self.__dict__.get("_pacing_waiters", ())):
-            if not t.done():
+            if not t.done() and not t.cancelling() and t.cancel():
                 closed.add(t)
-                t.cancel()
 
     async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
         await self._paced(what)
@@ -2076,6 +2112,12 @@ class IbkrClient:
         if self._post_probe_hold is not None:
             return self._post_probe_hold, False
         path = wil.interlock_path(self.orders)
+        # Risk R3 / T2 / T4: a FAULT this process owed and did not save is sticky and runs
+        # ahead of EVERY allow below (the no-path one included): no own-cancel exemption and
+        # no new write, with or without an interlock path. Refusals ahead of it (the all-writes
+        # record with its latch=True first) keep their precedence
+        unsaved = bool(self.__dict__.get("_fault_unsaved"))
+        unsaved_why = "a write-interlock fault this process owes was not saved"
         if own_cancel:
             # lead scope ruling on bca40e6: outside the explicit all-writes latch and the
             # post-probe states, the bot's own exact cancel keeps its earlier exemption from
@@ -2086,7 +2128,7 @@ class IbkrClient:
             # corrupt, unreadable (an unreadable former all-writes hold too), FAULT, BOOTSTRAP,
             # CLEAN, CLEARED or a foreign RUNNING record = refused.
             if path is None:
-                return None, False
+                return (f"own cancel refused: {unsaved_why}", False) if unsaved else (None, False)
             rec, rwhy = wil.read_record(path)
             self._fence_rec = rec
             if rec is None:
@@ -2097,10 +2139,8 @@ class IbkrClient:
                 return wil.read_state(path)[1] or "the write interlock holds every write after the probe", False
             if rec.get("proof_started") is not None:
                 return "own cancel refused: an interrupted start proof is not an ordinary hold", False
-            if self.__dict__.get("_fault_unsaved"):
-                # Risk R3: a FAULT this process owed was not saved: the record is not an
-                # ordinary hold for this process, whatever it reads now
-                return "own cancel refused: a write-interlock fault this process owes was not saved", False
+            if unsaved:
+                return f"own cancel refused: {unsaved_why}", False
             if rec.get("bootstrap_burned"):
                 # Risk K1: a burned bootstrap clear was CLEARED (own cancel refused) before close
                 # burned it; the burn never opens a cancel that was refused before
@@ -2112,13 +2152,15 @@ class IbkrClient:
         if self._interlock_hold:
             return self._interlock_hold, False
         if path is None:
-            return None, False
+            return (unsaved_why, False) if unsaved else (None, False)
         rec, why = wil.read_record(path)
         self._fence_rec = rec
         if rec is None:
             return why or "the write interlock record is unreadable", False
         if wil.all_writes_held(rec):
             return wil.read_state(path)[1] or "the write interlock holds every write", True
+        if unsaved:
+            return unsaved_why, False
         if not (self._interlock_armed and rec["state"] == wil.RUNNING and rec["nonce"] == self._interlock_nonce):
             return "the write interlock record is not this process's own running record", False
         return None, False
