@@ -238,3 +238,114 @@ class Journal:
         self._health.bytes_used = used
         self._health.near_cap = self.max_bytes > 0 and used >= 0.8 * self.max_bytes
         return self._health
+
+    def append_outcome(self, kind: str, /, **fields: Any) -> JournalAppendOutcome:
+        """Append one record and return a closed ACK(seq) | NO_BYTES | UNKNOWN outcome.
+
+        Never raises on ordinary exceptions. Updates ``health()`` with sanitized error class and outcome token.
+        """
+        import errno
+
+        outcome_status = JournalAppendStatus.NO_BYTES
+        reserved_seq: int | None = None
+        kind_str = "<invalid>"
+        with self._lock:
+            try:
+                kind_str = str(kind)
+                now = self._clock()
+                if now.tzinfo is None:
+                    now = now.replace(tzinfo=timezone.utc)
+                self.directory.mkdir(parents=True, exist_ok=True)
+                if self._seq is None:
+                    self._seq = self._last_seq()
+                reserved_seq = self._seq + 1
+                rec = {"seq": reserved_seq, "ts": now.isoformat(), "kind": kind_str, "v": SCHEMA_V}
+                for k, v in fields.items():
+                    if k in rec:
+                        k = f"f_{k}"
+                    rec[k] = v
+                line = json.dumps(rec, default=_default, ensure_ascii=False, separators=(",", ":")) + "\n"
+                path = self.path_for(now)
+                data = line.encode("utf-8")
+                fd: int | None = None
+                in_flight = False
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    written = 0
+                    while written < len(data):
+                        outcome_status = JournalAppendStatus.UNKNOWN
+                        try:
+                            n = os.write(fd, data[written:])
+                        except OSError as write_err:
+                            if written == 0 and write_err.errno == errno.ENOSPC:
+                                outcome_status = JournalAppendStatus.NO_BYTES
+                            else:
+                                outcome_status = JournalAppendStatus.UNKNOWN
+                            raise
+                        if n <= 0:
+                            outcome_status = JournalAppendStatus.UNKNOWN
+                            raise OSError("short write to journal")
+                        written += n
+                    outcome_status = JournalAppendStatus.UNKNOWN
+                    if self._fsync_all or kind_str in _DURABLE_KINDS:
+                        os.fsync(fd)
+                except BaseException:
+                    in_flight = True
+                    raise
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except Exception:
+                            outcome_status = JournalAppendStatus.UNKNOWN
+                            if not in_flight:
+                                raise
+                self._seq = reserved_seq
+                outcome_status = JournalAppendStatus.UNKNOWN
+                self._maybe_compress(now)
+                self._health.ok = True
+                return JournalAppendOutcome(JournalAppendStatus.ACK, reserved_seq)
+            except Exception as e:
+                if outcome_status is JournalAppendStatus.UNKNOWN and reserved_seq is not None:
+                    self._seq = reserved_seq
+                token = outcome_status.value
+                self._health.ok = False
+                self._health.errors += 1
+                self._health.last_error = f"{type(e).__name__}: {token}"
+                logger.error(
+                    "journal append_outcome failed: kind=%s outcome=%s err=%s",
+                    kind_str,
+                    token,
+                    type(e).__name__,
+                )
+                return JournalAppendOutcome(outcome_status, None)
+            except BaseException:
+                if outcome_status is JournalAppendStatus.UNKNOWN and reserved_seq is not None:
+                    self._seq = reserved_seq
+                raise
+
+
+class JournalAppendStatus(str, Enum):
+    ACK = "ACK"
+    NO_BYTES = "NO_BYTES"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True, slots=True)
+class JournalAppendOutcome:
+    status: JournalAppendStatus
+    seq: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.status is JournalAppendStatus.ACK:
+            if isinstance(self.seq, bool) or not isinstance(self.seq, int):
+                raise ValueError("ACK requires int seq")
+        elif self.seq is not None:
+            raise ValueError("non-ACK requires seq=None")
+
+    def __repr__(self) -> str:
+        if self.status is JournalAppendStatus.ACK:
+            return f"ACK({self.seq})"
+        return self.status.value
+
+    __str__ = __repr__

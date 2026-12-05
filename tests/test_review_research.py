@@ -121,7 +121,9 @@ class Rig:
                     return ResearchPipeline(self.config, self.ledger, SimpleNamespace(
                         session_on=lambda _: Session(START.date(), START - timedelta(minutes=30),
                                                      START + timedelta(hours=6)),
-                        next_session=lambda _: None), analyst, self.spend, self.sources, self.gate,
+                        next_session=lambda _: None,
+                        is_open=lambda at: START - timedelta(minutes=30) <= at < START + timedelta(hours=6),
+                    ), analyst, self.spend, self.sources, self.gate,
                         focus=lambda **_: ())
 
                 pipe = pipeline()

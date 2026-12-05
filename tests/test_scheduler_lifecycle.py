@@ -81,6 +81,11 @@ class EngineStub:
 
 
 def build(tmp_path, monkeypatch, time, *, engine=None, research=None, with_session=True):
+    if research is not None and not hasattr(research, "analysis_busy"):
+        if type(research) is object:
+            research = SimpleNamespace(analysis_busy=lambda: False)
+        else:
+            research.analysis_busy = lambda: False
     monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(module, "_now_et", lambda: time)
     monkeypatch.setattr(module, "_now_utc", lambda: time)

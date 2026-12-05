@@ -234,7 +234,14 @@ def test_live_story_creates_replayable_intent_once_with_blind_exit(monkeypatch, 
     session = Session(NOW.date(), NOW - timedelta(minutes=30), NOW + timedelta(hours=6))
     tomorrow = timedelta(days=1)
     next_session = Session(session.date + tomorrow, session.opens_at + tomorrow, session.closes_at + tomorrow)
-    calendar = SimpleNamespace(session_on=lambda _: session, next_session=lambda _: next_session)
+    calendar = SimpleNamespace(
+        session_on=lambda d: next_session if d == next_session.date else session,
+        next_session=lambda _: next_session,
+        is_open=lambda at: (
+            (session.opens_at <= at < session.closes_at)
+            or (next_session.opens_at <= at < next_session.closes_at)
+        ),
+    )
     holding = Holding("ABC", Decimal("1"), Decimal("1"), Decimal("100"), Decimal("100"), True,
                       Decimal("100"), Decimal("100"), meta=PositionMeta("p-1", "ABC", opened_at=NOW))
     snapshot = SimpleNamespace(holdings=(holding,) if held else ())
@@ -280,6 +287,7 @@ def test_live_story_creates_replayable_intent_once_with_blind_exit(monkeypatch, 
         })
 
     async def run():
+        nonlocal now
         async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as http:
             analyst = Analyst(LLMClient(config, client=http, spend=spend, now=lambda: now))
             pipe = ResearchPipeline(config, ledger, calendar, analyst, spend, Sources(), gate,
@@ -299,11 +307,32 @@ def test_live_story_creates_replayable_intent_once_with_blind_exit(monkeypatch, 
                 assert intent.side == "sell" and intent.position_id == "p-1"
                 assert intent.session_date == next_session.date and intent.expires_at == next_session.closes_at
                 assert intent.next_attempt_at == ready_at
-                assert (await pipe.run("news", snapshot)).intents == (intent,)
-                ledger.enqueue_intents(first.intents)
+                assert len(calls) == 2
+                proposal_key = pipe._story_key(event)
+                proposal_row_before = dict(
+                    spend.store.query("SELECT * FROM research_work WHERE work_key=?", (proposal_key,))[0]
+                )
+                assert proposal_row_before["status"] == "proposed"
+                skipped = await pipe.run("news", snapshot)
+                assert skipped.status is JobStatus.SKIPPED
+                assert skipped.detail == {"reason": "regular_session_unavailable"}
+                assert skipped.intents == () and skipped.option_candidates == ()
+                assert dict(
+                    spend.store.query("SELECT * FROM research_work WHERE work_key=?", (proposal_key,))[0]
+                ) == proposal_row_before
+                assert len(calls) == 2
+                now = next_session.opens_at
+                recovered = await pipe.run("news", snapshot)
+                assert recovered.status is JobStatus.DONE and recovered.intents == (intent,)
+                assert recovered.intents[0].position_id == "p-1"
+                assert recovered.intents[0].dedupe_key == intent.dedupe_key
+                assert recovered.intents[0].next_attempt_at == ready_at
+                assert len(calls) == 2
+                ledger.enqueue_intents(recovered.intents)
+                assert (await pipe.run("news", snapshot)).intents == ()
+                assert len(calls) == 2
                 assert not ledger.due_intents(now=ready_at - timedelta(seconds=1))
                 assert [item.dedupe_key for item in ledger.due_intents(now=ready_at)] == [intent.dedupe_key]
-                assert len(calls) == 2
                 return
             assert first.status is JobStatus.DONE and len(first.intents) == 1
             intent = first.intents[0]

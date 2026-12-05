@@ -64,6 +64,7 @@ def rig(tmp_path, *, supplied_url=SECONDARY, coverage=True, symbol="ABC"):
     calendar = SimpleNamespace(
         session_on=lambda d: Session(d, clock.t - timedelta(minutes=30), clock.t + timedelta(hours=6)),
         next_session=lambda _: None,
+        is_open=lambda _: True,
     )
     background = Evidence(
         evidence_id="background", title="Background", url=supplied_url, publisher="Fixture",
