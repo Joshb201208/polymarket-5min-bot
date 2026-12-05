@@ -27,7 +27,6 @@ from stock_agent.research_schemas import Direction, Evidence, OwnerThesisDraft, 
 from stock_agent.research_store import (
     CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON,
     NY,
-    CasTransactionPoisonedError,
     ConfirmationClaim,
     ResearchStore,
     WorkClaim,
@@ -88,6 +87,69 @@ class _NewsInterrupted(Exception):
     """Internal sentinel when timer B, cancellation, or shutdown interrupts news."""
 
 
+class _NewsWorkTimer:
+    """Dedicated per-run own-work timer with private cancellation provenance."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, task: asyncio.Task[Any] | None, delay: float) -> None:
+        self._loop = loop
+        self._task = task
+        self._delay = delay
+        self.token = object()
+        self.pre_cancels = task.cancelling() if task is not None else 0
+        self.fired = False
+        self._expired = False
+        self.tie_with_external = False
+        self._cleaned = False
+        self._handle: asyncio.TimerHandle | None = None
+
+    def expired(self) -> bool:
+        return self._expired
+
+    def contains_token(self, exc: BaseException) -> bool:
+        return any(arg is self.token for arg in getattr(exc, "args", ()))
+
+    def start(self) -> None:
+        if self._task is None:
+            return
+        self._handle = self._loop.call_at(self._loop.time() + self._delay, self._on_timeout)
+
+    def cancel_handle(self) -> None:
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+
+    def _on_timeout(self) -> None:
+        self._handle = None
+        self._expired = True
+        if self._task is None or self._task.done():
+            return
+        if self._task.cancelling() > self.pre_cancels:
+            self.tie_with_external = True
+            return
+        self.fired = True
+        self._task.cancel(self.token)
+
+    def stop_and_classify_cancel(self, exc: asyncio.CancelledError) -> tuple[bool, bool, bool]:
+        self.cancel_handle()
+        rem = self._task.cancelling() if self._task is not None else 0
+        if self.fired and not self._cleaned and self._task is not None:
+            self._cleaned = True
+            rem = self._task.uncancel()
+        ext_pending = self.pre_cancels > 0 or self.tie_with_external or rem > 0
+        if not self._expired or ext_pending:
+            return self._expired, False, ext_pending
+        proven_b = self.fired and len(exc.args) == 1 and exc.args[0] is self.token
+        return True, proven_b, False
+
+    def cleanup_noncancel_exit(self) -> bool:
+        self.cancel_handle()
+        rem = self._task.cancelling() if self._task is not None else 0
+        if self.fired and not self._cleaned and self._task is not None:
+            self._cleaned = True
+            rem = self._task.uncancel()
+        return self.pre_cancels > 0 or self.tie_with_external or rem > 0
+
+
 @dataclass
 class _NewsRunState:
     active_work: tuple[WorkClaim, dict | None, str] | None = None
@@ -96,8 +158,8 @@ class _NewsRunState:
     overlap_work_key: str | None = None
     swallowed_or_replaced: bool = False
     force_cancel: bool = False
-    started_shutting_down: bool = False
-    timer_b: asyncio.Timeout | None = None
+    cancel_diag_recorded: bool = False
+    timer_b: _NewsWorkTimer | None = None
     task: asyncio.Task[Any] | None = None
     pre_cancels: int = 0
 
@@ -397,25 +459,62 @@ class ResearchPipeline:
             return
         task = news_state.task
         cancelling = task.cancelling() if task is not None else 0
-        b_expired = news_state.timer_b is not None and news_state.timer_b.expired()
-        shutting_down_triggered = (
-            self._is_shutting_down() and not news_state.started_shutting_down
-        )
-        if shutting_down_triggered or (not b_expired and cancelling > 0):
+        timer_b = news_state.timer_b
+        b_expired = timer_b is not None and timer_b.expired()
+        if self._is_shutting_down() or (not b_expired and cancelling > 0):
             news_state.force_cancel = True
             if not b_expired:
                 raise asyncio.CancelledError
             raise _NewsInterrupted
         if b_expired:
+            own_cancels = 1 if (timer_b is not None and timer_b.fired) else 0
             if (
                 news_state.pre_cancels > 0
-                or cancelling > news_state.pre_cancels + 1
-                or self._is_shutting_down()
+                or (timer_b is not None and timer_b.tie_with_external)
+                or cancelling > news_state.pre_cancels + own_cancels
             ):
                 news_state.force_cancel = True
                 raise _NewsInterrupted
             news_state.swallowed_or_replaced = True
             raise _NewsInterrupted
+
+    def _record_cancel_unresolved_sync(self, news_state: _NewsRunState) -> None:
+        if news_state.cancel_diag_recorded:
+            return
+        key = news_state.active_key()
+        if key is None:
+            return
+        news_state.cancel_diag_recorded = True
+        logger.warning(
+            "live_news cancelled with active claim: reason=%s work_key=%s",
+            "work_time_budget_unresolved",
+            key,
+        )
+        try:
+            self.ledger.journal.append(
+                "research.news_expiry",
+                status="warning",
+                reason="work_time_budget_unresolved",
+                work_key=key,
+            )
+        except Exception:
+            logger.warning("live_news cancel journal append failed: reason=%s", "work_time_budget_unresolved")
+
+    def _recover_proven_committed(self) -> tuple[tuple[NewIntent, ...], tuple[OptionIdea, ...]]:
+        try:
+            with self.store.store._lock:
+                if self.store.store.conn.in_transaction:
+                    return (), ()
+        except Exception:
+            return (), ()
+        intents, ideas = self._recover()
+        held_keys = getattr(self.store, "_ambiguous_claims", ())
+        if held_keys:
+            intents = tuple(
+                it for it in intents
+                if it.dedupe_key not in held_keys and it.decision_id not in held_keys
+            )
+        return intents, ideas
 
     async def _warn_expiry_issue(self, reason: str, work_key: str) -> None:
         logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
@@ -444,7 +543,7 @@ class ResearchPipeline:
             await self._warn_expiry_issue(
                 "work_time_budget_unresolved", news_state.overlap_work_key or ""
             )
-            intents, ideas = self._recover()
+            intents, ideas = self._recover_proven_committed()
             return JobOutcome(
                 JobStatus.FAILED, intents, {"reason": "work_time_budget_unresolved", "requeued": 0}, ideas
             )
@@ -456,7 +555,7 @@ class ResearchPipeline:
                 reason = "work_time_budget_unresolved"
             else:
                 reason = "work_time_budget"
-            intents, ideas = self._recover()
+            intents, ideas = self._recover_proven_committed()
             return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": 0}, ideas)
 
         requeued = 0
@@ -469,17 +568,9 @@ class ResearchPipeline:
                     story_payload=story_payload,
                     option_idea_id=option_idea_id,
                 )
-            except CasTransactionPoisonedError as exc:
-                logger.error(
-                    "live_news CAS transaction poisoned: work_key=%s err=%s",
-                    claim.work_key,
-                    type(exc).__name__,
-                )
-                await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
-                raise
             except Exception as exc:
                 logger.warning(
-                    "live_news CAS failed and rolled back: work_key=%s err=%s",
+                    "live_news CAS call failed: work_key=%s err=%s",
                     claim.work_key,
                     type(exc).__name__,
                 )
@@ -491,6 +582,9 @@ class ResearchPipeline:
                     requeued = 1
                 elif cas_result == "exhausted":
                     reason = "work_time_budget_exhausted"
+                elif cas_result == "cas_error":
+                    await self._warn_expiry_issue("work_time_budget_cas_error", claim.work_key)
+                    reason = "work_time_budget_cas_error"
                 else:
                     await self._warn_expiry_issue("work_time_budget_unresolved", claim.work_key)
                     reason = "work_time_budget_unresolved"
@@ -498,17 +592,9 @@ class ResearchPipeline:
             c_claim = news_state.active_confirm
             try:
                 cas_result = self.store.requeue_expired_confirmation(c_claim, now=self.clock())
-            except CasTransactionPoisonedError as exc:
-                logger.error(
-                    "live_news CAS transaction poisoned: work_key=%s err=%s",
-                    c_claim.work_key,
-                    type(exc).__name__,
-                )
-                await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
-                raise
             except Exception as exc:
                 logger.warning(
-                    "live_news CAS failed and rolled back: work_key=%s err=%s",
+                    "live_news CAS call failed: work_key=%s err=%s",
                     c_claim.work_key,
                     type(exc).__name__,
                 )
@@ -522,13 +608,16 @@ class ResearchPipeline:
                     reason = CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON
                 elif cas_result == "exhausted":
                     reason = "work_time_budget_exhausted"
+                elif cas_result == "cas_error":
+                    await self._warn_expiry_issue("work_time_budget_cas_error", c_claim.work_key)
+                    reason = "work_time_budget_cas_error"
                 else:
                     await self._warn_expiry_issue("work_time_budget_unresolved", c_claim.work_key)
                     reason = "work_time_budget_unresolved"
         else:
             reason = "work_time_budget"
 
-        intents, ideas = self._recover()
+        intents, ideas = self._recover_proven_committed()
         return JobOutcome(JobStatus.FAILED, intents, {"reason": reason, "requeued": requeued}, ideas)
 
     def has_fresh_thesis_set(self, now: datetime) -> bool:
@@ -541,11 +630,15 @@ class ResearchPipeline:
                   prescan_deadline: tuple[float, datetime] | None = None) -> JobOutcome:
         # Avoid overlapping scheduled/news windows superseding a thesis
         # during its independent review. Broker protection has its own lane.
+        if kind == "news" and self._is_shutting_down():
+            raise asyncio.CancelledError
         started_at = self.clock() if kind == "prescan" and work_scope is None else None
         started = asyncio.get_running_loop().time() if started_at is not None else None
         lock_timeout = NEWS_LOCK_WAIT_TIMEOUT_SECONDS if kind == "news" else None
         try:
             async with self._hold_analysis_lock(timeout=lock_timeout):
+                if kind == "news" and self._is_shutting_down():
+                    raise asyncio.CancelledError
                 funnel = _EntryFunnel()
                 now_in_lock = self.clock()
                 if kind == "news":
@@ -571,66 +664,64 @@ class ResearchPipeline:
                 try:
                     if kind == "news":
                         task = asyncio.current_task()
-                        pre_cancels = task.cancelling() if task is not None else 0
+                        loop = asyncio.get_running_loop()
+                        timer_b = _NewsWorkTimer(loop, task, NEWS_WORK_TIMEOUT_SECONDS)
                         news_state = _NewsRunState(
-                            started_shutting_down=bool(self._is_shutting_down()),
+                            timer_b=timer_b,
                             task=task,
-                            pre_cancels=pre_cancels,
+                            pre_cancels=timer_b.pre_cancels,
                         )
-                        loop_now = asyncio.get_running_loop().time()
                         news_deadline = (
-                            loop_now + NEWS_WORK_TIMEOUT_SECONDS,
+                            loop.time() + NEWS_WORK_TIMEOUT_SECONDS,
                             now_in_lock + timedelta(seconds=NEWS_WORK_TIMEOUT_SECONDS),
                         )
-                        delivered_cancel: asyncio.CancelledError | None = None
-                        swallowed_expiry = False
+                        timer_b.start()
                         try:
-                            async with asyncio.timeout(NEWS_WORK_TIMEOUT_SECONDS) as timer_b:
-                                news_state.timer_b = timer_b
-                                try:
-                                    outcome = await self._run(
-                                        kind, snapshot, session, funnel, work_scope,
-                                        deadline=deadline, news_deadline=news_deadline, news_state=news_state,
-                                    )
-                                except asyncio.CancelledError as cancel_exc:
-                                    delivered_cancel = cancel_exc
-                                    raise
-                                except _NewsInterrupted:
-                                    raise
-                                except Exception:
-                                    self._check_news_interrupted(news_state)
-                                    raise
-                                self._check_news_interrupted(news_state)
-                                if timer_b.expired():
-                                    swallowed_expiry = True
-                        except _NewsInterrupted:
-                            if news_state.force_cancel or (task is not None and task.cancelling() > 0):
-                                raise asyncio.CancelledError
-                            outcome = await self._handle_news_work_expiry(news_state, clean_expiry=False)
-                        except TimeoutError as exc:
-                            if not timer_b.expired():
+                            try:
+                                outcome = await self._run(
+                                    kind, snapshot, session, funnel, work_scope,
+                                    deadline=deadline, news_deadline=news_deadline, news_state=news_state,
+                                )
+                            except (asyncio.CancelledError, _NewsInterrupted):
                                 raise
-                            if news_state.force_cancel or (task is not None and task.cancelling() > 0):
-                                raise asyncio.CancelledError from exc
+                            except Exception:
+                                self._check_news_interrupted(news_state)
+                                raise
+                            self._check_news_interrupted(news_state)
+                        except _NewsInterrupted:
+                            ext_pending = timer_b.cleanup_noncancel_exit()
+                            if news_state.force_cancel or ext_pending or self._is_shutting_down():
+                                self._record_cancel_unresolved_sync(news_state)
+                                raise asyncio.CancelledError() from None
+                            outcome = await self._handle_news_work_expiry(news_state, clean_expiry=False)
+                        except asyncio.CancelledError as cancel_exc:
+                            timer_expired, proven_b, ext_pending = timer_b.stop_and_classify_cancel(cancel_exc)
+                            if news_state.force_cancel or ext_pending or self._is_shutting_down():
+                                self._record_cancel_unresolved_sync(news_state)
+                                if timer_b.contains_token(cancel_exc) or (timer_expired and ext_pending):
+                                    raise asyncio.CancelledError() from None
+                                raise
                             clean_expiry = (
-                                pre_cancels == 0
+                                timer_expired
+                                and proven_b
                                 and not news_state.swallowed_or_replaced
-                                and delivered_cancel is not None
-                                and exc.__cause__ is delivered_cancel
-                                and task is not None
-                                and task.cancelling() == 0
-                                and not self._is_shutting_down()
                             )
                             outcome = await self._handle_news_work_expiry(news_state, clean_expiry=clean_expiry)
                         else:
-                            if swallowed_expiry or news_state.overlap_fault:
-                                if news_state.force_cancel or (task is not None and task.cancelling() > 0):
-                                    raise asyncio.CancelledError
+                            ext_pending = timer_b.cleanup_noncancel_exit()
+                            if news_state.force_cancel or ext_pending or self._is_shutting_down():
+                                self._record_cancel_unresolved_sync(news_state)
+                                raise asyncio.CancelledError() from None
+                            if timer_b.expired() or news_state.overlap_fault:
                                 outcome = await self._handle_news_work_expiry(news_state, clean_expiry=False)
+                        finally:
+                            timer_b.cancel_handle()
                     else:
                         outcome = await self._run(kind, snapshot, session, funnel, work_scope, deadline=deadline)
                 except SourceUnavailable:
-                    intents, ideas = self._recover()
+                    if kind == "news" and self._is_shutting_down():
+                        raise asyncio.CancelledError() from None
+                    intents, ideas = self._recover_proven_committed() if kind == "news" else self._recover()
                     funnel.rejected_by_reason["required_source_unavailable"] += 1
                     outcome = JobOutcome(JobStatus.FAILED, intents, {"reason": "required_source_unavailable"}, ideas)
                 info = funnel.payload()
@@ -644,8 +735,8 @@ class ResearchPipeline:
                 return replace(outcome, detail=detail)
         except _AnalysisLockTimeout as exc:
             task = asyncio.current_task()
-            if task is not None and task.cancelling() > 0:
-                raise asyncio.CancelledError from exc
+            if (task is not None and task.cancelling() > 0) or (kind == "news" and self._is_shutting_down()):
+                raise asyncio.CancelledError() from None
             if kind == "news":
                 return JobOutcome(JobStatus.FAILED, detail={"reason": "analysis_lock_timeout", "requeued": 0})
             raise
@@ -720,6 +811,7 @@ class ResearchPipeline:
                 # A live pass must remain bounded even with an exceptionally busy tape.
                 selected = []
                 for item in stories:
+                    self._check_news_interrupted(news_state)
                     key = self._story_key(item)
                     if not self.store.ready(key, as_of):
                         continue

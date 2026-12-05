@@ -3,25 +3,294 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+import logging
+import sqlite3
+import urllib.parse
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from stock_agent.llm_client import ModelRoute
 from stock_agent.state_store import StateStore, StateUnavailable
 
+logger = logging.getLogger(__name__)
+
 NY = ZoneInfo("America/New_York")
 CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON = "work_time_budget_no_retry_before_expiry"
+ISOLATED_SQLITE_TIMEOUT_S = 0.05
+ISOLATED_BUSY_TIMEOUT_MS = 50
 
 
 class _CasRollback(Exception):
     """Internal sentinel to roll back partial terminal CAS updates."""
 
 
-class CasTransactionPoisonedError(StateUnavailable):
-    """CAS transaction could not confirm clean rollback; connection state is untrusted."""
+@dataclass(frozen=True)
+class _IsolatedTxResult:
+    status: str  # "committed" | "declined" | "shared_in_tx" | "busy" | "rolled_back_fault" | "unconfirmed_fault"
+    value: object = None
+    exc_type: str | None = None
+    exc: Exception | None = None
+
+
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg or "busy" in msg
+
+
+def _sqlite_file_uri(db_path: Path, mode: str) -> str:
+    candidate = Path(db_path)
+    if candidate.is_symlink() or not candidate.is_file():
+        raise StateUnavailable("invalid state database file")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_file():
+        raise StateUnavailable("invalid state database file")
+    return f"file:{urllib.parse.quote(str(resolved), safe='/')}?mode={mode}"
+
+
+def _open_isolated_rw(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        _sqlite_file_uri(db_path, "rw"),
+        uri=True,
+        isolation_level=None,
+        check_same_thread=False,
+        timeout=ISOLATED_SQLITE_TIMEOUT_S,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={ISOLATED_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=FULL")
+        if conn.in_transaction:
+            raise StateUnavailable("isolated connection started in transaction")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _open_isolated_ro(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        _sqlite_file_uri(db_path, "ro"),
+        uri=True,
+        isolation_level=None,
+        check_same_thread=False,
+        timeout=ISOLATED_SQLITE_TIMEOUT_S,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={ISOLATED_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _verify_on_independent_reader(db_path: Path, verify_committed, expected):
+    ro = _open_isolated_ro(db_path)
+    try:
+        return verify_committed(ro, expected)
+    finally:
+        ro.close()
+
+
+def _run_isolated_tx(
+    store: StateStore,
+    mutator,
+    verify_committed,
+    *,
+    verify_always: bool = False,
+) -> _IsolatedTxResult:
+    try:
+        with store._lock:
+            shared_conn = store.conn
+            if shared_conn.in_transaction:
+                return _IsolatedTxResult("shared_in_tx")
+            db_path = Path(store.path)
+    except Exception as exc:
+        return _IsolatedTxResult("rolled_back_fault", exc_type=type(exc).__name__, exc=exc)
+
+    try:
+        conn = _open_isolated_rw(db_path)
+    except Exception as exc:
+        kind = "busy" if _is_sqlite_busy(exc) else "rolled_back_fault"
+        return _IsolatedTxResult(kind, exc_type=type(exc).__name__, exc=exc)
+
+    try:
+        if conn.in_transaction:
+            err = StateUnavailable("nested isolated transaction")
+            return _IsolatedTxResult("rolled_back_fault", exc_type=type(err).__name__, exc=err)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except Exception as exc:
+            rb_ok = False
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                rb_ok = not bool(conn.in_transaction)
+            except Exception:
+                rb_ok = False
+            if _is_sqlite_busy(exc) and rb_ok:
+                return _IsolatedTxResult("busy", exc_type=type(exc).__name__, exc=exc)
+            return _IsolatedTxResult(
+                "rolled_back_fault" if rb_ok else "unconfirmed_fault",
+                exc_type=type(exc).__name__,
+                exc=exc,
+            )
+
+        try:
+            expected = mutator(conn)
+        except _CasRollback:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if not conn.in_transaction:
+                    return _IsolatedTxResult("declined")
+            except Exception as rb_exc:
+                return _IsolatedTxResult("unconfirmed_fault", exc_type=type(rb_exc).__name__, exc=rb_exc)
+            err = StateUnavailable("isolated rollback left transaction active")
+            return _IsolatedTxResult("unconfirmed_fault", exc_type=type(err).__name__, exc=err)
+        except Exception as exc:
+            rb_ok = False
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                rb_ok = not bool(conn.in_transaction)
+            except Exception:
+                rb_ok = False
+            if _is_sqlite_busy(exc) and rb_ok:
+                return _IsolatedTxResult("busy", exc_type=type(exc).__name__, exc=exc)
+            return _IsolatedTxResult(
+                "rolled_back_fault" if rb_ok else "unconfirmed_fault",
+                exc_type=type(exc).__name__,
+                exc=exc,
+            )
+
+        try:
+            conn.execute("COMMIT")
+            still_open = bool(conn.in_transaction)
+        except BaseException as commit_exc:
+            if isinstance(commit_exc, (KeyboardInterrupt, SystemExit)):
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            # A thrown COMMIT (even with in_transaction == False) is never assumed rolled back;
+            # roll back if still open, close this handle, and prove exact disposition via read-back.
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            conn.close()
+            try:
+                verified = _verify_on_independent_reader(db_path, verify_committed, expected)
+            except Exception:
+                verified = None
+            if verified is not None:
+                return _IsolatedTxResult("committed", value=verified)
+            err = commit_exc if isinstance(commit_exc, Exception) else RuntimeError("commit failed")
+            return _IsolatedTxResult("unconfirmed_fault", exc_type=type(commit_exc).__name__, exc=err)
+    finally:
+        conn.close()
+
+    if still_open or verify_always:
+        try:
+            verified = _verify_on_independent_reader(db_path, verify_committed, expected)
+        except Exception as exc:
+            return _IsolatedTxResult("unconfirmed_fault", exc_type=type(exc).__name__, exc=exc)
+        if still_open or verified is None:
+            err = StateUnavailable("isolated commit verification failed")
+            return _IsolatedTxResult("unconfirmed_fault", exc_type=type(err).__name__, exc=err)
+        return _IsolatedTxResult("committed", value=verified)
+    return _IsolatedTxResult("committed", value=expected[0] if isinstance(expected, tuple) else expected)
+
+
+def record_news_deferral_bound(
+    store: StateStore,
+    window_key: str,
+    *,
+    now: datetime,
+    deferred_s: float,
+) -> tuple[bool, bool]:
+    """Atomically and idempotently persist FAILED/deferral_bound_exceeded on an isolated handle.
+
+    Returns ``(committed, newly_transitioned)`` after independent read-back verification.
+    Raises a sanitized ``StateUnavailable`` or ``sqlite3.Error`` (by original class) on fault.
+    """
+    now_iso = now.isoformat()
+    expected_detail = {"reason": "deferral_bound_exceeded", "deferred_s": deferred_s}
+    detail_json = json.dumps(expected_detail, default=str)
+
+    def mutator(conn: sqlite3.Connection) -> tuple[str, bool]:
+        cur = conn.execute(
+            """INSERT INTO job_runs(
+                   job, window_key, status, attempts, started_at, finished_at, eligible_retry_at, detail_json
+               ) VALUES ('live_news_deferral', ?, 'failed', 1, ?, ?, NULL, ?)
+               ON CONFLICT(job, window_key) DO UPDATE SET
+                   status='failed',
+                   attempts=MAX(1, job_runs.attempts),
+                   started_at=COALESCE(job_runs.started_at, excluded.started_at),
+                   finished_at=excluded.finished_at,
+                   eligible_retry_at=NULL,
+                   detail_json=excluded.detail_json
+               WHERE NOT (
+                   job_runs.status='failed'
+                   AND job_runs.finished_at IS NOT NULL
+                   AND job_runs.eligible_retry_at IS NULL
+                   AND json_valid(job_runs.detail_json)=1
+                   AND json_extract(job_runs.detail_json, '$.reason')='deferral_bound_exceeded'
+               )""",
+            (window_key, now_iso, now_iso, detail_json),
+        )
+        return ("committed", cur.rowcount == 1)
+
+    def verify(ro: sqlite3.Connection, expected: tuple[str, bool]) -> tuple[bool, bool] | None:
+        row = ro.execute(
+            """SELECT status, attempts, started_at, finished_at, eligible_retry_at, detail_json
+               FROM job_runs WHERE job='live_news_deferral' AND window_key=?""",
+            (window_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["status"] != "failed"
+            or int(row["attempts"]) < 1
+            or not row["started_at"]
+            or not row["finished_at"]
+            or row["eligible_retry_at"] is not None
+        ):
+            return None
+        try:
+            parsed = json.loads(row["detail_json"] or "{}")
+        except ValueError:
+            return None
+        if parsed.get("reason") != "deferral_bound_exceeded" or not isinstance(
+            parsed.get("deferred_s"), (int, float)
+        ):
+            return None
+        if expected[1] and parsed != expected_detail:
+            return None
+        return (True, bool(expected[1]))
+
+    res = _run_isolated_tx(store, mutator, verify, verify_always=True)
+    if res.status == "committed" and isinstance(res.value, tuple):
+        return res.value
+    if res.status == "shared_in_tx":
+        raise StateUnavailable("shared state store transaction active")
+    if res.exc is not None:
+        raise res.exc
+    raise StateUnavailable("deferral bound persistence unconfirmed")
 
 
 @dataclass(frozen=True)
@@ -107,6 +376,7 @@ class ResearchStore:
     def __init__(self, store: StateStore, config):
         self.store = store
         self.config = config
+        self._ambiguous_claims: set[str] = set()
         store.register_migration(1, "research", _migrate)
         store.register_migration(2, "research", _migrate_retry)
         store.register_migration(3, "research", _migrate_confirmation)
@@ -180,6 +450,8 @@ class ResearchStore:
     def claim_work(self, work_key: str, symbol: str, now: datetime) -> WorkClaim | None:
         # An observed retryable failure can reopen work, with a hard cap.
         # An ambiguous process crash leaves 'started' and is never redrawn.
+        if work_key in self._ambiguous_claims:
+            return None
         with self.store.transaction() as conn:
             row = conn.execute(
                 """INSERT INTO research_work(work_key,symbol,claimed_at,status)
@@ -193,41 +465,25 @@ class ResearchStore:
                 return None
             return WorkClaim(row["work_key"], row["symbol"], row["claimed_at"], int(row["attempts"]))
 
-    @contextmanager
-    def _cas_transaction(self):
-        with self.store._lock:
-            conn = self.store.conn
-            try:
-                already_open = bool(conn.in_transaction)
-            except Exception as exc:
-                self.store.close()
-                raise CasTransactionPoisonedError("cannot inspect CAS connection transaction state") from exc
-            if already_open:
-                raise _CasRollback
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-                conn.execute("COMMIT")
-                if conn.in_transaction:
-                    raise CasTransactionPoisonedError("connection still in transaction after COMMIT")
-            except BaseException as exc:
-                try:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    still_open = bool(conn.in_transaction)
-                except Exception as rb_exc:
-                    self.store.close()
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                        raise exc from rb_exc
-                    raise CasTransactionPoisonedError("CAS rollback failed; connection closed") from rb_exc
-                if still_open:
-                    self.store.close()
-                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                        raise
-                    raise CasTransactionPoisonedError(
-                        "CAS rollback did not clear transaction; connection closed"
-                    ) from exc
-                raise
+    def _finalize_cas_tx(self, work_key: str, res: _IsolatedTxResult) -> str:
+        if res.status == "committed":
+            return str(res.value)
+        if res.status in {"declined", "shared_in_tx"}:
+            return "unresolved"
+        if res.status in {"busy", "rolled_back_fault"}:
+            logger.warning(
+                "live_news CAS declined after rollback: work_key=%s err=%s",
+                work_key,
+                res.exc_type or "UnknownError",
+            )
+            return "unresolved"
+        self._ambiguous_claims.add(work_key)
+        logger.error(
+            "live_news CAS outcome unconfirmed; claim held: work_key=%s err=%s",
+            work_key,
+            res.exc_type or "UnknownError",
+        )
+        return "cas_error"
 
     def requeue_expired_work(
         self,
@@ -238,6 +494,8 @@ class ResearchStore:
         option_idea_id: str,
     ) -> str:
         """Atomically transition an unmodified 'started' news claim on own-work expiry."""
+        if claim.work_key in self._ambiguous_claims:
+            return "unresolved"
         if claim.attempts < 3 and story_payload is None:
             return "unresolved"
         can_retry = claim.attempts < 3
@@ -247,55 +505,78 @@ class ResearchStore:
         if can_retry:
             detail["story"] = story_payload
         details_json = json.dumps(detail, default=str)
-        try:
-            with self._cas_transaction() as conn:
-                updated = conn.execute(
-                    """UPDATE research_work
-                       SET status=?, details_json=?, retry_after_s=?
-                       WHERE work_key=?
-                         AND status='started'
-                         AND thesis_id IS NULL
-                         AND claimed_at=?
-                         AND attempts=?
-                         AND NOT EXISTS (
-                             SELECT 1 FROM theses WHERE decision_id=?
-                         )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM order_intents
-                             WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
-                         )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM research_pending_buys WHERE work_key=?
-                         )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM research_confirmations WHERE work_key=?
-                         )
-                         AND NOT EXISTS (
-                             SELECT 1 FROM research_option_ideas
-                             WHERE story_id IN (?, 'research:' || ?)
-                         )""",
-                    (
-                        target_status,
-                        details_json,
-                        retry_after_s,
-                        claim.work_key,
-                        claim.claimed_at,
-                        claim.attempts,
-                        claim.work_key,
-                        claim.work_key,
-                        claim.work_key,
-                        claim.work_key,
-                        claim.work_key,
-                        claim.work_key,
-                        option_idea_id,
-                        claim.work_key,
-                    ),
-                ).rowcount
-        except _CasRollback:
-            return "unresolved"
-        if updated != 1:
-            return "unresolved"
-        return "requeued" if can_retry else "exhausted"
+        outcome_label = "requeued" if can_retry else "exhausted"
+
+        def mutator(conn: sqlite3.Connection) -> str:
+            updated = conn.execute(
+                """UPDATE research_work
+                   SET status=?, details_json=?, retry_after_s=?
+                   WHERE work_key=?
+                     AND status='started'
+                     AND thesis_id IS NULL
+                     AND claimed_at=?
+                     AND attempts=?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM theses WHERE decision_id=?
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM order_intents
+                         WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM research_pending_buys WHERE work_key=?
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM research_confirmations WHERE work_key=?
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM research_option_ideas
+                         WHERE story_id IN (?, 'research:' || ?)
+                     )""",
+                (
+                    target_status,
+                    details_json,
+                    retry_after_s,
+                    claim.work_key,
+                    claim.claimed_at,
+                    claim.attempts,
+                    claim.work_key,
+                    claim.work_key,
+                    claim.work_key,
+                    claim.work_key,
+                    claim.work_key,
+                    claim.work_key,
+                    option_idea_id,
+                    claim.work_key,
+                ),
+            ).rowcount
+            if updated != 1:
+                raise _CasRollback
+            return outcome_label
+
+        def verify(ro: sqlite3.Connection, expected: str) -> str | None:
+            row = ro.execute(
+                """SELECT work_key, symbol, claimed_at, status, thesis_id, details_json, retry_after_s, attempts
+                   FROM research_work WHERE work_key=?""",
+                (claim.work_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            if (
+                row["work_key"] == claim.work_key
+                and row["symbol"] == claim.symbol
+                and row["claimed_at"] == claim.claimed_at
+                and row["status"] == target_status
+                and row["thesis_id"] is None
+                and row["details_json"] == details_json
+                and row["retry_after_s"] == retry_after_s
+                and int(row["attempts"]) == claim.attempts
+            ):
+                return expected
+            return None
+
+        res = _run_isolated_tx(self.store, mutator, verify)
+        return self._finalize_cas_tx(claim.work_key, res)
 
     def requeue_expired_confirmation(
         self,
@@ -304,105 +585,66 @@ class ResearchStore:
         now: datetime,
     ) -> str:
         """Atomically transition an unmodified 'checking' confirmation on own-work expiry."""
-        due_at_s = int((now + timedelta(minutes=2)).timestamp())
         key = claim.work_key
-        try:
-            with self._cas_transaction() as conn:
-                conf_row = conn.execute(
-                    """SELECT expires_at_s FROM research_confirmations
-                       WHERE work_key=? AND status='checking' AND attempts=?""",
-                    (key, claim.claimed_attempts),
-                ).fetchone()
-                if conf_row is None:
-                    return "unresolved"
-                expires_at_s = int(conf_row["expires_at_s"])
-                if claim.claimed_attempts < 3 and due_at_s < expires_at_s:
-                    updated = conn.execute(
-                        """UPDATE research_confirmations
-                           SET status='waiting', due_at_s=?
-                           WHERE work_key=?
-                             AND status='checking'
-                             AND attempts=?
-                             AND ? < expires_at_s
-                             AND EXISTS (
-                                 SELECT 1 FROM research_work
-                                 WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
-                             )
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM theses
-                                 WHERE decision_id=? AND role='exit_confirmation'
-                             )
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM order_intents
-                                 WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
-                             )""",
-                        (
-                            due_at_s,
-                            key,
-                            claim.claimed_attempts,
-                            due_at_s,
-                            key,
-                            claim.thesis_id,
-                            key,
-                            key,
-                            key,
-                            key,
-                        ),
-                    ).rowcount
-                    if updated != 1:
-                        raise _CasRollback
-                    return "requeued"
-                if claim.claimed_attempts < 3:
-                    c_updated = conn.execute(
-                        """UPDATE research_confirmations
-                           SET status='unavailable'
-                           WHERE work_key=?
-                             AND status='checking'
-                             AND attempts=?
-                             AND ? >= expires_at_s
-                             AND EXISTS (
-                                 SELECT 1 FROM research_work
-                                 WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
-                             )
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM theses
-                                 WHERE decision_id=? AND role='exit_confirmation'
-                             )
-                             AND NOT EXISTS (
-                                 SELECT 1 FROM order_intents
-                                 WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
-                             )""",
-                        (
-                            key,
-                            claim.claimed_attempts,
-                            due_at_s,
-                            key,
-                            claim.thesis_id,
-                            key,
-                            key,
-                            key,
-                            key,
-                        ),
-                    ).rowcount
-                    w_updated = conn.execute(
-                        """UPDATE research_work
-                           SET status='confirmation_unavailable', details_json=?, retry_after_s=NULL
-                           WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?""",
-                        (
-                            json.dumps({"reason": CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON}),
-                            key,
-                            claim.thesis_id,
-                        ),
-                    ).rowcount
-                    if c_updated != 1 or w_updated != 1:
-                        raise _CasRollback
-                    return "no_retry_before_expiry"
+        if key in self._ambiguous_claims:
+            return "unresolved"
+        due_at_s = int((now + timedelta(minutes=2)).timestamp())
+
+        def mutator(conn: sqlite3.Connection) -> tuple[str, int, int, str | None]:
+            conf_row = conn.execute(
+                """SELECT due_at_s, expires_at_s FROM research_confirmations
+                   WHERE work_key=? AND status='checking' AND attempts=?""",
+                (key, claim.claimed_attempts),
+            ).fetchone()
+            if conf_row is None:
+                raise _CasRollback
+            pre_due_at_s = int(conf_row["due_at_s"])
+            expires_at_s = int(conf_row["expires_at_s"])
+            if claim.claimed_attempts < 3 and due_at_s < expires_at_s:
+                updated = conn.execute(
+                    """UPDATE research_confirmations
+                       SET status='waiting', due_at_s=?
+                       WHERE work_key=?
+                         AND status='checking'
+                         AND attempts=?
+                         AND ? < expires_at_s
+                         AND EXISTS (
+                             SELECT 1 FROM research_work
+                             WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM theses
+                             WHERE decision_id=? AND role='exit_confirmation'
+                         )
+                         AND NOT EXISTS (
+                             SELECT 1 FROM order_intents
+                             WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                         )""",
+                    (
+                        due_at_s,
+                        key,
+                        claim.claimed_attempts,
+                        due_at_s,
+                        key,
+                        claim.thesis_id,
+                        key,
+                        key,
+                        key,
+                        key,
+                    ),
+                ).rowcount
+                if updated != 1:
+                    raise _CasRollback
+                return ("requeued", due_at_s, expires_at_s, None)
+            if claim.claimed_attempts < 3:
+                w_details = json.dumps({"reason": CONFIRMATION_NO_RETRY_BEFORE_EXPIRY_REASON})
                 c_updated = conn.execute(
                     """UPDATE research_confirmations
                        SET status='unavailable'
                        WHERE work_key=?
                          AND status='checking'
                          AND attempts=?
+                         AND ? >= expires_at_s
                          AND EXISTS (
                              SELECT 1 FROM research_work
                              WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
@@ -418,6 +660,7 @@ class ResearchStore:
                     (
                         key,
                         claim.claimed_attempts,
+                        due_at_s,
                         key,
                         claim.thesis_id,
                         key,
@@ -430,13 +673,87 @@ class ResearchStore:
                     """UPDATE research_work
                        SET status='confirmation_unavailable', details_json=?, retry_after_s=NULL
                        WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?""",
-                    (json.dumps({"reason": "work_time_budget"}), key, claim.thesis_id),
+                    (w_details, key, claim.thesis_id),
                 ).rowcount
                 if c_updated != 1 or w_updated != 1:
                     raise _CasRollback
-                return "exhausted"
-        except _CasRollback:
-            return "unresolved"
+                return ("no_retry_before_expiry", pre_due_at_s, expires_at_s, w_details)
+            w_details = json.dumps({"reason": "work_time_budget"})
+            c_updated = conn.execute(
+                """UPDATE research_confirmations
+                   SET status='unavailable'
+                   WHERE work_key=?
+                     AND status='checking'
+                     AND attempts=?
+                     AND EXISTS (
+                         SELECT 1 FROM research_work
+                         WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM theses
+                         WHERE decision_id=? AND role='exit_confirmation'
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM order_intents
+                         WHERE dedupe_key IN (?, 'handoff:' || ?) OR decision_id=?
+                     )""",
+                (
+                    key,
+                    claim.claimed_attempts,
+                    key,
+                    claim.thesis_id,
+                    key,
+                    key,
+                    key,
+                    key,
+                ),
+            ).rowcount
+            w_updated = conn.execute(
+                """UPDATE research_work
+                   SET status='confirmation_unavailable', details_json=?, retry_after_s=NULL
+                   WHERE work_key=? AND status='confirmation_pending' AND thesis_id=?""",
+                (w_details, key, claim.thesis_id),
+            ).rowcount
+            if c_updated != 1 or w_updated != 1:
+                raise _CasRollback
+            return ("exhausted", pre_due_at_s, expires_at_s, w_details)
+
+        def verify(ro: sqlite3.Connection, expected: tuple[str, int, int, str | None]) -> str | None:
+            branch, exp_due_s, exp_expires_s, exp_w_details = expected
+            c_row = ro.execute(
+                """SELECT work_key, due_at_s, expires_at_s, attempts, status
+                   FROM research_confirmations WHERE work_key=?""",
+                (key,),
+            ).fetchone()
+            w_row = ro.execute(
+                """SELECT work_key, status, thesis_id, details_json, retry_after_s
+                   FROM research_work WHERE work_key=?""",
+                (key,),
+            ).fetchone()
+            if c_row is None or w_row is None:
+                return None
+            if (
+                int(c_row["attempts"]) != claim.claimed_attempts
+                or int(c_row["due_at_s"]) != exp_due_s
+                or int(c_row["expires_at_s"]) != exp_expires_s
+                or w_row["thesis_id"] != claim.thesis_id
+            ):
+                return None
+            if branch == "requeued":
+                if c_row["status"] == "waiting" and w_row["status"] == "confirmation_pending":
+                    return "requeued"
+                return None
+            if (
+                c_row["status"] == "unavailable"
+                and w_row["status"] == "confirmation_unavailable"
+                and w_row["details_json"] == exp_w_details
+                and w_row["retry_after_s"] is None
+            ):
+                return branch
+            return None
+
+        res = _run_isolated_tx(self.store, mutator, verify)
+        return self._finalize_cas_tx(key, res)
 
     def ready(self, work_key: str, now: datetime) -> bool:
         row = self.work_state(work_key)
@@ -459,11 +776,15 @@ class ResearchStore:
 
     def retry_story_payloads(self, now: datetime, kind: str) -> list[dict]:
         rows = self.store.query(
-            """SELECT details_json FROM research_work
+            """SELECT work_key, details_json FROM research_work
             WHERE status='retry' AND attempts<3 AND retry_after_s<=? ORDER BY claimed_at LIMIT 100""",
             (int(now.timestamp()),),
         )
-        details = (json.loads(row[0]) for row in rows)
+        details = (
+            json.loads(row[1])
+            for row in rows
+            if row[0] not in self._ambiguous_claims
+        )
         return [detail["story"] for detail in details if detail.get("kind") == kind and detail.get("story")]
 
     def finish_work(self, work_key: str, status: str, *, thesis_id: str | None = None, detail: dict | None = None,
@@ -538,13 +859,18 @@ class ResearchStore:
 
     def due_confirmations(self, now: datetime):
         at = int(now.timestamp())
-        return self.store.query(
+        rows = self.store.query(
             """SELECT * FROM research_confirmations
             WHERE status='waiting' AND due_at_s<=? AND expires_at_s>? ORDER BY due_at_s LIMIT 4""",
             (at, at),
         )
+        if not self._ambiguous_claims:
+            return rows
+        return [row for row in rows if row["work_key"] not in self._ambiguous_claims]
 
     def claim_confirmation(self, key: str, now: datetime):
+        if key in self._ambiguous_claims:
+            return None
         at = int(now.timestamp())
         with self.store.transaction() as conn:
             return conn.execute(

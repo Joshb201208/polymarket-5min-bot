@@ -45,7 +45,7 @@ from stock_agent.research_pipeline import (
 )
 from stock_agent.research_shadow import run_shadow_research
 from stock_agent.research_sources import ResearchSources
-from stock_agent.research_store import ResearchStore, week_key
+from stock_agent.research_store import ResearchStore, record_news_deferral_bound, week_key
 from stock_agent.risk_manager import (
     DRAWDOWN_STATE_KEY, DrawdownState, RiskControls, RiskManager, TradeKind, update_drawdown,
 )
@@ -1380,14 +1380,16 @@ class StockAgentScheduler:
         ):
             return True
         ep_window = self._news_deferral.first_window
+        detail = {"reason": "deferral_bound_exceeded", "deferred_s": deferred_s}
         try:
-            self.ledger.start_job("live_news_deferral", ep_window)
-            self.ledger.finish_job(
-                "live_news_deferral",
+            committed, newly_transitioned = record_news_deferral_bound(
+                self.ledger.store,
                 ep_window,
-                JobStatus.FAILED,
-                detail={"reason": "deferral_bound_exceeded", "deferred_s": deferred_s},
+                now=self.ledger.now(),
+                deferred_s=deferred_s,
             )
+            if not committed:
+                raise StateUnavailable("deferral bound persistence unconfirmed")
         except (ValueError, StateUnavailable, sqlite3.Error) as exc:
             logger.warning(
                 "live_news_deferral persistence failed: window=%s err=%s",
@@ -1397,19 +1399,29 @@ class StockAgentScheduler:
             await self._report_exception("live_news_deferral", exc)
             return False
         self._news_deferral.bound_latched = True
-        self.journal.append(
-            "research.news_deferral",
-            status="bound_exceeded",
-            reason="deferral_bound_exceeded",
-            window_key=ep_window,
-            deferred_s=deferred_s,
-        )
-        await self._alert(
-            "warning",
-            "live_news deferral bound exceeded",
-            f"reason=deferral_bound_exceeded deferred_s={deferred_s}",
-            key=f"news-deferral-bound:{ep_window}",
-        )
+        if newly_transitioned:
+            self.journal.append(
+                "decision",
+                event="job_finished",
+                job="live_news_deferral",
+                window_key=ep_window,
+                status=JobStatus.FAILED.value,
+                intent_ids=[],
+                detail=detail,
+            )
+            self.journal.append(
+                "research.news_deferral",
+                status="bound_exceeded",
+                reason="deferral_bound_exceeded",
+                window_key=ep_window,
+                deferred_s=deferred_s,
+            )
+            await self._alert(
+                "warning",
+                "live_news deferral bound exceeded",
+                f"reason=deferral_bound_exceeded deferred_s={deferred_s}",
+                key=f"news-deferral-bound:{ep_window}",
+            )
         return True
 
     async def _drive_live_news(self, now_et: datetime, day_key: str, window_key: str) -> None:
