@@ -612,14 +612,14 @@ class ResearchStore:
             return "unresolved"
         if res.status in {"busy", "rolled_back_fault"}:
             logger.warning(
-                "live_news CAS declined after rollback: work_key=%s err=%s",
+                "live_news CAS declined after rollback: work=%s err=%s",
                 work_key,
                 res.exc_type or "UnknownError",
             )
             return "unresolved"
         self._ambiguous_claims.add(work_key)
         logger.error(
-            "live_news CAS outcome unconfirmed; claim held: work_key=%s err=%s",
+            "live_news CAS outcome unconfirmed; claim held: work=%s err=%s",
             work_key,
             res.exc_type or "UnknownError",
         )

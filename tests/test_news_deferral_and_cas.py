@@ -319,6 +319,7 @@ def build_offline_scheduler(tmp_path: Path, monkeypatch, clock: FakeLoopClock, *
         drain=lambda timeout: asyncio.sleep(0, result=True),
         resume_pending=noop_async,
         execute_due=lambda: asyncio.sleep(0, result=()),
+        recheck_probe_stops=noop_async,
     )
     http = SimpleNamespace(close=noop_async)
     discord = SimpleNamespace(enabled=False, send_alert=noop_async, close=noop_async)

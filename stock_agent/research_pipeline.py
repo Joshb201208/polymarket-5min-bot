@@ -503,7 +503,7 @@ class ResearchPipeline:
         if not news_state.unresolved_logged:
             news_state.unresolved_logged = True
             logger.warning(
-                "live_news cancelled with active claim: reason=%s work_key=%s",
+                "live_news cancelled with active claim: reason=%s work=%s",
                 reason,
                 key,
             )
@@ -547,7 +547,7 @@ class ResearchPipeline:
         if news_state is None or not news_state.unresolved_logged:
             if news_state is not None:
                 news_state.unresolved_logged = True
-            logger.warning("live_news expiry recovery issue: reason=%s work_key=%s", reason, work_key)
+            logger.warning("live_news expiry recovery issue: reason=%s work=%s", reason, work_key)
         if news_state is None or not news_state.unresolved_journaled:
             try:
                 seq = self.ledger.journal.append(
@@ -630,7 +630,7 @@ class ResearchPipeline:
                 except Exception as exc:
                     diag_reason = "work_time_budget_cas_error"
                     logger.warning(
-                        "live_news CAS call failed: work_key=%s err=%s",
+                        "live_news CAS call failed: work=%s err=%s",
                         claim.work_key,
                         type(exc).__name__,
                     )
@@ -665,7 +665,7 @@ class ResearchPipeline:
                 except Exception as exc:
                     diag_reason = "work_time_budget_cas_error"
                     logger.warning(
-                        "live_news CAS call failed: work_key=%s err=%s",
+                        "live_news CAS call failed: work=%s err=%s",
                         c_claim.work_key,
                         type(exc).__name__,
                     )
