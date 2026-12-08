@@ -3027,6 +3027,7 @@ def test_risk6_sec5b_cas_real_commit_failure_rollback_poisoned_close_and_reentra
             stale_aaa = world.alpaca.submit({
                 "symbol": "AAA", "qty": "5", "side": "sell", "type": "stop",
                 "stop_price": str(aaa_stops_init[0].stop_price), "time_in_force": "gtc",
+                "client_order_id": f"sa-stop-AAA-{world.clock.now_et():%Y%m%d}-5ea1e0000005",
             })
             stale_aaa_id = stale_aaa["id"]
             world.alpaca._cancel(bbb_stops_init[0])
