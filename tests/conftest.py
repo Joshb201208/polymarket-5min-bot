@@ -245,3 +245,28 @@ def _no_external_network(request):
     attempts, _BLOCKED_ATTEMPTS[:] = list(_BLOCKED_ATTEMPTS), []
     if attempts and not request.node.get_closest_marker("allow_blocked_network"):
         pytest.fail("test tried to reach the network (blocked): " + "; ".join(attempts[:5]), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _strip_dress_rehearsal_log_redaction():
+    """scripts/ibkr_dress_rehearsal.py install_log_redaction adds its local _Filter to the
+    root logger, every handler, lastResort and every named logger, which is right for the
+    one-shot script. A test that runs it (directly or through the `dress` fixture) must not
+    leave it behind: it formats records and clears record.args for later tests. After every
+    test, remove only that class and put lastResort's formatter back."""
+    import logging
+
+    last = logging.lastResort
+    fmt = last.formatter if last is not None else None
+    yield
+    qual = "install_log_redaction.<locals>._Filter"
+    targets = [logging.getLogger(), *logging.getLogger().handlers]
+    for lg in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(lg, logging.Logger):
+            targets += [lg, *lg.handlers]
+    if last is not None:
+        targets.append(last)
+    for t in targets:
+        t.filters[:] = [f for f in t.filters if type(f).__qualname__ != qual]
+    if last is not None:
+        last.setFormatter(fmt)
