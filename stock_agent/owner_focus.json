@@ -8,6 +8,15 @@
     "expires": "2027-01-25"
   },
   {
+    "symbol": "SMH",
+    "note": "Bullish: both Fundstrat outlooks favor semiconductors and AI; Newton favors chips over software. Veto on dated evidence of hyperscaler capex cuts, binding export rules impairing chip guidance, or a confirmed break in semis' relative uptrend versus software. Semiconductor cluster cap applies.",
+    "stance": "bullish",
+    "owner_conviction": 8,
+    "cadence": "live",
+    "added": "2026-12-03",
+    "expires": "2027-03-31"
+  },
+  {
     "symbol": "AMD",
     "note": "Needs a customer-confirmed accelerator deployment or a dated, material order. No independent demand evidence or a widening export constraint invalidates the idea. Check semiconductor cluster headroom before any add.",
     "added": "2026-11-23",
@@ -27,10 +36,16 @@
   },
   {
     "theme": "AI infrastructure financing",
-    "note": "Watch cash conversion, new debt and lease terms, and delayed capacity to tell durable demand from funding stress. A liquidity shock is a reason to re-score cluster risk, not to open proxy shorts on banks.",
+    "note": "Watch cash conversion, new debt and lease terms, and delayed capacity to tell durable demand from funding stress. Fundstrat 30 Nov 2026 says AI spending visibility seems intact; test that claim. A liquidity shock is a reason to re-score cluster risk, not to open proxy shorts on banks.",
     "added": "2026-11-23",
-    "expires": "2026-12-10"
+    "expires": "2027-03-31"
   },
+  {"theme": "US equity 2027 outlook", "note": "Fundstrat (Lee) 30 Nov 2026: S&P 500 8,900 at year-end 2027 on 18.5x 2028E EPS of $480. Newton 3 Dec 2026: 8,700, with 6,316 the line in the sand. Both expect AI and technology to lead. Analyst outlooks, not issuer evidence; they do not replace per-stock checks.", "added": "2026-12-03", "expires": "2027-03-31"},
+  {"theme": "2027 seasonal roadmap", "note": "Newton 3 Dec 2026: gains into February, weakness into April, strength into mid-June/July, weakness into October, then a strong year-end rally. Timing context only, not a trade signal.", "added": "2026-12-03", "expires": "2027-03-31"},
+  {"theme": "Fed pivot and disinflation", "note": "Fundstrat 30 Nov 2026: inflation is set to cool, enabling a dovish Fed pivot in 2H27. Newton 3 Dec 2026: the dollar and Treasury yields should weaken in 1H 2027. Deck-named risk: the Fed hiking into a slowing economy. Context only.", "added": "2026-12-03", "expires": "2027-03-31"},
+  {"theme": "Sector views from the 2027 outlooks", "note": "Both rate Technology and Industrials overweight and Staples underweight. They differ on Energy and Materials (Fundstrat neutral, Newton overweight) and on Communication Services and Real Estate (Fundstrat overweight, Newton underweight). Relative views, not sell signals.", "added": "2026-12-03", "expires": "2027-03-31"},
+  {"symbol": "TLT", "cadence": "daily", "note": "Newton 3 Dec 2026: TLT above 82.53 by end of December likely causes a meaningful Treasury rally in 2027. Queued for normal research; any buy needs the usual dated evidence and risk checks, and that close confirmed first.", "added": "2026-12-03", "expires": "2027-03-31"},
+  {"symbol": "SPY", "cadence": "daily", "note": "Fundstrat 30 Nov 2026 targets S&P 500 8,900 at year-end 2027; Newton 3 Dec 2026 targets 8,700 and calls 6,316 the line in the sand. Queued for normal research; any buy needs the usual dated evidence and risk checks.", "added": "2026-12-03", "expires": "2027-03-31"},
   {"symbol": "FIX", "cadence": "daily", "note": "Owner TipRanks watchlist, 25 Nov 2026", "added": "2026-11-25", "expires": "2027-01-25"},
   {"symbol": "NVT", "cadence": "daily", "note": "Owner TipRanks watchlist, 25 Nov 2026", "added": "2026-11-25", "expires": "2027-01-25"},
   {"symbol": "VST", "cadence": "daily", "note": "Owner TipRanks watchlist, 25 Nov 2026", "added": "2026-11-25", "expires": "2027-01-25"},

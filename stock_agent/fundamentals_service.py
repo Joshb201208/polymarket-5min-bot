@@ -633,11 +633,13 @@ class FundamentalsService:
         ):
             return cached
         meta = self._meta(symbol)
-        cik = getattr(meta, "cik", None)
-        if not cik and getattr(self.config, "SEC_USER_AGENT", ""):
-            from stock_agent.news_service import DEFAULT_CIK_MAP
+        from stock_agent.news_service import DEFAULT_CIK_MAP, SEC_CORPORATE_DATA_EXEMPT_ETFS
 
-            cik = DEFAULT_CIK_MAP.get(symbol)
+        cik = None
+        if symbol not in SEC_CORPORATE_DATA_EXEMPT_ETFS:
+            cik = getattr(meta, "cik", None)
+            if not cik and getattr(self.config, "SEC_USER_AGENT", ""):
+                cik = DEFAULT_CIK_MAP.get(symbol)
         (fin, fin_ev), (sec, sec_ev), profile, fmp, (est, est_ev) = await asyncio.gather(
             self._finnhub_metrics(symbol, now),
             self._sec_dollars(symbol, cik, now),

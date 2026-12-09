@@ -458,18 +458,47 @@ def test_poll_news_default_focus_uses_only_live_cadence_not_daily(world, tmp_pat
     assert "owner_focus" not in orcl_items[0].materiality_reasons
 
 
-def test_sec_recent_filings_scans_past_form4s_clamps_preopen_and_caches(world):
+def test_bundled_owner_focus_symbols_have_company_cik_or_etf_exemption():
     import json
-    from datetime import UTC, datetime
 
-    from stock_agent.news_service import DEFAULT_CIK_MAP
+    from stock_agent.news_service import DEFAULT_CIK_MAP, SEC_CORPORATE_DATA_EXEMPT_ETFS
     from stock_agent.research_focus import FOCUS_PATH
 
-    # Every symbol in bundled owner_focus.json must have a built-in fallback CIK.
     bundled = json.loads(FOCUS_PATH.read_text(encoding="utf-8"))
-    for entry in bundled:
-        if entry.get("symbol"):
-            assert entry["symbol"] in DEFAULT_CIK_MAP
+    assert {row["symbol"] for row in bundled if row.get("symbol")} <= (
+        DEFAULT_CIK_MAP.keys() | SEC_CORPORATE_DATA_EXEMPT_ETFS
+    )
+    assert SEC_CORPORATE_DATA_EXEMPT_ETFS.isdisjoint(DEFAULT_CIK_MAP)
+
+
+def test_etfs_never_use_injected_or_registry_ciks_for_live_or_scheduled_sec_news(world):
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 11, 25, 11, 31, tzinfo=UTC)
+    symbols = ("SMH", "TLT", "SPY")
+    meta = SimpleNamespace(cik="0000123456")
+    svc = NewsService(
+        config=make_cfg(), enable_sec_filings=True, now=lambda: now,
+        cik_lookup=lambda symbol: meta.cik if symbol == "SMH" else None,
+        assets=SimpleNamespace(get_asset_meta=lambda _: meta),
+    )
+
+    async def fetch():
+        try:
+            assert await svc.fetch_recent_filings(symbols, now=now) == {}
+            assert not await svc._fetch_sec_filings(
+                symbols, since_utc=now - timedelta(days=1), now_utc=now,
+                target_set=set(symbols), focus_set=set(symbols), threshold=MATERIALITY_THRESHOLD,
+            )
+        finally:
+            await svc.aclose()
+
+    run(fetch())
+    assert not world.net.requests(service="sec")
+
+
+def test_sec_recent_filings_scans_past_form4s_clamps_preopen_and_caches(world):
+    from datetime import UTC, datetime
 
     # F6: Items 1.05 and 7.01 remain non-material 8-K items on ordinary universe symbols (identical to master).
     for code in ("9.01", "1.05", "7.01"):
@@ -518,7 +547,7 @@ def test_sec_recent_filings_scans_past_form4s_clamps_preopen_and_caches(world):
 
     async def fetch_twice():
         try:
-            first = await svc.fetch_recent_filings(["NVDA"], now=preopen_now)
+            first = await svc.fetch_recent_filings(["SMH", "TLT", "SPY", "NVDA"], now=preopen_now, max_symbols=1)
             second = await svc.fetch_recent_filings(
                 ["NVDA"], now=preopen_now + timedelta(minutes=10)
             )
@@ -578,5 +607,4 @@ def test_fetch_recent_filings_preserves_order_up_to_25_plus_and_logs_overflow(wo
 
     run(run_test())
     assert any("SYM25,SYM26,SYM27" in rec.message for rec in caplog.records)
-
 
