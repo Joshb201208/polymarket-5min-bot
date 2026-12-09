@@ -3340,7 +3340,10 @@ class IbkrClient:
     async def _resync_reads(self) -> None:
         await self._refresh_open()
         self._completed_known, self._completed_retry_at = False, None
-        await self._load_completed()
+        if self.session.marker().kind != "stop":
+            await self._load_completed()
+        else:   # read-only API mode: never answered (3 and 9 Dec), so not asked; unknown = refuse
+            logger.warning("IBKR completed orders not requested (read_only marker); missing orders stay unknown")
         await self._journal_executions(strict=True)       # W8e: a journal write failure fails the resync
         try:
             self.orders.replay_latches()                  # W8g: evidence a previous process did not get into the DB

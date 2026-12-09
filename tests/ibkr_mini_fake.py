@@ -254,6 +254,17 @@ class MiniIB:
         self.now = NOW
         self.gateway_clock_offset = timedelta(0)  # gateway time minus local time (skew tests)
         self.completed_answers = True    # False: reqCompletedOrders never answers (error 321)
+        # Real Gateway with Read-Only API on (A1, 9 Dec 2026, and first contact, 3 Dec 2026):
+        # reqOpenOrders (IBKR: rejected in that mode) and reqCompletedOrders never answer, and
+        # ib_async's connectAsync sends both unless readonly=True. reqAllOpenOrders answered on
+        # 3 Dec when neither had been sent, and did not on 9 Dec after both were: modelled as
+        # "stalled" (the cause inside the Gateway is not known). all_open_answers=False is the
+        # stricter model: reqAllOpenOrders never answers in read-only mode at all.
+        self.read_only_api = False
+        self.all_open_answers = True
+        self.order_info_stalled = False
+        self.order_requests: list[str] = []
+        self.readonly = None
         self.account_requests = 0
         self.liquid_hours = ""
 
@@ -268,6 +279,10 @@ class MiniIB:
         conn.sendMsg(b"API\0\0\0\0\tv100..176")   # ib_async framing: API\0 + len + versions
         if not conn.open:                        # the handshake was not sent: apiStart never comes
             raise TimeoutError("apiStart not received (synthetic)")
+        self.readonly = readonly
+        if not readonly:                         # ib_async connectAsync startup fetch (ib.py 2057-2063)
+            self._order_info("reqOpenOrders")
+            self._order_info("reqCompletedOrders")
         self.connected = True
         self.client_id = clientId
         self.client.clientId = clientId          # ib_async: Client.clientId of this socket
@@ -372,10 +387,24 @@ class MiniIB:
         return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit",
                                                                       "Inactive")]
 
+    def _order_info(self, what: str) -> bool:
+        """Record an order-information request; True = the read-only Gateway never answers it."""
+        self.order_requests.append(what)
+        if not self.read_only_api:
+            return False
+        if what in ("reqOpenOrders", "reqCompletedOrders"):
+            self.order_info_stalled = True
+            return True
+        return self.order_info_stalled or not self.all_open_answers
+
     async def reqAllOpenOrdersAsync(self):
+        if self._order_info("reqAllOpenOrders"):
+            await asyncio.get_running_loop().create_future()
         return self._listed()
 
     async def reqOpenOrdersAsync(self):
+        if self._order_info("reqOpenOrders"):
+            await asyncio.get_running_loop().create_future()
         return [t for t in self._listed() if t.order.clientId == self.client_id]
 
     async def reqCompletedOrdersAsync(self, apiOnly):
@@ -383,7 +412,7 @@ class MiniIB:
         Order.filledQuantity, a synthesized OrderStatus(orderId, status) with filled 0."""
         import dataclasses
 
-        if not self.completed_answers:
+        if self._order_info("reqCompletedOrders") or not self.completed_answers:
             await asyncio.get_running_loop().create_future()
         out = []
         for t in self._trades:

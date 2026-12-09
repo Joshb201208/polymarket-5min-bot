@@ -418,3 +418,92 @@ def test_writer_is_private_and_redacts_operator_text(tmp_path, monkeypatch):
     f = tmp_path / "x.entry-freeze"
     wil.write_freezes(f, {"probe_stop": "test"})
     assert stat.S_IMODE(f.stat().st_mode) == 0o600
+
+
+# ======================================== A1, 9 Dec 2026: a Gateway with Read-Only API on
+
+def _read_only_gateway(ib, *, all_open_answers=True, legacy_connect=False):
+    """The fake behaves like the real Gateway with Read-Only API on (tests/ibkr_mini_fake.py
+    read_only_api). ``legacy_connect`` replays ab2e831's connect (readonly=False always)."""
+    ib.read_only_api, ib.all_open_answers = True, all_open_answers
+    if legacy_connect:
+        orig = ib.connectAsync
+
+        async def old(*a, **k):
+            k["readonly"] = False
+            return await orig(*a, **k)
+        ib.connectAsync = old
+
+
+def test_a1_read_only_gateway_the_dress_clear_then_the_first_start_arms(tmp_path, dress):
+    """A1 as run on 9 Dec, on a fake whose order-information requests behave as the real
+    read-only Gateway's did: the dress clear passes, the bot's start A re-proves and arms."""
+    data = _epoch(tmp_path)
+    p = data / (DB + ".write-interlock")
+    dress.holder["tweak"] = _read_only_gateway
+    rc, out, rows = dress(data)
+    assert rc == 0 and out.rstrip().endswith("RESULT PASS"), out
+    ib = dress.holder["ib"]
+    assert ib.readonly is True and rows["connect"]["ok"] is True
+    assert "reqOpenOrders" not in ib.order_requests and "reqCompletedOrders" not in ib.order_requests
+    assert ib.order_requests.count("reqAllOpenOrders") >= 3          # resync + inventory twice
+    assert _rec(p)["state"] == wil.CLEARED and _rec(p)["inventory"]["open_orders"] == 0
+
+    async def first_start():
+        ib2, c, _seen = await _boot(data, tweak=_read_only_gateway)
+        try:
+            assert ib2.readonly is True and c.session.ready
+            assert c._interlock_hold is None and c._interlock_armed
+            assert "reqCompletedOrders" not in ib2.order_requests and not c._completed_known
+            for reducing in (False, True):                       # the read_only marker still refuses all
+                with pytest.raises(BrokerError, match="read-only"):
+                    c.session.require_write("placeOrder", risk_reducing=reducing)
+            assert ib2.placed == [] and ib2.cancelled == []
+        finally:
+            await c.aclose()
+            c.orders.close()
+    run(first_start())
+
+
+def test_a1_the_deployed_connect_reproduces_the_live_failure(tmp_path, dress):
+    """ab2e831 connected with readonly=False: ib_async sent reqOpenOrders and
+    reqCompletedOrders, neither answered, and reqAllOpenOrders then timed out (live line)."""
+    data = _epoch(tmp_path)
+    before = (data / (DB + ".write-interlock")).read_bytes()
+    dress.holder["tweak"] = lambda ib: _read_only_gateway(ib, legacy_connect=True)
+    rc, out, rows = dress(data)
+    assert rc != 0 and out.rstrip().endswith("RESULT FAIL")
+    assert rows["connect"]["ok"] is False and rows["connect"]["ready"] is False
+    assert rows["connect"]["status_reason"] == "resync failed (BrokerError timeout ibkr:reqAllOpenOrders)"
+    assert (data / (DB + ".write-interlock")).read_bytes() == before
+
+
+@pytest.mark.parametrize("marker", ["read_only\n", "write_enabled\n"])
+def test_a_gateway_that_never_answers_open_orders_is_never_ready_or_cleared(tmp_path, dress, marker):
+    """Stricter model (reqAllOpenOrders never answers in read-only mode): nothing passes
+    falsely. The connection is not ready, nothing is cleared, no write is armed."""
+    data = _epoch(tmp_path)
+    p = data / (DB + ".write-interlock")
+    before = p.read_bytes()
+    dress.holder["mode"].write_text(marker)
+    dress.holder["tweak"] = lambda ib: _read_only_gateway(ib, all_open_answers=False)
+    rc, out, rows = dress(data)
+    assert rc != 0 and rows["connect"]["ok"] is False and "reqAllOpenOrders" in rows["connect"]["status_reason"]
+    assert "clear_bootstrap" not in rows or rows["clear_bootstrap"].get("cleared") is not True
+    assert p.read_bytes() == before
+
+
+def test_a_write_enabled_marker_keeps_the_full_order_reads(tmp_path):
+    """Phase B (write_enabled marker) is unchanged: ib_async's startup fetch and the
+    completed-orders read both run, as on ab2e831."""
+    async def go():
+        Path(_MARKER["path"]).write_text("write_enabled\n")
+        ib, c = make()
+        try:
+            assert await c.connect()
+            assert ib.readonly is False
+            assert ib.order_requests[:2] == ["reqOpenOrders", "reqCompletedOrders"]
+            assert "reqAllOpenOrders" in ib.order_requests and ib.order_requests.count("reqCompletedOrders") == 2
+        finally:
+            await c.aclose()
+    run(go())

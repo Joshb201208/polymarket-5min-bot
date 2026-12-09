@@ -606,10 +606,18 @@ class IbkrSession:
             self.connect_failure = None
             for cb in self.on_connecting:
                 cb()
+            # A read_only marker (Gateway phase A, Read-Only API on): connect as ib_async's
+            # documented read-only client, so connectAsync sends no reqOpenOrders and no
+            # reqCompletedOrders (ib_async ib.py connectAsync "if not readonly"). IBKR rejects
+            # reqOpenOrders in that mode and never answered reqCompletedOrders live (3 Dec);
+            # after both went unanswered on 9 Dec, reqAllOpenOrders went unanswered too. Writes
+            # stay refused by the marker itself ("stop" is in no write set).
+            # https://www.interactivebrokers.com/docs/tws-api/doc/order-management/open-orders
+            ro = self.marker().kind == "stop"
             try:
                 await asyncio.wait_for(
                     self.ib.connectAsync(s.host, s.port, clientId=s.client_id, timeout=s.connect_timeout,
-                                         readonly=False, account=s.account),
+                                         readonly=ro, account=s.account),
                     timeout=s.connect_timeout + 5,
                 )
             except Exception as e:  # noqa: BLE001 - 502/326/timeouts: retry later, never crash
