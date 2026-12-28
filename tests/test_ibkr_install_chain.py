@@ -47,8 +47,8 @@ def _production(monkeypatch):
 class Ops:
     """The operator's shell: one DATA_DIR, the witness path, the live-shaped settings."""
 
-    def __init__(self, tmp_path):
-        self.data = tmp_path / "data"
+    def __init__(self, tmp_path, name="data"):
+        self.data = tmp_path / name
         self.data.mkdir()
         wdir = tmp_path / "witness"
         wdir.mkdir(mode=0o700)
@@ -271,3 +271,139 @@ def test_start_b_after_the_45_minutes_never_arms_and_needs_a_fresh_epoch(tmp_pat
     ops.start("write_enabled\n", then=start_b)
     rec = ops.state()
     assert rec["state"] == wil.HELD and "45 min from the clear, not renewable" in rec["why"]
+
+
+# --- lead 28 Dec (launch blocker): the observer's gate proof on a fresh start B from CLEAN ---
+
+def _observer_ledger(ops, tmp_path, monkeypatch):
+    """The pinned stage2_observer._read_ledger(..., need_gate=True), unchanged, on this epoch
+    (read-only containment modelled as the observer tests do; no mount syscall)."""
+    import os
+
+    from stock_agent.ibkr import stage2_observer as obs
+    monkeypatch.setattr(obs, "ROOT", tmp_path)
+    monkeypatch.setattr(obs.os, "statvfs", lambda _p: SimpleNamespace(f_flag=os.ST_RDONLY))
+    scope = obs.Scope(epoch=ops.data, head="0" * 40, caps="caps", account=LIVE, bot_client=1)
+    return obs._read_ledger(scope, datetime.now(timezone.utc), need_gate=True)
+
+
+def _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys):  # noqa: F811
+    """The runbook chain on a named Stage 2 epoch with the real install hold, up to set-stage 2."""
+    from stock_agent import stage2_pause as pause
+
+    (tmp_path / "data").mkdir()
+    ops = Ops(tmp_path, name="data-ibkr-stage2-2027-01-04")
+    monkeypatch.setattr(pause, "ROOT", tmp_path)
+    monkeypatch.setattr(pause, "_stopped", lambda: None)
+    code, body = ops("init-orders-db")
+    assert code == 0, body
+    assert pause.main(["--epoch", str(ops.data), "--by", "operator", "install-hold", "--install-id", "reviewed-install"],
+                      config=SimpleNamespace(BROKER="ibkr", DATA_DIR=ops.data, IBKR_ENTRY_STAGE="2")) == 0
+    capsys.readouterr()
+    dress.holder["tweak"] = _read_only_gateway
+    rc, out, _rows = dress(ops.data)
+    assert rc == 0 and out.rstrip().endswith("RESULT PASS"), out
+    c, _seen = ops.start("read_only\n")
+    assert c._interlock_armed
+    ops.stop(c)
+    assert ops.state()["state"] == wil.CLEAN
+    assert ops("set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    assert ops("provision-stage2-witness")[0] == 0
+    Path(_MARKER["path"]).write_text("write_enabled\n")
+    assert ops("set-stage", "2")[0] == 0
+    return ops
+
+
+def test_a_fresh_start_b_from_clean_publishes_a_real_reconciled_the_observer_accepts(tmp_path, dress, monkeypatch,
+                                                                                    capsys):  # noqa: F811
+    """Before the fix the first resync's reconcile ran before arming (nothing published),
+    arming published "armed", and the heartbeat only refreshed it: the pinned observer's
+    gate proof never passed until a reconnect. Now the armed writer publishes the real
+    positive result of the armed generation right after "armed"; heartbeats then only
+    refresh it, and the unchanged _read_ledger(need_gate=True) passes on fresh evidence."""
+    from datetime import timedelta
+
+    from stock_agent.ibkr import reconcile_gate as rg
+    ops = _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys)
+
+    async def start_b(c):
+        assert c._interlock_armed and c._armed_from == wil.CLEAN and c._stage2_on()
+        gen = c.session.connection_generation
+        st = rg.read_status(ops.data / DB)
+        s, ev = st["status"], st["events"]
+        assert [e["event"] for e in ev["events"]][-2:] == ["armed", "reconciled"]
+        assert s["event"] == "reconciled" and s["generation"] == s["reconciled_generation"] == gen
+        assert (s["connected"], s["upstream_lost"], s["freeze_class"]) == (True, False, "none")
+        assert s["writer"] == ops.state()["owner"] and s["nonce"] == ops.state()["nonce"] == c._interlock_nonce
+        await c.get_account()             # the bot's first proven account refresh (loss latch baseline)
+        gate = _observer_ledger(ops, tmp_path, monkeypatch).gate
+        assert gate is not None and gate.seq == s["seq"]
+        # a long idle wait: heartbeats refresh the same true event, the tail never changes
+        t = {"now": datetime.now(timezone.utc)}
+        c._clock = lambda: t["now"]
+        for _ in range(12):
+            t["now"] += timedelta(seconds=c.GATE_HEARTBEAT_S)
+            c._gate_heartbeat()
+        later = rg.read_status(ops.data / DB)
+        assert later["events"] == ev and later["status"]["seq"] == s["seq"] and later["status"]["event"] == "reconciled"
+        assert later["status"]["heartbeat_at"] == t["now"].isoformat()
+    ops.start("write_enabled\n", then=start_b)
+    assert all(ib.placed == [] and ib.cancelled == [] for ib, _c in ops.clients)
+
+
+def test_arming_alone_never_relabels_a_nonpositive_state_as_reconciled(tmp_path, dress, monkeypatch,
+                                                                      capsys):  # noqa: F811
+    """Risk 28 Dec: "reconciled" after arming only from a real successful ReconcileGate apply on
+    exactly the armed generation, still positive now, by this armed writer. An unreconciled,
+    moved, foreign-armed, session-unreconciled, upstream-lost or stream-frozen state publishes
+    no "reconciled" from the after-arm step, and the heartbeat never turns it into one."""
+    from stock_agent.ibkr import reconcile_gate as rg
+    ops = _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys)
+
+    async def start_b(c):
+        gen = c.session.connection_generation
+        gate = c._reconcile_gate
+
+        def tail():
+            return [e["event"] for e in rg.read_status(ops.data / DB)["events"]["events"]]
+
+        def unreconciled():
+            gate._ok_gen = None
+
+        def moved():
+            gate._ok_gen = gen + 1
+
+        def foreign_arm():
+            c._armed_gen = gen + 1
+
+        def session_unreconciled():
+            c.session.reconciled_generation = gen - 1
+
+        def upstream_lost():
+            c.session.upstream_lost = True
+
+        def stream_frozen():
+            c.stream.reason = lambda: "the market data stream is stale"   # instance shadow, removed below
+
+        for name, spoil in (("unreconciled", unreconciled), ("moved", moved), ("foreign", foreign_arm),
+                            ("session", session_unreconciled),
+                            ("upstream", upstream_lost), ("stream", stream_frozen)):
+            keep = (gate._ok_gen, c._armed_gen, c.session.upstream_lost, c.session.reconciled_generation)
+            c._publish_gate("armed")                  # a fresh arming row on this writer
+            before = tail()
+            assert before[-1] == "armed", name
+            spoil()
+            c._publish_gate_after_arm()
+            assert tail() == before, name             # no relabel by arming alone
+            c._gate_beat_at = None                    # the (unchanged) heartbeat on the same state
+            c._gate_heartbeat()
+            assert "reconciled" not in tail()[len(before):], name
+            assert rg.read_status(ops.data / DB)["status"]["event"] != "reconciled", name
+            c.stream.__dict__.pop("reason", None)
+            gate._ok_gen, c._armed_gen, c.session.upstream_lost, c.session.reconciled_generation = keep
+        # restored: the genuine positive state publishes again
+        c._publish_gate("armed")
+        c._publish_gate_after_arm()
+        assert tail()[-2:] == ["armed", "reconciled"]
+    ops.start("write_enabled\n", then=start_b)
+    assert all(ib.placed == [] and ib.cancelled == [] for ib, _c in ops.clients)

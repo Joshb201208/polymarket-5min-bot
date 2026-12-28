@@ -1512,6 +1512,7 @@ class IbkrClient:
                 self._epoch_armed = self._arm_gen_bound = True
                 logger.warning("IBKR write interlock: %s re-proved by this process; writes armed", rec["state"])
                 self._publish_gate("armed")        # the observer's first row names this writer
+                self._publish_gate_after_arm()
                 return
             self._interlock_armed = False
             why = _page_safe(why, default="admission re-proved")     # security S-B4-3: page-safe
@@ -2122,6 +2123,28 @@ class IbkrClient:
             rg_heartbeat(self.orders, at=now, **self._gate_fields())
         except Exception as e:  # noqa: BLE001 - evidence only
             logger.warning("IBKR stage 2 gate heartbeat not written (%s)", type(e).__name__)
+
+    def _publish_gate_after_arm(self) -> None:
+        """Lead 28 Dec (launch blocker): a process that arms on a generation whose reconcile
+        already succeeded (the first resync runs before arming, when nothing is published)
+        publishes that REAL positive result right after its "armed" row: only when a
+        ReconcileGate.apply succeeded on exactly the armed generation and the state is
+        positive now (the session reconciled this same generation, connected, no upstream
+        loss, freeze class none), by this armed writer. Otherwise nothing: a later genuine
+        positive state publishes (a reconcile, or the heartbeat's existing "positive state the
+        row does not show yet" path)."""
+        try:
+            if not self._stage2_on() or not self._interlock_armed:
+                return
+            s = self.session
+            f = self._gate_fields()
+            if (f["generation"] == self._armed_gen == f["reconciled_generation"]
+                    == s.connection_generation == s.reconciled_generation     # the session's own reconcile too
+                    and f["connected"] and s.connected() and not f["upstream_lost"] and not s.upstream_lost
+                    and f["klass"] == "none"):
+                self._publish_gate("reconciled")
+        except Exception as e:  # noqa: BLE001 - evidence only; the heartbeat path stays
+            logger.warning("IBKR stage 2 gate status after arming not published (%s)", type(e).__name__)
 
     def _publish_gate(self, event: str) -> None:
         """Stage 2 only: the read-only status row + bounded event log a separate observer
