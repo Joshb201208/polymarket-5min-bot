@@ -132,6 +132,20 @@ CREATE TABLE IF NOT EXISTS quarantine (
   resolved_by TEXT,
   resolved_at TEXT
 );
+CREATE TABLE IF NOT EXISTS bracket_groups (
+  ref TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  con_id INTEGER NOT NULL,
+  qty TEXT NOT NULL,
+  stop_price TEXT NOT NULL,
+  tp_price TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  closed_at TEXT,
+  closed_why TEXT,
+  oca_seen TEXT,
+  stop_transmit INTEGER,
+  parent_fill TEXT
+);
 CREATE TABLE IF NOT EXISTS foreign_activity (
   key TEXT PRIMARY KEY,
   detail TEXT NOT NULL,
@@ -520,6 +534,25 @@ class _EntryIntents:
         r = self._db.execute("SELECT value FROM adapter_state WHERE key=?", (key,)).fetchone()  # type: ignore[attr-defined]
         return None if r is None else str(r[0])
 
+    def put_states(self, items: dict[str, str], *, at: datetime) -> None:
+        """Stage 2 item 5: several adapter_state rows in ONE transaction (all or none)."""
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for key, value in items.items():
+                    db.execute("INSERT INTO adapter_state (key, value, at) VALUES (?,?,?)"
+                               " ON CONFLICT(key) DO UPDATE SET value=excluded.value, at=excluded.at",
+                               (key, value, at.isoformat()))
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
+
+
+class Stage2Held(RuntimeError):
+    """A Stage 2 change refused while the rollback witness check holds (fixed text)."""
+
 
 class SendRefused(Exception):
     """N4/N4a: the orders DB refuses to record a send (known not sent): rolled back, or a
@@ -588,15 +621,21 @@ class _EntryFence:
             hw = self._read_hw()
         except Exception as e:  # noqa: BLE001 - unknown = rolled back (fail closed)
             return f"the orders high-water file is unreadable ({type(e).__name__})"
+        from stock_agent.ibkr import stage2_witness
         if hw is None:
-            return None if seq == 0 else f"the orders high-water file is missing ({seq} sends in the DB)"
+            if seq == 0 and stage2_witness.state(db) == stage2_witness.EMPTY:
+                return None
+            return f"the orders high-water file is missing ({seq} sends in the DB, or Stage 2 history)"
         st = self._fence_row(db)
-        mine = (seq, Decimal(st["cum_usd"]), st["day"], Decimal(st["day_usd"]), bool(st["probe_used"]))
+        mine = (seq, Decimal(st["cum_usd"]), st["day"], Decimal(st["day_usd"]), bool(st["probe_used"]),
+                stage2_witness.state(db))
+        # Security S1 on d940dcef: the Stage 2 progression is bound here too (an older .hw
+        # has none = the empty Stage 2 state)
         theirs = (int(hw["seq"]), Decimal(hw["cum_usd"]), hw.get("day"), Decimal(hw["day_usd"]),
-                  bool(hw.get("probe_used")))
+                  bool(hw.get("probe_used")), hw.get("s2") or stage2_witness.EMPTY)
         if mine != theirs:      # security on 3179d2b: field names only, never dollar values
-            names = [n for n, a, b in zip(("send count", "cum_usd", "day", "day_usd", "probe_used"), mine, theirs)
-                     if a != b]
+            names = [n for n, a, b in zip(("send count", "cum_usd", "day", "day_usd", "probe_used", "stage 2 state"),
+                                          mine, theirs) if a != b]
             return (f"the orders DB does not match its high-water (mismatched: {', '.join(names)}): "
                     "restored or rolled back")
         return None
@@ -639,9 +678,30 @@ class _EntryFence:
                      "symbol": symbol, "con_id": int(con_id or 0), "qty": "" if qty is None else str(qty),
                      "cost": "" if cost is None else str(cost), "at": at.isoformat(), **(extra or {})})
         st = self._fence_row(db)
-        body = json.dumps({"v": HW_VERSION, "seq": seq, "cum_usd": str(st["cum_usd"]), "day": st["day"],
-                           "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]),
-                           "sends": prev[-HW_KEEP:]}, sort_keys=True)
+        from stock_agent.ibkr import stage2_witness
+        self._write_hw_body(json.dumps({"v": HW_VERSION, "seq": seq, "cum_usd": str(st["cum_usd"]), "day": st["day"],
+                                        "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]),
+                                        "sends": prev[-HW_KEEP:], "s2": stage2_witness.state(db)}, sort_keys=True))
+        return seq
+
+    def _hw_put_s2(self, db: Any) -> None:
+        """Inside a Stage 2 transaction, after the witness and before COMMIT: carry the
+        Stage 2 state into ``.hw`` (Security S1). A missing ``.hw`` is created only for a
+        DB with no sends yet; one that does not match already reads as rolled back."""
+        if self._hw is None:
+            return
+        from stock_agent.ibkr import stage2_witness
+        hw = self._read_hw()
+        if hw is None:
+            if self._seq(db):
+                return
+            st = self._fence_row(db)
+            hw = {"v": HW_VERSION, "seq": 0, "cum_usd": str(st["cum_usd"]), "day": st["day"],
+                  "day_usd": str(st["day_usd"]), "probe_used": bool(st["probe_used"]), "sends": []}
+        self._write_hw_body(json.dumps({**hw, "s2": stage2_witness.state(db)}, sort_keys=True))
+
+    def _write_hw_body(self, body: str) -> None:
+        assert self._hw is not None
         tmp = self._hw.with_name(f"{self._hw.name}.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(body)
@@ -653,7 +713,6 @@ class _EntryFence:
             os.fsync(fd)
         finally:
             os.close(fd)
-        return seq
 
     def _send_gate(self, db: Any, *, sell_con: int | None = None) -> None:
         """Raises SendRefused while rolled back, while the whole account is quarantined,
@@ -674,7 +733,11 @@ class _EntryFence:
         return [dict(zip(cols, r)) for r in self._db.execute(  # type: ignore[attr-defined]
             f"SELECT {', '.join(cols)} FROM quarantine WHERE resolved_at IS NULL ORDER BY id")]
 
-    def fence_debit(self, order: Any, *, at: datetime) -> None:
+    def fence_debit(self, order: Any, *, at: datetime, stage2: tuple[Any, Any] | None = None) -> None:
+        """F6 debit in one BEGIN IMMEDIATE. ``stage2`` = (snapshot, envelope): the Stage 2
+        bracket entry's exposure / symbol / first-entry check and reservation
+        (stage2_risk.check_and_reserve, item 4) runs inside the same transaction; any
+        refusal or a missing module rolls the debit back (no send)."""
         from stock_agent.ibkr import entry_fence
 
         with self._lock:  # type: ignore[attr-defined]
@@ -688,6 +751,12 @@ class _EntryFence:
                 if getattr(order, "probe", False):
                     raise entry_fence.FenceRefused("the stage 1 probe is sent only through consume_probe")
                 new = entry_fence.apply(self._fence_row(db), order)
+                if stage2 is not None:
+                    try:
+                        from stock_agent.ibkr import stage2_risk
+                    except ImportError as e:
+                        raise entry_fence.FenceRefused("the Stage 2 risk check is not installed") from e
+                    stage2_risk.check_and_reserve(db, order, stage2[0], stage2[1])
                 text = entry_fence.dump(new)
                 db.execute("INSERT INTO entry_fence (id, state, at) VALUES (1,?,?)"
                            " ON CONFLICT(id) DO UPDATE SET state=excluded.state, at=excluded.at", (text, at.isoformat()))
@@ -872,6 +941,24 @@ class _EntryFence:
 BUSY_TIMEOUT_S = 0.2
 
 
+def _parent_fill(raw: Any) -> dict[str, Any] | None:
+    """The stored received-fill record; a malformed one reads as {"malformed": True}."""
+    if raw is None:
+        return None
+    try:
+        got = json.loads(raw)
+        return got if isinstance(got, dict) else {"malformed": True}
+    except (TypeError, ValueError):
+        return {"malformed": True}
+
+
+class _Conn(sqlite3.Connection):
+    """A connection that carries the Stage 2 rollback witness config (stage2_witness), so
+    stage2_risk's in-transaction checks (check_and_reserve inside fence_debit too) see it."""
+
+    s2_witness: Any = None
+
+
 class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents, _EntryFence):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
@@ -881,7 +968,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         # S1: a locked DB refuses within BUSY_TIMEOUT_S instead of sqlite's default 5 s, so
         # entry bookkeeping can never stall the event loop that exits and stops run on
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None,
-                                   timeout=BUSY_TIMEOUT_S)
+                                   timeout=BUSY_TIMEOUT_S, factory=_Conn)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.executescript(_SCHEMA)
@@ -889,7 +976,44 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
         for col, typ in (("qty", "REAL"), ("fee_cap", "REAL"), ("route", "TEXT")):
             if col not in cols:  # forward migration of an existing id map
                 self._db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
+        bcols = {r[1] for r in self._db.execute("PRAGMA table_info(bracket_groups)")}
+        for col, typ in (("oca_seen", "TEXT"), ("stop_transmit", "INTEGER"), ("parent_fill", "TEXT")):
+            if col not in bcols:  # forward migration; an old row's stop_transmit stays NULL (unknown)
+                self._db.execute(f"ALTER TABLE bracket_groups ADD COLUMN {col} {typ}")
         self._lock = threading.Lock()
+
+    @property
+    def s2_witness(self) -> Any:
+        return getattr(self._db, "s2_witness", None)
+
+    @s2_witness.setter
+    def s2_witness(self, cfg: Any) -> None:
+        self._db.s2_witness = cfg
+
+    def s2_rollback_witness_intact(self) -> str | None:
+        """Read only, one consistent snapshot: None when the Stage 2 rollback witness is intact
+        (external witness present, bound, equal to the DB, no sticky hold, and the orders
+        ``.hw`` agrees), else a fixed category string (no money, no ids). Fail closed: any
+        error, or a store with no file (nothing for a witness to protect) is NOT intact.
+        Risk's precondition for the engine's mid-session reconnect path. Never writes."""
+        from stock_agent.ibkr import stage2_witness
+        if self._hw is None:
+            return stage2_witness.NOT_PERSISTENT
+        with self._lock:
+            try:
+                self._db.execute("BEGIN")
+                try:
+                    if stage2_witness._db_identity(self._db) is None:
+                        return stage2_witness.NOT_PERSISTENT
+                    if why := stage2_witness.reason(self._db, self.s2_witness):
+                        return why
+                    if self._rollback_reason(self._db):
+                        return stage2_witness.HW_MISMATCH
+                    return None
+                finally:
+                    self._db.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001 - unknown = not intact (fail closed)
+                return stage2_witness.UNREADABLE
 
     def close(self) -> None:
         self._db.close()
@@ -995,6 +1119,105 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
                 self._db.execute("ROLLBACK")
                 raise
 
+    def record_bracket_send(self, ref: str, *, client_id: int, submitted_at: datetime, qty: Any, symbol: str,
+                            con_id: int, stop_price: Any, tp_price: Any, stop_transmit: bool) -> None:
+        """Stage 2 fast path (single protective stop): the parent's and the stop's id-map rows,
+        their two send_log 'send' rows and the bracket group row (tp_price a 0 placeholder;
+        the unused profit-taker ref is never recorded, so tp_id/tp_perm read 0), in ONE
+        transaction, before the first socket write (the write marker). Refused (SendRefused) while rolled back / quarantined, if any leg ref
+        was ever recorded (never sent twice) or the contract already has an open group. The
+        SELL child takes no sell_intents row: the group row is its reservation."""
+        from stock_agent.ibkr import bracket
+
+        if stop_transmit is not True:
+            raise ValueError("the stop frame must be sent with transmit=True (recorded before the send)")
+        if not ref or not symbol or not int(con_id or 0):
+            raise ValueError("a bracket needs a ref, a symbol and a qualified conId")
+        at = submitted_at if submitted_at.tzinfo else submitted_at.replace(tzinfo=UTC)
+        refs = bracket.leg_refs(ref)
+        with self._lock:
+            db = self._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._send_gate(db, sell_con=int(con_id))
+                for r in refs:
+                    if db.execute("SELECT 1 FROM orders WHERE client_order_id=?", (r,)).fetchone():
+                        raise SendRefused(f"{r} is already recorded as sent: never sent twice")
+                if db.execute("SELECT ref FROM bracket_groups WHERE con_id=? AND closed_at IS NULL",
+                              (int(con_id),)).fetchone():
+                    raise SendRefused(f"{symbol} already has an open bracket: one per contract")
+                if db.execute("SELECT 1 FROM sell_intents WHERE resolved_at IS NULL AND con_id=?",
+                              (int(con_id),)).fetchone():
+                    raise SendRefused(f"an own SELL of {symbol} is unresolved: no bracket")
+                for r, side in ((refs[0], "buy"), (refs[2], "sell")):
+                    db.execute("INSERT INTO orders (client_order_id, client_id, submitted_at, qty) VALUES (?,?,?,?)",
+                               (r, int(client_id), at.isoformat(), float(qty)))
+                    self._log_send(db, "send", r, at=at, client_id=int(client_id), side=side, symbol=symbol,
+                                   con_id=int(con_id), qty=qty, extra={"bracket": ref})
+                db.execute("INSERT INTO bracket_groups (ref, symbol, con_id, qty, stop_price, tp_price, created_at,"
+                           " stop_transmit) VALUES (?,?,?,?,?,?,?,1)", (ref, symbol, int(con_id), str(qty),
+                                                                        str(stop_price), str(tp_price), at.isoformat()))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def bracket_set_price(self, ref: str, leg: str, price: Any) -> None:
+        """The durable price of a child after an accepted price-only modify."""
+        col = {"tp": "tp_price", "stop": "stop_price"}[leg]
+        with self._lock:
+            self._db.execute(f"UPDATE bracket_groups SET {col}=? WHERE ref=?", (str(price), ref))
+
+    def bracket_set_oca(self, ref: str, digest: str) -> None:
+        """Pin the stop's first-seen OCA echo digest (bracket.oca_digest); set once only."""
+        if not (isinstance(digest, str) and digest.startswith("oca:") and len(digest) <= 24):
+            raise ValueError("not an OCA digest")
+        with self._lock:
+            self._db.execute("UPDATE bracket_groups SET oca_seen=? WHERE ref=? AND oca_seen IS NULL", (digest, ref))
+
+    def bracket_set_parent_fill(self, ref: str, rec: dict[str, Any]) -> bool:
+        """Risk (28 Dec): the durable record of a RECEIVED, exactly attributed Filled parent
+        orderStatus (explicit empty whyHeld), written once by the client's status handler
+        only; never from completed orders, executions or a default. True if written."""
+        need = {"perm", "order_id", "client_id", "qty", "con_id", "side", "account_fp", "gen", "inc", "at"}
+        if set(rec) != need or rec["side"] != "BUY":
+            raise ValueError("not a received parent fill record")
+        with self._lock:
+            cur = self._db.execute("UPDATE bracket_groups SET parent_fill=? WHERE ref=? AND parent_fill IS NULL"
+                                   " AND closed_at IS NULL", (json.dumps(rec, sort_keys=True), ref))
+            return cur.rowcount == 1
+
+    def bracket_close(self, ref: str, why: str, *, at: datetime) -> None:
+        with self._lock:
+            self._db.execute("UPDATE bracket_groups SET closed_at=?, closed_why=? WHERE ref=? AND closed_at IS NULL",
+                             (at.isoformat(), str(why)[:200], ref))
+
+    def bracket_groups(self, open_only: bool = True) -> list[dict[str, Any]]:
+        """Each group with its legs' ids from the id map (0 until known)."""
+        from stock_agent.ibkr import bracket
+
+        q = ("SELECT ref, symbol, con_id, qty, stop_price, tp_price, created_at, closed_at, closed_why, oca_seen,"
+             " stop_transmit, parent_fill"
+             " FROM bracket_groups")
+        with self._lock:
+            rows = self._db.execute(q + (" WHERE closed_at IS NULL" if open_only else "") + " ORDER BY created_at, ref"
+                                    ).fetchall()
+            out = []
+            for ref, sym, con, qty, sp, tp, cat, xat, why, oca, stx, pf in rows:
+                ids = {}
+                for leg, r in zip(("parent", "tp", "stop"), bracket.leg_refs(ref)):
+                    got = self._db.execute("SELECT order_id, perm_id FROM orders WHERE client_order_id=?",
+                                           (r,)).fetchone()
+                    ids[leg] = (int(got[0] or 0), int(got[1] or 0)) if got else (0, 0)
+                out.append({"ref": ref, "symbol": sym, "con_id": int(con), "qty": Decimal(qty),
+                            "stop_price": Decimal(sp), "tp_price": Decimal(tp), "created_at": cat, "closed_at": xat,
+                            "closed_why": why, "parent_id": ids["parent"][0], "tp_id": ids["tp"][0],
+                            "stop_id": ids["stop"][0], "parent_perm": ids["parent"][1], "tp_perm": ids["tp"][1],
+                            "stop_perm": ids["stop"][1], "oca_seen": oca or "",
+                            "stop_transmit": None if stx is None else stx == 1,
+                            "parent_fill": _parent_fill(pf)})
+        return out
+
     def consume_probe(self, order: Any, *, lane: str, client_id: int, submitted_at: datetime, qty: float,
                       at: datetime, ticket_rev: int) -> dict[str, Any]:
         """P1-P3: the stage 1 probe, in ONE BEGIN IMMEDIATE (every handle and process on this
@@ -1075,11 +1298,193 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryInten
     def by_perm_id(self, perm_id: int) -> OrderRecord | None:
         return self._row("perm_id", int(perm_id)) if perm_id else None
 
+    # ---------------------------------------------- Stage 2 item 4 (stage2_risk; own tables s2_*)
+
+    def _s2_tx(self, fn: Any, *, audit: bool = False) -> Any:
+        """One BEGIN IMMEDIATE for a Stage 2 read or change. Durability order of a change:
+        the external witness (fsync), then ``.hw``, then COMMIT (stage2_witness). While the
+        witness check holds, a change is refused (Stage2Held; its writes rolled back, the
+        sticky hold kept) except ``audit`` rows (confirm claim / result) under a sticky
+        hold: those commit unstamped (the hold is already permanent)."""
+        from stock_agent.ibkr import stage2_risk, stage2_witness
+        with self._lock:
+            db = self._db
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                stage2_risk.ensure(db)
+                held = stage2_risk.rollback_guard(db)       # sticky: s2_hold row + witness
+                db.execute("SAVEPOINT s2_fn")
+                before = db.total_changes
+                out = fn(db)
+                changed = db.total_changes != before
+                if changed and held is not None and not (audit and stage2_witness.is_sticky(held)):
+                    db.execute("ROLLBACK TO s2_fn")
+                    db.execute("RELEASE s2_fn")
+                    db.execute("COMMIT")                    # keeps only the sticky hold row
+                    raise Stage2Held(held)
+                db.execute("RELEASE s2_fn")
+                if changed and held is None:
+                    stage2_risk.stamp(db)                   # witness FIRST (raises = rolled back)
+                if changed:
+                    self._hw_put_s2(db)                     # then .hw (an audit row under a hold too:
+                db.execute("COMMIT")                        # .hw then flags DB-only restores only)
+            except Stage2Held:
+                raise
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            return out
+
+    def s2_release(self, ref: str, disposition: dict[str, Any], *, at: datetime | None = None) -> bool:
+        """Release a Stage 2 reservation on a definitive, reconciled disposition (else kept)."""
+        from stock_agent.ibkr import stage2_risk
+        return bool(self._s2_tx(lambda db: stage2_risk.release(db, ref, disposition, at=at or datetime.now(UTC))))
+
+    def s2_convert(self, ref: str, *, broker_qty: Any, avg_cost: Any, protected: bool, nothing_working: bool,
+                   at: datetime | None = None) -> bool:
+        """Release a reservation whose fill record is gone, against a fresh broker read
+        (stage2_risk.convert: never below the reserved amount; anything unproven is kept)."""
+        from stock_agent.ibkr import stage2_risk
+        return bool(self._s2_tx(lambda db: stage2_risk.convert(
+            db, ref, broker_qty=broker_qty, avg_cost=avg_cost, protected=protected,
+            nothing_working=nothing_working, at=at or datetime.now(UTC))))
+
+    def s2_reservations(self, *, open_only: bool = True) -> list[dict[str, Any]]:
+        cols = ("ref", "symbol", "con_id", "qty", "cost", "ny_day", "at", "first", "status", "filled_qty",
+                "filled_all_in", "released_at")
+        where = " WHERE released_at IS NULL" if open_only else ""
+        return self._s2_tx(lambda db: [dict(zip(cols, r)) for r in db.execute(
+            f"SELECT {', '.join(cols)} FROM s2_res{where} ORDER BY at, ref")])
+
+    def s2_reservation(self, ref: str) -> dict[str, Any] | None:
+        return next((r for r in self.s2_reservations(open_only=False) if r["ref"] == ref), None)
+
+    def s2_observe(self, **kw: Any) -> dict[str, Any]:
+        from stock_agent.ibkr import stage2_risk
+        return self._s2_tx(lambda db: stage2_risk.observe_tx(db, **kw))
+
+    def s2_send_trip(self, **kw: Any) -> dict[str, Any]:
+        from stock_agent.ibkr import stage2_risk
+        return self._s2_tx(lambda db: stage2_risk.send_trip_tx(db, **kw))
+
+    def s2_latch_reason(self, ny_day: Any) -> str | None:
+        from stock_agent.ibkr import stage2_risk
+        return self._s2_tx(lambda db: stage2_risk._latch_reason(db, ny_day))
+
+    def s2_latch(self, ny_day: Any) -> dict[str, Any] | None:
+        cols = ("session", "baseline", "baseline_at", "threshold", "last_nlv", "last_at", "decline", "tripped_at",
+                "trip_reason")
+        r = self._s2_tx(lambda db: db.execute(f"SELECT {', '.join(cols)} FROM s2_loss WHERE session=?",
+                                              (ny_day.isoformat(),)).fetchone())
+        return None if r is None else dict(zip(cols, r))
+
+    def s2_record_flow(self, amount: Any, *, by: str, at: datetime, note: str = "") -> None:
+        """Audited operator record of an external cash flow (deposit +, withdrawal -) for the
+        loss latch's flow adjustment."""
+        from stock_agent.ibkr import stage2_risk
+        d = stage2_risk._dec(amount)
+        if d is None or d == 0 or not str(by or "").strip() or at.tzinfo is None:
+            raise ValueError("a flow needs a non-zero finite amount, an operator name and an aware time")
+
+        def tx(db: Any) -> None:
+            db.execute("INSERT INTO s2_flows (amount, at, by, note) VALUES (?,?,?,?)",
+                       (str(d), stage2_risk._iso(at), str(by), str(note)))
+            stage2_risk._log(db, "flow", "", at, amount=d, by=by)
+        self._s2_tx(tx)
+
+    def s2_first(self) -> dict[str, Any] | None:
+        r = self._s2_tx(lambda db: db.execute("SELECT ref, cost, at, settled_at FROM s2_first WHERE id=1").fetchone())
+        return None if r is None else dict(zip(("ref", "cost", "at", "settled_at"), r))
+
+    def s2_first_settle(self, ref: str, evidence: dict[str, Any], *, at: datetime,
+                        expect: dict[str, Any] | None = None) -> bool:
+        """Discharge the first-live checkpoint. False (nothing written) on a hard hold or
+        when the reservation no longer matches ``expect`` (status, filled_qty, released_at)."""
+        from stock_agent.ibkr import stage2_risk
+
+        def tx(db: Any) -> bool:
+            if stage2_risk.rollback_guard(db) is not None:
+                return False
+            if expect is not None:
+                row = db.execute("SELECT status, filled_qty, released_at FROM s2_res WHERE ref=?", (ref,)).fetchone()
+                if row is None or dict(zip(("status", "filled_qty", "released_at"), row)) != expect:
+                    return False
+            n = db.execute("UPDATE s2_first SET settled_at=?, evidence=? WHERE id=1 AND ref=? AND settled_at IS NULL",
+                           (stage2_risk._iso(at), json.dumps({k: str(v) for k, v in evidence.items()},
+                                                             sort_keys=True), ref)).rowcount
+            if n:
+                stage2_risk._log(db, "first_settled", ref, at, **evidence)
+            return bool(n)
+        return bool(self._s2_tx(tx))
+
+    def fence_only_buys(self, since: datetime) -> list[tuple[str, str]]:
+        """Stage 2 item 5 (C3): (symbol, fence time) of each BUY fenced at or after ``since``
+        whose ref never reached the id map (a crash between the fence and the intent). An
+        unparseable time counts as recent. Read only; its reservation is never released here."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT symbol, at FROM send_log s WHERE kind='fence' AND side='buy'"
+                " AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.client_order_id = s.client_order_id)"
+                " ORDER BY seq").fetchall()
+        out = []
+        for symbol, at in rows:
+            try:
+                t = datetime.fromisoformat(str(at))
+                recent = (t if t.tzinfo else t.replace(tzinfo=UTC)) >= since
+            except (TypeError, ValueError):
+                recent = True
+            if recent:
+                out.append((str(symbol), str(at)))
+        return out
+
+
+    def s2_first_void(self, ref: str, evidence: dict[str, Any], *, at: datetime) -> bool:
+        """A first entry that ended with nothing filled: the checkpoint carries to the next."""
+        from stock_agent.ibkr import stage2_risk
+
+        def tx(db: Any) -> bool:
+            n = db.execute("DELETE FROM s2_first WHERE id=1 AND ref=? AND settled_at IS NULL", (ref,)).rowcount
+            if n:
+                stage2_risk._log(db, "first_void", ref, at, **evidence)
+            return bool(n)
+        return bool(self._s2_tx(tx))
+
+    def s2_confirm_claim(self, rec: dict[str, Any], *, at: datetime) -> bool:
+        """Claim a first-entry confirm request's nonce durably BEFORE it is evaluated (one
+        evaluation per nonce, crash or not). False = this nonce was already claimed."""
+        from stock_agent.ibkr import stage2_risk
+        def tx(db: Any) -> bool:
+            n = db.execute("INSERT OR IGNORE INTO s2_confirm (nonce, ref, ny_day, by, requested_at, claimed_at)"
+                           " VALUES (?,?,?,?,?,?)", (str(rec["nonce"]), str(rec["ref"]), str(rec["ny_day"]),
+                                                     str(rec["by"]), str(rec["at"]), stage2_risk._iso(at))).rowcount
+            if n:
+                stage2_risk._log(db, "confirm_claim", str(rec["ref"]), at, nonce=rec["nonce"])
+            return bool(n)
+        return bool(self._s2_tx(tx, audit=True))
+
+    def s2_confirm_finish(self, nonce: str, outcome: str, reason: str, *, at: datetime) -> None:
+        from stock_agent.ibkr import stage2_risk
+
+        def tx(db: Any) -> None:
+            db.execute("UPDATE s2_confirm SET outcome=?, reason=?, finished_at=? WHERE nonce=? AND outcome IS NULL",
+                       (outcome, reason, stage2_risk._iso(at), nonce))
+            stage2_risk._log(db, "first_confirm", "", at, nonce=nonce, outcome=outcome, reason=reason)
+        self._s2_tx(tx, audit=True)
+
+    def s2_confirms(self) -> list[dict[str, Any]]:
+        cols = ("nonce", "ref", "ny_day", "by", "requested_at", "claimed_at", "outcome", "reason", "finished_at")
+        rows = self._s2_tx(lambda db: db.execute(f"SELECT {', '.join(cols)} FROM s2_confirm ORDER BY claimed_at")
+                           .fetchall())
+        return [dict(zip(cols, r)) for r in rows]
 
 def make_order_store(config: object) -> SqliteOrderStore:
     """DATA_DIR/ibkr_orders.sqlite3; in memory (so the client stays read-only) without a DATA_DIR."""
     d = getattr(config, "DATA_DIR", None) if config is not None else None
-    return SqliteOrderStore(Path(d) / "ibkr_orders.sqlite3" if d else ":memory:")
+    store = SqliteOrderStore(Path(d) / "ibkr_orders.sqlite3" if d else ":memory:")
+    if config is not None:
+        from stock_agent.ibkr import stage2_witness
+        stage2_witness.attach(store, config)       # IBKR_STAGE2_WITNESS_FILE (outside DATA_DIR)
+    return store
 
 
 __all__ = ["OrderRecord", "SendRefused", "SqliteOrderStore", "make_order_store"]

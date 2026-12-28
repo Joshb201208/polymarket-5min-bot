@@ -237,6 +237,7 @@ class MiniIB:
         self.wrapper = _MiniWrapper(self)
         self.accounts = list(accounts)
         self.fail_connect = fail_connect
+        self.actual_port: int | None = None
         self.connected = False
         self.connect_calls = 0
         self.client_id = 0
@@ -267,6 +268,16 @@ class MiniIB:
         self.readonly = None
         self.account_requests = 0
         self.liquid_hours = ""
+        # brackets (stage 2 item 5): a transmit=False leg is held by the "server" (no permId,
+        # never listed) until a transmit=True leg of the same parent arrives; then every leg
+        # is sent, the children PreSubmitted until a parent fill activates them. The children
+        # echo ocaGroup/ocaType once the stop is sent ("" = the Gateway echoes none). A full
+        # fill of one child cancels its OCA sibling unless oca_cancels is False (the
+        # second-SELL test). Partial-fill OCA reduction is NOT modelled.
+        self.bracket_oca_group: str | None = None     # None = "oca-<parent permId>"
+        self.bracket_oca_type = 3
+        self.oca_cancels = True
+        self._held: set[int] = set()                  # id() of trades held untransmitted
 
     # connection
     async def connectAsync(self, host="127.0.0.1", port=4001, clientId=1, timeout=4, readonly=False, account=""):
@@ -279,6 +290,9 @@ class MiniIB:
         conn.sendMsg(b"API\0\0\0\0\tv100..176")   # ib_async framing: API\0 + len + versions
         if not conn.open:                        # the handshake was not sent: apiStart never comes
             raise TimeoutError("apiStart not received (synthetic)")
+        # ib_async Client.connectAsync records both; ``actual_port`` simulates an endpoint
+        # fallback (the socket on another port than the configured one)
+        self.client.host, self.client.port = host, int(self.actual_port if self.actual_port is not None else port)
         self.readonly = readonly
         if not readonly:                         # ib_async connectAsync startup fetch (ib.py 2057-2063)
             self._order_info("reqOpenOrders")
@@ -384,8 +398,8 @@ class MiniIB:
         # the openOrder reply is collected unfiltered by ib_async; whether IBKR sends an
         # Inactive order in it is UNVERIFIED on a real Gateway (the fake lists it; the W5
         # tests also cover its omission)
-        return [t for t in self._trades if t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit",
-                                                                      "Inactive")]
+        return [t for t in self._trades if id(t) not in self._held
+                and t.orderStatus.status in ("PreSubmitted", "Submitted", "PendingSubmit", "Inactive")]
 
     def _order_info(self, what: str) -> bool:
         """Record an order-information request; True = the read-only Gateway never answers it."""
@@ -467,6 +481,10 @@ class MiniIB:
         existing = [t for t in self._trades if t.order is order]
         if existing:
             t = existing[0]
+            if id(t) in self._held:                   # the same order re-sent: transmit it now
+                if getattr(order, "transmit", True):
+                    self._release(t)
+                return t
             if self.modify_error:
                 t.log.append(LogEntry(self.now, "Cancelled", "synthetic modify refused", self.modify_error))
                 t.orderStatus.status = "Cancelled"  # ib_async's local overwrite
@@ -481,14 +499,54 @@ class MiniIB:
                                                clientId=self.client_id))
         t.log.append(LogEntry(self.now, "PendingSubmit"))
         self._trades.append(t)
+        if not getattr(order, "transmit", True):
+            self._held.add(id(t))                     # held until the transmitting leg
+            return t
+        self._release(t)
+        return t
+
+    def _release(self, t):
+        legs = self._bracket_legs(t)
+        for leg in legs:
+            self._held.discard(id(leg))
+        for leg in legs:
+            if not leg.order.permId:
+                self._ack(leg)
+        if len(legs) > 1:
+            self._echo_oca(legs)
+
+    def _bracket_legs(self, t):
+        """The parent and children of t's bracket (t alone when it is no bracket leg)."""
+        root = int(getattr(t.order, "parentId", 0) or 0) or t.order.orderId
+        legs = [x for x in self._trades if x.order.orderId == root and x.order.clientId == t.order.clientId]
+        legs += [x for x in self._trades if int(getattr(x.order, "parentId", 0) or 0) == root
+                 and x.order.clientId == t.order.clientId]
+        return legs if any(x is t for x in legs) else [t]
+
+    def _echo_oca(self, legs):
+        parent = legs[0]
+        group = self.bracket_oca_group
+        if group is None:
+            group = f"oca-{parent.order.permId}"
+        for leg in legs[1:]:
+            if group:
+                leg.order.ocaGroup = group
+                leg.order.ocaType = self.bracket_oca_type
+
+    def _children(self, t):
+        return [x for x in self._trades if int(getattr(x.order, "parentId", 0) or 0) == t.order.orderId
+                and t.order.orderId and x.order.clientId == t.order.clientId]
+
+    def _ack(self, t):
+        order = t.order
+        child = bool(int(getattr(order, "parentId", 0) or 0))
         if self.reject_code:
             t.log.append(LogEntry(self.now, "Cancelled", "synthetic reject", self.reject_code))
             t.orderStatus.status = "Cancelled"
         elif self.ack:
             order.permId = t.orderStatus.permId = self.next_perm
             self.next_perm += 1
-            self.status(t, self.ack)
-        return t
+            self.status(t, "PreSubmitted" if child else self.ack)
 
     def cancelOrder(self, order, manualCancelOrderTime=""):
         self.cancelled.append(order.orderId)
@@ -509,5 +567,15 @@ class MiniIB:
         self.executions.append(f)
         if trade.orderStatus.remaining <= 0:
             self.status(trade, "Filled")
+        for child in self._children(trade):            # a parent fill activates the children
+            if child.orderStatus.status == "PreSubmitted":
+                self.status(child, "Submitted")
+        parent_id = int(getattr(trade.order, "parentId", 0) or 0)
+        if parent_id and self.oca_cancels and trade.orderStatus.remaining <= 0:
+            for sib in self._trades:
+                if (sib is not trade and int(getattr(sib.order, "parentId", 0) or 0) == parent_id
+                        and sib.order.clientId == trade.order.clientId
+                        and sib.orderStatus.status in ("PreSubmitted", "Submitted")):
+                    self.status(sib, "Cancelled")
         self.execDetailsEvent.emit(trade, f)
         return f

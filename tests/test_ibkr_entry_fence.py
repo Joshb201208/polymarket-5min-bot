@@ -32,6 +32,12 @@ AT = datetime(2026, 12, 3, 15, tzinfo=timezone.utc)
 DAY1, DAY2, DAY3 = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)
 
 
+@pytest.fixture
+def admitted_test_entry(monkeypatch):
+    """Supply item 6's admission result to isolated F6 tests with synthetic stores."""
+    monkeypatch.setattr("stock_agent.ibkr.client.broker_hold_reason", lambda *_: None)
+
+
 def _production_defaults(monkeypatch):
     """Undo the test-suite defaults (conftest): a fresh DB is durable stage 1."""
     monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 2))
@@ -533,7 +539,7 @@ def test_m8_a_broker_confirmed_cancel_with_zero_fill_releases_after_a_fresh_posi
 # ================================================================== M7: no modify below stage 3
 
 @pytest.mark.parametrize("stage", [1, 2])
-def test_m7_risk_3_a_buy_replace_is_refused_below_stage_3(stage):
+def test_m7_risk_3_a_buy_replace_is_refused_below_stage_3(stage, admitted_test_entry):
     """Risk 3: BUY 1 replaced to 29 freed its R2 reservation by the open-order ref."""
     async def go():
         ib, c = await _client(stage=2, lot=0)
@@ -613,7 +619,7 @@ def test_m9_an_unresolved_option_intent_blocks_stage_1_2_entries_and_the_downgra
     run(go())
 
 
-def test_m9_risk_2b_a_stock_buy_replace_after_an_option_position_is_refused():
+def test_m9_risk_2b_a_stock_buy_replace_after_an_option_position_is_refused(admitted_test_entry):
     async def go():
         ib, c = await _client(stage=2, lot=0)
         o = await c.submit_order(req(qty=10, limit_price=20.0, client_order_id="sa-stk-10"))
@@ -719,7 +725,7 @@ def test_m5_an_option_position_on_the_account_blocks_stock_entries_below_stage_3
 
 # ================================================================== F6: stage 2 via the client
 
-def test_f6_stage_2_refuses_an_order_over_1500_all_in_and_sends_one_under():
+def test_f6_stage_2_refuses_an_order_over_1500_all_in_and_sends_one_under(admitted_test_entry):
     async def go():
         ib, c = await _client(stage=2)
         with pytest.raises(BrokerError, match="per-order cap of 1500"):
@@ -774,19 +780,19 @@ def test_f6_stage_2_day_cap_resets_only_on_a_forward_ny_day(tmp_path):
     assert st["day"] == DAY3.isoformat() and st["day_usd"] == D(1000) and st["cum_usd"] == D(4000)
 
 
-def test_f6_cumulative_cap_never_replenishes_until_an_operator_stage_action(tmp_path):
+def test_f6_stage_2_records_the_cumulative_but_the_daily_cap_replaces_it(tmp_path):
+    """Risk ruling 133b1567: the lifetime USD 6,000 cap is replaced at stage 2 by the daily
+    cap; the cumulative counter is still recorded for audit."""
     path = tmp_path / "f.sqlite3"
     s = _store(tmp_path, stage=2)
-    for i, day in enumerate((DAY1, DAY1, DAY2, DAY2)):
-        s.fence_debit(_fo(f"sa-c-{i}", cost=1500, day=day), at=AT)    # 6000: the cap
-    s2 = SqliteOrderStore(path)                                      # restart; fills/cancels refund nothing
-    with pytest.raises(FenceRefused, match="cumulative"):
-        s2.fence_debit(_fo("sa-c-x", cost=1, day=DAY3), at=AT)
-    s2.fence_operator(by="operator", at=AT, cumulative_cap=D(9000))
-    s2.fence_debit(_fo("sa-c-4", cost=1500, day=DAY3), at=AT)
-    assert SqliteOrderStore(path).fence_state()["cum_usd"] == D(7500)
-    rows = s2._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
-    assert rows.count(("operator operator",)) == 2 and len(rows) == 7
+    for i, day in enumerate((DAY1, DAY1, DAY2, DAY2, DAY3)):
+        s.fence_debit(_fo(f"sa-c-{i}", cost=1250, day=day), at=AT)    # 6250 > the 6000 cumulative cap
+    assert SqliteOrderStore(path).fence_state()["cum_usd"] == D(6250)
+    s.fence_debit(_fo("sa-c-5", cost=1250, day=DAY3), at=AT)          # DAY3: 2500 of min(3000, 5000)
+    with pytest.raises(FenceRefused, match="day cap"):
+        s.fence_debit(_fo("sa-c-6", cost=1250, day=DAY3), at=AT)
+    rows = s._db.execute("SELECT client_order_id FROM entry_fence_log").fetchall()
+    assert rows.count(("operator operator",)) == 1 and len(rows) == 7
 
 
 @pytest.mark.parametrize("order,why", [
@@ -875,7 +881,7 @@ def test_s2_a_locked_id_map_write_is_a_broker_refusal_not_a_raw_sqlite_error(tmp
     assert run(go()).placed == []
 
 
-def test_s2_a_locked_id_write_after_the_send_reports_the_order_not_an_error(tmp_path):
+def test_s2_a_locked_id_write_after_the_send_reports_the_order_not_an_error(tmp_path, admitted_test_entry):
     async def go():
         ib, c = await _client(tmp_path, stage=2)
 
@@ -1048,7 +1054,9 @@ def test_t2_restoring_an_older_orders_db_forces_stage_1_and_never_rearms_the_pro
             await c2.submit_order(req(qty=1, limit_price=30.0, client_order_id=ref))
         assert not (await _send(c2, _pq(ib2)))["sent"]          # N4b: the used probe is kept
         monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
-        with pytest.raises(ValueError, match="not available in this release"):   # stage 1 only
+        # Stage 2 fast path (STAGE_CAP 2): still never stage 2 from here, the lost probe
+        # identity stays an unresolved intent
+        with pytest.raises(BrokerError, match="unresolved entry intents"):
             await c2.entry_stage_action(by="operator", set_stage=2)
         # risk on 335cbf1 (1): the probe was consumed (no refund): every write stays held after
         # the clear, exits and own cancels too, for the staffed broker route

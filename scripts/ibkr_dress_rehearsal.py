@@ -399,7 +399,13 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
         await asyncio.wait_for(c.refresh_clear_summary(), timeout=args.timeout)
     except Exception as e:  # noqa: BLE001
         return fail(f"the account summary could not be re-read ({type(e).__name__})")
-    bind = {**c.bootstrap_binding(), "data_dir": os.path.realpath(str(real))}
+    from stock_agent.ibkr import mode_pin
+
+    # Security 218be1e2 s.2(3): the clear binds the mode the BOT will run in (this process is
+    # forced read-only), fixed by the pinned account + endpoint + regime; neither = unknown
+    bind = {**c.bootstrap_binding(), "data_dir": os.path.realpath(str(real)),
+            "allow_live": mode_pin.intended_allow_live(account=settings.account, host=settings.host,
+                                                       port=settings.port, regime=settings.expected_regime)}
     if any(v is None for v in bind.values()):
         return fail("the account pin, endpoint or build is unknown")
     try:

@@ -202,7 +202,7 @@ class IbkrBehaviour:
     # "false" while IB's servers reset. TradingType-S is the securities-segment account type;
     # the exact value IBSG sends is a first-contact check (ASSUMPTIONS FK-15).
     account_ready: str = "true"
-    trading_type: str = "REGT"
+    trading_type: str = "CASH"       # Security 218be1e2: the live account is cash-only
     # LookAheadNextChange: "auto" = "0" while nothing is margined (a flat account has no
     # pending change; TWS sends 0) else the epoch second of the next 20:00 ET; any other str is
     # sent verbatim; None omits the row.
@@ -1447,6 +1447,7 @@ class FakeIbkr:
             raise ConnectionError("API connection failed: clientId already in use")
         self.client_id, self.readonly, self._connected = clientId, readonly, True
         gw.clients.append(self)
+        self.client.host, self.client.port = host, int(port)   # ib_async Client.connectAsync records both
         self._next_id = max(gw.max_order_id[clientId] + 1, 1)  # nextValidId
         for code, msg in CONNECT_NOTICES:
             self._deliver("error", -1, code, msg, None)

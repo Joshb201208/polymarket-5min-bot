@@ -143,33 +143,68 @@ def test_forbidden_ibkr_credentials_in_env_or_dotenv_fail_closed(
 def test_ibkr_settings_write_gate_reason_enforces_pin_live_and_read_only() -> None:
     live_acct = "U0000001"
     paper_acct = "DU0000001"
+    paper_marker = "/run/ibkr-paper-health/mode"
+    live = dict(allow_live=True, expected_regime="cash")
+    paper = dict(allow_live=False, port=4002, expected_regime="cash", gateway_mode_file=paper_marker)
 
-    assert IbkrSettings(account="", allow_live=True).write_gate_reason(
+    assert IbkrSettings(account="", **live).write_gate_reason(
         managed_accounts=[live_acct]
     ) == "IBKR_ACCOUNT is not pinned"
-    assert IbkrSettings(account="U0000002", allow_live=True).write_gate_reason(
+    assert IbkrSettings(account="U0000002", **live).write_gate_reason(
         managed_accounts=[live_acct]
     ) == "IBKR_ACCOUNT does not match the gateway's account"
-    assert IbkrSettings(account=live_acct, allow_live=False).write_gate_reason(
+    assert IbkrSettings(account=live_acct, allow_live=False, expected_regime="cash").write_gate_reason(
         managed_accounts=[live_acct]
     ) == "live account and IBKR_ALLOW_LIVE is not true"
-    assert IbkrSettings(account=live_acct, allow_live=True, read_only=True).write_gate_reason(
+    assert IbkrSettings(account=live_acct, read_only=True, **live).write_gate_reason(
         managed_accounts=[live_acct]
     ) == "IBKR_READ_ONLY is true"
 
     # Multi-account allowed when pinned account is in managedAccounts() (INTERFACES §10b)
     assert (
-        IbkrSettings(account=live_acct, allow_live=True).write_gate_reason(
+        IbkrSettings(account=live_acct, **live).write_gate_reason(
             managed_accounts=[live_acct, "U0000009"]
         )
         is None
     )
-    assert (
-        IbkrSettings(account=paper_acct, allow_live=False).write_gate_reason(
-            managed_accounts=[paper_acct]
-        )
-        is None
-    )
+    # paper gate G2 + Security 218be1e2 symmetric tuple: paper = DU on 127.0.0.1:4002 with
+    # regime cash or regt and the paper marker; live = U on 127.0.0.1:4001 with regime cash
+    assert IbkrSettings(account=paper_acct, **paper).write_gate_reason(managed_accounts=[paper_acct]) is None
+    assert IbkrSettings(account=paper_acct, **dict(paper, expected_regime="regt")).write_gate_reason(
+        managed_accounts=[paper_acct]) is None
+    assert IbkrSettings(account=paper_acct, **dict(paper, port=4001)).write_gate_reason(
+        managed_accounts=[paper_acct]
+    ) == "paper mode (IBKR_ALLOW_LIVE false) needs 127.0.0.1 and IBKR_PORT 4002"
+    assert IbkrSettings(account=paper_acct, **dict(paper, expected_regime="portfolio")).write_gate_reason(
+        managed_accounts=[paper_acct]
+    ) == "paper mode needs IBKR_EXPECTED_REGIME exactly cash or regt"
+    assert IbkrSettings(account=paper_acct, **dict(paper, gateway_mode_file="/run/ibkr-gateway-health/mode")
+                        ).write_gate_reason(managed_accounts=[paper_acct]
+    ) == "paper mode needs the paper gateway health marker path"
+    assert IbkrSettings(account=paper_acct, allow_live=True, port=4002, expected_regime="cash").write_gate_reason(
+        managed_accounts=[paper_acct]
+    ) == "paper account and IBKR_ALLOW_LIVE is true (live mode refuses a paper identity)"
+    assert IbkrSettings(account=live_acct, port=4002, **live).write_gate_reason(
+        managed_accounts=[live_acct]
+    ) == "live mode (IBKR_ALLOW_LIVE true) needs 127.0.0.1 and IBKR_PORT 4001"
+    assert IbkrSettings(account=live_acct, allow_live=True, expected_regime="regt").write_gate_reason(
+        managed_accounts=[live_acct]
+    ) == "live mode needs IBKR_EXPECTED_REGIME cash"
+    assert IbkrSettings(account=live_acct, gateway_mode_file=paper_marker, **live).write_gate_reason(
+        managed_accounts=[live_acct]
+    ) == "live mode refuses the paper gateway health marker"
+    assert IbkrSettings(account=live_acct, allow_live=False, port=4002, expected_regime="cash").write_gate_reason(
+        managed_accounts=[live_acct]
+    ) == "live account and IBKR_ALLOW_LIVE is not true"
+    assert IbkrSettings(account="DU0000002", **paper).write_gate_reason(
+        managed_accounts=[paper_acct]
+    ) == "IBKR_ACCOUNT does not match the gateway's account"
+    # unknown mode: an unrecognised IBKR_ALLOW_LIVE is neither live nor paper
+    odd = IbkrSettings.from_config(None, {"IBKR_ALLOW_LIVE": "maybe", "IBKR_ACCOUNT": live_acct,
+                                          "IBKR_EXPECTED_REGIME": "cash"})
+    assert odd.allow_live is None
+    assert odd.write_gate_reason(managed_accounts=[live_acct]) == (
+        "IBKR_ALLOW_LIVE is not a strict true/false (unknown mode)")
 
 
 def test_redaction_scrubs_ibkr_accounts_and_logins_without_corrupting_occ_or_hex() -> None:

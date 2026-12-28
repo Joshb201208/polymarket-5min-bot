@@ -718,11 +718,13 @@ def test_sec_the_rollback_reason_lists_fields_never_dollar_values(tmp_path):
     assert "1234" not in why and "0.00" not in why
 
 
-def test_sec_permit_and_sma_refusals_carry_no_account_amounts():
+def test_sec_permit_and_sma_refusals_carry_no_account_amounts(monkeypatch):
     from tests.test_ibkr_entry_permit import _connected, _regt_rows
+    from tests.test_ibkr_equity import paper_marker
+    paper_marker(monkeypatch)           # Security 218be1e2: Reg T runs only in paper mode
 
     async def go():
-        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt")
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt", paper=True)
         await c.get_account()
         with pytest.raises(BrokerError) as e:
             await c.submit_order(req(qty=10, limit_price=50.0, client_order_id="sa-sec-1"))
@@ -832,12 +834,14 @@ def test_p4_a_foreign_sell_blocking_the_exit_is_paged_without_broker_ids(tmp_pat
     run(go())
 
 
-def test_p2_account_money_never_reaches_a_page_or_refusal():
+def test_p2_account_money_never_reaches_a_page_or_refusal(monkeypatch):
     """One class test over the four account-money refusals: no decimal figure, no balance."""
     from tests.test_ibkr_entry_permit import _connected, _regt_rows
+    from tests.test_ibkr_equity import paper_marker
+    paper_marker(monkeypatch)           # Security 218be1e2: Reg T runs only in paper mode
 
     async def go():
-        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300.55")), regime="regt")
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300.55")), regime="regt", paper=True)
         seen = _alerts(c)
         await c.get_account()
         texts = []

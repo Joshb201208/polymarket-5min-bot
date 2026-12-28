@@ -22,8 +22,7 @@ runner adds no SQL, no new behaviour and no bypass:
   needs a fresh reconciled read. The runner refuses every order write on that connection
   (placeOrder, cancelOrder, global cancel, exercise, what-if, at both the IB and the
   socket-client level). If the resync wants to cancel an Inactive own SELL, the cancel is
-  refused and logged, and the sell stays blocked (fail closed). `set-stage 2` is refused before any config,
-lock, client or alert work (see Stage 2 below). Cancel it at IBKR first,
+  refused and logged, and the sell stays blocked (fail closed). Cancel it at IBKR first,
   as the operator actions doc says.
 
 Exclusivity: the runner takes the bot's own DATA_DIR/agent.lock (see
@@ -48,11 +47,15 @@ the bot left queued, stay in the outbox for the bot. The adapter's own session a
 (for example a refused resolve_sell) are queued in the same outbox. The probe order itself is never sent from
 here: the running bot sends it, with its normal fill alert and stop placement.
 
-Stage 2 (risk R1, 3 Dec 2026): the runner does not raise the stage to 2. Its proof must be
-one atomic adapter stage action: every broker check under the write lock, with the proof
-epoch validated just before a synchronous commit, and never a write-then-revert. That
-action does not exist yet (adapter owner: broker execution), so `set-stage 2` is refused
-here (exit 1) and changes nothing. `set-stage 1` (lowering) is the audited adapter action.
+Stage 2 fast path (lead + Risk ruling 133b1567, 28 Dec 2026; probe waived): `set-envelope
+--step N --regime R` (offline) stores Risk's Stage 2 caps for ramp step N, optionally lower,
+never looser, bound to this config's mode (IBKR_ALLOW_LIVE), the explicit regime R (must be
+IBKR_EXPECTED_REGIME; live cash only, paper cash or regt), the mode's port, the keyed account
+fingerprint (IBKR_STAGE2_ENVELOPE_KEY_FILE) and the orders DB's epoch, and prints the before
+and after sha256 digests and the read-back envelope. Steps are never applied automatically. `set-stage 2` then needs a CLEAN write interlock and a valid
+stored envelope; it is the same audited adapter stage action as `set-stage 1` (one
+transaction under the write lock, after its fresh broker reads: no working own BUY, no
+unresolved intent, no options).
 
 hold-all-writes (risk pre-ruling on the 4 Dec design): the ONE verb that runs while the bot
 holds agent.lock. Offline (no client, no connect, no SQLite): under the shared write mutex
@@ -67,7 +70,12 @@ failure or a readback mismatch.
 
 Exit codes: 0 done, 1 refused by the adapter (nothing changed), 2 usage,
 3 precondition (lock held, wrong broker, no orders DB, no pinned account), 4 hold-all-writes
-not verified (unsafe).
+not verified (unsafe), or lock-entries / release-entries not verified (treat entries as locked).
+
+lock-entries / release-entries (Stage 2 item 8) set and release the durable operator entry
+lock (stock_agent/ibkr/entry_lock.py). Both run while the bot runs, without agent.lock. The
+lock stops new entries only; exits, stop changes and monitoring keep working. Only
+release-entries removes it, after an audit line is fsynced to <orders db>.entry-lock.log.
 """
 
 from __future__ import annotations
@@ -93,8 +101,10 @@ LOCK_FILE = "agent.lock"
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
 INIT_REFUSES = (ORDER_DB, ORDER_DB + ".hw", ORDER_DB + ".latch-wal", ORDER_DB + ".write-interlock",
-                ORDER_DB + ".entry-freeze", "ibkr_fills.sqlite3")
-OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-entry-freeze")
+                ORDER_DB + ".entry-freeze", ORDER_DB + ".entry-lock",
+                ORDER_DB + ".entry-lock.log", "ibkr_fills.sqlite3")
+OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-entry-freeze",
+           "set-envelope")
 # lead R-G3 / risk T1 (B11): the verbs that connect under agent.lock; ONLY these own the incident
 # page store, install the session alert hook and run the scoped incident drain + seal
 CONNECTING = ("set-stage", "resolve-sell", "clear-rollback")
@@ -109,10 +119,6 @@ class WriteRefused(RuntimeError):
 
 class Precondition(Exception):
     pass
-
-
-class Stage2Refused(RuntimeError):
-    """Risk's stage 2 evidence is missing or could not be checked."""
 
 
 def _refuse(name: str) -> Callable[..., Any]:
@@ -223,9 +229,25 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("init-orders-db", help="write a HELD (bootstrap_unproven) write interlock, then create the empty orders DB, on a new "
                    "empty IBKR data dir (offline; refused if any IBKR state file exists)")
     sub.add_parser("status", help="read the durable stage, ticket, budget and blockers (offline)")
+    sub.add_parser("provision-stage2-witness", help="create the Stage 2 rollback witness (IBKR_STAGE2_WITNESS_FILE, "
+                   "outside DATA_DIR) for a fresh epoch: bot stopped, no Stage 2 rows, no witness yet (offline; "
+                   "never replaces one; there is no clear)")
     h = sub.add_parser("hold-all-writes", help="hold every bot write now, while the bot runs (offline; no clear "
                        "in this release; exit 0 = held and verified, 4 = UNSAFE)")
     h.add_argument("--reason", required=True, help="why (kept in the record and the alert)")
+    for name, what in (("lock-entries", "lock NEW ENTRIES now, durably, while the bot runs; exits, stop changes "
+                                        "and monitoring keep working (offline; released only by release-entries)"),
+                       ("release-entries", "the audited release of the entry lock (offline; runs while the bot runs)")):
+        e = sub.add_parser(name, help=what)
+        e.add_argument("--reason", required=True, help="why (kept in the audit log)")
+    c = sub.add_parser("confirm-first-entry", help="REQUEST the audited discharge of the Stage 2 first-entry "
+                       "checkpoint, while the bot runs (offline, no broker; exit 0 = REQUEST recorded, NOT "
+                       "discharged; read the outcome with first-entry-status)")
+    c.add_argument("--ref", required=True, help="the first entry's client order id (exact)")
+    c.add_argument("--ny-day", required=True, help="today's New York day, YYYY-MM-DD (the request is valid "
+                   "30 minutes or until today's close, whichever is first)")
+    sub.add_parser("first-entry-status", help="read-only: the pending first-entry confirm request and the bot's "
+                   "latest result (runs while the bot runs; exit 0 = read)")
     a = sub.add_parser("approve-probe", help="store the stage 1 one-share probe ticket (offline)")
     a.add_argument("--symbol", required=True)
     a.add_argument("--con-id", required=True, help="the qualified IBKR conId the ticket pins")
@@ -240,8 +262,17 @@ def _parser() -> argparse.ArgumentParser:
                    "resubmission is OFF (checked by the operator in the Gateway; offline; required before the probe)")
     sub.add_parser("revoke-probe", help="revoke an unused probe ticket (offline)")
     sub.add_parser("reset-cumulative", help="reset the cumulative budget, after clear-rollback (offline)")
-    s = sub.add_parser("set-stage", help="lower the durable entry stage to 1 (connects; reads only); 2 is refused")
+    s = sub.add_parser("set-stage", help="set the durable entry stage to 1 or 2 (connects; reads only; 2 needs a "
+                       "CLEAN write interlock and a stored Stage 2 envelope)")
     s.add_argument("stage", type=int, choices=(1, 2))
+    v = sub.add_parser("set-envelope", help="store Risk's Stage 2 caps for a ramp step, optionally lower (offline)")
+    v.add_argument("--step", required=True, type=int, choices=(1, 2, 3))
+    v.add_argument("--regime", required=True, choices=("cash", "regt"),
+                   help="the account regime this envelope pins: must equal IBKR_EXPECTED_REGIME (live: cash only; "
+                        "paper: cash or regt). Never adopted from the broker")
+    for flag in ("max-order-usd", "max-day-usd", "max-gross-pct", "max-gross-usd", "max-symbols", "loss-pct",
+                 "loss-usd", "first-entry-usd", "exit-margin-pct"):
+        v.add_argument(f"--{flag}", default=None, help="lower than the step's value (never looser)")
     r = sub.add_parser("resolve-sell", help="release a blocked own SELL on broker proof (connects; reads only)")
     r.add_argument("client_order_id")
     sub.add_parser("clear-rollback", help="clear the orders DB rollback lock (connects; reads only)")
@@ -249,6 +280,33 @@ def _parser() -> argparse.ArgumentParser:
                        "broker proof)")
     f.add_argument("--proof", required=True, help="what was reconciled (kept in the alert)")
     return p
+
+
+def _bound_envelope(client: Any, env: Any, regime: str) -> Any:
+    """Risk addendum 78a2c069 items 1-2 / Security dca98859: bind the envelope to this
+    config's mode, the operator's explicit regime (equal to IBKR_EXPECTED_REGIME; no broker
+    adoption), the mode's endpoint port, the keyed account fingerprint and this orders DB's
+    epoch. Raises ValueError (fixed text)."""
+    import os
+
+    from stock_agent.ibkr import mode_pin
+    from stock_agent.ibkr import stage2_envelope as s2e
+    from stock_agent.ibkr import write_interlock as wil
+
+    s = client.settings
+    mode = mode_pin.mode_of(getattr(s, "allow_live", None))
+    if mode is None:
+        raise ValueError("IBKR_ALLOW_LIVE is not a strict true/false (unknown mode)")
+    if regime != getattr(s, "expected_regime", None):
+        raise ValueError("--regime is not the pinned IBKR_EXPECTED_REGIME")
+    epoch = client.orders.get_state(wil.EPOCH_KEY)
+    if not epoch:
+        raise ValueError("the orders DB has no bootstrap epoch")
+    lock = wil.interlock_path(client.orders)
+    data_dir = os.path.realpath(str(lock.parent)) if lock is not None else None
+    fp = mode_pin.expected_fp(s, data_dir)
+    return s2e.bind(env, account_mode=mode, account_regime=regime, endpoint_port=s.port, account_fp=fp,
+                    epoch_id=epoch)
 
 
 def _ticket(args: argparse.Namespace, account: str) -> dict[str, Any]:
@@ -376,10 +434,33 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
         return 0, await client.entry_stage_action(by=by, revoke_probe=True)
     if args.action == "reset-cumulative":
         return 0, await client.entry_stage_action(by=by, reset_cumulative=True)
+    if args.action == "set-envelope":
+        from stock_agent.ibkr import stage2_envelope as s2e
+
+        lower = {k: getattr(args, k) for k in ("max_order_usd", "max_day_usd", "max_gross_pct", "max_gross_usd",
+                                              "max_symbols", "loss_pct", "loss_usd", "first_entry_usd",
+                                              "exit_margin_pct")}
+        try:
+            env = s2e.to_dict(_bound_envelope(client, s2e.for_step(args.step, **lower), args.regime))
+        except ValueError as e:
+            raise Precondition(f"set-envelope refused: {e}; nothing changed") from None
+        before = s2e.digest(client.orders.fence_state().get("envelope"))
+        await client.entry_stage_action(by=by, envelope=env)
+        back = client.orders.fence_state().get("envelope")      # read-back from the durable row
+        if back != env:
+            raise Precondition("set-envelope: the read-back envelope differs from the one written")
+        return 0, {"envelope": back, "before_sha256": before, "after_sha256": s2e.digest(back)}
     if args.action == "set-stage":
         if args.stage == 2:
-            raise Stage2Refused(STAGE_2_REFUSAL)
-        return 0, await client.entry_stage_action(by=by, set_stage=1)
+            from stock_agent.ibkr import write_interlock as wil
+
+            path = wil.interlock_path(client.orders)
+            state, why = wil.read_state(path) if path is not None else (None, "no persistent orders DB")
+            rec = wil.read_record(path)[0] if path is not None else None
+            if state != wil.CLEAN or why is not None or rec is None or rec.get("proof_started") is not None:
+                raise Precondition(f"set-stage 2 refused: the write interlock is {state or 'held'} ({why}); "
+                                   "nothing changed")
+        return 0, await client.entry_stage_action(by=by, set_stage=args.stage)
     if args.action == "resolve-sell":
         ok = await client.resolve_sell(args.client_order_id, by=by)
         return (0 if ok else 1), {"client_order_id": args.client_order_id, "proven": ok}
@@ -388,10 +469,6 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
     if args.action == "clear-entry-freeze":
         return 0, client.clear_entry_freeze(by=by, proof=args.proof)
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
-
-
-STAGE_2_REFUSAL = ("stage 2 is not set by this runner: risk R1 needs one atomic adapter stage-2 proof "
-                   "action (not yet available); nothing changed")
 
 
 def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
@@ -411,6 +488,13 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
         return f"cumulative entry budget reset (cumulative now {st.get('cum_usd')} USD)"
     if action == "set-stage":
         return f"durable entry stage set to {st.get('stage')} (an unused probe ticket is revoked)"
+    if action == "set-envelope":
+        e = st.get("envelope") or {}
+        return (f"Stage 2 envelope set to step {e.get('step')}: {e.get('max_order_usd')} USD per order, "
+                f"{e.get('max_day_usd')} USD per day, gross <= {e.get('max_gross_pct')} x equity and "
+                f"{e.get('max_gross_usd')} USD, {e.get('max_symbols')} symbols, loss latch {e.get('loss_pct')} / "
+                f"{e.get('loss_usd')} USD, first entry {e.get('first_entry_usd')} USD "
+                f"(sha256 {st.get('before_sha256')} -> {st.get('after_sha256')})")
     if action == "resolve-sell":
         return f"own SELL {args.client_order_id} released on broker proof"
     if action == "clear-rollback":
@@ -458,9 +542,6 @@ def main(argv: list[str] | None = None, *, config: Any = None,
     if not by:
         print(json.dumps({"ok": False, "error": "--by needs an operator name"}), file=out)
         return 2
-    if args.action == "set-stage" and args.stage == 2:     # before config, lock, client or alerts
-        print(json.dumps({"ok": False, "action": "set-stage", "error": STAGE_2_REFUSAL}), file=out)
-        return 1
     try:
         config = config if config is not None else _load_config()
         from stock_agent.broker_factory import broker_name
@@ -470,6 +551,10 @@ def main(argv: list[str] | None = None, *, config: Any = None,
         data = Path(config.DATA_DIR)
         if args.action == "hold-all-writes":       # never agent.lock: it holds a RUNNING bot
             return _hold_all_writes(data, by, str(args.reason or ""), config, alert_factory or _build_alerts, out)
+        if args.action in ("lock-entries", "release-entries"):    # Stage 2 item 8: never agent.lock
+            return _entry_lock_verb(args.action, data, by, str(args.reason or ""), config, out)
+        if args.action in ("confirm-first-entry", "first-entry-status"):     # item 4 d: never agent.lock
+            return _first_confirm_verb(args, data, by, config, out)
         if args.action == "init-orders-db":
             if found := [n for n in INIT_REFUSES if (data / n).exists()]:
                 raise Precondition(f"init-orders-db is for a new empty data dir only; found {', '.join(found)}")
@@ -487,6 +572,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
             return 3
         if args.action == "init-orders-db":
             return _init_locked(data, by, config, alert_factory or _build_alerts, out)
+        if args.action == "provision-stage2-witness":
+            return _provision_witness_locked(data, by, config, out)
         if args.action == "status":
             try:
                 settings = (settings_factory or _build_settings)(config)
@@ -550,6 +637,104 @@ def _init_locked(data: Path, by: str, config: Any, alert_factory: Callable[[Any]
         print(json.dumps(red.value({"ok": True, "action": "init-orders-db", "alert": line,
                                     "result": {"stage": state.get("stage"), "ticket": state.get("ticket"),
                                                "write_interlock": wil.BOOTSTRAP}}), sort_keys=True), file=out)
+        return 0
+
+
+def _provision_witness_locked(data: Path, by: str, config: Any, out: Any) -> int:
+    """Under agent.lock (the bot is stopped): create the Stage 2 rollback witness for a
+    genuinely fresh epoch (stage2_witness.provision: exclusive link, refuses an existing
+    witness, any Stage 2 row or hold, no epoch, no well-formed envelope account fingerprint
+    (set-envelope first; no key and no raw account here), a path inside DATA_DIR
+    or the checkout). Exit 0 = created and read back; 4 = refused; 1 = failed."""
+    from datetime import datetime, timezone
+
+    from stock_agent.ibkr import stage2_witness
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    cfg = stage2_witness.from_config(config)
+    store = SqliteOrderStore(data / ORDER_DB)
+    try:
+        def put_salt(salt: str) -> None:
+            store.put_state(stage2_witness.SALT_KEY, salt, at=datetime.now(timezone.utc))
+        got = stage2_witness.provision(store._db, cfg, by=by, put_salt=put_salt)
+    except stage2_witness.WitnessError as e:
+        print(json.dumps({"ok": False, "action": "provision-stage2-witness", "error": str(e)}), file=out)
+        return 4
+    except Exception as e:  # noqa: BLE001 - fixed category only (no path, digest or account)
+        print(json.dumps({"ok": False, "action": "provision-stage2-witness", "error": type(e).__name__}), file=out)
+        return 1
+    finally:
+        store.close()
+    print(json.dumps({"ok": True, "action": "provision-stage2-witness", "provisioned_at": got["provisioned_at"]},
+                     sort_keys=True), file=out)
+    return 0
+
+
+def _entry_lock_verb(action: str, data: Path, by: str, reason: str, config: Any, out: Any) -> int:
+    """Stage 2 item 8: set or release the durable operator entry lock (entry_lock). Exit 0
+    only after the readback agrees; 2 usage; 4 = not verified (treat entries as locked)."""
+    from stock_agent.ibkr import entry_lock
+
+    with _Scrubbing(Redactor(config=config)) as red:
+        if not reason.strip():
+            print(json.dumps({"ok": False, "action": action, "error": "--reason is required"}), file=out)
+            return 2
+        if not (data / ORDER_DB).is_file():
+            print(json.dumps({"ok": False, "action": action, "error": f"no {ORDER_DB} in DATA_DIR"}), file=out)
+            return 3
+        path = entry_lock.path_for_db(data / ORDER_DB)
+        try:
+            fn = entry_lock.lock if action == "lock-entries" else entry_lock.release
+            got = fn(path, by=red.text(by), reason_text=red.text(reason))
+        except Exception as e:  # noqa: BLE001 - not verified
+            print(json.dumps(red.value({"ok": False, "action": action, "unsafe": True,
+                                        "error": f"{type(e).__name__}: not verified"})), file=out)
+            return 4
+        print(json.dumps(red.value({"ok": True, "action": action, "result": got})), file=out)
+        return 0
+
+
+def _first_confirm_verb(args: Any, data: Path, by: str, config: Any, out: Any) -> int:
+    """Stage 2 item 4 d (lead ruling 28 Dec, option B): write the first-entry confirm REQUEST
+    the running bot evaluates with its own broker read, or read the request and result. No
+    client, no connect, no agent.lock, no SQLite. Exit 0 = recorded (NOT discharged) / read;
+    1 = an unexpired request is already pending (nothing changed); 2 = usage (bad ref or
+    day, no session left); 3 = no orders DB; 4 = not verified (assume nothing recorded)."""
+    from datetime import date
+
+    from stock_agent.ibkr import first_confirm
+
+    action = args.action
+    with _Scrubbing(Redactor(config=config)) as red:
+        if not (data / ORDER_DB).is_file():
+            print(json.dumps({"ok": False, "action": action, "error": f"no {ORDER_DB} in DATA_DIR"}), file=out)
+            return 3
+        db = data / ORDER_DB
+        if action == "first-entry-status":
+            try:
+                got = first_confirm.status(db)
+            except Exception as e:  # noqa: BLE001
+                print(json.dumps({"ok": False, "action": action, "error": f"{type(e).__name__}: unreadable"}),
+                      file=out)
+                return 4
+            print(json.dumps(red.value({"ok": True, "action": action, **got}), sort_keys=True), file=out)
+            return 0
+        try:
+            day = date.fromisoformat(str(args.ny_day))
+            got = first_confirm.request(db, ref=str(args.ref), ny_day=day, by=red.text(by))
+        except first_confirm.Pending as e:
+            print(json.dumps(red.value({"ok": False, "action": action, "error": f"refused: {e}; nothing changed"})),
+                  file=out)
+            return 1
+        except ValueError as e:
+            print(json.dumps(red.value({"ok": False, "action": action, "error": str(e)})), file=out)
+            return 2
+        except Exception as e:  # noqa: BLE001 - not verified
+            print(json.dumps(red.value({"ok": False, "action": action, "unsafe": True,
+                                        "error": f"{type(e).__name__}: not verified (assume nothing recorded)"})),
+                  file=out)
+            return 4
+        print(json.dumps(red.value({"ok": True, "action": action, **got}), sort_keys=True), file=out)
         return 0
 
 
@@ -750,6 +935,12 @@ def _fail(config: Any, e: BaseException, out: Any, red: "Redactor | None" = None
     return 3
 
 
+def _entry_lock_state(db: Path) -> str:
+    from stock_agent.ibkr import entry_lock
+
+    return entry_lock.reason(entry_lock.path_for_db(db)) or "not locked"
+
+
 def _status_locked(path: Path, settings: Any, config: Any, out: Any) -> int:
     from stock_agent.ibkr.settings import fingerprint
 
@@ -761,7 +952,8 @@ def _status_locked(path: Path, settings: Any, config: Any, out: Any) -> int:
     with _Scrubbing(Redactor(account, fp, config)) as red:
         try:
             code, body = 0, {"ok": True, "action": "status", "account": fp,
-                             "result": _jsonable(_status(path, settings))}
+                             "result": _jsonable(_status(path, settings)),
+                             "entry_lock": _entry_lock_state(path)}
         except Exception as e:  # noqa: BLE001 - reported, exit 1
             code, body = 1, {"ok": False, "action": "status", "account": fp, "error": f"{type(e).__name__}: {e}"}
         print(json.dumps(red.value(body), sort_keys=True), file=out)

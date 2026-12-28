@@ -470,7 +470,8 @@ def _rows(gw):
 
 def test_flat_ibsg_account_rows_are_realistic(gw):
     r = _rows(gw)
-    assert r[("AccountReady", "")] == "true" and r[("TradingType-S", "")] == "REGT"
+    # the fake's account is cash since a475881 (Security 218be1e2: the live account is cash-only)
+    assert r[("AccountReady", "")] == "true" and r[("TradingType-S", "")] == "CASH"
     assert r[("LookAheadNextChange", "")] == "0"                     # nothing margined: no pending change
     assert ("SettledCash", "USD") not in r                           # IBSG publishes no SettledCash
     assert r[("SettledCashByDate", "USD")] == "20261123:10000.00" == r[("SettledCashByDate", "BASE")]

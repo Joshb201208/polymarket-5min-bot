@@ -825,6 +825,11 @@ class StockAgentScheduler:
         return tuple(flags)
 
     def _manually_paused(self) -> bool:
+        from stock_agent.stage2_pause import hold_reason
+
+        if getattr(self.config, "BROKER", None) == "ibkr" and hold_reason(
+                Path(self.config.DATA_DIR), getattr(self.config, "IBKR_ENTRY_STAGE", "1")):
+            return True
         if pause_marker_present(self.pause_file) or getattr(self.config, "STOCK_TRADING_PAUSED", False):
             return True        # security S3: symlink / OSError / non-regular = paused (openings only)
         if isinstance(self.runtime, RuntimeStatus) and pause_marker_present(

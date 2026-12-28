@@ -22,7 +22,8 @@ from stock_agent.ibkr.entry_permit import ExecBook, stock_fee_reserve
 from stock_agent.ibkr.ib_types import Contract, Order
 from tests.ibkr_ibsg_fake import ibsg_summary_rows, make_ibsg
 from tests.ibkr_mini_fake import AccountValue, CommissionReport, Position, Trade, proven_rows
-from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, make, own_lot, req, run, stock  # noqa: F401 - fixture
+from tests.test_ibkr_equity import (  # noqa: F401 - fixture
+    _MARKER, LIVE, PAPER, _gateway_marker, make, own_lot, paper_marker, req, run, stock)
 
 D = Decimal
 
@@ -31,12 +32,17 @@ def _sell():
     return req(side="sell", qty=1, position_intent="sell_to_close", client_order_id="sa-exit-1")
 
 
-async def _connected(prep=None, *, regime="cash", **kw):
+async def _connected(prep=None, *, regime="cash", paper=False, **kw):
+    """``paper=True``: the paper tuple (DU, 4002, the paper marker; the caller patched it with
+    paper_marker). Security 218be1e2: a Reg T regime runs only in paper mode."""
+    if paper:
+        kw = dict(kw, accounts=(PAPER,), pin=PAPER, allow=False)
     ib, c = make(**kw)
-    c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime=regime)
+    c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime=regime,
+                                                          port=4002 if paper else c.settings.port)
     if prep is not None:
         prep(ib)
-    own_lot(c, ib, 2)                     # 2 SPYX the bot bought (exits are real)
+    own_lot(c, ib, 2, account=PAPER if paper else LIVE)     # 2 SPYX the bot bought (exits are real)
     assert await c.connect()
 
     async def held(symbol, con=None):
@@ -94,8 +100,27 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
 
 @pytest.mark.parametrize("pin", ["", "regt"])
 def test_missing_or_mismatched_regime_pin_means_no_entries(pin):
+    """Security 218be1e2 s.1: live is hard cash-only; a blank or Reg T pin in live mode is a
+    broken session tuple, so every write (entries AND exits) is refused."""
     async def go():
         ib, c = await _connected(regime=pin)
+        await c.get_account()
+        assert c.session.permit is None
+        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+            await c.submit_order(req())
+        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+            await c.submit_order(_sell())
+        assert ib.placed == []
+        await c.aclose()
+    run(go())
+
+
+def test_a_paper_regime_pin_mismatch_means_no_entries_but_exits_go(monkeypatch):
+    """The account-proof pin check itself (paper tuple, valid pin regt, broker CASH)."""
+    paper_marker(monkeypatch)
+
+    async def go():
+        ib, c = await _connected(regime="regt", paper=True)
         await c.get_account()
         assert c.session.permit is None
         assert "pinned" in c.session.entry_blocks["account_proof"] or "IBKR_EXPECTED_REGIME" in \
@@ -570,16 +595,19 @@ def test_r1_delivered_settled_cash_must_reflect_too():
 # ------------------------------------------------------------- R4: final-send day-trade gates
 
 def _regt_rows(dtr="-1", **usd):
-    rows = [r for r in _rows(**usd) if r.tag not in ("TradingType-S", "DayTradesRemaining")]
-    return rows + [AccountValue(LIVE, "TradingType-S", "REGT", ""), AccountValue(LIVE, "DayTradesRemaining", dtr, "")]
+    """A Reg T PAPER account (Security 218be1e2: Reg T runs only in paper mode)."""
+    rows = [r for r in proven_rows(PAPER) if not (r.tag in usd and r.currency == "USD")]
+    rows += [AccountValue(PAPER, t, v, "USD") for t, v in usd.items()]
+    rows = [r for r in rows if r.tag not in ("TradingType-S", "DayTradesRemaining")]
+    return rows + [AccountValue(PAPER, "TradingType-S", "REGT", ""), AccountValue(PAPER, "DayTradesRemaining", dtr, "")]
 
 
 @pytest.mark.parametrize("dtr, sent", [("1", False), ("0", False), ("3", True)])
-def test_r4_delivered_day_trades_remaining_binds_at_the_final_send(dtr, sent):
+def test_r4_delivered_day_trades_remaining_binds_at_the_final_send(dtr, sent, monkeypatch):
     """Under 25,000 on Reg T, DayTradesRemaining 0 or 1 keeps the last round trip for an
     exit: the adapter refuses the opening buy itself (not only the risk manager)."""
     async def go():
-        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(dtr)), regime="regt")
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(dtr)), regime="regt", paper=paper_marker(monkeypatch) is not None)
         await c.get_account()
         assert c.session.permit is not None
         if sent:
@@ -592,9 +620,9 @@ def test_r4_delivered_day_trades_remaining_binds_at_the_final_send(dtr, sent):
     run(go())
 
 
-def test_r4_delivered_sma_binds_at_the_final_send():
+def test_r4_delivered_sma_binds_at_the_final_send(monkeypatch):
     async def go():
-        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt")
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows(SMA="300")), regime="regt", paper=paper_marker(monkeypatch) is not None)
         await c.get_account()
         assert c.session.permit is not None and c.session.permit.funds > 1000
         with pytest.raises(BrokerError, match="SMA is insufficient"):
@@ -605,9 +633,9 @@ def test_r4_delivered_sma_binds_at_the_final_send():
     run(go())
 
 
-def test_r4_re_entry_of_a_symbol_sold_today_with_an_unknown_count_is_refused_at_send():
+def test_r4_re_entry_of_a_symbol_sold_today_with_an_unknown_count_is_refused_at_send(monkeypatch):
     async def go():
-        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows()), regime="regt")
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows()), regime="regt", paper=paper_marker(monkeypatch) is not None)
         sold = [{"transaction_time": ib.now.isoformat(), "side": "sell", "symbol": "SPYX", "order_id": "9",
                  "asset_class": "us_equity"}]
         c.fills.activities = lambda *a, **k: sold

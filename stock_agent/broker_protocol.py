@@ -44,6 +44,9 @@ class BrokerCapabilities:
     # a long at/below its own resting stop that has not filled after the open window gets a
     # hard-stop exit (IBKR live safety). False = the stop alone handles it (Alpaca behaviour)
     gap_exit_on_unfilled_stop: bool = False
+    # Stage 2 fast path (lead D1): entries are a native three-leg bracket and the exit is a
+    # price-only modify of its profit-taker, while the adapter also reports stage2_enabled()
+    native_bracket: bool = False
 
 
 ALPACA_CAPABILITIES = BrokerCapabilities(name="alpaca")

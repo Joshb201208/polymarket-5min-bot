@@ -9384,8 +9384,13 @@ def test_j8_4a_ai_post_open_pre_write_line_interrupt_closes_fd(tmp_path, monkeyp
     cur_lineno: int | None = None
     non_nop_by_line: dict[int, bool] = {}
     for ins in instructions:
-        if ins.starts_line is not None:
-            cur_lineno = ins.starts_line
+        # Python 3.13 made Instruction.starts_line a bool and added line_number
+        # (https://docs.python.org/3/library/dis.html#dis.Instruction)
+        starts = ins.starts_line
+        if isinstance(starts, bool):
+            starts = ins.line_number if starts else None
+        if starts is not None:
+            cur_lineno = starts
         if cur_lineno is not None and open_line < cur_lineno <= write_line:
             non_nop_by_line.setdefault(cur_lineno, False)
             if ins.opname != "NOP":

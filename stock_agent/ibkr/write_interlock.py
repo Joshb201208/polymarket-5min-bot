@@ -376,10 +376,72 @@ def read_state(path: Path) -> tuple[str | None, str | None]:
     return state, _HOLD[state]
 
 
+def owner_id(pid: int | None = None) -> dict[str, Any] | None:
+    """Stage 2 takeover (lead ruling C1): the kernel boot id and the process start time
+    (clock ticks since boot, /proc/<pid>/stat field 22) that bind a RUNNING record to
+    exactly one process. None when either is unreadable (never provably dead later)."""
+    pid = os.getpid() if pid is None else int(pid)
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        start = int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+    return {"boot_id": boot, "pid": pid, "start": start} if boot else None
+
+
+def owner_dead(rec: dict[str, Any] | None) -> bool:
+    """True only when the record's owner is PROVABLY gone: another boot, or the same boot
+    and its pid is absent or now belongs to a process with another start time. A record
+    without a complete binding, or anything unreadable, is not provably dead."""
+    own = rec.get("owner") if isinstance(rec, dict) else None
+    if not (isinstance(own, dict) and isinstance(own.get("boot_id"), str) and own["boot_id"]
+            and isinstance(own.get("pid"), int) and own["pid"] > 0 and isinstance(own.get("start"), int)):
+        return False
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    if not boot:
+        return False
+    if boot != own["boot_id"]:
+        return True                          # a reboot: the old owner is dead by definition
+    if own["pid"] == os.getpid():
+        return False
+    if not Path(f"/proc/{own['pid']}").exists():
+        return Path("/proc/self").exists()   # /proc mounted and the pid is gone
+    now = owner_id(own["pid"])
+    return now is not None and now["start"] != own["start"]
+
+
+TAKEOVER_BLOCKERS = ("post_probe", "all_writes", "proof_started", "operator_hold", "bootstrap_burned")
+
+
+def takeover_running(path: Path, basis: dict[str, Any], *, epoch_id: Any, audit: dict[str, Any]) -> dict[str, Any]:
+    """Stage 2 (lead ruling C1/C2/C6): CAS a dead owner's RUNNING record of the SAME epoch
+    to a new RUNNING record owned by this process. Raises on anything else (held)."""
+    with mutex(path):
+        rec, why = read_record(path)
+        if rec is None or rec != basis:
+            raise RuntimeError(f"the write interlock changed ({why or 'another record'})")
+        if rec["state"] != RUNNING or any(rec.get(k) for k in TAKEOVER_BLOCKERS):
+            raise RuntimeError("only a plain RUNNING record can be taken over")
+        if epoch_id is None or rec.get("epoch_id") != epoch_id:
+            raise RuntimeError("the RUNNING record belongs to another epoch")
+        if not owner_dead(rec):
+            raise RuntimeError("the RUNNING record's owner is not provably dead")
+        fields = _cas_fields(rec, RUNNING, {"takeover": {**audit, "from_nonce": rec["nonce"],
+                                                         "from_pid": rec.get("pid")}})
+        return write_state(path, RUNNING, **fields)
+
+
 def write_state(path: Path, state: str, **extra: Any) -> dict[str, Any]:
     if state not in KNOWN:
         raise ValueError(f"unknown interlock state {state!r}")
     extra = {k: clean_text(v) if k in ("by", "proof", "why") else v for k, v in extra.items()}
+    extra.pop("owner", None)
+    if state == RUNNING and (own := owner_id()) is not None:     # Stage 2 takeover binding (C1)
+        extra["owner"] = own
     rec = {**extra, "v": V, "state": state, "at": datetime.now(timezone.utc).isoformat(),
            "nonce": secrets.token_hex(8), "pid": os.getpid()}
     with mutex(path):
@@ -475,6 +537,9 @@ def prepare_cas(path: Path, basis: dict[str, Any], state: str, **extra: Any) -> 
     if state not in KNOWN:
         raise ValueError(f"unknown interlock state {state!r}")
     fields = {k: clean_text(v) if k in ("by", "proof", "why") else v for k, v in _cas_fields(basis, state, extra).items()}
+    fields.pop("owner", None)
+    if state == RUNNING and (own := owner_id()) is not None:     # Stage 2 takeover binding (C1)
+        fields["owner"] = own
     rec = {**fields, "v": V, "state": state, "at": datetime.now(timezone.utc).isoformat(),
            "nonce": secrets.token_hex(8), "pid": os.getpid()}
     data = json.dumps(rec, sort_keys=True).encode("utf-8")
@@ -591,7 +656,8 @@ def never_admitted(db: Path, rec: dict[str, Any], *, allow_ref: str | None = Non
         state = dict(con.execute("SELECT key, value FROM adapter_state").fetchall())
         if state.get(EPOCH_KEY) != epoch:
             gaps.append("the orders DB is not this epoch's (identity row missing or different)")
-        if set(state) - {EPOCH_KEY, _HOLD_BOOK_KEY}:
+        # the Stage 2 rollback witness salt (provision-stage2-witness; stage2_witness.SALT_KEY)
+        if set(state) - {EPOCH_KEY, _HOLD_BOOK_KEY, "ibkr_stage2_witness_salt"}:
             gaps.append("adapter state has rows init-orders-db did not write")
         if _HOLD_BOOK_KEY in state:
             hb = json.loads(state[_HOLD_BOOK_KEY])

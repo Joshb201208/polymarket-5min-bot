@@ -70,6 +70,26 @@ def transport_kind(e: BaseException) -> str:
     return "other"
 
 
+PAPER_PORT = 4002      # IB Gateway paper API port (the paper profile pins it)
+LIVE_PORT = 4001       # IB Gateway live API port (the live profile pins it)
+
+
+def cross_mode_reason(settings: Any, account: str | None, is_paper: Any = "unchecked") -> str | None:
+    """Paper gate G2 + Security 218be1e2 s.2 (symmetric session tuple): one build, two
+    modes, never crossed. LIVE = IBKR_ALLOW_LIVE exactly true, a U account, 127.0.0.1:4001,
+    regime cash, the live health marker; PAPER = IBKR_ALLOW_LIVE exactly false, a DU account,
+    127.0.0.1:4002, regime exactly cash or regt, the paper health marker path (plan r3 G5).
+    Anything else (an unknown mode too) refuses every write. Fixed text only."""
+    from stock_agent.ibkr import gateway_marker, mode_pin
+
+    allow_live = getattr(settings, "allow_live", None)
+    if why := mode_pin.tuple_reason(allow_live=allow_live, account=account, host=getattr(settings, "host", None),
+                                    port=getattr(settings, "port", None),
+                                    regime=getattr(settings, "expected_regime", None), is_paper=is_paper):
+        return why
+    return gateway_marker.mode_path_reason(allow_live, getattr(settings, "gateway_mode_file", None))
+
+
 @dataclass(frozen=True)
 class IbkrSettings:
     """Interim shim until security_config_engineer's settings.py lands."""
@@ -91,6 +111,8 @@ class IbkrSettings:
     expected_regime: str = ""
     # Lead ruling F6: IBKR_ENTRY_STAGE 1 | 2 | 3; missing or invalid = 1 (entry_fence).
     entry_stage: int = 1
+    # Security dca98859: the Stage 2 envelope HMAC key (live default in mode_pin).
+    stage2_envelope_key_file: str = ""
 
     @classmethod
     def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
@@ -112,10 +134,12 @@ class IbkrSettings:
             port=int(pick("ibkr_port", "IBKR_PORT", cls.port)),
             client_id=int(pick("ibkr_client_id", "IBKR_CLIENT_ID", cls.client_id)),
             account=str(pick("ibkr_account", "IBKR_ACCOUNT", "")).strip(),
-            allow_live=allow if isinstance(allow, bool) else str(allow).strip().lower() in _TRUE,
+            allow_live=_strict_bool(allow),
             gateway_mode_file=str(pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)),
             expected_regime=str(pick("ibkr_expected_regime", "IBKR_EXPECTED_REGIME", "")).strip().lower(),
             entry_stage=_entry_stage(pick("ibkr_entry_stage", "IBKR_ENTRY_STAGE", "1")),
+            stage2_envelope_key_file=str(pick("ibkr_stage2_envelope_key_file", "IBKR_STAGE2_ENVELOPE_KEY_FILE",
+                                              "")).strip(),
         )
 
     def problem(self) -> str | None:
@@ -126,6 +150,18 @@ class IbkrSettings:
         if self.client_id == HEALTH_CLIENT_ID:
             return "IBKR_CLIENT_ID 90 is reserved for the gateway health probe"
         return None
+
+
+_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _strict_bool(raw: Any) -> Any:
+    """IBKR_ALLOW_LIVE: True / False, or None for anything unrecognised (unknown mode: the
+    mode pin refuses every write; Risk addendum item 2)."""
+    if isinstance(raw, bool):
+        return raw
+    v = str(raw).strip().lower()
+    return True if v in _TRUE else False if v in _FALSE else None
 
 
 def _entry_stage(raw: Any) -> int:
@@ -167,6 +203,7 @@ class IbkrSession:
         self.entry_evidence: list[Callable[[], str | None]] = []
         self.on_connecting: list[Callable[[], None]] = []   # before each connectAsync
         self.on_bump: list[Callable[[], None]] = []   # risk R1 (a): synchronously at every generation change
+        self.on_idle: list[Callable[[], None]] = []   # item 5: each idle supervisor pass (<= 5 s), connected + reconciled
         self.alert: Callable[[str, str, str, str], Any] | None = None  # (level, title, body, key)
         # tester on B2: a pacing clock fault (monotonic backwards / not advancing / non-finite,
         # or the wall-clock bound) refuses the request and calls this (the client latches)
@@ -187,6 +224,10 @@ class IbkrSession:
         self._gate_reason: str | None = "not connected yet"
         self._blocks: dict[str, str] = {}
         self._resync_cbs: list[Callable[[], Awaitable[None]]] = []
+        # Risk (12-28): extra write vetoes, ``veto(act)`` -> reason | None; act=False is the
+        # side-effect-free form (write_mode_reason), act=True may latch (require_write)
+        self.write_vetoes: list[Callable[[bool], str | None]] = []
+        self.on_tick: list[Callable[[], None]] = []   # every supervisor pass, connected or not; never raises here
         self._reconciled_cbs: list[Callable[[int], Any]] = []
         self._lock = asyncio.Lock()
         self._wake: asyncio.Event | None = None
@@ -446,6 +487,10 @@ class IbkrSession:
         session blocks, the health/settings marker (a risk-reducing write may use one that
         was valid on this generation, as require_write) and readiness. Entry blocks and the
         account permit are NOT re-read here: the durable save itself spends the permit."""
+        for veto in list(self.write_vetoes):
+            if why := veto(False):
+                gate = f"{self.write_reason}; " if (self._gate_reason or self._blocks) else ""
+                return f"IBKR read-only: {gate}{why}"
         if self._gate_reason or self._blocks:
             return f"IBKR read-only: {self.write_reason}"
         m = self.marker()
@@ -462,6 +507,10 @@ class IbkrSession:
         than held, cancelling our own order) is still allowed when the markers have gone
         stale or missing, provided they were valid on this same connection generation; a
         fresh explicit read_only/unverified, or an invalid marker, blocks everything."""
+        for veto in list(self.write_vetoes):
+            if why := veto(True):
+                gate = f"{self.write_reason}; " if (self._gate_reason or self._blocks) else ""
+                raise BrokerError("guard", f"IBKR read-only: {gate}{why}", path=f"ibkr:{op}")
         if self._gate_reason or self._blocks:
             raise BrokerError("guard", f"IBKR read-only: {self.write_reason}", path=f"ibkr:{op}")
         m = self.marker()
@@ -639,6 +688,22 @@ class IbkrSession:
         if self.account is not None:
             await self._resync()
 
+    def connected_endpoint(self) -> tuple[str, int] | None:
+        """The socket's actual (host, port) as the SDK recorded it on connect, or None."""
+        try:
+            client = getattr(self.ib, "client", None)
+            host, port = getattr(client, "host", None), getattr(client, "port", None)
+        except Exception:  # noqa: BLE001 - unknown = None
+            return None
+        return (host, port) if isinstance(host, str) and type(port) is int else None
+
+    def endpoint_reason(self) -> str | None:
+        """Risk addendum item 2 (endpoint fallback): writes need the connection to be on
+        exactly the pinned host and port; unknown = refused."""
+        if self.connected_endpoint() != (self.settings.host, self.settings.port):
+            return "the connected endpoint is unknown or not the pinned host and port (no fallback)"
+        return None
+
     def _validate_account(self) -> None:
         try:
             accounts = [a for a in (self.ib.managedAccounts() or []) if a]
@@ -666,10 +731,11 @@ class IbkrSession:
             self._gate_reason = "IBKR_ACCOUNT is not pinned"
         elif pin != self.account:
             self._gate_reason = "IBKR_ACCOUNT does not match the gateway's account"
-        elif not self.is_paper_account and not self.settings.allow_live:
+        elif not self.is_paper_account and self.settings.allow_live is False:
             self._gate_reason = "live account and IBKR_ALLOW_LIVE is not true"
         else:
-            self._gate_reason = None
+            self._gate_reason = (cross_mode_reason(self.settings, self.account, self.is_paper_account)
+                                 or self.endpoint_reason())
 
     async def _resync(self) -> None:
         gen = self.connection_generation
@@ -700,6 +766,11 @@ class IbkrSession:
     async def _supervise(self) -> None:
         while not self._closed:
             try:
+                for cb in list(self.on_tick):
+                    try:
+                        cb()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("IBKR supervisor tick hook failed")
                 if not self.connected():
                     if self._failures:
                         await self._sleep(self.backoff())
@@ -712,6 +783,11 @@ class IbkrSession:
                         self._failures += 1
                         await self._sleep(self.backoff())
                     continue
+                for cb in list(self.on_idle):          # evidence only (the gate status heartbeat): never raises here
+                    try:
+                        cb()
+                    except Exception:  # noqa: BLE001
+                        logger.warning("IBKR supervisor idle hook failed")
                 assert self._wake is not None
                 self._wake.clear()
                 try:

@@ -28,6 +28,7 @@ from stock_agent.ibkr.orders_store import SendRefused, SqliteOrderStore
 from tests.ibkr_mini_fake import Execution, Fill, LogEntry, OrderStatus, Position, Trade
 from tests.test_ibkr_entry_fence import (DAY3, SPYX_CON, _alerts, _client, _exit, _fo, _sell_29, _store,
                                          _ticket)
+from tests.test_ibkr_entry_fence import admitted_test_entry  # noqa: F401 - item 6 admission for the BUY
 from tests.test_ibkr_equity import LIVE, _gateway_marker, make, own_lot, req, run, skip_clock, stock  # noqa: F401
 
 D = Decimal
@@ -376,14 +377,14 @@ def test_n6_a_late_correction_voids_sell_sizing_taken_before_it():
 
 # ======================================================== N3: the release stage cap (MF3)
 
-def test_n3_production_cap_is_1_and_stages_2_and_3_are_unavailable(monkeypatch):
-    """Lead (3 Dec 2026): this release ships stage 1 only; a DB left at 2 or 3 acts as 1."""
+def test_n3_production_cap_is_2_and_stage_3_is_unavailable(monkeypatch):
+    """Lead (3 Dec 2026) shipped stage 1 only; the Stage 2 fast path (28 Dec 2026) raises the
+    cap to 2. Stage 3 stays unavailable: a DB left at 3 acts as 2."""
     monkeypatch.setattr(entry_fence, "STAGE_CAP", entry_fence.fresh_state.production_cap)
-    assert entry_fence.STAGE_CAP == 1
-    for stage in (2, 3):
-        with pytest.raises(ValueError, match="hard cap: stage 1"):
-            entry_fence.operator_action(entry_fence.fresh_state(), set_stage=stage)
-        assert entry_fence.effective_stage({**entry_fence.fresh_state(), "stage": stage}, 3) == 1
+    assert entry_fence.STAGE_CAP == 2
+    with pytest.raises(ValueError, match="hard cap: stage 2"):
+        entry_fence.operator_action(entry_fence.fresh_state(), set_stage=3)
+    assert entry_fence.effective_stage({**entry_fence.fresh_state(), "stage": 3}, 3) == 2
 
 
 def test_n3_mf3_no_replace_option_or_stage_3_while_the_cap_is_2(monkeypatch):
@@ -565,7 +566,7 @@ def test_n6_two_handles_and_duplicate_refs_keep_the_sidecar_monotonic(tmp_path):
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs) and hw["seq"] == max(seqs)
 
 
-def test_n6_the_same_client_order_id_reaches_the_socket_once():
+def test_n6_the_same_client_order_id_reaches_the_socket_once(admitted_test_entry):
     async def go():
         ib, c = await _client(stage=2, lot=2)
         await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-dup-1"))

@@ -82,12 +82,12 @@ def _empty_owner_focus(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _ibkr_expected_regime(monkeypatch):
-    """The FakeGateway account is REGT; the operator pin (IBKR_EXPECTED_REGIME) matches it
-    unless a test sets its own. Config loads once at import with no pin, so the client
-    reads this from the environment."""
+    """The FakeGateway account is CASH (Security 218be1e2: live is hard cash-only); the operator
+    pin (IBKR_EXPECTED_REGIME) matches it unless a test sets its own. Config loads once at
+    import with no pin, so the client reads this from the environment."""
     import os
     if not os.environ.get("IBKR_EXPECTED_REGIME"):
-        monkeypatch.setenv("IBKR_EXPECTED_REGIME", "regt")
+        monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
 
 
 @pytest.fixture(autouse=True)
@@ -104,8 +104,13 @@ def _ibkr_entry_stage(monkeypatch):
 
     production = entry_fence.fresh_state
 
+    from stock_agent.ibkr import stage2_envelope
+    from tests.ibkr_mode_pin_shim import bound_test_envelope
+
     def stage_3_state():
-        return {**production(), "stage": 3}
+        # Stage 2 fast path: tests that move to stage 2 get Risk's step 1 envelope as stored
+        # by set-envelope; the missing / looser cases use the production state (no envelope).
+        return {**production(), "stage": 3, "envelope": stage2_envelope.to_dict(bound_test_envelope())}
     stage_3_state.production = production  # type: ignore[attr-defined]
     # N3: production caps the stage at 2 in code (entry_fence.STAGE_CAP); the pre-F6 tests of
     # the stage 3 paths (options, modify) lift it here only. Undone in test_ibkr_entry_fence.
@@ -135,7 +140,85 @@ def _ibkr_synthetic_clean_interlock(request, monkeypatch):
         lock = wil.interlock_path(self)
         if new and lock is not None and not lock.exists():
             wil.write_state(lock, wil.CLEAN, by="test-fixture")
+            if self.get_state(wil.EPOCH_KEY) is None:      # the epoch the test envelope is bound to
+                from datetime import datetime as _dt
+                from datetime import timezone as _tz
+
+                from tests.ibkr_mode_pin_shim import TEST_EPOCH
+                self.put_state(wil.EPOCH_KEY, TEST_EPOCH, at=_dt.now(_tz.utc))
     monkeypatch.setattr(orders_store.SqliteOrderStore, "__init__", init)
+
+
+@pytest.fixture(autouse=True)
+def _ibkr_synthetic_s2_witness(request, monkeypatch, tmp_path_factory):
+    """Risk's advance ruling on ee24ace: in production a persistent orders DB without a
+    provisioned Stage 2 rollback witness (outside DATA_DIR) holds every Stage 2 write.
+    Each brand-new persistent store in a test gets its own witness, provisioned in a
+    separate 0700 temp directory (as the operator verb would) and re-attached whenever
+    the same DB file is reopened. Witness tests opt out with @pytest.mark.real_s2_witness."""
+    if request.node.get_closest_marker("real_s2_witness"):
+        yield
+        return
+    import hashlib as _h
+    from pathlib import Path as _P
+
+    from stock_agent.ibkr import orders_store, stage2_witness
+
+    made: dict[str, object] = {}
+    wdir = tmp_path_factory.mktemp("s2witness")
+    wdir.chmod(0o700)
+    real_init = orders_store.SqliteOrderStore.__init__
+    real_from = stage2_witness.from_config
+
+    def init(self, path=":memory:", *a, **k):
+        key = str(_P(path).resolve()) if str(path) != ":memory:" else ""
+        new = bool(key) and not _P(path).exists()
+        real_init(self, path, *a, **k)
+        if not key:
+            return
+        if new and key not in made:
+            cfg = stage2_witness.WitnessConfig(wdir / (_h.sha256(key.encode()).hexdigest()[:16] + ".witness"),
+                                               _P(key).parent)
+            stage2_witness.provision(self._db, cfg, by="test-fixture", require_epoch=False,
+                                     put_salt=lambda salt: self.put_state(stage2_witness.SALT_KEY, salt,
+                                                                           at=__import__("datetime").datetime.now(
+                                                                               __import__("datetime").timezone.utc)))
+            made[key] = cfg
+        if key in made:
+            self.s2_witness = made[key]
+
+    def from_config(config):
+        cfg = real_from(config)
+        if cfg.path is None and cfg.data_dir is not None:
+            return made.get(str((cfg.data_dir / "ibkr_orders.sqlite3").resolve()), cfg)
+        return cfg
+
+    monkeypatch.setattr(orders_store.SqliteOrderStore, "__init__", init)
+    monkeypatch.setattr(stage2_witness, "from_config", from_config)
+    # option (b): the binding takes the durable envelope's keyed account fingerprint; ordinary
+    # tests have no envelope, so they get one fixed synthetic fingerprint (the real reader
+    # is exercised by the witness tests in test_ibkr_stage2_blocker5). Its own MonkeyPatch,
+    # so a test's mid-test monkeypatch.undo() keeps it (the store patches above stay on the
+    # shared one: they are layered over the interlock fixture's and must unwind with it).
+    own = pytest.MonkeyPatch()
+    own.setattr(stage2_witness, "_account_fp", lambda db: "0" * 64)
+    try:
+        yield
+    finally:
+        own.undo()
+
+
+@pytest.fixture(autouse=True)
+def _ibkr_test_mode_pin_key(request, monkeypatch):
+    if request.node.get_closest_marker("real_mode_pin"):
+        return
+    """Risk addendum 78a2c069 items 1-2 / Security dca98859: synthetic per-mode envelope
+    keys through the injected key seam; @pytest.mark.real_mode_pin keeps the production
+    key-file provider."""
+    from stock_agent.ibkr import mode_pin
+    from tests.ibkr_mode_pin_shim import synthetic_key_provider
+
+    monkeypatch.setattr(mode_pin, "KEY_PROVIDER", synthetic_key_provider)
 
 
 @pytest.fixture

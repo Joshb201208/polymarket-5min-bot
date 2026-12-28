@@ -203,17 +203,17 @@ def test_p2_a_deadline_crossed_after_the_consume_is_not_sent_and_stays_spent(tmp
     run(go())
 
 
-# ============================================ this release: stage 1 only (lead, 3 Dec 2026)
+# ============================ this release: stage 2 fast path, stage 3 unreachable (lead, 28 Dec 2026)
 
 def _production_cap(monkeypatch):
-    monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 1))
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", getattr(entry_fence.fresh_state, "production_cap", 2))
 
 
-def test_production_cap_is_stage_1():
-    assert getattr(entry_fence.fresh_state, "production_cap", entry_fence.STAGE_CAP) == 1
+def test_production_cap_is_stage_2():
+    assert getattr(entry_fence.fresh_state, "production_cap", entry_fence.STAGE_CAP) == 2
 
 
-def test_stage_2_cannot_be_set_through_the_adapter_or_the_store_even_after_a_filled_probe(tmp_path, monkeypatch):
+def test_stage_3_cannot_be_set_through_the_adapter_or_the_store_even_after_a_filled_probe(tmp_path, monkeypatch):
     async def go():
         ib, c = await _armed(tmp_path)
         got = await _send(c, _quote(ib))
@@ -222,23 +222,23 @@ def test_stage_2_cannot_be_set_through_the_adapter_or_the_store_even_after_a_fil
         ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 1.0, 30.0)]
         _production_cap(monkeypatch)
         with pytest.raises(ValueError, match="not available in this release"):
-            await c.entry_stage_action(by="operator", set_stage=2)
+            await c.entry_stage_action(by="operator", set_stage=3)
         with pytest.raises(ValueError, match="not available in this release"):
-            c.orders.fence_operator(by="operator", at=ib.now, set_stage=2)
+            c.orders.fence_operator(by="operator", at=ib.now, set_stage=3)
         assert c.orders.fence_state()["stage"] == 1 and c._stage() == 1
         await c.aclose()
     run(go())
 
 
-def test_a_restored_db_that_says_stage_2_acts_as_stage_1(tmp_path, monkeypatch):
+def test_a_restored_db_that_says_stage_3_acts_as_stage_2(tmp_path, monkeypatch):
     async def go():
-        ib, c = await _client(tmp_path, stage=2, durable=2, lot=0)   # written by an older release
-        assert c.orders.fence_state()["stage"] == 2
+        ib, c = await _client(tmp_path, stage=3, durable=3, lot=0)   # written by an older release
+        assert c.orders.fence_state()["stage"] == 3
         _production_cap(monkeypatch)
-        assert c._stage() == 1
+        assert c._stage() == 2
         n = len(ib.placed)
-        with pytest.raises(BrokerError, match="stage 1"):
-            await c.submit_order(req(qty=1, limit_price=30.0, client_order_id="sa-buy-0001"))
+        with pytest.raises(BrokerError, match="stage 3"):
+            c._option_write_gate("open")
         assert len(ib.placed) == n
         await c.aclose()
     run(go())

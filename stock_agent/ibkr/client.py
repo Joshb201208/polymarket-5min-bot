@@ -15,6 +15,7 @@ import re
 import secrets
 import dataclasses
 import inspect
+import json
 import logging
 import math
 import os
@@ -45,9 +46,13 @@ from stock_agent.ibkr.fills import LIQUIDATION_SOURCE
 from stock_agent.ibkr import calendar as cal
 from stock_agent.ibkr.gateway_marker import MarkerState, file_witness, marker_paths, marker_state
 from stock_agent.ibkr.gateway_marker import boot_health_uid as _boot_health_uid
+from stock_agent.ibkr.gateway_marker import boot_paper_health_uid as _boot_paper_health_uid
 from stock_agent.config import pause_marker_present
 from stock_agent.ibkr.ib_types import Contract, Order
 from stock_agent.ibkr.errors import error_kind
+from stock_agent.ibkr.reconcile_gate import ReconcileGate, Snapshot, Verdict, evaluate, snapshot_counts
+from stock_agent.ibkr.reconcile_gate import freeze_class as rg_freeze_class, heartbeat as rg_heartbeat
+from stock_agent.ibkr.reconcile_gate import publish as rg_publish
 from stock_agent.ibkr.mapping import (
     OWN,
     UNSET_ABOVE,
@@ -80,12 +85,16 @@ from stock_agent.probe_policy import (
     probe_stop_cid,
 )
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, exc_name, fingerprint
-from stock_agent.ibkr.account_proof import STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
+from stock_agent.ibkr.session import cross_mode_reason as _cross_mode_reason
+from stock_agent.ibkr.account_proof import HEARTBEAT_S, STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
+from stock_agent.ibkr import bracket
 from stock_agent.ibkr import entry_fence
+from stock_agent.ibkr import entry_lock
 from stock_agent.ibkr import write_interlock as wil
 from stock_agent.ibkr import wire_fence
+from stock_agent.stage2_pause import broker_hold_reason
 
 SDK_PIN = ("ib_async", "2.1.0")     # the exact-frame renderer relies on this SDK's serializer
 
@@ -156,6 +165,11 @@ _ACK_STATES = frozenset({"PreSubmitted", "Submitted", "Filled", "Cancelled", "Ap
                          "PendingCancel", "PreCancelled"})
 
 _NY = ZoneInfo("America/New_York")
+# Stage 2 item 5 (lead ruling C1-C6): restart takeover of a dead owner's RUNNING record
+TAKEOVER_WAIT = "a restarted process takes over the write interlock only after a clean IBKR reconcile"
+TAKEOVER_COUNT_ROW = "stage2_takeovers_by_ny_day"
+TAKEOVER_LOG_PREFIX = "stage2_takeover:"
+TAKEOVER_MAX_PER_DAY = 3
 PROBE_QUOTE_MAX_AGE_S = 60
 
 
@@ -412,6 +426,13 @@ PROOF_TEXT_MIN = 20          # an operator clear names what was reconciled at IB
 _TERMINAL_STATUSES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 # M8a: statuses that release a sell reservation (Inactive can be reinstated: not proof)
 _PROVEN_TERMINAL = frozenset({"Filled", "Cancelled", "ApiCancelled"})
+
+
+def _modify_shape(order: Any) -> tuple[Any, ...]:
+    """Every order field a Stage 2 price-only modify must leave unchanged (all but the prices)."""
+    return tuple(getattr(order, k, None) for k in (
+        "orderId", "action", "orderType", "totalQuantity", "tif", "orderRef", "account", "parentId",
+        "ocaGroup", "ocaType", "outsideRth", "allOrNone", "transmit", "goodTillDate", "goodAfterTime"))
 # T1: a sell whose intent could not be saved is retried: 3 attempts, about 2 s in all
 # (2 pauses + 3 x orders_store.BUSY_TIMEOUT_S)
 SELL_SAVE_ATTEMPTS = 3
@@ -532,6 +553,10 @@ class IbkrClient:
         # scheduler wires this to a critical alert: (family, title, body)
         self.on_option_permission_dark: Callable[[str, str, str], None] | None = None
         self._seen: dict[str, int] = {}          # order id -> generation of last server re-read
+        # Risk (28 Dec) provenance: (clientId, orderId) -> (generation, whyHeld as received,
+        # status, filled) of the last orderStatus callback actually received for that order
+        self._status_rx: dict[tuple[Any, int], tuple[int, Any, str, Decimal | None]] = {}
+        self._incarnation = os.urandom(8).hex()     # this process: binds a fill record's generation
         self._completed: list[Any] = []
         # False until reqCompletedOrders has answered on this connection (read-only API mode
         # never answers it: error 321); while False a missing order is unknown, not gone.
@@ -551,10 +576,24 @@ class IbkrClient:
         self.session.on_connecting.append(self.stream.reset)
         # risk R1 (a): the post-probe hold fires from the raw loss / generation bump itself
         self.session.on_bump.append(self._on_generation_bump)
+        # Stage 2 item 5: every new generation freezes new entries until it reconciles
+        self._reconcile_gate = ReconcileGate(lambda: self.orders, now=lambda: self.now(), say=self.session._say)
+        self.session.on_bump.append(self._reconcile_gate.on_bump)
+        self.session.on_bump.append(lambda: self._publish_gate("bump"))
+        self.session.on_idle.append(self._gate_heartbeat)
+        self._gate_beat_at: datetime | None = None
         self.session.on_clock_fault = lambda why: self._latch_all_writes(f"IBKR pacing clock fault: {why}")
         # risk (b) on e5d4bce: the proof tripwire at the transport -> SDK-evidence boundary;
         # hold-all-writes: the same seam is the wire fence (every order byte, the queue too)
         self._all_writes_latch: str | None = None
+        self._regime_window_t0: float | None = None
+        self._regime_proven_at: float | None = None   # last fresh heartbeat; a reconnect keeps it
+        self.session.write_vetoes.append(self._live_regime_veto)
+        self.session.on_tick.append(self._live_regime_tick)
+        # Risk Q1/Q4 (12-28): the unproven clock starts at connect / stream reset itself (not
+        # at a later tick or write) and only a genuine proof ends the episode
+        self.session.on_connecting.append(self._live_regime_unproven)
+        self.stream.on_stamp = self._live_regime_tick   # judge each stamp at its receipt
         self._wire_send: Any = None
         self._wire_inflight: dict[str, Any] | None = None   # the ONE order call in flight (exact frame)
         self._boundary_hooked = self._hook_evidence_boundary(ib)
@@ -579,6 +618,7 @@ class IbkrClient:
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
         self._sink_witness: dict[str, Any] | None = None   # the scheduler's pause witness (data only)
         self._marker_uid = _boot_health_uid()                  # resolved once, never under the flock
+        self._paper_marker_uid = _boot_paper_health_uid()      # G5: the paper health user, likewise
         self._probe_stop_trade: Any = None
         self._probe_trade: Any = None
         self._fence_rec: dict[str, Any] | None = None     # the record _fence_why last read (under the mutex)
@@ -669,6 +709,7 @@ class IbkrClient:
         self.options: Any = None                  # attached by broker_execution (combos / options data)
         for name, handler in (("execDetailsEvent", self._on_exec), ("commissionReportEvent", self._on_commission),
                               ("openOrderEvent", self._on_order), ("orderStatusEvent", self._on_order),
+                              ("orderStatusEvent", self._on_status_rx),
                               ("positionEvent", self._on_position), ("updatePortfolioEvent", self._on_portfolio)):
             ev = getattr(ib, name, None)
             if ev is not None:
@@ -720,6 +761,8 @@ class IbkrClient:
             raise
         if self._bootstrap_pending is not None:
             await self._admission_transport_failure()
+        if ok and self.settings.allow_live is True:
+            self._live_regime_veto(True)       # Risk (12-28): a live non-cash pin latches at once
         return ok
 
     def _arm_interlock(self) -> None:
@@ -804,8 +847,13 @@ class IbkrClient:
             self._proof_marked = False
             self._proof_rec = None
             why = "this process re-proves the account and the epoch before any write"
+        elif (tk := self._takeover_candidate(rec)) is None:     # Stage 2: a dead owner's RUNNING record
+            self._takeover_basis = rec
+            why = TAKEOVER_WAIT
         else:
             why = _page_safe(wil.read_state(path)[1] or _HELD_DEFAULT, default=_HELD_DEFAULT)
+            if tk != "not stage 2":
+                why = f"{why}; no automatic takeover ({tk})"
         if self._post_probe_hold is not None:
             why = self._post_probe_hold if why in (None, self._post_probe_hold) else f"{why}; {self._post_probe_hold}"
         if why is not None:
@@ -813,6 +861,87 @@ class IbkrClient:
             if rec is None or rec["state"] not in (wil.CLEAN, wil.CLEARED):
                 self._page_interlock(why)
         self._load_entry_freezes()
+
+    # ---- Stage 2 item 5: restart takeover of a dead owner's RUNNING record (lead ruling C1-C6)
+    _takeover_basis: dict[str, Any] | None = None
+
+    def _stage2_on(self) -> bool:
+        try:
+            return getattr(self, "stage2_enabled", None) is not None and self.stage2_enabled() is True
+        except Exception:  # noqa: BLE001 - unreadable = Stage 1 behaviour (held)
+            return False
+
+    def _takeovers_today(self) -> int | None:
+        try:
+            raw = self.orders.get_state(TAKEOVER_COUNT_ROW)
+            got = json.loads(raw) if raw else {}
+            day = self.now().astimezone(_NY).date().isoformat()
+            return int(got.get(day, 0)) if isinstance(got, dict) else None
+        except Exception:  # noqa: BLE001 - unreadable = no takeover
+            return None
+
+    def _takeover_candidate(self, rec: dict[str, Any] | None) -> str | None:
+        """None when ``rec`` may be taken over after a clean reconcile; else why not."""
+        if not self._stage2_on():
+            return "not stage 2"
+        if not isinstance(rec, dict) or rec.get("state") != wil.RUNNING:
+            return "the record is not RUNNING"
+        if any(rec.get(k) for k in wil.TAKEOVER_BLOCKERS):
+            return "the record carries a sticky hold"
+        try:
+            epoch = self.orders.get_state(wil.EPOCH_KEY)
+        except Exception:  # noqa: BLE001
+            epoch = None
+        if epoch is None or rec.get("epoch_id") != epoch:
+            return "the record is not of this orders DB's epoch"
+        bind = rec.get("binding")
+        if not isinstance(bind, dict) or any(bind.get(k) != v for k, v in self.bootstrap_binding().items()):
+            return "the record was bound to another data dir, account, endpoint or build"
+        if not wil.owner_dead(rec):
+            return "its owner process is not provably dead"
+        n = self._takeovers_today()
+        limit = int(getattr(self.settings, "stage2_max_takeovers_per_day", TAKEOVER_MAX_PER_DAY) or 0)
+        if n is None or n >= limit:
+            return "the daily automatic takeover limit is reached or unreadable"
+        return None
+
+    def _take_over(self, gen: int, verdict: Verdict) -> bool:
+        """Synchronous, right after this generation reconciled clean: CAS the dead owner's
+        RUNNING record to this process's (count first, audit row, alert). Failure holds."""
+        basis, self._takeover_basis = self._takeover_basis, None
+        if basis is None or self._interlock_armed or self.session.connection_generation != gen:
+            return False
+        path = wil.interlock_path(self.orders)
+        why = self._takeover_candidate(basis)
+        try:
+            if why is not None or path is None:
+                raise RuntimeError(why or "no interlock path")
+            day = self.now().astimezone(_NY).date().isoformat()
+            raw = self.orders.get_state(TAKEOVER_COUNT_ROW)
+            got = json.loads(raw) if raw else {}
+            got = {day: int(got.get(day, 0)) + 1}
+            self.orders.put_state(TAKEOVER_COUNT_ROW, json.dumps(got), at=self.now())   # C4: counted first
+            audit = {"generation": gen, "at": self.now().isoformat(), "counts": dict(verdict.counts)}
+            new = wil.takeover_running(path, basis, epoch_id=basis.get("epoch_id"), audit=audit)
+            self.orders.put_state(f"{TAKEOVER_LOG_PREFIX}{new['nonce']}", json.dumps(
+                {**audit, "old_nonce": basis["nonce"], "new_nonce": new["nonce"]}, sort_keys=True), at=self.now())
+        except Exception as e:  # noqa: BLE001 - C2: a failed takeover holds
+            why = _page_safe(str(why or type(e).__name__), default="the takeover failed")
+            self._interlock_hold = f"the automatic takeover after a restart did not complete ({why})"
+            self._page_interlock(self._interlock_hold)
+            return False
+        self._interlock_nonce = new["nonce"]
+        self._interlock_armed = True
+        self._interlock_hold = None
+        self._armed_gen = gen
+        self._epoch_armed = self._arm_gen_bound = True
+        self.session._say("critical", "IBKR bot restarted: write interlock taken over",
+                          "A restarted bot reconciled IBKR orders, executions, positions and protection with its "
+                          f"records ({snapshot_counts(verdict)}) and took over the write interlock of the previous "
+                          "process. Nothing was re-sent.", "stage2-takeover")
+        logger.warning("IBKR write interlock: a dead owner's RUNNING record taken over after a clean reconcile")
+        self._publish_gate("takeover")
+        return True
 
     def _load_entry_freezes(self) -> None:
         fpath = wil.freeze_path(self.orders)
@@ -1158,7 +1287,11 @@ class IbkrClient:
         s = self.settings
         return {"data_dir": os.path.realpath(str(wil.interlock_path(self.orders).parent)),
                 "account_fp": fingerprint(s.account) if s.account else None,
-                "endpoint": f"{s.host}:{s.port}/{s.client_id}", **wil.build_ids()}
+                "endpoint": f"{s.host}:{s.port}/{s.client_id}",
+                # Security 218be1e2 s.2(3): a clear made in one mode / regime never validates in another
+                "allow_live": s.allow_live if isinstance(s.allow_live, bool) else None,
+                "expected_regime": _norm_regime(str(s.expected_regime or "")),
+                **wil.build_ids()}
 
     def _orders_db_path(self) -> Path:
         p = wil.interlock_path(self.orders)
@@ -1179,6 +1312,11 @@ class IbkrClient:
             return None
         if self._interlock_armed and self._arm_gen_bound and self._armed_gen != gen:
             path = wil.interlock_path(self.orders)
+            if self._stage2_on() and wil.own_running(path, self._interlock_nonce):
+                # Stage 2 item 5: no empty-account re-proof; the reconcile gate (run in this
+                # generation's resync) freezes entries until broker evidence agrees
+                self._armed_gen = gen
+                return None
             rec = wil.read_record(path)[0] if path is not None else None
             if rec is not None and rec["state"] == wil.RUNNING and rec["nonce"] == self._interlock_nonce:
                 self._bootstrap_pending = rec
@@ -1207,8 +1345,14 @@ class IbkrClient:
             return why, {}
         if gaps := wil.never_admitted(self._orders_db_path(), rec):
             return "the epoch is not never-admitted: " + "; ".join(gaps[:4]), {}
-        if not (self.settings.account and s.account == self.settings.account and s.is_paper_account is False):
-            return "the connected account is not the pinned live account", {}
+        # Security 218be1e2 s.2 / Risk item 2: the broker's flag must be exactly the mode's
+        # (necessary, never sufficient), then the symmetric tuple and the actual endpoint.
+        allow = self.settings.allow_live
+        mode_ok = isinstance(allow, bool) and s.is_paper_account is (not allow)
+        if not (self.settings.account and s.account == self.settings.account and mode_ok):
+            return f"the connected account is not the pinned {'live' if allow is True else 'paper'} account", {}
+        if why := _cross_mode_reason(self.settings, s.account, s.is_paper_account) or s.endpoint_reason():
+            return why, {}
         if why := self._phase_mode_reason(rec):
             return why, {}
         if not self._proof_marked:
@@ -1332,6 +1476,7 @@ class IbkrClient:
                     self._armed_from = rec["state"]
                 self._epoch_armed = self._arm_gen_bound = True
                 logger.warning("IBKR write interlock: %s re-proved by this process; writes armed", rec["state"])
+                self._publish_gate("armed")        # the observer's first row names this writer
                 return
             self._interlock_armed = False
             why = _page_safe(why, default="admission re-proved")     # security S-B4-3: page-safe
@@ -1838,6 +1983,116 @@ class IbkrClient:
     @property
     def reconciled_generation(self) -> int:
         return self.session.reconciled_generation
+
+    # ---- Stage 2 item 5: the reconnect / restart reconcile gate (stock_agent/ibkr/reconcile_gate.py)
+    def _gate_args(self) -> tuple[int, bool]:
+        s = self.session
+        return s.connection_generation, s.reconciled_generation == s.connection_generation and s.connected()
+
+    def reconcile_freeze_reason(self) -> str | None:
+        """None only when the current generation's fresh broker reads agreed with the store
+        AND the account stream the entry path depends on is live on this connection (risk on
+        1101: after a data-lost restore the client reconnects; until the new connection's
+        initial batch, AccountReady, TradingType-S and an advancing heartbeat are proven,
+        new entries stay frozen). Exits are not gated here."""
+        why = self._reconcile_gate.freeze_reason(*self._gate_args())
+        if why is None:
+            try:
+                live = self.stream.reason()
+            except Exception as e:  # noqa: BLE001 - unproven = frozen
+                live = f"the account stream check failed ({type(e).__name__})"
+            if live:
+                why = f"new entries frozen: the account subscription is not live on this connection ({live})"
+        return why
+
+    def order_state_unknown_reason(self) -> str | None:
+        """None once the current generation was evaluated on complete reads (exits and stop
+        changes may go even while a known mismatch holds new entries)."""
+        return self._reconcile_gate.unknown_reason(*self._gate_args())
+
+    def reconcile_symbol_block(self, symbol: str, con_id: int = 0) -> str | None:
+        """Lead ruling C3: a symbol whose recorded bracket has no broker evidence waits for
+        the next New York day (never re-sent, reservation kept)."""
+        return self._reconcile_gate.symbol_block(symbol)
+
+    def _reconcile(self, gen: int, opens: list[Any] | None, completed: list[Any] | None,
+                   execs: list[Any] | None, positions: list[Any] | None) -> bool:
+        """Evaluate this generation's fresh reads against the store. Never sends anything."""
+        snap = Snapshot(gen, str(self.account or ""), opens, completed, execs, positions)
+        def protection(row: Any, *a: Any, **k: Any) -> Any:
+            # the same call as the equity engineer's _group_protection (open_intent included),
+            # so the gate and the entry path cannot disagree; a bad row is UNKNOWN
+            try:
+                proof = self._parent_proof(row, bracket.find_leg(list(a[0]), row["parent_id"],
+                                                                 int(self.settings.client_id)))
+            except bracket.Ambiguous:
+                proof = None
+            except Exception as e:  # noqa: BLE001 - unproven = UNKNOWN
+                proof = f"the parent's provenance could not be checked ({type(e).__name__})"
+            return bracket.protection(bracket.BracketGroup.from_row(row), *a, **k,
+                                      open_intent=self._bracket_open_intent(row),
+                                      account=str(self.account or ""), client_id=int(self.settings.client_id),
+                                      parent_proof=proof)
+        try:
+            groups = list(self.orders.bracket_groups(open_only=True))
+            day0 = datetime.combine(self.now().astimezone(_NY).date(), datetime.min.time(), tzinfo=_NY)
+            fence_only = list(self.orders.fence_only_buys(day0.astimezone(timezone.utc)))
+            oca = self.stage2_envelope().require_oca_echo
+        except Exception as e:  # noqa: BLE001 - no store groups / envelope / check = unknown
+            logger.warning("IBKR stage 2 reconcile inputs unavailable (%s): order state unknown", type(e).__name__)
+            verdict = Verdict(ok=False, unknown=True,
+                              reasons=["IBKR order state unknown: the bracket records or envelope are unreadable"])
+        else:
+            try:
+                verdict = evaluate(snap, groups=groups, own=self._ours, protection=protection, require_oca_echo=oca,
+                                   client_id=int(self.settings.client_id), fence_only=fence_only)
+            except Exception as e:  # noqa: BLE001 - a failed check is unknown, never a pass
+                logger.warning("IBKR stage 2 reconcile check failed (%s): order state unknown", type(e).__name__)
+                verdict = Verdict(ok=False, unknown=True, reasons=["IBKR order state unknown: the reconcile check failed"])
+        ok = self._reconcile_gate.apply(verdict, gen, lambda: self.session.connection_generation)
+        if ok and self._takeover_basis is not None:
+            self._take_over(gen, verdict)
+        self._publish_gate("reconciled" if ok else "frozen")
+        return ok
+
+    GATE_HEARTBEAT_S = 10.0
+
+    def _gate_fields(self) -> dict[str, Any]:
+        s = self.session
+        gen = s.connection_generation
+        try:
+            live = self.stream.reason()
+        except Exception:  # noqa: BLE001
+            live = "unreadable"
+        return dict(writer=wil.owner_id(), nonce=self._interlock_nonce, epoch_id=self.orders.get_state(wil.EPOCH_KEY),
+                    generation=gen, reconciled_generation=self._reconcile_gate._ok_gen,
+                    connected=bool(s.connected()), upstream_lost=bool(s.upstream_lost),
+                    klass=rg_freeze_class(self._reconcile_gate, gen, bool(s.connected()), live))
+
+    def _gate_heartbeat(self) -> None:
+        """The supervisor's idle pass (connected and reconciled, <= 5 s): at most every
+        GATE_HEARTBEAT_S refresh the status row's heartbeat_at, only while positive and
+        unchanged (reconcile_gate.heartbeat). No broker call; never gates; never raises."""
+        try:
+            if not self._stage2_on() or not self._interlock_armed or self._closing:
+                return
+            now = self.now()
+            if self._gate_beat_at is not None and (now - self._gate_beat_at).total_seconds() < self.GATE_HEARTBEAT_S:
+                return
+            self._gate_beat_at = now
+            rg_heartbeat(self.orders, at=now, **self._gate_fields())
+        except Exception as e:  # noqa: BLE001 - evidence only
+            logger.warning("IBKR stage 2 gate heartbeat not written (%s)", type(e).__name__)
+
+    def _publish_gate(self, event: str) -> None:
+        """Stage 2 only: the read-only status row + bounded event log a separate observer
+        reads (reconcile_gate.read_status). Fixed words and integers; never blocks or raises."""
+        try:
+            if not self._stage2_on() or not self._interlock_armed:
+                return            # never before this process owns the armed record (bootstrap adapter_state stays pristine)
+            rg_publish(self.orders, event=event, at=self.now(), **self._gate_fields())
+        except Exception as e:  # noqa: BLE001 - the status row is evidence only, never a gate
+            logger.warning("IBKR stage 2 gate status not published (%s)", type(e).__name__)
 
     @property
     def is_paper(self) -> bool:
@@ -3151,6 +3406,118 @@ class IbkrClient:
         back its own durable all-writes HOLD (pages pick the verified or the local-only text)."""
         return self._all_writes_latch is not None and self._latch_durable is True
 
+    LIVE_REGIME_CONFIG_TEXT = "live mode needs IBKR_EXPECTED_REGIME cash"
+    LIVE_REGIME_BROKER_TEXT = "the live account's TradingType-S readback is not cash (drifted, conflicting or missing)"
+    LIVE_REGIME_UNPROVEN_TEXT = "the live account's TradingType-S is not yet proven on this connection"
+    LIVE_REGIME_TIMEOUT_TEXT = ("the live account's TradingType-S was not proven within the account heartbeat bound "
+                                "after connect")
+    LIVE_REGIME_STALE_TEXT = "the live account's TradingType-S proof went stale (no account heartbeat in its bound)"
+    LIVE_REGIME_LAPSED_TEXT = "the live account's TradingType-S proof is older than the account heartbeat bound"
+    # Risk (12-28): the ONE bounded observation window and the freshness bound once proven
+    # both reuse the reviewed account-time heartbeat bound (account_proof.HEARTBEAT_S); no
+    # new number. The window starts at the first unproven observation while connected and is
+    # cleared only by a full proof: a retry or reconnect never restarts it.
+    LIVE_REGIME_WINDOW_S = HEARTBEAT_S
+    # Risk ruling 28 Dec (Q2 option B), for PREVIOUSLY VALID proof only: older than
+    # HEARTBEAT_S refuses every write WITHOUT a latch (only a fresh, complete, matching cash
+    # proof on the current connection lifts it); at LIVE_REGIME_STALE_LATCH_S since the last
+    # fresh heartbeat (two 180 s cadences + 60 s) every write latches durably and pages
+    # critical. Measured from the last fresh heartbeat this process saw: a reconnect never
+    # restarts it. With the unproven window also running, the earlier deadline wins.
+    LIVE_REGIME_STALE_LATCH_S = 420.0
+
+    def _live_regime_unproven(self) -> None:
+        """Entry into the unproven state (each connect attempt, an upstream reset): stamp the
+        episode start once. A reconnect inside a continuous unproven episode keeps the
+        original stamp (Risk Q4); only a genuine proof clears it (in _live_regime_state)."""
+        if self._regime_window_t0 is None:
+            self._regime_window_t0 = float(self.session._mono())
+
+    def _regime_expired_before(self, at: float | None) -> str | None:
+        """The fixed reason when the open episode's EARLIER deadline (unproven window from
+        t0, or the stale latch from the last fresh stamp) had passed by ``at`` (None: not
+        expired, or no episode open)."""
+        due: list[tuple[float, str]] = []
+        if self._regime_window_t0 is not None:
+            due.append((self._regime_window_t0 + self.LIVE_REGIME_WINDOW_S, self.LIVE_REGIME_TIMEOUT_TEXT))
+        if self._regime_proven_at is not None:
+            due.append((self._regime_proven_at + self.LIVE_REGIME_STALE_LATCH_S, self.LIVE_REGIME_STALE_TEXT))
+        if not due:
+            return None
+        deadline, text = min(due)                                 # the earlier deadline wins
+        if at is None or at > deadline:
+            return text
+        return None
+
+    def _live_regime_state(self) -> tuple[str, str | None]:
+        """("ok" | "window" | "latch", reason). Independent of the identity/tuple gate (Risk
+        Q3): that gate may deny writes but never freezes or suppresses this clock."""
+        if _norm_regime(str(self.settings.expected_regime or "")) != "cash":
+            return "latch", self.LIVE_REGIME_CONFIG_TEXT          # an invalid pin: at once
+        s = self.session
+        try:
+            a = self.stream._pinned()
+            done, regime, conflict = bool(a.download_done), a.regime, bool(a.regime_conflict)
+            # Risk (28 Dec, regime window only): the pinned account's download-end receipt is
+            # the regime clock's first freshness stamp; later stamps are the advancing
+            # updateAccountTime beats. The entries liveness rule (account_proof) is unchanged.
+            dl_at = a.download_at
+            stamps = [t for t in (dl_at, self.stream._beat_at) if t is not None]
+        except Exception:  # noqa: BLE001 - unreadable proof = drifted
+            done, regime, conflict, stamps, dl_at = True, None, True, [], None
+        if done and (conflict or regime != "cash"):
+            return "latch", self.LIVE_REGIME_BROKER_TEXT          # observed drift: at once
+        now = float(s._mono())
+        age = (now - max(stamps)) if stamps else None
+        if done and age is not None and 0 <= age <= HEARTBEAT_S:
+            # fresh, complete (download end), matching (pinned account) cash proof on the
+            # CURRENT connection (the stream resets per connection): the episode ends, unless
+            # its deadline had already passed before that proof arrived (latch, never clear)
+            # the proof's arrival: this connection's download end for an unproven episode, the
+            # newest stamp (an advancing beat) for a once-valid proof renewing on its connection
+            if (expired := self._regime_expired_before(dl_at if self._regime_window_t0 is not None
+                                                       else max(stamps))) is not None:
+                return "latch", expired
+            self._regime_window_t0 = None
+            self._regime_proven_at = now - age
+            return "ok", None
+        if self._regime_window_t0 is None and self._regime_proven_at is None:
+            self._regime_window_t0 = now                          # defensive: never unstamped
+        if (expired := self._regime_expired_before(now)) is not None:
+            return "latch", expired
+        if self._regime_window_t0 is not None:
+            return "window", self.LIVE_REGIME_UNPROVEN_TEXT
+        return "window", self.LIVE_REGIME_LAPSED_TEXT
+
+    def _live_regime_veto(self, act: bool) -> str | None:
+        """Risk (12-28) on Security 218be1e2 s.1: in LIVE mode every automated write (entries,
+        exits, own cancels, stop raises) needs the pin cash AND a fresh broker TradingType-S
+        readback of cash. An invalid pin, an observed drift / conflict / missing value, no
+        proof within LIVE_REGIME_WINDOW_S of entering the unproven state, or a once-valid
+        proof with no fresh heartbeat for LIVE_REGIME_STALE_LATCH_S latches every write: the
+        durable all-writes HOLD (survives a restart; only the reviewed operator clear
+        releases it; a late proof never does) and a critical page with a fixed reason.
+        Before a deadline writes are refused, not latched (unproven, or a proof older than
+        HEARTBEAT_S). Driven
+        by require_write, the account refresh, connect and every supervisor tick. Paper mode
+        is not touched (its tuple gate pins cash|regt; entries check the readback)."""
+        if self.settings.allow_live is not True:
+            return None
+        if self._all_writes_latch is not None:
+            return self._all_writes_latch
+        state, why = self._live_regime_state()
+        if state == "latch" and act:
+            self._latch_all_writes(why or self.LIVE_REGIME_BROKER_TEXT)
+            return self._all_writes_latch
+        return why
+
+    def _live_regime_tick(self) -> None:
+        """Each supervisor pass (connected or not): the timeout / staleness latch needs no write."""
+        try:
+            self._live_regime_veto(True)
+        except Exception:  # noqa: BLE001 - the supervisor never dies; the write path re-checks
+            logger.exception("IBKR live regime check failed")
+
     def hold_all_writes(self, why: str) -> None:
         """Risk pre-ruling (strict B): the engine's first completed failed proof of a filled
         probe latches every write here (same generation, no grace, no retry)."""
@@ -3338,20 +3705,24 @@ class IbkrClient:
             raise
 
     async def _resync_reads(self) -> None:
-        await self._refresh_open()
+        gen = self.session.connection_generation
+        opens = await self._refresh_open()
         self._completed_known, self._completed_retry_at = False, None
         if self.session.marker().kind != "stop":
             await self._load_completed()
         else:   # read-only API mode: never answered (3 and 9 Dec), so not asked; unknown = refuse
             logger.warning("IBKR completed orders not requested (read_only marker); missing orders stay unknown")
-        await self._journal_executions(strict=True)       # W8e: a journal write failure fails the resync
+        completed = list(self._completed) if self._completed_known else None
+        execs = await self._journal_executions(strict=True)   # W8e: a journal write failure fails the resync
         try:
             self.orders.replay_latches()                  # W8g: evidence a previous process did not get into the DB
         except Exception as e:  # noqa: BLE001 - stays pending = every automatic release held
             logger.warning("IBKR pending sell evidence not replayed: %s", type(e).__name__)
-        await self._positions()
+        positions = await self._positions()
         await self._check_clock()
         await self._settle_all()
+        if self._stage2_on():                 # Stage 2 item 5: freeze until it agrees (Stage 1 unchanged)
+            self._reconcile(gen, opens, completed, execs, positions)
         # No account request here: ib_async subscribed during connectAsync, and a second
         # subscribe never completes on the real Gateway. get_account proves freshness.
 
@@ -3425,11 +3796,13 @@ class IbkrClient:
                 "order_id": int(getattr(o, "orderId", 0) or 0),
                 "action": str(o.action or "")}
 
-    async def _journal_executions(self, *, strict: bool = False) -> None:
+    async def _journal_executions(self, *, strict: bool = False) -> list[Any]:
         """N5: today's executions into the journal; no list answer raises (strict: so does
         a journal write failure)."""
-        for fill in _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions"):
+        fills = _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions")
+        for fill in fills:
             self._journal(fill, strict=strict)
+        return list(fills)
 
     async def _require_completed(self, what: str) -> None:
         """A lookup miss only means "not today" once completed orders are known. An
@@ -3786,6 +4159,8 @@ class IbkrClient:
                 gaps.append("IBKR_EXPECTED_REGIME not set (cash | regt | portfolio)")
             elif regime != pin:
                 gaps.append(f"TradingType-S {regime or 'unknown'} is not the pinned {pin}")
+            if self.settings.allow_live is True and (why := self._live_regime_veto(True)) is not None:
+                gaps.append(why)          # Risk (12-28): a live non-cash / drifted regime latches every write
             if self._last_capital_cb is not None and sent_mono - self._last_capital_cb < SETTLE_S:
                 gaps.append(f"settling: an execution or commission arrived under {SETTLE_S:.0f} s "
                             "before the summary was sent")
@@ -3828,6 +4203,7 @@ class IbkrClient:
                 gen, token, regime, funds, sent_mono, sent_mono + ACCOUNT_PROOF_TTL_S, excess,
                 capacity=cap, committed=commit_cost + self.holds.held(),
                 options_today=self._options_today(at)), seen)
+            await self._s2_observe(summary, at)           # item 4: daily loss latch (never raises)
         return account
 
     def _ledger_scope_gaps(self) -> list[str]:
@@ -4003,6 +4379,35 @@ class IbkrClient:
         logger.warning("IBKR entry fence operator action by %s: %s", by, sorted(action))
         return st
 
+    async def _s2_observe(self, summary: Any, at: datetime) -> None:
+        """Item 4: feed the daily loss latch from this proven summary. A missing or failing
+        observer faults the latch (stage2_risk.loss_latch_reason refuses entries)."""
+        try:
+            from stock_agent.ibkr import stage2_risk
+
+            obs = getattr(stage2_risk, "observe", None)
+            if obs is None:
+                self._s2_latch_fault = "observe missing"
+                return
+            await obs(self, summary, at)
+        except Exception as e:  # noqa: BLE001 - never breaks the refresh; entries refuse instead
+            self._s2_latch_fault = type(e).__name__
+
+    def stage2_envelope(self) -> Any:
+        """The durable Stage 2 envelope (stage2_envelope.Envelope), or None when it is
+        missing, malformed or looser than its step (no stage 2 entry then)."""
+        from stock_agent.ibkr import stage2_envelope
+
+        try:
+            return stage2_envelope.from_dict(self.orders.fence_state().get("envelope"))
+        except Exception:  # noqa: BLE001 - unreadable = no envelope = no entry
+            return None
+
+    def stage2_enabled(self) -> bool:
+        """The one "Stage 2 is on" predicate: the effective stage (min of durable and
+        config) is exactly 2 and the durable envelope is valid. Unreadable = False."""
+        return self._stage() == 2 and self.stage2_envelope() is not None
+
     def clear_foreign_activity(self, *, by: str) -> int:
         """Operator clear of the R3 latch (after reviewing the account); entries resume
         only after the next fully verified refresh."""
@@ -4112,6 +4517,7 @@ class IbkrClient:
         if code not in (1100, 1101, 1102):
             return
         self.stream.reset()
+        self._live_regime_unproven()
         self._capital_event(f"IBKR upstream {code}")
         if code != 1100:
             self._reconnect_for_proof(f"IBKR upstream restored ({code})")
@@ -4380,9 +4786,11 @@ class IbkrClient:
 
     def _final_admission(self, gen: int, op: str, *, risk_reducing: bool = False,
                          cost: Decimal | None = None, order: Any = None, symbol: str = "",
-                         contract: Any = None, probe: dict[str, Any] | None = None) -> None:
+                         contract: Any = None, probe: dict[str, Any] | None = None,
+                         stage2: tuple[Any, Any] | None = None) -> None:
         """No await between this check and the send. An opening write spends its all-in
-        cost from the entry permit (refused when it does not fit)."""
+        cost from the entry permit (refused when it does not fit). ``stage2`` = (snapshot,
+        envelope) of a Stage 2 bracket entry: its risk reservation joins the F6 debit."""
         if why := self._post_probe_lost():          # risk R1: cancels too (no unattended churn)
             raise BrokerError("guard", f"IBKR {op}: {why}; not sent", path=f"ibkr:{op}")
         if self.session.connection_generation != gen:
@@ -4393,6 +4801,9 @@ class IbkrClient:
             if reason:
                 raise BrokerError("guard", f"write admission refused: {reason}", path=f"ibkr:{op}")
         if not risk_reducing:
+            # Stage 2 item 8: the durable operator entry lock (read only here, never cleared)
+            if why := entry_lock.reason(entry_lock.lock_path(self.orders)):
+                raise BrokerError("guard", f"IBKR opening {op}: {why}; not sent", path=f"ibkr:{op}")
             self._day_trade_gate(op, buy=getattr(order, "action", "") == "BUY", symbol=symbol, cost=cost)
             ref = getattr(order, "orderRef", "") or "" if order is not None else ""
             if not ref:
@@ -4404,7 +4815,10 @@ class IbkrClient:
                 self._consume_probe(fence, ref, cost, margin, probe, op)
                 return
             try:      # F6: the staged entry budget, debited atomically and never refunded
-                self.orders.fence_debit(fence, at=datetime.now(timezone.utc))
+                if stage2 is not None:
+                    self.orders.fence_debit(fence, at=datetime.now(timezone.utc), stage2=stage2)
+                else:
+                    self.orders.fence_debit(fence, at=datetime.now(timezone.utc))
             except Exception as e:  # noqa: BLE001 - refusal or write failure = no send
                 self.session.unspend(ref, cost, margin)
                 why = str(e) if isinstance(e, entry_fence.FenceRefused) else f"budget not saved ({type(e).__name__})"
@@ -4718,11 +5132,14 @@ class IbkrClient:
         user-database lookup under the flock)."""
         fn = self.session._marker
         if fn is marker_state:
-            from stock_agent.ibkr.gateway_marker import DEFAULT_MODE_FILE
+            from stock_agent.ibkr import gateway_marker as _gm
 
-            if self._marker_uid is None and Path(self.session.settings.gateway_mode_file) == DEFAULT_MODE_FILE:
+            path = Path(self.session.settings.gateway_mode_file)
+            if self._marker_uid is None and path == _gm.DEFAULT_MODE_FILE:
                 return MarkerState("invalid", "the gateway health user was not resolved at boot")
-            return marker_state(self.session.settings.gateway_mode_file, uid=self._marker_uid)
+            if self._paper_marker_uid is None and path == _gm.PAPER_MODE_FILE:
+                return MarkerState("invalid", "the paper gateway health user was not resolved at boot")
+            return marker_state(path, uid=self._marker_uid, paper_uid=self._paper_marker_uid)
         return fn(self.session.settings.gateway_mode_file)
 
     def set_sink_witness(self, *, owner: Any, config: Any, paths: Any,
@@ -5304,6 +5721,712 @@ class IbkrClient:
             return sent
         return await self._await_ack(*sent)
 
+    # ------------------------------------------------ Stage 2 fast path: native brackets
+    async def submit_bracket(self, *, symbol: str, qty: int, limit: float, stop_price: float,
+                             client_order_id: str) -> BrokerOrder:
+        """Stage 2 (lead ruling after Risk's HOLD on d940dcef): the single-stop bracket, the
+        only Stage 2 entry. The parent BUY LMT DAY (allOrNone from the envelope, transmit
+        False) and ONE SELL STP GTC child for the same quantity (transmit True), each its own
+        exact fenced frame, with no await between the durable write and the last frame:
+        https://interactivebrokers.github.io/tws-api/bracket_order.html. No profit-taker and
+        no OCA group. Raises BrokerError (uncertain=True: possibly sent)."""
+        self._probe_entry_gate("submit", client_order_id)
+        await self._started()
+        self.session.require_read("submit")
+        await self._renew_permit()
+        async with self._write_lock:
+            sent = await self._submit_bracket_locked(symbol=symbol, qty=qty, limit=limit,
+                                                     stop_price=stop_price, cid=client_order_id)
+        if not isinstance(sent, tuple):
+            return sent
+        trade, cid = sent
+        out = await self._await_ack(trade, cid)
+        await self._bracket_echo_check(cid)
+        return out
+
+    def mode_pin_reason(self, env: Any) -> str | None:
+        """Risk addendum 78a2c069 items 1-2 / Security 218be1e2 + dca98859: the durable
+        envelope's mode, regime, endpoint, keyed account binding and epoch against the config,
+        this orders DB's epoch, the broker's account flag, the stream's TradingType-S, this
+        connection's current permit and the actual connected endpoint. None = one identity."""
+        from stock_agent.ibkr import mode_pin
+
+        try:
+            live = self.stream.regime()
+        except Exception:  # noqa: BLE001 - unknown = refused
+            live = None
+        try:
+            epoch = self.orders.get_state(wil.EPOCH_KEY)
+            lock = wil.interlock_path(self.orders)
+            data_dir = os.path.realpath(str(lock.parent)) if lock is not None else None
+        except Exception:  # noqa: BLE001 - unknown = refused
+            return "the orders DB's epoch is unreadable"
+        s = self.session
+        try:
+            return mode_pin.identity_reason(env, settings=self.settings, data_dir=data_dir, epoch=epoch,
+                                            is_paper=s.is_paper_account, stream_regime=live,
+                                            permit_regime=getattr(s.permit, "regime", None),
+                                            endpoint=s.connected_endpoint())
+        except Exception as e:  # noqa: BLE001 - unknown = refused
+            return f"the mode pin could not be checked ({type(e).__name__})"
+
+    def _bracket_admission(self, symbol: str, qty: Any, env: Any) -> str | None:
+        """Risk blocker 1 and the quantity addendum, synchronous (also re-run right before the
+        first frame): exactly ``max_parent_qty`` (1) whole shares; this connection's permit is
+        current and ``mode_pin_reason`` passes (the envelope, IBKR_EXPECTED_REGIME, the stream's
+        TradingType-S and the permit all name the one pinned regime: live cash, paper cash or
+        regt; unknown or stale = refused); inside the NY regular session
+        (a queued pre-session order is refused here, not left to outsideRth); one bracket per
+        symbol. None = admitted."""
+        cap = getattr(env, "max_parent_qty", None)
+        if type(cap) is not int or cap != 1 or type(qty) is not int or qty != cap:
+            return f"the launch bracket is exactly {cap!r} share(s), not {qty!r}"
+        if (why := self.session.account_proof_reason()) is not None:
+            return f"the account permit is not current ({why})"
+        if why := self.mode_pin_reason(env):
+            return why
+        try:
+            now = self.now().astimezone(timezone.utc)
+            hours = entry_fence.session_hours(now.astimezone(_NY).date())
+        except Exception:  # noqa: BLE001 - outside the calendar = refused
+            hours = None
+        if hours is None or not hours[0] <= now < hours[1]:
+            return "outside the NY regular session"
+        if any(g["symbol"] == symbol for g in self.orders.bracket_groups()):
+            return f"{symbol} already has an open bracket (one per symbol)"
+        return None
+
+    async def _stage2_entry_gate(self, symbol: str, con: int, qty: Any = None) -> Any:
+        """Every Stage 2 entry condition (fail closed), before any write: the envelope, the
+        reconcile freeze, unknown order state, the per-symbol block (item 5), the loss latch
+        and the first-entry checkpoint (item 4), and no open group that is not PROTECTED or
+        PENDING. Returns the envelope."""
+        env = self.stage2_envelope()
+        if env is None or not self.stage2_enabled():
+            raise BrokerError("guard", "IBKR stage 2 entry refused: Stage 2 is not on (stage 2 with a valid "
+                              "envelope); not sent", path="ibkr:submit")
+        why: str | None = None
+        for name, args in (("reconcile_freeze_reason", ()), ("order_state_unknown_reason", ()),
+                           ("reconcile_symbol_block", (symbol, con))):
+            fn = getattr(self, name, None)
+            if fn is None:
+                why = f"{name} is not installed (item 5)"
+                break
+            try:
+                why = fn(*args)
+            except Exception as e:  # noqa: BLE001 - unknown = refused
+                why = f"{name} failed ({type(e).__name__})"
+            if why:
+                break
+        if not why:
+            why = self._bracket_admission(symbol, qty, env)
+        if not why:
+            try:
+                from stock_agent.ibkr import stage2_risk
+            except ImportError:
+                why = "the Stage 2 risk checks are not installed (item 4)"
+            else:
+                try:
+                    settle = getattr(stage2_risk, "settle_first_entry", None)
+                    if settle is not None:
+                        await settle(self)
+                    why = stage2_risk.loss_latch_reason(self) or stage2_risk.first_entry_block(self)
+                except Exception as e:  # noqa: BLE001 - unknown = refused
+                    why = f"the Stage 2 risk check failed ({type(e).__name__})"
+        if not why:
+            try:
+                for g in self.orders.bracket_groups():
+                    p, pwhy = await self._group_protection(g)
+                    if p not in (bracket.Protection.PROTECTED, bracket.Protection.PENDING):
+                        why = f"the {g['symbol']} bracket is {p.value} ({pwhy})"
+                        break
+            except BrokerError:
+                raise
+            except Exception as e:  # noqa: BLE001 - unknown = refused
+                why = f"the open brackets could not be checked ({type(e).__name__})"
+        if why:
+            raise BrokerError("guard", f"IBKR stage 2 entry refused: {why}; not sent", path="ibkr:submit")
+        return env
+
+    async def _submit_bracket_locked(self, *, symbol: str, qty: int, limit: float,
+                                     stop_price: float, cid: str) -> Any:
+        self._order_gate("submit")
+        if self._probe_lane is not None or self._probe_sent:
+            raise BrokerError("guard", "IBKR bracket: the stage 1 probe lane is armed or sent; not sent",
+                              path="ibkr:submit")
+        contract = await self._stock_contract(symbol)
+        con = int(getattr(contract, "conId", 0) or 0)
+        env = await self._stage2_entry_gate(symbol, con, qty)
+        gen = self.session.require_write("submit", risk_reducing=False)
+        try:
+            fields = bracket.legs(ref=cid, qty=qty, limit=Decimal(str(round_price(limit))),
+                                  stop_price=Decimal(str(round_price(stop_price))), account=self.account,
+                                  aon=env.parent_aon)
+        except ValueError as e:
+            raise BrokerError("guard", f"IBKR bracket {symbol}: {e}; not sent", path="ibkr:submit") from e
+        existing = await self.get_order_by_client_id(cid)
+        if existing is not None:
+            return existing
+        await self._no_option_inventory("submit")
+        from stock_agent.ibkr import stage2_risk
+        snap = stage2_risk.snapshot(self)
+        if inspect.isawaitable(snap):
+            snap = await snap
+        parent, stop = (Order(**f) for f in fields)
+        cost = self._order_cost(parent)
+        # no await from here to the last frame
+        if (why := self._bracket_admission(symbol, qty, env)) is not None:
+            raise BrokerError("guard", f"IBKR stage 2 entry refused: {why}; not sent", path="ibkr:submit")
+        self._order_gate("submit", sell_con=con)
+        self._final_admission(gen, "submit", cost=cost, order=parent, symbol=symbol, contract=contract,
+                              stage2=(snap, env))
+        try:
+            self.orders.record_bracket_send(cid, client_id=self.settings.client_id, submitted_at=self.now(),
+                                            qty=qty, symbol=symbol, con_id=con, stop_price=stop.auxPrice,
+                                            tp_price=0,       # no profit-taker: a placeholder only
+                                            stop_transmit=stop.transmit)    # the exact frame about to be sent
+        except Exception as e:  # noqa: BLE001 - not saved = not sent (the debit and reservation stay)
+            raise BrokerError("guard", f"IBKR bracket {symbol}: the send record was not saved "
+                              f"({type(e).__name__}: {_safe_reason(str(e))}); not sent", path="ibkr:submit") from e
+        trades: list[Any] = []
+        final = {"issued": False}
+        try:
+            for leg in (parent, stop):
+                last = leg is stop
+                if trades:
+                    leg.parentId = trades[0].order.orderId
+                self._socket_gate(gen, "submit", risk_reducing=False)
+                t = self._send_fenced("submit", self.ib.placeOrder, contract, leg,
+                                      token=self._order_token(contract, leg),
+                                      on_admit=(lambda: final.__setitem__("issued", True)) if last else None)
+                trades.append(t)
+                self._note_ids(leg.orderRef, order_id=t.order.orderId)
+        except BaseException as e:
+            if trades and not final["issued"]:
+                # Risk blocker 4 / E4: PROVEN not transmitted (the failure came strictly before
+                # the transmit=True call was issued): the parent is held untransmitted at the
+                # API side; discard it (own exact cancel) and stop new entries
+                self.freeze_entries("bracket_incomplete", f"the {symbol} bracket was not completed (the stop "
+                                    "was never issued); new entries paused until reconciled")
+                try:
+                    self._send_fenced("cancel", self.ib.cancelOrder, trades[0].order,
+                                      token=self._cancel_token(trades[0].order))
+                except Exception as ce:  # noqa: BLE001 - the freeze holds; reconcile decides
+                    logger.critical("IBKR bracket %s: parent cancel after an incomplete chain failed: %s",
+                                    symbol, type(ce).__name__)
+                self.session._say("critical", f"IBKR {symbol} bracket incomplete",
+                                  f"{cid}: the stop was never issued ({type(e).__name__}); parent cancel "
+                                  "requested; new entries paused", f"bracket-incomplete:{cid}")
+            elif final["issued"]:
+                # the transmit=True frame was issued and the outcome is unknown: NO automatic
+                # cancel, the reservation is kept, entries latched, the broker read decides
+                self.freeze_entries("bracket_handoff_unknown", f"the {symbol} bracket's final transmit raised "
+                                    f"({type(e).__name__}); outcome unknown, nothing cancelled, reconcile first")
+                self.session._say("critical", f"IBKR {symbol} bracket outcome unknown",
+                                  f"{cid}: the final transmit raised ({type(e).__name__}); nothing was cancelled "
+                                  "and nothing is resent; new entries paused", f"bracket-handoff:{cid}")
+            raise
+        return trades[0], cid
+
+    async def _bracket_echo_check(self, ref: str) -> None:
+        """After the ack: the broker's echo of the two legs (the stop's parentId link, SELL
+        STP GTC, AON on the parent, TIF, quantities). Any mismatch latches new entries and
+        alerts; nothing is cancelled (Risk blocker 4: no inferred safe cancel)."""
+        env = self.stage2_envelope()
+        try:
+            g = next(x for x in self.orders.bracket_groups() if x["ref"] == ref)
+            by = {int(t.order.orderId): t for t in list(self.ib.trades())}
+            p, s = by.get(g["parent_id"]), by.get(g["stop_id"])
+            bad: list[str] = []
+            if p is None or s is None:
+                bad.append("a leg is missing from the broker's trades")
+            else:
+                if int(getattr(s.order, "parentId", 0) or 0) != g["parent_id"]:
+                    bad.append("stop parentId")
+                if str(getattr(s.order, "tif", "")) != "GTC":
+                    bad.append("stop tif")
+                if getattr(s.order, "action", "") != "SELL" or getattr(s.order, "orderType", "") != "STP":
+                    bad.append("stop is not a SELL STP")
+                if _dec(s.order.totalQuantity) != g["qty"]:
+                    bad.append("stop quantity")
+                if str(getattr(p.order, "tif", "")) != "DAY" or _dec(p.order.totalQuantity) != g["qty"]:
+                    bad.append("parent tif/quantity")
+                if env is not None and env.parent_aon and getattr(p.order, "allOrNone", None) is not True:
+                    bad.append("parent allOrNone not echoed")
+        except Exception as e:  # noqa: BLE001 - unknown = latched
+            bad = [f"the echo could not be checked ({type(e).__name__})"]
+        if bad:
+            self.freeze_entries("bracket_echo", f"bracket {ref} echo mismatch: {', '.join(bad)}")
+            self.session._say("critical", "IBKR bracket echo mismatch", f"{ref}: {', '.join(bad)}; new entries "
+                              "paused, the legs at IBKR are left working", f"bracket-echo:{ref}")
+
+    async def _bracket_read(self) -> tuple[list[Any], dict[int, Decimal]]:
+        """A fresh broker read for protection: all-client open orders plus this session's
+        trades (completed included), and the positions by conId (unknown raises)."""
+        listed = await self._refresh_open()
+        positions = await self._positions()
+        # Risk 78a2c069 (5): every record is kept (order id 0, manual, other clients); only
+        # the SAME order re-served (same client, id and no conflicting permId) is folded,
+        # the fresher server copy winning. Two distinct records stay two: find_leg refuses them.
+        out: list[Any] = []
+        at: dict[tuple[Any, int], int] = {}
+        for t in list(self.ib.trades()) + list(listed):
+            if any(t is x for x in out):
+                continue
+            oid = int(getattr(t.order, "orderId", 0) or 0)
+            key = (getattr(t.order, "clientId", None), oid)
+            perm = int(getattr(t.order, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
+            if oid and key in at:
+                prev = out[at[key]]
+                pp = int(getattr(prev.order, "permId", 0) or getattr(prev.orderStatus, "permId", 0) or 0)
+                if not (pp and perm and pp != perm):
+                    out[at[key]] = t
+                    continue
+            if oid:
+                at.setdefault(key, len(out))
+            out.append(t)
+        pos: dict[int, Decimal] = {}
+        avg: dict[int, Decimal | None] = {}
+        for p in positions:
+            if getattr(p, "account", "") == self.account:
+                c = int(getattr(p.contract, "conId", 0) or 0)
+                pos[c] = pos.get(c, Decimal(0)) + (_dec(p.position) or Decimal(0))
+                avg[c] = _dec(getattr(p, "avgCost", None)) if c not in avg else None   # two rows: unknown
+        self._bracket_avg = avg            # reqPositions avgCost per conId, for s2_convert
+        return out, pos
+
+    async def _group_protection(self, g: dict[str, Any], *, require_oca_echo: bool = True,
+                                read: tuple[list[Any], dict[int, Decimal]] | None = None
+                                ) -> tuple[Any, str]:
+        trades, pos = read if read is not None else await self._bracket_read()
+        grp = bracket.BracketGroup.from_row(g)
+        cid = int(self.settings.client_id)
+        try:
+            proof = self._parent_proof(g, bracket.find_leg(trades, g["parent_id"], cid))
+        except bracket.Ambiguous:
+            proof = None                             # protection reads the same ambiguity as UNKNOWN
+        got = bracket.protection(grp, trades, pos.get(g["con_id"], Decimal(0)), require_oca_echo=require_oca_echo,
+                                 open_intent=self._bracket_open_intent(g), account=str(self.account or ""),
+                                 client_id=cid, parent_proof=proof)
+        if not grp.oca_seen and got[0] in (bracket.Protection.PENDING, bracket.Protection.PROTECTED):
+            try:            # the first exact read pins the stop's OCA echo (an opaque digest)
+                stop = bracket.find_leg(trades, g["stop_id"], cid)
+                if stop is not None:
+                    self.orders.bracket_set_oca(g["ref"], bracket.oca_digest(getattr(stop.order, "ocaType", 0),
+                                                                             getattr(stop.order, "ocaGroup", "")))
+            except Exception as e:  # noqa: BLE001 - unpinned = re-pinned on the next exact read
+                logger.warning("IBKR bracket %s OCA echo not saved: %s", g["ref"], type(e).__name__)
+        return got
+
+    async def bracket_evidence(self, ref: str) -> dict[str, Any] | None:
+        """Item 4's first-entry confirm (read-only): the group's protection and the exact
+        evidence behind it, all from ONE fresh broker read. None = no open group for ref."""
+        g = next((x for x in self.orders.bracket_groups() if x["ref"] == ref), None)
+        if g is None:
+            return None
+        gen = self.session.connection_generation
+        read = await self._bracket_read()
+        state, why = await self._group_protection(g, read=read)
+        try:
+            stop = self._leg(read[0], g["stop_id"])
+        except bracket.Ambiguous:
+            stop = None
+        rem = _dec(getattr(stop.orderStatus, "remaining", None)) if stop is not None else None
+        return {"state": state, "why": why, "ref": ref, "symbol": g["symbol"], "con_id": g["con_id"],
+                "parent_id": g["parent_id"], "parent_perm": g["parent_perm"], "stop_id": g["stop_id"],
+                "stop_perm": g["stop_perm"], "stop_remaining": rem,
+                "position": read[1].get(g["con_id"], Decimal(0)), "generation": gen,
+                "generation_after": self.session.connection_generation}
+
+    def _on_status_rx(self, trade: Any) -> None:
+        """An orderStatus callback actually received on this connection (provenance, not
+        field content); a received Filled bracket parent writes its durable fill record."""
+        try:
+            o, st = trade.order, trade.orderStatus
+            gen = self.session.connection_generation
+            status = str(getattr(st, "status", "") or "")
+            self._status_rx[(getattr(o, "clientId", None), int(getattr(o, "orderId", 0) or 0))] = (
+                gen, getattr(st, "whyHeld", None), status, _dec(getattr(st, "filled", None)))
+            if status == "Filled":
+                self._record_parent_fill(trade, gen)
+        except Exception as e:  # noqa: BLE001 - never let an event crash the loop; unrecorded = unproven
+            logger.warning("IBKR status provenance not kept: %s", type(e).__name__)
+
+    def _record_parent_fill(self, trade: Any, gen: int) -> None:
+        o, st = trade.order, trade.orderStatus
+        cid = int(self.settings.client_id)
+        if getattr(o, "clientId", None) != cid or getattr(o, "action", "") != "BUY":
+            return
+        g = next((x for x in self.orders.bracket_groups() if x["ref"] == (getattr(o, "orderRef", "") or "")), None)
+        why = getattr(st, "whyHeld", None)
+        perm = int(getattr(o, "permId", 0) or getattr(st, "permId", 0) or 0)
+        if (g is None or not (isinstance(why, str) and why == "") or perm <= 0
+                or int(getattr(o, "orderId", 0) or 0) != g["parent_id"] or g["parent_perm"] not in (0, perm)
+                or (getattr(o, "account", "") or "") != self.account or not self.account
+                or int(getattr(trade.contract, "conId", 0) or 0) != g["con_id"]
+                or _dec(getattr(st, "filled", None)) != g["qty"] or str(getattr(o, "modelCode", "") or "")):
+            return
+        if self.orders.fence_rollback() is not None or self._witness_gap() is not None:
+            return                                   # a rolled-back store never gains a record
+        self.orders.bracket_set_parent_fill(g["ref"], {
+            "perm": perm, "order_id": g["parent_id"], "client_id": cid, "qty": str(g["qty"]),
+            "con_id": g["con_id"], "side": "BUY", "account_fp": fingerprint(self.account), "gen": gen,
+            "inc": self._incarnation, "at": datetime.now(timezone.utc).isoformat()})
+
+    def _witness_gap(self) -> str | None:
+        """D's read-only external rollback witness check (None = intact); fail closed."""
+        check = getattr(self.orders, "s2_rollback_witness_intact", None)
+        if check is None:
+            return "no rollback witness"
+        try:
+            return check()
+        except Exception as e:  # noqa: BLE001 - unreadable = not intact
+            return f"witness unreadable ({type(e).__name__})"
+
+    def _parent_proof(self, g: dict[str, Any], parent: Any | None) -> str | None:
+        """Why the parent in this read is not proven fully, terminally Filled (None: it is).
+        (a) A Filled orderStatus received on THIS connection, exactly attributed, with an
+        explicit empty whyHeld and filled == qty. (b) Else the reconnect equivalent (Risk,
+        28 Dec), whyHeld NOT_CARRIED: the durable received-fill record, an intact rollback
+        witness, this connection's completed-order Filled row, and journalled executions of
+        that permId with no correction/bust that sum exactly to qty; no contradictory
+        callback. Any gap = a reason (UNKNOWN). Never writes a record or clears a latch."""
+        if parent is None:
+            return None                              # rule (e) decides an aged-out parent
+        cid, gen = int(self.settings.client_id), self.session.connection_generation
+        rx = self._status_rx.get((cid, g["parent_id"]))
+        if rx is not None and rx[0] == gen:
+            if rx[2] != "Filled":
+                return f"the parent's last received status is {rx[2] or 'empty'}"
+            if not (isinstance(rx[1], str) and rx[1] == ""):
+                return "the parent's received Filled status does not carry an explicit empty whyHeld"
+            if rx[3] != g["qty"]:
+                return "the parent's received Filled quantity is not the group's"
+            return None
+        rec = g.get("parent_fill")
+        if not isinstance(rec, dict) or rec.get("malformed"):
+            return "no durable record of a received Filled parent status (whyHeld not carried)"
+        try:
+            perm = int(rec["perm"])
+            if (rec["order_id"] != g["parent_id"] or rec["client_id"] != cid or Decimal(rec["qty"]) != g["qty"]
+                    or rec["con_id"] != g["con_id"] or rec["side"] != "BUY" or g["parent_perm"] not in (0, perm)
+                    or rec["account_fp"] != fingerprint(self.account)
+                    or (rec["inc"] == self._incarnation and int(rec["gen"]) >= gen)):
+                return "the durable fill record does not match the group, account or an earlier connection"
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return "the durable fill record is malformed"
+        gap = self.orders.fence_rollback() or self._witness_gap()
+        if gap is not None:
+            return f"the Stage 2 rollback witness is not intact ({gap})"
+        row = (getattr(self, "_completed_rows", {}) or {}).get(perm)
+        if (row is None or row.get("gen") != gen or row["status"] != "Filled" or row["filled"] != g["qty"]
+                or row["account"] != self.account or row["action"] != "BUY" or row["con"] != g["con_id"]
+                or row["client_id"] != cid or row["ref"] != g["ref"]):
+            return "no fresh completed-order Filled row on this connection matches the parent"
+        if sum(1 for t in (getattr(self, "_completed", None) or [])
+               if int(getattr(t.order, "permId", 0) or 0) == perm) != 1:
+            return "the completed orders carry the parent's permId more than once"
+        rows_of = getattr(self.fills, "exec_rows", None)
+        if rows_of is None:
+            return "the execution journal is not readable"
+        try:
+            ex = list(rows_of(perm))
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the execution journal is not readable ({type(e).__name__})"
+        keys = [r["correction_key"] for r in ex]
+        if not ex or len(set(keys)) != len(keys):
+            return "the parent's executions are missing or carry a correction"
+        if any(r["client_id"] != cid or r["order_ref"] != g["ref"] or int(r["con_id"] or 0) != g["con_id"]
+               or str(r["side"]).upper() not in ("BOT", "BUY") or (r.get("account") not in (None, self.account))
+               or not (r["shares"] and r["shares"] > 0) for r in ex):
+            return "an execution of the parent is not exactly attributed"
+        if any(r.get("account") is None for r in ex):
+            return "an execution of the parent has no account"
+        if sum(Decimal(str(r["shares"])) for r in ex) != g["qty"]:
+            return "the parent's executions do not sum to the group quantity"
+        return None
+
+    def _leg(self, trades: list[Any], order_id: int) -> Any | None:
+        """This client's record of a bracket leg in a read (bracket.find_leg)."""
+        return bracket.find_leg(trades, order_id, int(self.settings.client_id))
+
+    def _bracket_open_intent(self, g: dict[str, Any]) -> bool:
+        """Any unresolved entry or sell intent of the group's three refs (unknown = open)."""
+        refs = {g["ref"], g["ref"] + "-tp", g["ref"] + "-sl"}
+        try:
+            return bool(refs & (set(self.orders.open_intents()) | set(self.orders.open_sell_intents())))
+        except Exception:  # noqa: BLE001 - unreadable = open (never CLOSED on doubt)
+            return True
+
+    async def bracket_protection(self, symbol: str) -> Any:
+        """The protection of the symbol's open bracket from a fresh read (None: no open group)."""
+        env = self.stage2_envelope()
+        for g in self.orders.bracket_groups():
+            if g["symbol"] == symbol:
+                p, _why = await self._group_protection(g)
+                return p
+        return None
+
+    def bracket_group(self, symbol: str) -> dict[str, Any] | None:
+        return next((g for g in self.orders.bracket_groups() if g["symbol"] == symbol), None)
+
+    def bracket_symbols(self) -> list[str]:
+        """The symbols with an open bracket group (the engine's protection sweep)."""
+        return sorted({g["symbol"] for g in self.orders.bracket_groups()})
+
+    def _bracket_fills(self, g: dict[str, Any]) -> list[tuple[int, str, Any]]:
+        """(order id, side, shares) of this client's executions on the group's children,
+        one per execId (this session's fills)."""
+        out: dict[str, tuple[int, str, Any]] = {}
+        for f in list(self.ib.fills()):
+            ex = getattr(f, "execution", f)
+            oid = int(getattr(ex, "orderId", 0) or 0)
+            if oid in (g["tp_id"], g["stop_id"]) and int(getattr(ex, "clientId", -1)) == self.settings.client_id:
+                out[str(getattr(ex, "execId", "") or id(ex))] = (oid, str(getattr(ex, "side", "")),
+                                                               getattr(ex, "shares", 0))
+        return list(out.values())
+
+    def _bracket_release(self, g: dict[str, Any], trades: list[Any], p: Any = None,
+                         broker_qty: Decimal | None = None) -> None:
+        """Item 4 hand-off. A parent terminal in the read: its disposition, with the fills
+        from the durable fill journal (every revision-newest BOT execution of the ref, our
+        client id, the contract), source "journal". A parent not in the read (an earlier
+        session, lead ruling 28 Dec): the journal when it holds the whole qty with every
+        commission, else s2_convert against the broker read (it keeps anything unproven)."""
+        rel = getattr(self.orders, "s2_release", None)
+        if rel is None:
+            return
+        try:
+            t = self._leg(trades, g["parent_id"])
+        except bracket.Ambiguous:
+            return                                   # two records: nothing released
+        st = server_status(t) if t is not None else ""
+        if t is not None and st not in ("Filled", "Cancelled", "ApiCancelled"):
+            return
+        shares, all_in, fee_known, perm = Decimal(0), Decimal(0), True, 0
+        rows = [r for r in self.fills.activities() if r.get("client_order_id") == g["ref"]
+                and int(r.get("con_id") or 0) == g["con_id"] and str(r.get("side")).upper() in ("BOT", "BUY")
+                and not r.get("foreign")]
+        for r in rows:
+            q, px, fee = _dec(r["qty"]) or Decimal(0), _dec(r["price"]) or Decimal(0), _dec(r.get("commission"))
+            if fee is None or fee < 0 or fee >= Decimal("1e300"):
+                fee_known, fee = False, Decimal(0)
+            shares, all_in, perm = shares + q, all_in + q * px + fee, int(r.get("order_id") or 0) or perm
+        try:
+            if t is not None:
+                filled = _dec(t.orderStatus.filled) or Decimal(0)
+                rel(g["ref"], {"status": st, "filled_qty": filled,
+                               "filled_all_in": (all_in if fee_known else None) if filled > 0 else Decimal(0),
+                               "executions_reconciled": shares == filled, "source": "journal",
+                               "perm": int(getattr(t.order, "permId", 0) or 0)})
+            elif rows and shares == g["qty"] and fee_known:
+                rel(g["ref"], {"status": "Filled", "filled_qty": shares, "filled_all_in": all_in,
+                               "executions_reconciled": True, "source": "journal", "perm": perm})
+            elif p in (bracket.Protection.PROTECTED, bracket.Protection.CLOSED):
+                conv = getattr(self.orders, "s2_convert", None)
+                if conv is not None:
+                    conv(g["ref"], broker_qty=broker_qty,
+                         avg_cost=getattr(self, "_bracket_avg", {}).get(g["con_id"]),
+                         protected=p == bracket.Protection.PROTECTED,
+                         nothing_working=p == bracket.Protection.CLOSED)
+        except Exception as e:  # noqa: BLE001 - kept reservation = fail closed; logged
+            logger.warning("IBKR stage 2 release of %s not done: %s", g["ref"], type(e).__name__)
+
+    async def bracket_check(self, symbol: str) -> tuple[Any, str, bool] | None:
+        """Item 3: one fresh read of the symbol's open bracket (None: no open group).
+        A partial parent fill (lead D2; an incident, see _bracket_partial_incident), an
+        oversell by the stop, or a filled position that is not PROTECTED latches new entries
+        and pages; a finished group is closed. Sends nothing except the partial-fill incident
+        handler's own exact cancel and stop resize. Returns (protection, why, latched)."""
+        g = self.bracket_group(symbol)
+        if g is None:
+            return None
+        env = self.stage2_envelope()
+        read = await self._bracket_read()
+        grp = bracket.BracketGroup.from_row(g)
+        p, why = await self._group_protection(g, read=read)
+        latch: list[tuple[str, str]] = []
+        if bracket.partial_parent(grp, read[0], int(self.settings.client_id)):
+            latch.append(("bracket_partial_parent", f"the {symbol} bracket parent filled in part (AON did not hold): "
+                          + await self._bracket_partial_incident(g, read)))
+        over = bracket.sell_overfill(grp, self._bracket_fills(g))
+        if over:
+            latch.append(("bracket_second_sell", f"{symbol}: {over}"))
+        if p in (bracket.Protection.UNPROTECTED, bracket.Protection.UNKNOWN):
+            latch.append(("bracket_unprotected", f"the {symbol} bracket is {p.value}: {why}"))
+        for key, text in latch:
+            self.freeze_entries(key, text)
+            self.session._say("critical", "IBKR bracket check", f"{text}; new entries paused, nothing sent",
+                              f"{key}:{g['ref']}")
+        self._bracket_release(g, read[0], p, read[1].get(g["con_id"], Decimal(0)))
+        if p == bracket.Protection.CLOSED and not latch:
+            self.orders.bracket_close(g["ref"], why, at=datetime.now(timezone.utc))
+        return p, "; ".join(t for _k, t in latch) or why, bool(latch)
+
+    async def _bracket_partial_incident(self, g: dict[str, Any], read: Any) -> str:
+        """Lead E5 (an incident, not a sizing path): IBKR's sources differ on whether a
+        partial parent fill activates part of the child, so nothing is assumed. Cancel the
+        parent's remainder (own exact cancel), then if the stop's remaining quantity is not the
+        position, change the SAME stop order's quantity to the position (IBKR's documented
+        correction: https://www.interactivebrokers.com/campus/ibkr-quant-news/bracket-orders-through-the-tws-api-keeping-the-stop-and-the-target-in-step-with-the-position/).
+        Never a second SELL, never a stop cancel. The latch stays until an operator clears it.
+        Returns what was done, for the page."""
+        done: list[str] = []
+        parent = self._leg(read[0], g["parent_id"])
+        if parent is not None and server_status(parent) in bracket.WORKING | {"PendingSubmit"}:
+            try:
+                await self.cancel_order(order_id_of(parent.order, parent.orderStatus))
+                done.append("parent remainder cancel requested")
+            except BrokerError as e:
+                done.append(f"parent remainder cancel failed ({e.kind})")
+        try:
+            read = await self._bracket_read()
+            stop, own = self._leg(read[0], g["stop_id"]), read[1].get(g["con_id"], Decimal(0))
+            rem = _dec(getattr(stop.orderStatus, "remaining", None)) if stop is not None else None
+            if stop is None or server_status(stop) not in bracket.WORKING:
+                done.append("the stop is not working: check at IBKR")
+            elif rem != own and own > 0 and own == int(own):
+                await self._bracket_child_modify(g, stop, qty=int(own))
+                done.append(f"stop quantity change {rem} -> {own} sent")
+            else:
+                done.append(f"stop remaining {rem} for {own} owned")
+        except BrokerError as e:
+            done.append(f"stop quantity change not sent ({e.kind}: {_safe_reason(str(e))})")
+        except Exception as e:  # noqa: BLE001 - the latch holds
+            done.append(f"the incident read failed ({type(e).__name__})")
+        return "; ".join(done)
+
+    async def cancel_working_entries(self, reason: str) -> list[str]:
+        """Own exact cancels of every open bracket parent that is still working with nothing
+        filled (IBKR cancels its held children with it). Filled positions keep their stop."""
+        out: list[str] = []
+        trades, _pos = await self._bracket_read()
+        for g in self.orders.bracket_groups():
+            try:
+                t = self._leg(trades, g["parent_id"])
+            except bracket.Ambiguous:
+                out.append(f"{g['symbol']}: the parent's record is ambiguous; not cancelled")
+                continue
+            if t is None or server_status(t) not in bracket.WORKING | {"PendingSubmit"}:
+                continue
+            if (_dec(t.orderStatus.filled) or Decimal(0)) > 0:
+                continue
+            try:
+                await self.cancel_order(order_id_of(t.order, t.orderStatus))
+                out.append(g["ref"])
+            except BrokerError as e:
+                logger.critical("IBKR cancel of working entry %s failed: %s", g["ref"], e)
+        if out:
+            self.session._say("warning", "IBKR working entries cancelled", f"{reason}: {', '.join(out)}",
+                              f"cancel-entries:{reason[:40]}")
+        return out
+
+    async def bracket_modify(self, symbol: str, *, leg: str, price: float, last_price: float | None = None) -> Any:
+        """Stage 2: the only bot-initiated exit, a PRICE-ONLY upward raise of the own native
+        stop, same order id and quantity (placeOrder with the same id;
+        https://www.interactivebrokers.com/campus/ibkr-quant-news/bracket-orders-through-the-tws-api-keeping-the-stop-and-the-target-in-step-with-the-position/),
+        only while the bracket is PROTECTED and the new trigger stays below ``last_price``
+        (the bid) by the envelope's exit margin. Every other field is unchanged and checked."""
+        if leg != "stop":
+            raise BrokerError("guard", f"IBKR bracket modify: only the stop can be changed (not {leg!r})",
+                              path="ibkr:replace")
+        env = self.stage2_envelope()
+        if env is None or not self.stage2_enabled():
+            raise BrokerError("guard", "IBKR bracket modify: Stage 2 is not on; not sent", path="ibkr:replace")
+        g = self.bracket_group(symbol)
+        if g is None:
+            raise BrokerError("guard", f"IBKR {symbol}: no open bracket", path="ibkr:replace")
+        return await self._bracket_child_modify(g, None, price=price, bid=last_price, margin=env.exit_margin_pct)
+
+    async def _bracket_child_modify(self, g: dict[str, Any], stop_t: Any, *, price: float | None = None,
+                                    bid: float | None = None, margin: Any = None, qty: int | None = None) -> Any:
+        """One own exact modify of the group's stop: a price raise (bracket_modify, PROTECTED
+        only) or, for the partial-fill incident, its quantity set to the position."""
+        symbol = g["symbol"]
+        fn = getattr(self, "order_state_unknown_reason", None)
+        if fn is None or (why := fn()):
+            raise BrokerError("guard", f"IBKR bracket modify: {why if fn else 'order state check not installed'}; "
+                              "not sent", path="ibkr:replace")
+        self._probe_entry_gate("replace")
+        await self._started()
+        async with self._write_lock:
+            read = await self._bracket_read()
+            try:
+                trade = self._leg(read[0], g["stop_id"])
+            except bracket.Ambiguous as e:
+                raise BrokerError("guard", f"IBKR {symbol}: the stop's record is ambiguous ({e}): no modify",
+                                  path="ibkr:replace") from None
+            own = read[1].get(g["con_id"], Decimal(0))
+            if qty is None:
+                p, pwhy = await self._group_protection(g, read=read)
+                if p != bracket.Protection.PROTECTED:
+                    raise BrokerError("guard", f"IBKR {symbol} bracket is {p.value} ({pwhy}): no modify",
+                                      path="ibkr:replace")
+            elif (trade is None or server_status(trade) not in bracket.WORKING or Decimal(qty) != own
+                  or own <= 0 or Decimal(qty) >= _dec(trade.order.totalQuantity)):
+                raise BrokerError("guard", f"IBKR {symbol}: the stop resize is not a reduction to the position",
+                                  path="ibkr:replace")
+            if trade is None or self._origin(trade.order) != OWN:
+                raise BrokerError("guard", f"IBKR {symbol}: the bracket stop is not ours", path="ibkr:replace")
+            order = trade.order
+            trigger = _dec(order.auxPrice)
+            new = Decimal(str(round_price(float(price)))) if price is not None else trigger
+            if qty is None and not bracket.stop_raise_ok(new, trigger, bid, margin):
+                raise BrokerError("guard", f"IBKR {symbol}: a stop change must be upward and at most the bid less "
+                                  f"the exit margin ({trigger} -> {new}, bid {bid}, margin {margin})",
+                                  path="ibkr:replace")
+            def shape(o: Any) -> tuple[Any, ...]:
+                t = _modify_shape(o)
+                return t if qty is None else t[:3] + t[4:]       # a resize may change only the quantity
+            keep = shape(order)
+            gen = self.session.require_write("replace", risk_reducing=True)
+            self._order_gate("replace", sell_con=g["con_id"])
+            after = SimpleNamespace(action="SELL", orderRef=order.orderRef, orderType=order.orderType,
+                                    totalQuantity=qty if qty is not None else order.totalQuantity,
+                                    lmtPrice=getattr(order, "lmtPrice", None), auxPrice=float(new))
+            # no await from here to the socket write
+            self._final_admission(gen, "replace", risk_reducing=True, cost=self._order_cost(after), order=after,
+                                  symbol=symbol, contract=trade.contract)
+            old = (getattr(order, "auxPrice", None), order.totalQuantity)
+            order.auxPrice = float(new)
+            if qty is not None:
+                order.totalQuantity = qty
+            if shape(order) != keep:      # price-only (or quantity-only): nothing else may differ
+                order.auxPrice, order.totalQuantity = old
+                raise BrokerError("guard", f"IBKR {symbol}: the stop modify changes more than allowed; not sent",
+                                  path="ibkr:replace")
+            n_log = len(trade.log)
+            try:
+                self._socket_gate(gen, "replace", risk_reducing=True)
+                self._send_fenced("replace", self.ib.placeOrder, trade.contract, order,
+                                  token=self._order_token(trade.contract, order))
+            except BrokerError as e:
+                if not e.uncertain:
+                    order.auxPrice, order.totalQuantity = old
+                raise
+        waited = 0.0
+        while waited < self.settings.ack_timeout:
+            err = [e for e in trade.log[n_log:] if getattr(e, "errorCode", 0)]
+            if err:
+                code = int(err[-1].errorCode)
+                raise BrokerError(error_kind(code), f"IBKR modify of {_page_order(trade)} refused: {code} "
+                                  f"{_safe_reason(str(err[-1].message))}", code=code, path="ibkr:replace")
+            if len(trade.log) > n_log:
+                break
+            await asyncio.sleep(self._poll_s)
+            waited += self._poll_s
+        if qty is None:
+            try:
+                self.orders.bracket_set_price(g["ref"], "stop", new)
+            except Exception as e:  # noqa: BLE001 - the broker read is the truth; logged
+                logger.warning("IBKR bracket %s price not saved: %s", g["ref"], type(e).__name__)
+            try:        # Risk 78a2c069 (5): verify the resulting echo (identity, linkage, OCA)
+                await self.bracket_check(symbol)
+            except Exception as e:  # noqa: BLE001 - unverified = latched
+                self.freeze_entries("bracket_unprotected", f"the {symbol} stop echo after a modify was not verified "
+                                    f"({type(e).__name__})")
+        return self._view(trade)
+
     def _order_gate(self, op: str, *, sell_con: int | None = None) -> None:
         """N4/N4a, synchronous: no order of any kind while the orders DB is rolled back or the
         whole account is quarantined; no SELL of a contract whose lost sell is quarantined.
@@ -5350,6 +6473,8 @@ class IbkrClient:
             why = "the connection changed since this process proved its admission (re-proving)"
         if why is None:
             why = s.write_mode_reason(risk_reducing=risk_reducing)
+        if why is None and not risk_reducing:
+            why = broker_hold_reason(self.orders, self.settings)
         if why:
             raise BrokerError("guard", f"IBKR {op}: final socket gate: {why}; not sent (reservation kept)",
                               path=f"ibkr:{op}")
@@ -5362,6 +6487,11 @@ class IbkrClient:
             self.drop_probe_lane(req.client_order_id or "")      # an armed probe lane is spent too
             raise BrokerError("guard", f"IBKR opening {req.type} order with limit {req.limit_price!r} has no bounded "
                               "all-in cost (market or unpriced BUY); not sent", path="ibkr:submit")
+        if not sell and self._stage() == 2 and entry_fence.STAGE_CAP == 2:
+            # Stage 2 fast path (blocker 2): every entry is a native bracket; a plain BUY
+            # would leave its fills to a bot-only stop
+            raise BrokerError("guard", "IBKR stage 2: a plain BUY is refused; entries go through the native "
+                              "bracket (submit_bracket); not sent", path="ibkr:submit")
         # N2: qualify first; holdings, blockers, sizing and ownership are keyed to conId + account
         contract = await self._stock_contract(req.symbol)
         con = int(getattr(contract, "conId", 0) or 0)

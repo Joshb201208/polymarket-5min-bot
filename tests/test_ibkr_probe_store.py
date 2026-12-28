@@ -32,6 +32,12 @@ ACCOUNT = "U0000001"
 CON = 1340
 
 
+from stock_agent.ibkr import stage2_envelope as _s2e  # noqa: E402
+from tests.ibkr_mode_pin_shim import bound_test_envelope  # noqa: E402
+
+ENV1 = _s2e.to_dict(bound_test_envelope(1))   # Risk's step 1 envelope, bound, as stored by set-envelope
+
+
 @pytest.fixture(autouse=True)
 def _production(monkeypatch):
     """Undo the suite's stage-3 test default: a fresh DB is durable stage 1, production cap."""
@@ -122,8 +128,8 @@ def test_stage_1_ordinary_opening_with_identical_fields_is_refused(tmp_path, mk)
 
 
 def test_probe_flag_is_refused_at_stage_2(monkeypatch):
-    monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)        # a stage 2 store (a later release)
-    st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=2)
+    monkeypatch.setattr(entry_fence, "STAGE_CAP", 2)        # a stage 2 store (fast path)
+    st = entry_fence.operator_action(entry_fence.fresh_state(), set_stage=2, envelope=ENV1)
     with pytest.raises(FenceRefused, match="only at stage 1"):
         entry_fence.apply(st, _order(stage=2))
 
@@ -307,7 +313,7 @@ def test_the_probe_record_is_exactly_the_pinned_fields_plus_ref_and_utc_time(tmp
     assert tuple(want) == entry_fence.PROBE_RECORD_KEYS
     st = s.fence_state()
     assert st["ticket"] is None and st["probe_used"] is True
-    s.fence_operator(by="operator", at=AT, set_stage=2)       # a stage change keeps the audit record
+    s.fence_operator(by="operator", at=AT, set_stage=2, envelope=ENV1)   # a stage change keeps the audit record
     s.fence_operator(by="operator", at=AT, set_stage=1)
     assert s.probe_record() == want and s.fence_state()["probe_used"] is True
 
@@ -417,7 +423,7 @@ def test_every_ticket_change_bumps_the_revision(monkeypatch):
     st = entry_fence.operator_action(st, approve_probe=_ticket())
     st = entry_fence.operator_action(st, approve_probe=_ticket())             # re-approve, same fields
     assert st["ticket_rev"] == 2
-    st = entry_fence.operator_action(st, set_stage=2)                          # stage change revokes
+    st = entry_fence.operator_action(st, set_stage=2, envelope=ENV1)           # stage change revokes
     assert st["ticket"] is None and st["ticket_rev"] == 3
     st = entry_fence.operator_action(st, set_stage=2)                          # no change, no bump
     assert st["ticket_rev"] == 3

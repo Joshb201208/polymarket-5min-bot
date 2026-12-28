@@ -6,6 +6,7 @@ import pytest
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr.orders_store import SendRefused, SqliteOrderStore
 from tests.test_ibkr_entry_fence import _exit
+from tests.test_ibkr_entry_fence import admitted_test_entry  # noqa: F401 - item 6 admission for the BUY
 from tests.test_ibkr_equity import _gateway_marker, make, req, run  # noqa: F401
 from tests.test_ibkr_n_rulings import (
     AT, CLEAN, D, SPYX_CON, _backup, _client, _completed_shape, _restart, _restore, _sell_29, _store, _trade,
@@ -17,11 +18,11 @@ def marker(_gateway_marker):
     """Use the same synthetic Gateway marker fixture as the project tests."""
 
 
-def test_w1_mixed_rollback_and_clean_cannot_erase_budget(tmp_path):
+def test_w1_mixed_rollback_and_clean_cannot_erase_budget(tmp_path, admitted_test_entry):
     async def go():
         ib, c = await _client(tmp_path, stage=2, lot=0)
         _backup(tmp_path)
-        await c.submit_order(req(qty=29, limit_price=50, client_order_id="sa-lost"))
+        await c.submit_order(req(qty=20, limit_price=50, client_order_id="sa-lost"))  # under the 1250 envelope cap
         _, c2, _ = await _restore(tmp_path, c, lot=0)
         try:
             assert await c2.connect()
@@ -60,7 +61,7 @@ def test_w2_ordinary_clear_cannot_free_inactive_sell_on_restart(tmp_path, ref):
     run(go())
 
 
-def test_w3_two_clients_with_stale_id_checks_cannot_duplicate_one_buy(tmp_path):
+def test_w3_two_clients_with_stale_id_checks_cannot_duplicate_one_buy(tmp_path, admitted_test_entry):
     async def go():
         ib1, c1 = await _client(tmp_path, stage=2, lot=0)
         ib2, c2 = make()

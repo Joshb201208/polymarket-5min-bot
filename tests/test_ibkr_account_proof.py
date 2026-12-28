@@ -121,8 +121,13 @@ def test_readiness_and_regime_must_be_proven_by_this_connections_stream(change):
         ib, c = await _connected(prep)
         await c.get_account()                                  # the summary itself is complete
         assert "account_proof" in c.session.entry_blocks
-        with pytest.raises(BrokerError, match="paused"):
+        # Risk (12-28): a missing/unknown live TradingType-S is a regime conflict: every
+        # write held (not merely entries paused), own cancels too
+        regime = "TradingType-S" in change.get("drop", ()) or "TradingType-S" in change
+        with pytest.raises(BrokerError, match="every write held" if regime else "paused"):
             await c.submit_order(req())
+        if regime:
+            assert c._all_writes_latch is not None and "TradingType-S" in c._all_writes_latch
         await c.aclose()
     run(go())
 
@@ -147,15 +152,21 @@ def test_regime_change_on_the_same_connection_revokes_until_reconnect():
         assert "account_proof" not in c.session.entry_blocks
         ib.push("TradingType-S", "regt")                       # mid-session regime change
         assert c.session.account_proof is None                 # revoked synchronously
-        with pytest.raises(BrokerError, match="paused"):
+        # Risk (12-28): an observed live regime drift latches EVERY write at once
+        with pytest.raises(BrokerError, match="every write held"):
             await c.submit_order(req())
+        held = c._all_writes_latch
+        assert held is not None and "TradingType-S" in held
         ib.push("TradingType-S", "cash")
         await c.get_account()                                  # still locked: no new proof
         assert "TradingType-S" in c.session.entry_blocks["account_proof"]
         ib.disconnect()
-        await c.connect()                                      # a new connection relearns it
+        await c.connect()                                      # a reconnect never clears the latch
         await c.get_account()
-        await c.submit_order(req())
+        assert c._all_writes_latch == held                     # only the reviewed operator clear
+        with pytest.raises(BrokerError, match="every write held"):
+            await c.submit_order(req())
+        assert not ib.placed if hasattr(ib, "placed") else True
         await c.aclose()
     run(go())
 
@@ -251,18 +262,25 @@ def test_no_heartbeat_for_more_than_240s_fails_closed_and_alerts_once():
         skip = _skip(c)
         await c.get_account()
         skip[0] = 241.0
-        with pytest.raises(BrokerError):
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
             c.session.require_write("submit")
-        with pytest.raises(BrokerError):
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
             c.session.require_write("submit")
-        assert [a[3] for a in alerts] == ["ibkr:account_evidence"]
+        # Risk ruling 28 Dec (option B, LIVE): 240 s stale refuses every write, exits too,
+        # WITHOUT a latch and without the all-writes page (that comes at 420 s); the old
+        # entries-only page ("exits and stops still attempted") would be false here
+        assert c._all_writes_latch is None
+        assert [a[3] for a in alerts if a[3] == "ibkr:all-writes-held"] == []
+        assert not [a for a in alerts if "exits and stops still attempted" in str(a)]
         ib.push("AccruedCash", "1", "USD")                     # value rows do not renew liveness
         await c.get_account()                                  # nor does a fresh summary
         assert "heartbeat" in c.session.entry_blocks["account_proof"]
-        c.session.require_write("submit", risk_reducing=True)  # exits still go
-        ib.heartbeat("15:04")
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("submit", risk_reducing=True)  # exits refused too (live)
+        ib.heartbeat("15:04")                                  # a fresh proof on this connection
         await c.get_account()
-        c.session.require_write("submit")
+        c.session.require_write("submit")                      # lifts the transient veto
+        assert c._all_writes_latch is None
         await c.aclose()
     run(go())
 
@@ -285,6 +303,7 @@ def test_heartbeat_boundary_and_duplicate_minutes():
         await c.get_account()
         assert "heartbeat" in c.session.entry_blocks["account_proof"]
         assert c.stream.account_times == ["15:00", "15:00", "14:57"]
+        assert c._all_writes_latch is None                     # 241 s: refused, not latched (option B)
         ib.heartbeat("15:03")
         await c.get_account()
         assert "account_proof" not in c.session.entry_blocks

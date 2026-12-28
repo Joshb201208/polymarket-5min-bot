@@ -27,6 +27,11 @@ from typing import Any
 
 DEFAULT_MODE_FILE = Path("/run/ibkr-gateway-health/mode")
 HEALTH_USER = "ibkr-health"
+# Security plan r3 review (138f1dd5) G5: the paper profile's marker is this fixed path,
+# written by its own user, and is ALWAYS read strictly (owner + 0644); a caller cannot turn
+# that off. The live default path, live user and strict rule are unchanged.
+PAPER_MODE_FILE = Path("/run/ibkr-paper-health/mode")
+PAPER_HEALTH_USER = "ibkr-stage2-paper-health"
 MAX_AGE_S = 180.0
 _FUTURE_SLACK_S = 5.0
 _EXPECT = {"status": "ready\n", "mode": "write_enabled\n", "settings": "verified_by_operator\n"}
@@ -40,6 +45,26 @@ def _health_uid() -> int | None:
         return pwd.getpwnam(HEALTH_USER).pw_uid
     except (ImportError, KeyError):
         return None
+
+
+def _paper_health_uid() -> int | None:
+    try:
+        import pwd
+
+        return pwd.getpwnam(PAPER_HEALTH_USER).pw_uid
+    except (ImportError, KeyError):
+        return None
+
+
+def mode_path_reason(allow_live: Any, mode_file: Any) -> str | None:
+    """G5: paper mode (IBKR_ALLOW_LIVE exactly false) reads only the paper marker path; live
+    mode never reads it. Unknown mode refuses. Fixed text only."""
+    p = Path(str(mode_file)) if mode_file else None
+    if allow_live is False:
+        return None if p == PAPER_MODE_FILE else "paper mode needs the paper gateway health marker path"
+    if allow_live is True:
+        return None if p is not None and p != PAPER_MODE_FILE else "live mode refuses the paper gateway health marker"
+    return "IBKR_ALLOW_LIVE is not a strict true/false (unknown mode)"
 
 
 @dataclass(frozen=True)
@@ -59,16 +84,23 @@ class MarkerState:
 
 def marker_state(mode_file: Path | str | None, *, strict: bool | None = None,
                  now: Callable[[], float] = time.time, max_age_s: float = MAX_AGE_S,
-                 uid: int | None = None) -> MarkerState:
+                 uid: int | None = None, paper_uid: int | None = None) -> MarkerState:
     """Never raises. Checks every file; "invalid" beats "stop" beats "degraded". ``uid``: the
-    health user's uid resolved earlier (the write-flock sink never looks it up)."""
+    health user's uid resolved earlier (the write-flock sink never looks it up);
+    ``paper_uid`` likewise for the paper path, which is always strict (G5)."""
     if not mode_file:
         return MarkerState("invalid", "gateway health marker path is not configured")
     mode_path = Path(mode_file)
-    strict = (mode_path == DEFAULT_MODE_FILE) if strict is None else strict
-    uid = (uid if uid is not None else _health_uid()) if strict else None
-    if strict and uid is None:
-        return MarkerState("invalid", f"gateway health user {HEALTH_USER!r} does not exist")
+    if mode_path == PAPER_MODE_FILE:
+        strict = True                                   # G5: never non-strict, whatever was asked
+        uid = paper_uid if paper_uid is not None else _paper_health_uid()
+        if uid is None:
+            return MarkerState("invalid", f"gateway health user {PAPER_HEALTH_USER!r} does not exist")
+    else:
+        strict = (mode_path == DEFAULT_MODE_FILE) if strict is None else strict
+        uid = (uid if uid is not None else _health_uid()) if strict else None
+        if strict and uid is None:
+            return MarkerState("invalid", f"gateway health user {HEALTH_USER!r} does not exist")
     t = now()
     found: dict[str, MarkerState] = {}
     for name, want in _EXPECT.items():
@@ -191,6 +223,14 @@ def boot_health_uid() -> int | None:
     try:
         return _health_uid()
     except Exception:  # noqa: BLE001 - unknown = the sink's strict check fails closed
+        return None
+
+
+def boot_paper_health_uid() -> int | None:
+    """The paper health user's uid, resolved once at startup (None = the paper path fails closed)."""
+    try:
+        return _paper_health_uid()
+    except Exception:  # noqa: BLE001
         return None
 
 

@@ -775,12 +775,20 @@ class Settings(BaseModel):
     IBKR_READ_ONLY: bool = False
     IBKR_MARKET_DATA_TYPE: Literal["auto", "realtime"] = "realtime"
     IBKR_GATEWAY_MODE_FILE: str = DEFAULT_IBKR_GATEWAY_MODE_FILE
+    # Stage 2 rollback witness (stage2_witness): an absolute path OUTSIDE DATA_DIR and the
+    # checkout, in a 0700 directory owned by the bot (Ops: /var/lib/ibkr-stage2-witness).
+    # Unset = no Stage 2 write (hold).
+    IBKR_STAGE2_WITNESS_FILE: str = ""
     # The account's securities regime as the operator expects it (cash | regt |
     # portfolio). Entries need TradingType-S to equal it; unset = no new trades.
     IBKR_EXPECTED_REGIME: Literal["", "cash", "regt", "portfolio"] = ""
     # Lead ruling F6: the staged entry budget (1 = the one-share probe, 2 = small US stock
     # longs, 3 = policy caps). Unset, or anything but 1/2/3, = stage 1 (entry_fence).
     IBKR_ENTRY_STAGE: str = ""
+    # Stage 2 items 5/6 (lead 8 Dec): one USD amount per Stage 2 trading day; can only
+    # lower Risk's code ceilings (stage2_caps). A day beyond the list = no new entry.
+    IBKR_S2_POSITION_CAPS_USD: str = "1000,1000,1250,1250,1250"
+    IBKR_S2_INVESTED_CAPS_USD: str = "3000,3000,4000,4000,4000"
     IBKR_OPTIONS_LEVEL: IbkrAttestedOptionsLevel = "unknown"
     IBKR_OPTIONS_LEVEL_ACCOUNT_FP: str = ""
     IBKR_OPTIONS_LEVEL_EPOCH_ID: str = ""

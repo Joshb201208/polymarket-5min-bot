@@ -220,7 +220,7 @@ def test_status_is_read_only_and_shows_stage_ticket_and_blockers_by_fingerprint(
     assert (env.alert_factories, len(env.clients)) == before    # no client, no alert service
     assert sorted(p.name for p in tmp_path.iterdir()) == files  # no fill journal or other file created
     r = body["result"]
-    assert r["effective_stage"] == 1 and r["stage_cap"] == 1 and r["rollback"] is None
+    assert r["effective_stage"] == 1 and r["stage_cap"] == 2 and r["rollback"] is None
     assert r["durable"]["ticket"]["account"] == FP and r["durable"]["ticket"]["con_id"] == str(SPYX_CON)
     assert r["open_entry_intents"] == [] and r["open_sell_intents"] == {}
 
@@ -362,19 +362,76 @@ def test_revoke_probe_and_reset_cumulative(tmp_path):
 
 # ================================================================ stage 2 (risk R1)
 
-def test_stage_2_is_refused_before_any_config_lock_client_or_alert_work(tmp_path, monkeypatch):
-    """Risk R1/R3: the stage 2 proof belongs in one atomic adapter action; until then the
-    runner refuses up front. Risk's repro: a queued bot alert is neither flushed nor touched."""
+def test_set_stage_2_without_a_stored_envelope_is_refused_and_changes_nothing(tmp_path):
+    """Stage 2 fast path (Risk 133b1567): no move to stage 2 without the durable envelope."""
     env = Env(tmp_path, stage=2)
-    env.alerts = Alerts(queued=[("critical", "bot alert", "queued by the bot", "k")])
-    monkeypatch.setattr(op, "_load_config", lambda: pytest.fail("config loaded"))
-    with (tmp_path / op.LOCK_FILE).open("a") as held:           # even with the bot running
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        code, body = env("--by", "operator", "set-stage", "2")
-    assert code == 1 and "risk R1" in body["error"] and "nothing changed" in body["error"]
-    assert env.clients == [] and env.alert_factories == 0 and env.alerts.sent == []
-    assert len(env.alerts.outbox) == 1 and env.store().fence_state()["stage"] == 1
-    assert env("--by", "operator", "set-stage", "2", "--risk-gate", "arbitrary-text")[0] == 2
+    code, body = env("--by", "operator", "set-stage", "2")
+    assert code == 1 and "envelope" in body["error"] and env.store().fence_state()["stage"] == 1
+    ib, _c = env.clients[-1]
+    assert ib.placed == [] and ib.cancelled == [] and env.alerts.sent == []
+
+
+def test_set_envelope_stores_step_1_with_digests_and_readback_and_refuses_looser(tmp_path):
+    from stock_agent.ibkr import stage2_envelope as s2e
+    from tests.ibkr_mode_pin_shim import bound_test_envelope
+
+    env = Env(tmp_path)
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash", "--max-order-usd", "1300")
+    assert code == 1 and "looser" in body["error"] and env.store().fence_state()["envelope"] is None
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")
+    r = body["result"]
+    assert code == 0 and r["before_sha256"] == "none" and r["envelope"] == s2e.to_dict(bound_test_envelope())
+    assert r["after_sha256"] == s2e.digest(env.store().fence_state()["envelope"])
+    assert "Stage 2 envelope set to step 1: 1250 USD per order, 5000 USD per day" in body["alert"]
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash", "--max-order-usd", "1000")
+    assert code == 0 and body["result"]["before_sha256"] == r["after_sha256"]
+    assert env.store().fence_state()["envelope"]["max_order_usd"] == "1000"
+    assert all(ib.placed == [] and ib.cancelled == [] for ib, _c in env.clients)
+
+
+@pytest.mark.parametrize("regime,cfg,why", [
+    ("regt", "cash", "not the pinned IBKR_EXPECTED_REGIME"),       # no adoption, no mismatch
+    ("regt", "regt", "live mode needs IBKR_EXPECTED_REGIME cash"),  # live is cash only
+    ("cash", "", "not the pinned IBKR_EXPECTED_REGIME"),
+])
+def test_set_envelope_binds_only_the_pinned_regime_and_live_is_cash_only(tmp_path, regime, cfg, why):
+    """Risk addendum 78a2c069 item 1 / Security 218be1e2 s.1: the regime is an explicit operator
+    value equal to the pin; live never stores regt; nothing is stored on a refusal."""
+    env = Env(tmp_path)
+    base = env.settings
+
+    def settings(config):
+        return dataclasses.replace(base(config), expected_regime=cfg)
+    env.settings = settings
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", regime)
+    assert code == 1 and why in body["error"] and env.store().fence_state()["envelope"] is None
+    assert all(ib.placed == [] and ib.cancelled == [] for ib, _c in env.clients)
+
+
+def test_set_envelope_refuses_without_an_envelope_key(tmp_path, monkeypatch):
+    from stock_agent.ibkr import mode_pin
+
+    def no_key(settings, data_dir):
+        raise ValueError("the envelope key is missing or unreadable")
+    monkeypatch.setattr(mode_pin, "KEY_PROVIDER", no_key)
+    env = Env(tmp_path)
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")
+    assert code == 1 and "envelope key is missing" in body["error"] and env.store().fence_state()["envelope"] is None
+
+
+def test_set_stage_2_needs_a_clean_interlock_then_is_the_audited_adapter_action(tmp_path):
+    from stock_agent.ibkr import write_interlock as wil
+
+    env = Env(tmp_path, stage=2)
+    assert env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    p = tmp_path / (op.ORDER_DB + ".write-interlock")
+    wil.write_state(p, wil.HELD, by="test-fixture", why="synthetic hold")
+    code, body = env("--by", "operator", "set-stage", "2")
+    assert code == 1 and "write interlock" in body["error"] and env.store().fence_state()["stage"] == 1
+    wil.write_state(p, wil.CLEAN, by="test-fixture")
+    code, body = env("--by", "operator", "set-stage", "2")
+    assert code == 0 and env.store().fence_state()["stage"] == 2, body
+    assert body["alert"] == "IBKR operator (operator): durable entry stage set to 2 (an unused probe ticket is revoked)"
 
 
 def test_a_refused_action_never_flushes_the_outbox(tmp_path):
@@ -410,7 +467,9 @@ def test_set_stage_1_is_an_audited_action(tmp_path, monkeypatch):
     env = Env(tmp_path, stage=2)
     with monkeypatch.context() as m:                    # a DB an older release left at stage 2
         m.setattr(entry_fence, "STAGE_CAP", 2)
-        env.store().fence_operator(by="operator", at=NOW, set_stage=2)
+        from stock_agent.ibkr import stage2_envelope as s2e
+        from tests.ibkr_mode_pin_shim import bound_test_envelope
+        env.store().fence_operator(by="operator", at=NOW, set_stage=2, envelope=s2e.to_dict(bound_test_envelope()))
     code, body = env("--by", "operator", "set-stage", "1")
     assert code == 0 and env.store().fence_state()["stage"] == 1
     assert body["alert"] == "IBKR operator (operator): durable entry stage set to 1 (an unused probe ticket is revoked)"

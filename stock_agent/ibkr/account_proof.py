@@ -149,6 +149,7 @@ class _Acct:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], Row] = {}
         self.download_done = False
+        self.download_at: float | None = None   # receipt (monotonic) of this account's download end
         self.regime: str | None = None
         self.regime_conflict = False
         self.ready_initial = False        # AccountReady "true" inside the initial batch
@@ -190,6 +191,7 @@ class StreamProof:
     def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
         self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
         self.on_recover: Any = None     # AccountReady true after a loss on this connection
+        self.on_stamp: Any = None       # each counted download end / advancing beat, at receipt
         self._hooked: Any = None
         # Readiness incarnation: bumped on every reset and every change of readiness or
         # regime state. A permit carries the value captured before its summary was sent.
@@ -223,7 +225,13 @@ class StreamProof:
                     orig_value(tag, val, currency, account)
 
         def end(account: str) -> None:
-            self._accts.setdefault(account, _Acct()).download_done = True
+            acct = self._accts.setdefault(account, _Acct())
+            first = not acct.download_done
+            if first:
+                acct.download_at = self._mono()
+            acct.download_done = True
+            if first:
+                self._stamped()
             if orig_end is not None:
                 orig_end(account)
 
@@ -245,6 +253,16 @@ class StreamProof:
             return
         if self._beat_minute is None or 0 < (m - self._beat_minute) % 1440 <= 60:
             self._beat_minute, self._beat_at = m, self._mono()
+            self._stamped()
+
+    def _stamped(self) -> None:
+        """A freshness stamp arrived: the owner judges it at receipt (a deadline that passed
+        before it arrived must latch, whatever later evaluation sees). Never raises."""
+        if self.on_stamp is not None:
+            try:
+                self.on_stamp()
+            except Exception:  # noqa: BLE001 - a callback fault never breaks the stream
+                pass
 
     def on_value(self, tag: str, val: str, currency: str, account: str) -> None:
         if not account:

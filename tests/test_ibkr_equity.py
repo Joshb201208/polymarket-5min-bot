@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import asyncio
 from datetime import date, datetime, timezone
 
@@ -74,18 +76,18 @@ def stock(sym="SPYX", con=None):
                     conId=con if con is not None else 1000 + sum(map(ord, sym)))
 
 
-def own_lot(c, ib, qty, sym="SPYX", *, perm=900900):
+def own_lot(c, ib, qty, sym="SPYX", *, perm=900900, account=LIVE):
     """M1: an exit needs shares the bot itself bought: journal an own (prior-day) buy of
     `qty` and let IBKR show the position."""
     ref = f"sa-lot-{sym.lower()}"
     c.orders.record_intent(ref, client_id=c.settings.client_id, submitted_at=datetime(2026, 11, 2, tzinfo=timezone.utc),
                            qty=qty)
     c.orders.record_ids(ref, order_id=900, perm_id=perm)
-    ex = Execution(execId=f"0000lot.{sym}", time=datetime(2026, 11, 2, 15, tzinfo=timezone.utc), acctNumber=LIVE,
+    ex = Execution(execId=f"0000lot.{sym}", time=datetime(2026, 11, 2, 15, tzinfo=timezone.utc), acctNumber=account,
                    side="BOT", shares=qty, price=40.0, permId=perm, clientId=c.settings.client_id, orderId=900,
                    cumQty=qty, orderRef=ref)
     c.fills.record_execution(stock(sym), ex)
-    ib.positions = [Position(LIVE, stock(sym), qty, 40.0)]
+    ib.positions = [Position(account, stock(sym), qty, 40.0)]
 
 
 def req(**kw):
@@ -119,16 +121,46 @@ def test_settings_from_env_and_problems():
     assert IbkrSettings().problem() is None
 
 
-@pytest.mark.parametrize("accounts,pin,allow,writable,reason", [
-    ((LIVE,), LIVE, True, True, None),
-    ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE"),
-    ((LIVE,), "", True, False, "not pinned"),
-    ((LIVE,), "U0000009", True, False, "does not match"),
-    ((PAPER,), PAPER, False, True, None),
+def paper_marker(monkeypatch):
+    """G5 (Security r3 138f1dd5): paper mode reads only the paper marker path, always strictly
+    (owner + 0644). Tests point that fixed path at this test's marker, owned by this uid."""
+    import os
+    from pathlib import Path
+
+    from stock_agent.ibkr import gateway_marker
+
+    monkeypatch.setattr(gateway_marker, "PAPER_MODE_FILE", Path(_MARKER["path"]))
+    monkeypatch.setattr(gateway_marker, "_paper_health_uid", os.geteuid)
+    return _MARKER["path"]
+
+
+@pytest.mark.parametrize("accounts,pin,allow,writable,reason,port,regime", [
+    ((LIVE,), LIVE, True, True, None, 4001, "cash"),
+    ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE", 4001, "cash"),
+    ((LIVE,), "", True, False, "not pinned", 4001, "cash"),
+    ((LIVE,), "U0000009", True, False, "does not match", 4001, "cash"),
+    ((PAPER,), PAPER, False, True, None, 4002, "cash"),
+    ((PAPER,), PAPER, False, True, None, 4002, "regt"),            # Security 218be1e2: paper may pin regt
+    # paper gate G2: never cross-wired, in either direction; a port is not identity
+    ((PAPER,), PAPER, False, False, "IBKR_PORT 4002", 4001, "cash"),       # paper id, live port
+    ((PAPER,), PAPER, True, False, "live mode refuses a paper identity", 4001, "cash"),
+    ((PAPER,), PAPER, True, False, "live mode refuses a paper identity", 4002, "cash"),
+    ((LIVE,), LIVE, True, False, "IBKR_PORT 4001", 4002, "cash"),          # live id, paper port
+    ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE is not true", 4002, "cash"),  # live id, paper config
+    ((PAPER,), "DU0000002", False, False, "does not match", 4002, "cash"),       # wrong paper id, right port
+    ((PAPER,), PAPER, False, False, "exactly cash or regt", 4002, "portfolio"),
+    ((PAPER,), PAPER, False, False, "exactly cash or regt", 4002, ""),
+    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME cash", 4001, "regt"),   # live is cash only
+    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME cash", 4001, ""),
+    ((LIVE,), LIVE, None, False, "unknown mode", 4001, "cash"),               # neither true nor false
+    ((PAPER,), PAPER, None, False, "unknown mode", 4002, "cash"),
 ])
-def test_live_gate(accounts, pin, allow, writable, reason):
+def test_live_gate(accounts, pin, allow, writable, reason, port, regime, monkeypatch):
     async def go():
+        if allow is False:
+            paper_marker(monkeypatch)
         ib, c = make(accounts, pin=pin, allow=allow)
+        c.settings = c.session.settings = dataclasses.replace(c.settings, port=port, expected_regime=regime)
         assert await connected(c) is True
         assert c.ready and c.writable is writable
         assert c.is_paper is accounts[0].startswith("DU")
@@ -138,16 +170,68 @@ def test_live_gate(accounts, pin, allow, writable, reason):
             await c.get_positions()  # reads still work
             with pytest.raises(BrokerError) as e:
                 await c.submit_order(req())
-            assert e.value.kind == "guard" and "read-only" in e.value.message
-            assert ib.placed == []
+            assert e.value.kind == "guard"
+            if c._all_writes_latch is None:
+                assert reason in e.value.message and "read-only" in e.value.message
+            else:   # Risk 12-28 Q3: the live regime clock runs under the identity gate and latched
+                assert "every write held" in e.value.message and reason in c.write_reason
+            assert reason in (c.session.exit_write_reason or "")              # exits / stops refused too
+            assert ib.placed == [] and ib.cancelled == []
         await c.aclose()
     run(go())
+
+
+@pytest.mark.parametrize("allow,acct,port,actual", [(True, LIVE, 4001, 4002), (False, PAPER, 4002, 4001)])
+def test_endpoint_fallback_refuses_every_write(allow, acct, port, actual, monkeypatch):
+    """Risk addendum 78a2c069 item 2: the socket must be on exactly the pinned host:port; an
+    SDK/endpoint fallback to the other mode's port refuses entries and exits, nothing placed."""
+    async def go():
+        if allow is False:
+            paper_marker(monkeypatch)
+        ib, c = make((acct,), pin=acct, allow=allow)
+        c.settings = c.session.settings = dataclasses.replace(c.settings, port=port)
+        ib.actual_port = actual
+        assert await connected(c) is True
+        assert c.ready and not c.writable
+        assert "connected endpoint" in c.write_reason and "connected endpoint" in c.session.exit_write_reason
+        with pytest.raises(BrokerError):
+            await c.submit_order(req())
+        assert ib.placed == [] and ib.cancelled == []
+        await c.aclose()
+    run(go())
+
+
+def test_paper_mode_never_reads_its_marker_non_strictly(monkeypatch, tmp_path):
+    """G5: in paper mode the marker is the paper path read strictly with the paper health uid:
+    a file owned by another uid, or a missing paper health user, is not ok; a caller's
+    strict=False is ignored; the live default path is refused in paper mode."""
+    import os
+
+    from stock_agent.ibkr import gateway_marker as gm
+
+    path = paper_marker(monkeypatch)
+    assert gm.marker_state(path).ok
+    monkeypatch.setattr(gm, "_paper_health_uid", lambda: os.geteuid() + 1)
+    st = gm.marker_state(path, strict=False)
+    assert st.kind == "invalid" and "owner" in st.reason
+    assert gm.marker_state(path, strict=False, paper_uid=os.geteuid() + 1).kind == "invalid"
+    monkeypatch.setattr(gm, "_paper_health_uid", lambda: None)
+    st = gm.marker_state(path, strict=False)
+    assert st.kind == "invalid" and "ibkr-stage2-paper-health" in st.reason
+    os.chmod(path, 0o664)
+    assert gm.marker_state(path, paper_uid=os.geteuid()).kind == "invalid"
+    assert gm.mode_path_reason(False, gm.DEFAULT_MODE_FILE) == "paper mode needs the paper gateway health marker path"
+    assert gm.mode_path_reason(False, tmp_path / "elsewhere" / "mode") is not None
+    assert gm.mode_path_reason(True, path) == "live mode refuses the paper gateway health marker"
+    assert gm.mode_path_reason(None, path) is not None
+    # live default path, live user and strict rule unchanged
+    assert gm.mode_path_reason(True, gm.DEFAULT_MODE_FILE) is None
 
 
 def test_memory_id_map_keeps_client_read_only():
     async def go():
         ib = MiniIB()
-        c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True))
+        c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True, expected_regime="cash"))
         await connected(c)
         assert c.ready and not c.writable and "id map" in c.write_reason
         await c.aclose()

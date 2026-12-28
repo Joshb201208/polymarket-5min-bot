@@ -19,6 +19,7 @@ from stock_agent.ibkr import write_interlock as wil
 from tests.test_ibkr_bootstrap_interlock import dress  # noqa: F401
 from tests.test_ibkr_dress_rehearsal import _restore_logging  # noqa: F401
 from tests.test_ibkr_equity import _MARKER, _gateway_marker, req, run  # noqa: F401
+from tests.test_ibkr_entry_fence import admitted_test_entry  # noqa: F401 - item 6 admission for the setup BUY
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -120,7 +121,7 @@ def test_b2_3_one_original_deadline_and_the_reason_is_never_masked(tmp_path):
 # ------------------------------------------------------- item 6: own cancel
 
 @pytest.mark.parametrize("state", ["fault", "bootstrap", "missing", "corrupt"])
-def test_b2_6_own_cancel_is_refused_unless_the_record_is_exactly_ordinary_held_or_own_running(tmp_path, state):
+def test_b2_6_own_cancel_is_refused_unless_the_record_is_exactly_ordinary_held_or_own_running(tmp_path, state, admitted_test_entry):
     from tests.test_ibkr_probe_send import _client
 
     async def go():
@@ -147,7 +148,7 @@ def test_b2_6_own_cancel_is_refused_unless_the_record_is_exactly_ordinary_held_o
     run(go())
 
 
-def test_b2_6_control_own_cancel_goes_under_this_processes_own_running_record(tmp_path):
+def test_b2_6_control_own_cancel_goes_under_this_processes_own_running_record(tmp_path, admitted_test_entry):
     from tests.test_ibkr_probe_send import _client
 
     async def go():

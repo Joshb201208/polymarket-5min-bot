@@ -34,6 +34,7 @@ except ImportError:  # pragma: no cover - only on the pre-hold head
 from tests.test_ibkr_equity import _MARKER, LIVE, _gateway_marker, req, run, stock  # noqa: F401
 from tests.ibkr_mini_fake import Position
 from tests.test_ibkr_entry_fence import SPYX_CON
+from tests.test_ibkr_entry_fence import admitted_test_entry  # noqa: F401 - item 6 admission for the setup BUY
 
 HANDSHAKE = b"API\0" + struct.pack(">I", 9) + b"v100..176"
 
@@ -561,7 +562,7 @@ def test_latch_is_sticky_no_follow_up_clears_it(tmp_path):
     run(go())
 
 
-def test_a_durable_operator_hold_refuses_a_running_bots_own_cancel(tmp_path):
+def test_a_durable_operator_hold_refuses_a_running_bots_own_cancel(tmp_path, admitted_test_entry):
     """Risk clarification (1): no own-cancel exemption; the bot latches from the record."""
     from tests.test_ibkr_probe_send import _client
 
@@ -1225,7 +1226,7 @@ def test_6_the_engine_grants_the_policy_price_from_the_broker_fill_before_the_la
 # ============================== lead scope ruling: own cancel under an ordinary HELD
 
 @pytest.mark.parametrize("state", ["ordinary_held", "all_writes", "post_probe"])
-def test_own_cancel_goes_under_an_ordinary_held_but_not_under_all_writes_or_post_probe(tmp_path, state):
+def test_own_cancel_goes_under_an_ordinary_held_but_not_under_all_writes_or_post_probe(tmp_path, state, admitted_test_entry):
     from tests.test_ibkr_probe_send import _client
 
     async def go():

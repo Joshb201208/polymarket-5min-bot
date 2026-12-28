@@ -560,7 +560,18 @@ def test_knob_account_stream_frozen_does_not_feed_entries_and_silence_fails_clos
         await b.get_account()                                        # silent stream: no entry proof
         assert "no account-time heartbeat in 240 s" in b.session.entry_blocks["account_proof"]
         assert any("no account-time heartbeat" in str(a) for a in alerts)
-        b.session.require_write("submit", risk_reducing=True)
+        # Risk ruling 28 Dec (option B, LIVE): at 241 s every write is refused, exits too,
+        # without a latch; at 421 s with no write attempted it latches durably and pages
+        assert b._all_writes_latch is None
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            b.session.require_write("submit", risk_reducing=True)
+        assert b._all_writes_latch is None
+        b.session._mono = lambda: real() + b.LIVE_REGIME_STALE_LATCH_S + 1
+        b._live_regime_tick()
+        assert b._all_writes_latch is not None and "proof went stale" in b._all_writes_latch
+        with pytest.raises(BrokerError, match="proof went stale"):
+            b.session.require_write("submit", risk_reducing=True)
+        assert sum("every write held" in str(a) and "proof went stale" in str(a) for a in alerts) == 1
     run(go())
 
 

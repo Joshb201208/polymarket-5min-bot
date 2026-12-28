@@ -37,6 +37,13 @@ IBKR_MARKET_DATA_TYPES: frozenset[str] = frozenset({"auto", "realtime"})
 _TRUE: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
+def _strict_bool(raw: Any) -> Any:
+    """IBKR_ALLOW_LIVE: True / False, or None when unrecognised (unknown mode refuses writes)."""
+    from stock_agent.ibkr.session import _strict_bool as strict
+
+    return strict(raw)
+
+
 def fingerprint(account: str) -> str:
     """Return a 12-hex SHA-256 account fingerprint safe for logs, alerts, and epochs."""
     return ibkr_account_fingerprint(account)
@@ -54,6 +61,9 @@ class IbkrSettings:
     read_only: bool = False
     market_data_type: str = "realtime"
     gateway_mode_file: str = DEFAULT_GATEWAY_MODE_FILE
+    # Security 218be1e2 s.2: the regime pin is part of the mode tuple (live cash; paper cash|regt)
+    expected_regime: str = ""
+    stage2_envelope_key_file: str = ""
     options_level: IbkrAttestedOptionsLevel = "unknown"
     options_level_account_fp: str = ""
     options_level_epoch_id: str = ""
@@ -109,7 +119,7 @@ class IbkrSettings:
             port=int(pick("ibkr_port", "IBKR_PORT", cls.port)),
             client_id=int(pick("ibkr_client_id", "IBKR_CLIENT_ID", cls.client_id)),
             account=str(pick("ibkr_account", "IBKR_ACCOUNT", "")).strip(),
-            allow_live=pick_bool("ibkr_allow_live", "IBKR_ALLOW_LIVE", False),
+            allow_live=_strict_bool(pick("ibkr_allow_live", "IBKR_ALLOW_LIVE", False)),
             read_only=pick_bool("ibkr_read_only", "IBKR_READ_ONLY", False),
             market_data_type=str(
                 pick("ibkr_market_data_type", "IBKR_MARKET_DATA_TYPE", cls.market_data_type)
@@ -118,6 +128,10 @@ class IbkrSettings:
             .lower(),
             gateway_mode_file=str(
                 pick("ibkr_gateway_mode_file", "IBKR_GATEWAY_MODE_FILE", cls.gateway_mode_file)
+            ).strip(),
+            expected_regime=str(pick("ibkr_expected_regime", "IBKR_EXPECTED_REGIME", "")).strip().lower(),
+            stage2_envelope_key_file=str(
+                pick("ibkr_stage2_envelope_key_file", "IBKR_STAGE2_ENVELOPE_KEY_FILE", "")
             ).strip(),
             options_level=opt_lvl,
             options_level_account_fp=opt_fp,
@@ -185,10 +199,8 @@ class IbkrSettings:
             return "IBKR_ACCOUNT is not pinned"
         if self.account != acct or self.account not in accounts:
             return "IBKR_ACCOUNT does not match the gateway's account"
-        is_paper = acct.startswith("DU")
-        if not is_paper and not self.allow_live:
-            return "live account and IBKR_ALLOW_LIVE is not true"
-        return None
+        from stock_agent.ibkr.session import cross_mode_reason   # paper gate G2: the same rule
+        return cross_mode_reason(self, acct)
 
     def __repr__(self) -> str:
         masked_acct = "'<REDACTED>'" if self.account else "''"

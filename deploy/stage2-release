@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /root/polymarket-bot/venv/bin/python -B -m stock_agent.stage2_pause "$@"

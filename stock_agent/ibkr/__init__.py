@@ -26,6 +26,7 @@ IBKR_CAPABILITIES = BrokerCapabilities(
     option_permission_probe=True,
     gtc_life_days=80,  # renew well inside IBKR's GTC lifetime (ASSUMPTIONS Boot-5 / gtc row)
     gap_exit_on_unfilled_stop=True,
+    native_bracket=True,  # used only while client.stage2_enabled() (Stage 2 fast path)
 )
 
 

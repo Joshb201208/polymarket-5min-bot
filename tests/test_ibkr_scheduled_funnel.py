@@ -1,10 +1,12 @@
 """Scheduled native options through the actual broker stack, with synthetic TWS messages."""
 
 import asyncio
+import os
 import math
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -124,9 +126,16 @@ async def _scheduled_condor(world, monkeypatch, realtime_options, attested, actu
     # Adapter background polling must not advance the market clock.
     monkeypatch.setattr(asyncio, "sleep", _real_sleep)
     world.clock.set_et(2026, 11, 23, 9, 36)
+    # Security 218be1e2: live is hard cash-only, so a Reg T (margin) account runs only on the
+    # paper tuple (DU account, 127.0.0.1:4002, the strict paper marker, regime pinned regt)
     gateway = _MarginGateway(
         world.clock, behaviour=IbkrBehaviour(entity="IBLLC", opra_realtime=realtime_options, options_level=actual_level),
+        account="DU0000001",
     )
+    from stock_agent.ibkr import gateway_marker
+    paper_mode = write_gateway_marker(world.data_dir / "gateway")
+    monkeypatch.setattr(gateway_marker, "PAPER_MODE_FILE", Path(paper_mode))
+    monkeypatch.setattr(gateway_marker, "_paper_health_uid", os.geteuid)
     expected_legs = _seed_index(gateway)
     ib = _MarketEventsIb(gateway)
     store = StateStore(world.data_dir / "state.db", clock=world.clock.now)
@@ -136,11 +145,11 @@ async def _scheduled_condor(world, monkeypatch, realtime_options, attested, actu
     finally:
         store.close()
     settings = PLACEHOLDER_CREDENTIALS | {
-        # The synthetic Gateway proves a write-enabled live identity independently
+        # The synthetic Gateway proves a write-enabled paper identity independently
         # from the Alpaca mode label, which permits a temporary local marker here.
         "BROKER": "ibkr", "STOCK_AGENT_MODE": "PAPER", "STOCK_DATA_DIR": str(world.data_dir),
-        "IBKR_ALLOW_LIVE": "true", "IBKR_ACCOUNT": gateway.account,
-        "IBKR_GATEWAY_MODE_FILE": write_gateway_marker(world.data_dir / "gateway"),
+        "IBKR_ALLOW_LIVE": "false", "IBKR_ACCOUNT": gateway.account, "IBKR_PORT": "4002",
+        "IBKR_EXPECTED_REGIME": "regt", "IBKR_GATEWAY_MODE_FILE": paper_mode,
         "OPTIONS_ENGINE_V2": "true", "OPTIONS_DESK_ENABLED": "true", "OPTIONS_DESK_LEDGER": "true",
         "OPTIONS_EXEC_V2": "true", "OPTIONS_FAMILIES": "iron_condor",
         "ALPACA_API_KEY": "", "ALPACA_SECRET_KEY": "", "ORATS_API_TOKEN": "",

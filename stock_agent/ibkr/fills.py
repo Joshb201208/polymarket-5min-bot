@@ -236,6 +236,14 @@ class FillJournal:
     def liquidated_perm_ids(self) -> set[int]:
         return {int(r[0]) for r in self._db.execute("SELECT DISTINCT perm_id FROM execs WHERE liquidation=1")}
 
+    def exec_rows(self, perm_id: int) -> list[dict]:
+        """Every journalled row of one permId as stored (corrections and busts included)."""
+        self._db.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in self._db.execute("SELECT * FROM execs WHERE perm_id=?", (int(perm_id),))]
+        finally:
+            self._db.row_factory = None
+
     def exec_ids(self) -> set[str]:
         return {r[0] for r in self._db.execute("SELECT exec_id FROM execs")}
 

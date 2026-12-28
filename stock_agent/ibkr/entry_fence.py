@@ -26,7 +26,14 @@ with no ticket, i.e. no entries.
   (resets only on a forward NY-day change of the gateway-checked clock); and the
   cumulative entry notional at most the cumulative cap, which never replenishes from
   fills, cancels, broker reads or dates: only an operator stage action resets or raises it.
-- Stages 2 and 3 are not reachable in this release (STAGE_CAP = 1, N3 + lead ruling). When lifted: the policy
+- Stage 2 fast path (Risk ruling 133b1567, lead 28 Dec 2026): STAGE_CAP = 2; no probe is
+  needed. A stage 2 send also needs the durable Stage 2 envelope (stage2_envelope; set
+  only by the audited ``set-envelope`` operator action): missing, malformed or looser =
+  refused, and so is a move to stage 2 without one. Per order: the lower of
+  ``per_order_cap`` and the envelope's max_order_usd; per NY day: the lower of ``day_cap``
+  and max_day_usd. Risk replaced the lifetime cap at stage 2 with the daily cap, so the
+  cumulative counter is still recorded but not checked at stage 2 (stage 1 keeps it).
+- Stage 3 is not reachable in this release (STAGE_CAP = 2, N3). When lifted: the policy
   caps (F1, enforced by the entry permit); every debit is still recorded (day and
   cumulative counters, log row).
 """
@@ -48,9 +55,9 @@ STAGES = (1, 2, 3)
 # config: effective stage = min(DB, config, STAGE_CAP); a stage action above it is refused,
 # and stock modify, option orders, exercise and do-not-exercise are refused while it is
 # below 3. Lifting it is a code change that is part of the Stage 3 review.
-# Lead (3 Dec 2026): this release ships stage 1 only. Stage 2 (R3, the probe-proven
-# promotion) is its own release: no durable, restored or configured stage acts above 1.
-STAGE_CAP = 1
+# Lead (28 Dec 2026): the Stage 2 fast path ships stage 2 (stocks only; probe waived by
+# Risk ruling 133b1567). Stage 3 stays unreachable.
+STAGE_CAP = 2
 # M10a/(e): the stage 1 ticket is sent only from this long after the calendar open to this
 # long before the calendar close (clear of the open/close and gateway-skew windows)
 TICKET_EDGE = timedelta(minutes=5)
@@ -219,7 +226,14 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
             raise FenceRefused("the stage 1 one-share probe was already sent")
         _check_ticket(o, state["ticket"], state["probe_used"])
         new.update(ticket=None, probe_used=True)
-    if stage in (1, 2):
+    if stage == 2:
+        env = _envelope_or_refuse(state)
+        if o.cost > env.max_order_usd:
+            raise FenceRefused(f"{o.cost} USD all-in is over the Stage 2 envelope per-order cap of "
+                               f"{env.max_order_usd} USD")
+        if day_usd + o.cost > min(state["day_cap"], env.max_day_usd):
+            raise FenceRefused("today's new-entry notional would exceed the stage 2 day cap")
+    if stage == 1:
         if day_usd + o.cost > state["day_cap"]:
             raise FenceRefused(f"today's new-entry notional would exceed the stage {stage} day cap")
         if state["cum_usd"] + o.cost > state["cum_cap"]:
@@ -232,9 +246,17 @@ def apply(state: dict[str, Any], o: FenceOrder) -> dict[str, Any]:
 _LEGACY_TICKET_KEYS = frozenset({"ref", "expires"})
 
 
+def _envelope_or_refuse(state: dict[str, Any]) -> Any:
+    from stock_agent.ibkr import stage2_envelope
+    try:
+        return stage2_envelope.from_dict(state.get("envelope"))
+    except ValueError as e:
+        raise FenceRefused(f"the Stage 2 envelope is not usable ({e}): no stage 2 entry") from None
+
+
 def fresh_state() -> dict[str, Any]:
     return {"stage": 1, "ticket": None, "probe_used": False, "probe": None, "ticket_rev": 0, "resubmit_off": None,
-            "day": None,
+            "day": None, "envelope": None,
             "day_usd": Decimal(0), "cum_usd": Decimal(0), "per_order_cap": PER_ORDER_USD, "day_cap": DAY_USD, "cum_cap": CUMULATIVE_USD}
 
 
@@ -301,7 +323,8 @@ def _probe_record(r: Any) -> dict[str, str]:
 
 def operator_action(state: dict[str, Any], *, set_stage: int | None = None, approve_probe: dict[str, Any] | None = None,
                     revoke_probe: bool = False, reset_cumulative: bool = False, cumulative_cap: Any = None,
-                    day_cap: Any = None, per_order_cap: Any = None, resubmit_off: bool = False) -> dict[str, Any]:
+                    day_cap: Any = None, per_order_cap: Any = None, resubmit_off: bool = False,
+                    envelope: dict[str, Any] | None = None) -> dict[str, Any]:
     new = dict(state)
     if resubmit_off:
         # risk / lead (Friday): the operator's audited declaration that the Gateway's order
@@ -310,7 +333,7 @@ def operator_action(state: dict[str, Any], *, set_stage: int | None = None, appr
         others = [k for k, v in (("set_stage", set_stage), ("approve_probe", approve_probe),
                                  ("revoke_probe", revoke_probe or None), ("reset_cumulative", reset_cumulative or None),
                                  ("cumulative_cap", cumulative_cap), ("day_cap", day_cap),
-                                 ("per_order_cap", per_order_cap)) if v is not None]
+                                 ("per_order_cap", per_order_cap), ("envelope", envelope)) if v is not None]
         if others:
             raise ValueError(f"resubmit_off is its own operator action (not combined with {others})")
         if state["ticket"] is None or state["probe_used"]:
@@ -339,6 +362,23 @@ def operator_action(state: dict[str, Any], *, set_stage: int | None = None, appr
     for key, v in (("cum_cap", cumulative_cap), ("day_cap", day_cap), ("per_order_cap", per_order_cap)):
         if v is not None:
             new[key] = _amount(v, key)
+    if envelope is not None:
+        from stock_agent.ibkr import stage2_envelope
+        env = stage2_envelope.from_dict(envelope)
+        if state.get("envelope") is not None:
+            # lead ruling (12-28): the identity (mode, regime, port, account fp, epoch) is
+            # written once; a different identity is a new epoch (new orders DB, staffed)
+            changed = stage2_envelope.identity_change(stage2_envelope.from_dict(state["envelope"]), env)
+            if changed:
+                raise ValueError(f"the Stage 2 envelope identity is fixed for this orders DB ({changed} differ): "
+                                 "a new identity needs a new epoch")
+        new["envelope"] = stage2_envelope.to_dict(env)
+    if set_stage == 2:
+        from stock_agent.ibkr import stage2_envelope
+        try:
+            stage2_envelope.from_dict(new.get("envelope"))
+        except ValueError as e:
+            raise ValueError(f"stage 2 needs a valid Stage 2 envelope first (set-envelope): {e}") from None
     return new
 
 
@@ -354,6 +394,7 @@ def load(text: str | None) -> dict[str, Any]:
     j.setdefault("probe", None)                   # P1: state written before the probe record existed
     j.setdefault("ticket_rev", 0)
     j.setdefault("resubmit_off", None)            # state written before the resubmit-OFF preflight
+    j.setdefault("envelope", None)                # state written before the Stage 2 envelope
     if set(j) != set(fresh_state()):
         raise ValueError("entry fence state has unexpected keys")
     st = dict(j)
@@ -370,6 +411,9 @@ def load(text: str | None) -> dict[str, Any]:
         st["ticket"] = None          # a pre-P1 ticket (order ref / expires) is revoked, never converted
     if st["ticket"] is not None:
         st["ticket"] = _ticket(st["ticket"])
+    if st["envelope"] is not None:
+        from stock_agent.ibkr import stage2_envelope
+        stage2_envelope.from_dict(st["envelope"])   # malformed or looser = the state is unreadable
     if st["probe"] is not None:
         st["probe"] = _probe_record(st["probe"])
         if not st["probe_used"]:            # (a re-approved ticket after it stays unusable)

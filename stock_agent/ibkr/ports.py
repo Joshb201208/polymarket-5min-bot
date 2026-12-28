@@ -193,6 +193,9 @@ class MemoryOrderStore:
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
         self.__dict__.setdefault("state", {})[key] = value
 
+    def put_states(self, items: dict[str, str], *, at: datetime) -> None:
+        self.__dict__.setdefault("state", {}).update(items)
+
     def get_state(self, key: str) -> str | None:
         return self.__dict__.get("state", {}).get(key)
 

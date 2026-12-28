@@ -60,6 +60,8 @@ _PROBE_STOP_GRANT: contextvars.ContextVar[float | None] = contextvars.ContextVar
 _OCC_LEN = 15  # option symbols are longer than any equity ticker plus date/strike
 
 
+
+
 @dataclass(frozen=True)
 class ExecSettings:
     """Execution defaults. These are what run; nothing needs an env var."""
@@ -336,6 +338,22 @@ class ExecutionEngine:
     def _caps(self):
         return getattr(self.broker, "capabilities", None) or ALPACA_CAPABILITIES
 
+    def _bracket_mode(self) -> bool:
+        """Stage 2 fast path (item 3): a broker with the native_bracket capability AND Stage 2
+        on. Entries are one-share native single-stop brackets, the bot sends no stop of its
+        own, and the exit is a price-only raise of that stop. Alpaca (no capability) is unchanged."""
+        if not getattr(self._caps(), "native_bracket", False):
+            return False
+        on = getattr(self.broker, "stage2_enabled", None)
+        try:
+            return bool(on()) if callable(on) else False
+        except Exception:  # noqa: BLE001 - unknown = the plain path, which the adapter refuses at stage 2
+            return False
+
+    def _bracket_group(self, symbol: str) -> dict | None:
+        fn = getattr(self.broker, "bracket_group", None)
+        return fn(symbol) if self._bracket_mode() and callable(fn) else None
+
     def _gtc_life_days(self) -> int:
         """Settings cap the broker's GTC lifetime (Alpaca 90, IBKR 80)."""
         return min(int(self.s.gtc_life_days), int(getattr(self._caps(), "gtc_life_days", 90)))
@@ -568,6 +586,24 @@ class ExecutionEngine:
                 self._hold_all_writes(probe_ref, f"the probe BUY is not terminal (status {final.status})")
                 raise BrokerError("conflict", f"the probe BUY is not terminal (status {final.status}); "
                                   "not cancelled", uncertain=True)
+            if not final.is_terminal:
+                final = await self._cancel_confirm(final)
+            return final
+        finally:
+            self._in_flight.discard(req.client_order_id)
+
+    async def _place_bracket_and_wait(self, req: OrderRequest, *, stop: float) -> BrokerOrder:
+        """Stage 2: the native single-stop bracket (parent + one SELL STP GTC child). Poll the
+        parent; an unfilled parent is cancel-confirmed (IBKR cancels its held child with it).
+        The bot never sends a stop of its own on this path."""
+        self._in_flight.add(req.client_order_id)
+        try:
+            order = await self.broker.submit_bracket(symbol=req.symbol, qty=int(req.qty), limit=req.limit_price,
+                                                     stop_price=stop,
+                                                     client_order_id=req.client_order_id)
+            self._mark_accepted(req.client_order_id, order.id)
+            final = await self.broker.wait_terminal(order.id, timeout_s=self.s.fill_wait_seconds,
+                                                    poll_s=self.s.fill_poll_seconds)
             if not final.is_terminal:
                 final = await self._cancel_confirm(final)
             return final
@@ -1819,6 +1855,9 @@ class ExecutionEngine:
         if h is not None and h.qty < 0:
             return self._skip(intent, "account is short this symbol; cover first", "short_open")
         add = h is not None and h.qty > 0
+        if add and self._bracket_mode():
+            return self._skip(intent, "a top-up is not on the Stage 2 bracket path (one bracket per symbol)",
+                              "top_up_not_on_bracket")
         if (add or intent.position_id) and (
             not add or h.meta is None or h.meta.position_id != intent.position_id
         ):
@@ -1895,6 +1934,17 @@ class ExecutionEngine:
             return self._skip(intent, text, starter_code or "risk_size_zero",
                               risk_reasons=list(why.reasons or ()))
 
+        if self._bracket_mode():
+            # Risk quantity addendum (28 Dec 2026): exactly max_parent_qty (1) whole share per
+            # bracket; no envelope, or one share above the per-order cap = skip, no order
+            env = self.broker.stage2_envelope()
+            cap = getattr(env, "max_parent_qty", None)
+            if type(cap) is not int or cap != 1:
+                return self._skip(intent, "the Stage 2 envelope has no max_parent_qty of 1", "bracket_qty_unpinned")
+            if Decimal(str(limit)) * cap > env.max_order_usd:
+                return self._skip(intent, f"one share at {limit} is above the per-order cap {env.max_order_usd}",
+                                  "bracket_share_over_cap")
+            qty = cap
         ti = replace(ti, qty=Decimal(qty))
         verdict = self.risk.evaluate_trade(snap, ti, now=self.now(), controls=controls)
         if not verdict.ok:
@@ -1955,6 +2005,10 @@ class ExecutionEngine:
         req = OrderRequest(symbol=intent.symbol, side="buy", qty=qty, type="limit", time_in_force="day",
                            limit_price=limit, client_order_id=claimed.client_order_id,
                            position_intent="buy_to_open")
+        if self._bracket_mode():
+            from stock_agent.risk_manager import stop_price
+            stop = round_price(float(stop_price(Decimal(str(limit)), dist)))
+            return claimed, await self._place_bracket_and_wait(req, stop=stop), False
         if owner_marked:
             return claimed, await self._place_and_wait(req), False
         # A top-up cannot rest next to our own sell stop (Alpaca rejects a
@@ -2357,6 +2411,9 @@ class ExecutionEngine:
             want_qty = min(want_qty, cap)
         if want_qty <= 0:
             return self._skip(intent, "nothing to sell", "nothing_to_sell")
+        group = self._bracket_group(intent.symbol)
+        if group is not None:
+            return await self._bracket_exit(intent, group, want_qty, rule)
         if not margin_trim:  # a margin trim never closes a short call to free shares
             await self._release_short_calls(intent.symbol, pos, want_qty)
         try:
@@ -2401,6 +2458,40 @@ class ExecutionEngine:
                              f"Exit ({rule}) did not fill; the stop has been re-placed.",
                              key=f"exit-nofill-{intent.intent_id}")
         return res
+
+    async def _bracket_exit(self, intent: OrderIntent, g: dict, want_qty: float, rule: str) -> ExecResult:
+        """Stage 2 (lead ruling after Risk's HOLD on d940dcef): the only bot exit is a
+        price-only RAISE of the bracket's own native stop to just under the bid (below it by
+        the envelope's exit margin), same order id and quantity. No SELL is ever sent. The
+        intent is held and retried; each retry may only raise the stop again. Whole bracket
+        only; with no trusted bid, or when the raise would not be upward, the stop is left."""
+        from stock_agent.ibkr import bracket
+
+        if _D(want_qty) != _D(g["qty"]):
+            return self._skip(intent, f"a partial exit is not on the Stage 2 bracket path "
+                              f"({want_qty:g} of {g['qty']})", "bracket_partial_exit")
+        env = self.broker.stage2_envelope()
+        try:
+            q = await self._quote(intent.symbol, purpose="order_sizing")
+        except ExecutionError:
+            q = None
+        bid = _f(q.bid) if q is not None else 0.0
+        new = bracket.exit_stop(bid or None, g["stop_price"], env.exit_margin_pct) if env is not None else None
+        if new is None:
+            return await self._hold(intent, "the stop cannot be raised (no trusted bid, or the bid is within the exit "
+                                    "margin of the stop); the native stop is left to work", code="bracket_leave_stop")
+        try:
+            await self.broker.bracket_modify(intent.symbol, leg="stop", price=float(new), last_price=bid)
+        except BrokerError as e:
+            why = f"the stop raise was {'not answered' if e.uncertain else 'refused'}: {_page_reason(e)}"
+            await self.alert("critical" if e.uncertain else "warning", f"{intent.symbol}: exit not placed",
+                             f"Exit ({rule}): {why}. Nothing else is sent; the native stop keeps working.",
+                             key=f"exit-bracket-{intent.intent_id}")
+            return await self._hold(intent, why, code="bracket_stop_raise_refused")
+        await self.alert("info", f"{intent.symbol}: stop raised for exit",
+                         f"Exit ({rule}): the native stop was raised to {new}; it sells when the price trades there.",
+                         key=f"exit-stop-raise-{intent.intent_id}")
+        return await self._hold(intent, f"the native stop was raised to {new} for the exit", code="bracket_stop_raised")
 
     async def _finish_sell(self, it: OrderIntent, last: BrokerOrder, filled: float, avg: float | None, *,
                            confirmed: BrokerOrder | None = None) -> ExecResult:
@@ -2617,6 +2708,15 @@ class ExecutionEngine:
                     continue
                 await self.alert("critical", f"{pos.symbol}: stop not in place", f"Could not place or check the "
                                  f"protective stop: {_page_reason(e)}", key=f"protect-{pos.symbol}")
+        if self._bracket_mode():      # Stage 2: groups with no long position (working, closing)
+            longs = {p.symbol for p in positions if not p.is_option and p.is_long}
+            for sym in self.broker.bracket_symbols():
+                if sym in longs or (only is not None and sym not in only):
+                    continue
+                try:
+                    await self._bracket_protection(sym, rep)
+                except (BrokerError, ExecutionError) as e:
+                    rep.errors.append(f"{sym}: {_page_reason(e)}")
         await self._read_only_protection_notice(rep)
         return rep
 
@@ -2698,6 +2798,11 @@ class ExecutionEngine:
             if self._watch_only(pos.symbol):
                 rep.watch_only.append(pos.symbol)
                 continue
+            if self._bracket_group(pos.symbol) is not None:
+                # Stage 2: the bracket predicate is the one authority (PreSubmitted or
+                # Submitted, explicit remaining == position, no whyHeld); never the W9 proof
+                await self._bracket_protection(pos.symbol, rep)
+                continue
             mine = [o for o in orders if o.symbol == pos.symbol and o.is_sell_stop and _is_own(o)]
             if await self._coverable(pos, mine) < 1:
                 continue
@@ -2743,6 +2848,15 @@ class ExecutionEngine:
         return rep
 
     async def _protect_symbol(self, symbol: str, *, fill_price: float | None = None) -> None:
+        if self._bracket_group(symbol) is not None:      # Stage 2: verify the native stop only
+            rep = ProtectionReport()
+            try:
+                await self._bracket_protection(symbol, rep)
+            except (BrokerError, ExecutionError) as e:
+                await self.alert("critical", f"{symbol}: bracket not checked",
+                                 f"The {symbol} bracket could not be checked: {_page_reason(e)}; no stop is sent "
+                                 "by the bot.", key=f"protect-{symbol}")
+            return
         pos = await self.broker.get_position(symbol)
         if pos is None or not pos.is_long:
             return
@@ -2755,6 +2869,23 @@ class ExecutionEngine:
                 return
             await self.alert("critical", f"{symbol}: stop not in place",
                              f"Filled, but the protective stop could not be placed: {_page_reason(e)}", key=f"protect-{symbol}")
+
+    async def _bracket_protection(self, sym: str, rep: ProtectionReport) -> None:
+        """Stage 2: the native stop child is the protection. Verify only: a partial parent,
+        a second SELL fill or a missing/unlinked stop latches entries at the adapter and pages
+        here; the bot never sends its own stop next to a bracket."""
+        got = await self.broker.bracket_check(sym)
+        if got is None:
+            return
+        p, why, latched = got
+        state = getattr(p, "value", str(p))
+        if state in ("protected", "pending", "closed") and not latched:
+            rep.kept.append(sym)
+            return
+        rep.errors.append(f"{sym}: bracket {state}: {why}")
+        await self.alert("critical", f"{sym}: bracket not protected",
+                         f"The {sym} bracket is {state} ({why}); new entries are paused and no stop is sent by "
+                         "the bot.", key=f"bracket-{sym}")
 
     async def _coverable(self, pos: BrokerPosition, own_stops: list[BrokerOrder]) -> int:
         """Whole shares one own stop should cover: free shares plus what our stops hold,
@@ -2773,6 +2904,9 @@ class ExecutionEngine:
         sym = pos.symbol
         if self._watch_only(sym):
             rep.watch_only.append(sym)
+            return
+        if self._bracket_group(sym) is not None:
+            await self._bracket_protection(sym, rep)
             return
         writable = self._exits_writable()
         # Only OUR stops: a stop placed in TWS / on the phone is watch-only (I22) and is

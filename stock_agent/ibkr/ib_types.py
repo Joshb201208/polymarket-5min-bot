@@ -66,6 +66,10 @@ except ImportError:
         orderRef: str = ""
         account: str = ""
         transmit: bool = True
+        parentId: int = 0
+        allOrNone: bool = False
+        ocaGroup: str = ""
+        ocaType: int = 0
         whatIf: bool = False
         smartComboRoutingParams: list = field(default_factory=list)
         orderComboLegs: list = field(default_factory=list)
