@@ -6390,6 +6390,8 @@ class IbkrClient:
                     return U, why, read
                 if p2 == bracket.Protection.UNPROTECTED:
                     return p2, why2, again
+                if partial:        # Risk: a partial seen on a re-read ends the window (never cleared later)
+                    return U, why2, again
                 filled_seen = filled_seen or self._bracket_fill_seen(g, again)
                 owned = again[1].get(g["con_id"], Decimal(0)) != 0
                 if not partial and (p2 == bracket.Protection.PROTECTED and owned

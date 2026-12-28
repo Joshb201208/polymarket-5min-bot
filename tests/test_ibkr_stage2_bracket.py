@@ -1640,3 +1640,36 @@ def test_a_partial_fill_seen_only_on_a_confirmation_read_latches_and_sends_nothi
         assert len(ib.placed) == n and ib.cancelled == cancelled          # no cancel, no resize from there
         await c.aclose()
     run(go())
+
+
+def test_a_partial_on_a_confirmation_read_ends_the_window_before_a_healthy_read(tmp_path, monkeypatch, s2):
+    """Risk on 8ae1cbb: re-read 1 shows a fractional parent fill (the real check: UNKNOWN),
+    re-read 2 would be healthy. The window ends at the partial: UNKNOWN, the partial latched
+    and paged from that read, nothing sent, and no third read."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        stop = _leg(ib, "-sl")
+        n, cancelled = len(ib.placed), list(ib.cancelled)
+        ib.status_on_listing = False
+        reads, pages = _watch(c)
+
+        async def steps(k):
+            if k == 1:
+                ib.wire_status[stop.order.orderId] = "Inactive"          # the first read: UNKNOWN, flat
+            elif k == 2:
+                ib.wire_status.clear()
+                ib.status(_leg(ib, ""), "Submitted", filled=0.5)          # a verified fraction of the one share
+            else:                                                         # would be full and protected
+                _fill_parent(ib, c)
+                ib.status_on_listing = True
+        _hook(c, steps)
+        p, why, latched = await c.bracket_check("SPYX")
+        assert len(reads) == 2                                            # never reached the healthy read
+        assert p == Protection.UNKNOWN and latched and "seen on a confirmation read, nothing sent" in why
+        assert {"bracket_partial_parent", "bracket_unprotected"} <= set(_durable_freezes(c))
+        assert len(_bracket_pages(pages)) == 2                            # the partial and the unknown, once each
+        assert len(ib.placed) == n and ib.cancelled == cancelled
+        assert not [k for k in c.session.entry_blocks if k.startswith("bracket_confirm")]
+        await c.aclose()
+    run(go())
