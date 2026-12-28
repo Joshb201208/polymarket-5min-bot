@@ -303,6 +303,7 @@ async def _s2_client(tmp_path, monkeypatch, *, ok=True):
     monkeypatch.setattr(stage2_pause, "ORDER_DB", "orders.sqlite3")
     monkeypatch.setattr(stage2_pause, "_stopped", lambda: None)
     ib, c = await _client(epoch, stage=2, lot=0)
+    ib.status_on_listing = True        # as the Gateway: each open-order row followed by its orderStatus
     assert _pause_action(epoch, "install-hold", "--install-id", "test-install") == 0
     end = (stage2_pause._now() + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert _pause_action(epoch, "release", "--expires", end) == 0
@@ -607,7 +608,9 @@ def test_the_read_keeps_every_record_and_the_oca_echo_is_pinned_and_rechecked(tm
                     orderStatus=NS(status="Submitted", filled=0, remaining=1, permId=0, whyHeld=""),
                     contract=stop.contract, log=[])]
         async def more():
-            return list(await real()) + extra
+            from stock_agent.ibkr.client import _OpenRows
+            rows = await real()                  # the same read, its raw wire rows kept
+            return _OpenRows(list(rows) + extra, wire=rows.wire, gen=rows.gen)
         monkeypatch.setattr(c, "_refresh_open", more)
         read = await c._bracket_read()
         assert any(t is extra[0] for t in read[0])
@@ -1085,19 +1088,27 @@ def test_risk_fixture_a_cache_only_working_stop_is_never_protected():
                                           tif="GTC"),
               orderStatus=NS(status="PreSubmitted", filled=0, remaining=1, whyHeld="trigger"))
 
+    from stock_agent.ibkr.client import _OpenRows
+
     def fake(opens):
-        async def _opens():
-            return list(opens)
+        async def _opens():          # the raw wire copies of the rows as delivered in this read
+            return _OpenRows(opens, gen=1, wire=tuple(bracket.raw_open_row(t.order.orderId, t.contract, t.order,
+                                                                           t.orderStatus, seq=i + 1, gen=1)
+                                                      for i, t in enumerate(opens)))
 
         async def positions():
             return [NS(account="MOCK", contract=contract, position=1, avgCost=10)]
-        return NS(account="MOCK", _refresh_open=_opens, _positions=positions, ib=NS(trades=lambda: [parent, stop]))
+        rx = {(4, 11): {"status": "PreSubmitted", "remaining": 1, "perm": 101, "parent_id": 10,
+                        "why_held": "trigger", "gen": 1}}         # the stop's orderStatus, received on gen 1
+        return NS(account="MOCK", _refresh_open=_opens, _positions=positions, ib=NS(trades=lambda: [parent, stop]),
+                  session=NS(connection_generation=1), _status_rx_now=lambda: rx)
 
     group = bracket.BracketGroup("ref", "MOCK", 99, Decimal(1), 10, 0, 11, Decimal(9), Decimal(0), stop_transmit=True)
 
     def prot(rows, own):
         return bracket.protection(group, rows, own, account="MOCK", client_id=4, parent_proof=None,
-                                  fresh_open=rows.fresh_open, cached=rows.cached)
+                                  fresh_open=rows.fresh_open, cached=rows.cached, wire=rows.wire,
+                                  status_rx=rows.status_rx)
     rows, pos = run(IbkrClient._bracket_read(fake([])))
     assert prot(rows, pos[99]) == (Protection.UNKNOWN, "the stop is not in the fresh open-order read")
     # the old call (no fresh snapshot given) was PROTECTED: the gap Risk reproduced
@@ -1152,6 +1163,7 @@ def test_a_cached_copy_disagreeing_with_the_fresh_stop_row_is_unknown(tmp_path, 
         stale.orderStatus.status = "Cancelled"
         real = ib._listed
         ib._listed = lambda: [stale if t is stop else t for t in real()]
+        ib.status_on_listing = False          # no status callback re-syncs the cache to the row
         ib._trades[ib._trades.index(stop)] = stop                      # the cache keeps the callback record
         stop.orderStatus.status = "PreSubmitted"
         stale.orderStatus.status = "Submitted"                         # fresh row: Submitted; cache: PreSubmitted
@@ -1172,5 +1184,207 @@ def test_a_flat_working_parent_with_a_cache_only_stop_is_not_pending(tmp_path, m
         ib._listed = lambda: [t for t in real() if t is not stop]
         assert await c._group_protection(c.bracket_group("SPYX")) == (
             Protection.UNKNOWN, "the stop is not in the fresh open-order read")
+        await c.aclose()
+    run(go())
+
+
+# --- Risk stop-ship (c), second part: the raw wire row and this connection's orderStatus ---
+
+def _sdk_taps():
+    """The client's two raw taps installed on a real ib_async 2.1.0 wrapper (no network):
+    the same methods the client installs, on a minimal holder of their state."""
+    ib_async = pytest.importorskip("ib_async")
+    from stock_agent.ibkr.client import IbkrClient
+
+    ib = ib_async.IB()
+    me = SimpleNamespace(session=SimpleNamespace(connection_generation=1), _raw={}, _raw_stop={}, _raw_epoch=0,
+                         _inv_epoch=0, _raw_open_log=[], _raw_open_seq=0, _latch=lambda **k: None)
+    IbkrClient._install_raw_status(me, ib.wrapper)
+    IbkrClient._install_raw_open(me, ib.wrapper)
+    return ib_async, ib, me
+
+
+def _sdk_read(ib, me, opens):
+    """One reqAllOpenOrders reply on the real wrapper: the SDK rows and the raw rows."""
+    w, seq0 = ib.wrapper, me._raw_open_seq
+    w._results["openOrders"] = []
+    for args in opens:
+        w.openOrder(*args)
+    fresh = w._results.pop("openOrders")
+    return fresh, tuple(dict(r) for r in me._raw_open_log if r["seq"] > seq0)
+
+
+def _sdk_group():
+    return bracket.BracketGroup("ref", "MOCK", 99, Decimal(1), 10, 0, 11, Decimal(9), Decimal(0), stop_transmit=True)
+
+
+def _sdk_setup(with_status=True):
+    ib_async, ib, me = _sdk_taps()
+    from ib_async import Contract, Order, OrderState
+    w = ib.wrapper
+    c = Contract(conId=99, secType="STK", symbol="MOCK")
+    po = Order(orderId=10, clientId=4, permId=100, account="MOCK", orderRef="ref", action="BUY", orderType="LMT",
+               totalQuantity=1, transmit=False)
+    o = Order(orderId=11, clientId=4, permId=101, account="MOCK", orderRef="ref-sl", action="SELL", orderType="STP",
+              parentId=10, totalQuantity=1, transmit=True, tif="GTC")
+    w.openOrder(10, c, po, OrderState(status="PreSubmitted"))
+    w.orderStatus(10, "Filled", 1, 0, 50.0, 100, 0, 50.0, 4, "")
+    w.openOrder(11, c, o, OrderState(status="PreSubmitted"))
+    if with_status:
+        w.orderStatus(11, "PreSubmitted", 0, 1, 0, 101, 10, 0, 4, "trigger")
+    parent = next(t for t in w.trades.values() if t.order.orderId == 10)
+    return OrderState, c, o, parent, ib, me
+
+
+def _sdk_prot(parent, fresh, wire, me):
+    return bracket.protection(_sdk_group(), [parent, *fresh], 1, account="MOCK", client_id=4, parent_proof=None,
+                              fresh_open=fresh, cached=(), wire=wire, status_rx=me._raw_stop)
+
+
+def test_risk_fixture_b_a_wire_inactive_stop_folded_onto_the_cached_trade_is_unknown():
+    """Risk's second fixture on the real pinned ib_async wrapper: a fresh openOrder for the
+    stop carries OrderState(status='Inactive') with no new orderStatus; the SDK folds it
+    onto the cached PreSubmitted Trade (so fresh membership proves nothing). 0b10e56 alone
+    returned PROTECTED; the raw wire row now makes it UNKNOWN."""
+    OrderState, c, o, parent, ib, me = _sdk_setup()
+    cached = next(t for t in ib.wrapper.trades.values() if t.order.orderId == 11)
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="Inactive"))])
+    assert fresh[0] is cached and fresh[0].orderStatus.status == "PreSubmitted"       # the SDK fold
+    assert [r["status"] for r in wire] == ["Inactive"]                                 # the raw copy
+    healthy = ({**wire[0], "status": "PreSubmitted"},)          # only the wire status differs
+    assert _sdk_prot(parent, fresh, healthy, me)[0] == Protection.PROTECTED              # the 0b10e56 gap
+    assert _sdk_prot(parent, fresh, wire, me) == (Protection.UNKNOWN, "the stop's raw open-order status is not working")
+
+
+def test_a_healthy_repeat_open_row_without_a_new_status_stays_protected_on_the_real_wrapper():
+    """Not a false latch: a repeated raw PreSubmitted row with no new orderStatus is
+    corroborated by the earlier status received on this connection, read after read."""
+    OrderState, c, o, parent, ib, me = _sdk_setup()
+    for _ in range(3):
+        fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted"))])
+        assert _sdk_prot(parent, fresh, wire, me) == (
+            Protection.PROTECTED, "one working GTC stop for exactly the position, no other SELL")
+
+
+def test_a_raw_working_row_without_any_status_on_this_connection_is_unknown():
+    OrderState, c, o, parent, ib, me = _sdk_setup(with_status=False)
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted"))])
+    fresh[0].orderStatus.whyHeld, fresh[0].orderStatus.remaining = "trigger", 1
+    assert _sdk_prot(parent, fresh, wire, me) == (
+        Protection.UNKNOWN, "no orderStatus for the stop was received on this connection")
+    # a status from an earlier connection is not this connection's
+    ib.wrapper.orderStatus(11, "PreSubmitted", 0, 1, 0, 101, 10, 0, 4, "trigger")
+    me.session.connection_generation = 2
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted"))])
+    rx = {k: v for k, v in me._raw_stop.items() if v["gen"] == 2}
+    assert bracket.protection(_sdk_group(), [parent, *fresh], 1, account="MOCK", client_id=4, parent_proof=None,
+                              fresh_open=fresh, cached=(), wire=wire, status_rx=rx) == (
+        Protection.UNKNOWN, "no orderStatus for the stop was received on this connection")
+
+
+def test_raw_rows_are_kept_per_call_conflicts_and_shape_drift_are_unknown():
+    """Multiplicity is kept: two raw rows for the stop in one read that disagree (status,
+    or a zero-id peer with its permId) are never collapsed; each protective field of the
+    raw row, OCA type included, must equal the record read; the received status must agree."""
+    from dataclasses import replace as dc_replace
+    OrderState, c, o, parent, ib, me = _sdk_setup()
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted")),
+                                     (11, c, o, OrderState(status="Inactive"))])
+    assert len(wire) == 2 and len(fresh) == 2 and fresh[0] is fresh[1]                 # the SDK aliases them
+    assert _sdk_prot(parent, fresh[:1], wire, me) == (
+        Protection.UNKNOWN, "the stop's raw open-order rows conflict within this read")
+    peer = dc_replace(o, orderId=0, clientId=0)
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted")),
+                                     (0, c, peer, OrderState(status="PreSubmitted"))])
+    assert _sdk_prot(parent, fresh[:1], wire, me) == (
+        Protection.UNKNOWN, "the stop's raw open-order rows conflict within this read")
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted"))])
+    assert _sdk_prot(parent, fresh, wire, me)[0] == Protection.PROTECTED
+    for key, value in (("oca_type", 3), ("oca_group", "g-other"), ("aux", 1.5), ("tif", "DAY"), ("qty", 2),
+                       ("account", "OTHER"), ("parent_id", 9), ("con_id", 98), ("ref", "ref-tp"), ("type", "LMT"),
+                       ("action", "BUY"), ("perm", 102), ("client_id", 5)):
+        drift = ({**wire[0], key: value},)       # the raw row drifts from the record read (the SDK
+        assert _sdk_prot(parent, fresh, drift, me)[0] == Protection.UNKNOWN, key   # folds only some fields)
+    fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="Submitted"))])
+    ib.wrapper.trades[next(k for k, t in ib.wrapper.trades.items() if t.order.orderId == 11)].orderStatus.status = \
+        "Submitted"                                     # the record and row agree; the received status does not
+    assert _sdk_prot(parent, fresh, wire, me) == (
+        Protection.UNKNOWN, "the stop's received orderStatus disagrees with the open-order read")
+    assert _sdk_prot(parent, fresh, None, me) == (
+        Protection.UNKNOWN, "the stop has no raw open-order proof from this read (connection changed or not captured)")
+
+
+def test_on_the_fake_gateway_a_wire_inactive_stop_latches_pages_and_the_gate_refuses(tmp_path, monkeypatch, s2):
+    """On the client: the parent filled (statuses received), then the Gateway lists the stop
+    with a wire Inactive OrderState and sends no new status; the cached Trade still says
+    working. UNKNOWN, latched, paged, the next entry refused; nothing sent or cancelled."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        stop = _leg(ib, "-sl")
+        assert await c.bracket_protection("SPYX") == Protection.PROTECTED
+        n, cancelled = len(ib.placed), list(ib.cancelled)
+        ib.status_on_listing = False
+        ib.wire_status[stop.order.orderId] = "Inactive"
+        seen = []
+        orig = c.session._say
+        c.session._say = lambda lvl, title, body, key: (seen.append((lvl, title, body)), orig(lvl, title, body, key))
+        p, why, latched = await c.bracket_check("SPYX")
+        assert stop.orderStatus.status == "Submitted"                  # the cache still says working
+        assert p == Protection.UNKNOWN and latched and "the stop's raw open-order status is not working" in why
+        assert "bracket_unprotected" in c.session.entry_blocks
+        assert any(lvl == "critical" and title == "IBKR bracket check" for lvl, title, _b in seen)
+        c.session.entry_blocks.pop("bracket_unprotected")
+        c.skip += 120
+        await c.get_account()
+        with pytest.raises(BrokerError, match=r"the SPYX bracket is unknown \(the stop's raw open-order status"):
+            await c._stage2_entry_gate("QQQX", 1000 + sum(map(ord, "QQQX")), qty=1)
+        assert len(ib.placed) == n and ib.cancelled == cancelled
+        await c.aclose()
+    run(go())
+
+
+def test_on_the_fake_gateway_the_normal_first_fill_stays_protected_read_after_read(tmp_path, monkeypatch, s2):
+    """Not a false latch on the first real trade: send, parent fill, stop activated by real
+    status callbacks; repeated reads stay PROTECTED whether or not the Gateway follows each
+    open row with a fresh orderStatus. PENDING before the fill needs the same proof."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        ib.status(_leg(ib, ""), "Submitted")
+        assert (await c._group_protection(c.bracket_group("SPYX")))[0] == Protection.PENDING
+        ib.wire_status[_leg(ib, "-sl").order.orderId] = "Inactive"
+        assert (await c._group_protection(c.bracket_group("SPYX"))) == (
+            Protection.UNKNOWN, "the stop's raw open-order status is not working")
+        ib.wire_status.clear()
+        _fill_parent(ib, c)
+        for on in (True, False, False):
+            ib.status_on_listing = on
+            p, why, latched = await c.bracket_check("SPYX")
+            assert p == Protection.PROTECTED and not latched, why
+        assert "bracket_unprotected" not in c.session.entry_blocks
+        await c.aclose()
+    run(go())
+
+
+def test_after_a_reconnect_the_stop_needs_a_status_from_the_new_connection(tmp_path, monkeypatch, s2):
+    """The reconnect caller is not exempt: with no orderStatus on the new connection the
+    stop is UNKNOWN; once the Gateway sends one (as it does with its open-order reply) it
+    is PROTECTED again."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        assert await c.bracket_protection("SPYX") == Protection.PROTECTED
+        ib.disconnect()
+        ib.status_on_listing = False
+        await c.connect()
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and "no orderStatus for the stop was received" in why
+        c.session.entry_blocks.pop("bracket_unprotected", None)
+        ib.status_on_listing = True
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.PROTECTED and not latched, why
         await c.aclose()
     run(go())

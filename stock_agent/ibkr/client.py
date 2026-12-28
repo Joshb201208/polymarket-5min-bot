@@ -524,9 +524,20 @@ class _BracketRows(list):
     fresh all-client open snapshot (``fresh_open``) and the SDK's cached trades (``cached``).
     Risk stop-ship (c) on 4b76a4b: only the fresh snapshot proves a stop is working."""
 
-    def __init__(self, rows: Any, *, fresh_open: list[Any], cached: list[Any]) -> None:
+    def __init__(self, rows: Any, *, fresh_open: list[Any], cached: list[Any],
+                 wire: tuple[dict[str, Any], ...] | None = None,
+                 status_rx: dict[tuple[int, int], dict[str, Any]] | None = None) -> None:
         super().__init__(rows)
-        self.fresh_open, self.cached = fresh_open, cached
+        self.fresh_open, self.cached, self.wire, self.status_rx = fresh_open, cached, wire, status_rx
+
+
+class _OpenRows(list):
+    """One reqAllOpenOrders read: the SDK rows, plus the raw wire copies delivered during
+    that request (``wire``; None if the connection changed) and its generation."""
+
+    def __init__(self, rows: Any = (), *, wire: tuple[dict[str, Any], ...] | None, gen: int) -> None:
+        super().__init__(rows)
+        self.wire, self.gen = wire, gen
 
 class IbkrClient:
     """BROKER=ibkr. Construct with `ib=None` for a lazy real ib_async.IB."""
@@ -583,6 +594,7 @@ class IbkrClient:
             self.stream.install(ib.wrapper)
             self._rows.install(ib.wrapper)
             self._install_raw_status(ib.wrapper)
+            self._install_raw_open(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
         # risk R1 (a): the post-probe hold fires from the raw loss / generation bump itself
         self.session.on_bump.append(self._on_generation_bump)
@@ -625,6 +637,13 @@ class IbkrClient:
         # N1: raw server orderStatus callbacks (never the mutable SDK status), kept across
         # reconnects: ("p", permId) / ("o", clientId, orderId) -> latest raw status
         self._raw: dict[tuple, dict[str, Any]] = {}
+        # Risk stop-ship (c), second part: immutable raw wire copies. Every openOrder call as
+        # delivered (multiplicity kept; a read takes the rows delivered during its own
+        # request), and the latest raw orderStatus per (clientId, orderId) with its parentId
+        # and whyHeld (the N1 records above keep their own shape and epoch logic).
+        self._raw_open_log: list[dict[str, Any]] = []
+        self._raw_open_seq = 0
+        self._raw_stop: dict[tuple[int, int], dict[str, Any]] = {}
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
         self._sink_witness: dict[str, Any] | None = None   # the scheduler's pause witness (data only)
         self._marker_uid = _boot_health_uid()                  # resolved once, never under the flock
@@ -2039,10 +2058,14 @@ class IbkrClient:
                 proof = None
             except Exception as e:  # noqa: BLE001 - unproven = UNKNOWN
                 proof = f"the parent's provenance could not be checked ({type(e).__name__})"
+            # Risk stop-ship (c): the reconnect read proves a working stop the same way
+            # (its fresh open rows, their raw wire copies, this connection's raw statuses)
             return bracket.protection(bracket.BracketGroup.from_row(row), *a, **k,
                                       open_intent=self._bracket_open_intent(row),
                                       account=str(self.account or ""), client_id=int(self.settings.client_id),
-                                      parent_proof=proof)
+                                      parent_proof=proof, fresh_open=list(opens or ()),
+                                      wire=getattr(opens, "wire", None) if getattr(opens, "gen", None) == gen else None,
+                                      status_rx=self._status_rx_now())
         try:
             groups = list(self.orders.bracket_groups(open_only=True))
             day0 = datetime.combine(self.now().astimezone(_NY).date(), datetime.min.time(), tzinfo=_NY)
@@ -2243,6 +2266,9 @@ class IbkrClient:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
                     self._raw[("o", rec["client_id"], rec["order_id"])] = rec
+                    self._raw_stop[(rec["client_id"], rec["order_id"])] = {
+                        **rec, "parent_id": int((rest[0] if rest else kw.get("parentId", 0)) or 0),
+                        "why_held": str((rest[3] if len(rest) > 3 else kw.get("whyHeld", "")) or "")}
             except Exception:  # noqa: BLE001 - never break the SDK callback
                 logger.exception("raw orderStatus record failed")
             return orig(orderId, status, filled, remaining, avgFillPrice, permId, *rest, **kw)
@@ -2250,6 +2276,34 @@ class IbkrClient:
         hook._sa_raw = True  # type: ignore[attr-defined]
         hook._sa_raw_owner = self  # type: ignore[attr-defined]
         wrapper.orderStatus = hook
+
+    def _install_raw_open(self, wrapper: Any) -> None:
+        """Risk stop-ship (c): an immutable copy of each raw openOrder callback, taken before
+        ib_async folds it onto a cached Trade (wrapper.openOrder keeps the cached status and
+        ignores the wire OrderState.status for a known order)."""
+        orig = getattr(wrapper, "openOrder", None)
+        if orig is None or getattr(orig, "_sa_raw_owner", None) is self:
+            return
+
+        def hook(orderId, contract, order, orderState, *rest, **kw):  # noqa: N803
+            try:
+                self._raw_open_seq += 1
+                self._raw_open_log.append(bracket.raw_open_row(orderId, contract, order, orderState,
+                                                               seq=self._raw_open_seq,
+                                                               gen=self.session.connection_generation))
+                if len(self._raw_open_log) > 4000:        # bounded; a read keeps its own copy
+                    del self._raw_open_log[:1000]
+            except Exception:  # noqa: BLE001 - never break the SDK callback (a missing row = UNKNOWN)
+                logger.exception("raw openOrder record failed")
+            return orig(orderId, contract, order, orderState, *rest, **kw)
+
+        hook._sa_raw_owner = self  # type: ignore[attr-defined]
+        wrapper.openOrder = hook
+
+    def _status_rx_now(self) -> dict[tuple[int, int], dict[str, Any]]:
+        """The raw orderStatus records received on the current connection (copies)."""
+        gen = self.session.connection_generation
+        return {k: dict(v) for k, v in self._raw_stop.items() if v.get("gen") == gen}
 
     def _latch(self, **kw: Any) -> dict[str, Any] | None:
         """W8: record exact broker cumulative evidence durably. W8b-2: while rolled back it
@@ -3679,9 +3733,14 @@ class IbkrClient:
         """Server re-read of every open order in the account (all clients; does not bind):
         https://interactivebrokers.github.io/tws-api/open_orders.html. N5: no list = raise."""
         gen = self.session.connection_generation
+        seq0 = self._raw_open_seq
         trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
                               "reqAllOpenOrders")
-        out = []
+        # the raw rows delivered from this request's dispatch to its end (copied, immutable);
+        # None when the connection changed meanwhile (no wire proof from this read)
+        wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
+        same = gen == self.session.connection_generation and all(r["gen"] == gen for r in wire)
+        out = _OpenRows(wire=tuple(wire) if same else None, gen=gen)
         for t in trades:
             if not self._in_account(t.order):
                 continue
@@ -5973,8 +6032,11 @@ class IbkrClient:
     async def _bracket_read(self) -> tuple[list[Any], dict[int, Decimal]]:  # rows: _BracketRows
         """A fresh broker read for protection: all-client open orders plus this session's
         trades (completed included), and the positions by conId (unknown raises)."""
+        gen0 = self.session.connection_generation
         listed = await self._refresh_open()
         positions = await self._positions()
+        same = gen0 == self.session.connection_generation == getattr(listed, "gen", None)
+        wire = getattr(listed, "wire", None) if same else None      # one connection throughout
         # Risk 78a2c069 (5): every record is kept (order id 0, manual, other clients); only
         # the SAME order re-served (same client, id and no conflicting permId) is folded,
         # the fresher server copy winning. Two distinct records stay two: find_leg refuses them.
@@ -6006,7 +6068,8 @@ class IbkrClient:
         self._bracket_avg = avg            # reqPositions avgCost per conId, for s2_convert
         # Risk stop-ship (c) on 4b76a4b: a working stop counts only if THIS read's fresh
         # all-client open snapshot lists that exact order (bracket.protection, fresh_open)
-        return _BracketRows(out, fresh_open=list(listed), cached=cached), pos
+        return _BracketRows(out, fresh_open=list(listed), cached=cached, wire=wire,
+                            status_rx=self._status_rx_now()), pos
 
     async def _group_protection(self, g: dict[str, Any], *, require_oca_echo: bool = True,
                                 read: tuple[list[Any], dict[int, Decimal]] | None = None
@@ -6022,7 +6085,8 @@ class IbkrClient:
                                  open_intent=self._bracket_open_intent(g), account=str(self.account or ""),
                                  client_id=cid, parent_proof=proof,
                                  # a read without its fresh snapshot proves no working stop
-                                 fresh_open=getattr(trades, "fresh_open", ()), cached=getattr(trades, "cached", ()))
+                                 fresh_open=getattr(trades, "fresh_open", ()), cached=getattr(trades, "cached", ()),
+                                 wire=getattr(trades, "wire", None), status_rx=getattr(trades, "status_rx", None))
         if not grp.oca_seen and got[0] in (bracket.Protection.PENDING, bracket.Protection.PROTECTED):
             try:            # the first exact read pins the stop's OCA echo (an opaque digest)
                 stop = bracket.find_leg(trades, g["stop_id"], cid)

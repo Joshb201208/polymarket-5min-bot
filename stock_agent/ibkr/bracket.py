@@ -20,7 +20,7 @@ import enum
 import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 D = Decimal
 WORKING = frozenset({"PreSubmitted", "Submitted"})
@@ -160,7 +160,9 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
                client_id: int | None = None, require_oca_echo: bool = True,
                open_intent: bool = False,
                parent_proof: str | None = "the parent's fill provenance was not checked",
-               fresh_open: Iterable[Any] | None = None, cached: Iterable[Any] = ()
+               fresh_open: Iterable[Any] | None = None, cached: Iterable[Any] = (),
+               wire: Iterable[Mapping[str, Any]] | None = None,
+               status_rx: Mapping[tuple[int, int], Mapping[str, Any]] | None = None
                ) -> tuple[Protection, str]:
     """The group's protection from one fresh broker read (all-client open + completed
     trades) and the broker position of the contract. Unknown is never safe.
@@ -182,7 +184,17 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
     only if that exact order (this client id and order id, no conflicting permId) is in
     the snapshot, is the very record read, and no cached copy of it reports another
     status; else UNKNOWN (hold + page, never a replacement). Terminal rows from the cache
-    stay usable. None (the reconnect gate, whose rows are all fresh) = no such check."""
+    stay usable. None = no such check (direct callers without a broker read).
+
+    ``wire`` / ``status_rx`` (Risk stop-ship (c), second part): with ``fresh_open`` given,
+    the stop must ALSO be proven by the raw openOrder rows delivered during this read's
+    own request (immutable copies taken before ib_async folds them onto a cached Trade;
+    every row for the order kept, any conflict = UNKNOWN), whose identity and protective
+    fields equal the record read and whose wire status is working, AND by the latest raw
+    orderStatus actually received for that order on this connection (same permId and
+    parent, same status, the record's remaining and whyHeld). A repeat open row without a
+    new orderStatus is fine when an earlier one of this connection agrees. Missing (None)
+    or disagreeing = UNKNOWN; never a replacement."""
     del require_oca_echo
     if group.closed:
         return Protection.CLOSED, "closed"
@@ -207,6 +219,10 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
         return Protection.UNKNOWN, "the parent is not a BUY"
     if fresh_open is not None and stop is not None and _status(stop) not in TERMINAL:
         if why := _fresh_stop(stop, group.stop_id, client_id, list(fresh_open), list(cached)):
+            return Protection.UNKNOWN, why
+        # only a stop read as working needs the wire proof: every PROTECTED / PENDING path
+        # requires a working stop; a non-working one already ends UNPROTECTED or UNKNOWN
+        if _status(stop) in WORKING and (why := _wire_stop(stop, group, client_id, wire, status_rx)):
             return Protection.UNKNOWN, why
     if stop is not None:
         o = stop.order
@@ -311,6 +327,68 @@ def _fresh_stop(stop: Any, stop_id: int, client_id: int, fresh: list[Any], cache
         q = _perm(t)
         if (p and q and p != q) or _status(t) != _status(stop):
             return "the stop's cached record disagrees with the fresh open-order read"
+    return None
+
+
+def raw_open_row(order_id: Any, contract: Any, order: Any, state: Any, *, seq: int, gen: int) -> dict[str, Any]:
+    """An immutable copy of one raw openOrder callback as delivered (before the SDK folds
+    it onto a cached Trade). Plain values only; nothing here is logged or paged."""
+    def g(obj: Any, name: str, default: Any = None) -> Any:
+        v = getattr(obj, name, default)
+        return v if isinstance(v, (str, int, float, Decimal)) or v is None else str(v)
+    return {"seq": seq, "gen": gen, "wire_order_id": int(order_id or 0),
+            "order_id": int(getattr(order, "orderId", 0) or 0), "client_id": getattr(order, "clientId", None),
+            "perm": int(getattr(order, "permId", 0) or 0), "status": str(getattr(state, "status", "") or ""),
+            "account": str(getattr(order, "account", "") or ""), "con_id": int(getattr(contract, "conId", 0) or 0),
+            "ref": str(getattr(order, "orderRef", "") or ""), "action": str(getattr(order, "action", "") or ""),
+            "type": str(getattr(order, "orderType", "") or ""), "tif": str(getattr(order, "tif", "") or ""),
+            "qty": g(order, "totalQuantity"), "aux": g(order, "auxPrice"),
+            "parent_id": int(getattr(order, "parentId", 0) or 0),
+            "oca_group": str(getattr(order, "ocaGroup", "") or ""), "oca_type": int(getattr(order, "ocaType", 0) or 0)}
+
+
+_SHAPE = ("order_id", "client_id", "perm", "status", "account", "con_id", "ref", "action", "type", "tif",
+          "qty", "aux", "parent_id", "oca_group", "oca_type")
+
+
+def _shape(r: Mapping[str, Any]) -> tuple:
+    return tuple(_num(r.get(k)) if k in ("qty", "aux") else r.get(k) for k in _SHAPE)
+
+
+def _wire_stop(stop: Any, group: BracketGroup, client_id: int, wire: Iterable[Mapping[str, Any]] | None,
+               status_rx: Mapping[tuple[int, int], Mapping[str, Any]] | None) -> str | None:
+    """Why the non-terminal stop is not proven working by the raw wire rows of this read
+    and this connection's received orderStatus (None: it is). Fixed texts only."""
+    if wire is None:
+        return "the stop has no raw open-order proof from this read (connection changed or not captured)"
+    p = _perm(stop)
+    rows = [r for r in wire if (r.get("order_id") == group.stop_id and r.get("client_id") == client_id)
+            or (p and r.get("perm") == p)]          # a zero-id or other-client peer with its permId counts
+    if not rows:
+        return "the stop has no raw open-order row in this read"
+    if len({_shape(r) for r in rows}) != 1:
+        return "the stop's raw open-order rows conflict within this read"
+    r, o = rows[0], stop.order
+    want = {"order_id": group.stop_id, "client_id": client_id, "perm": p,
+            "account": str(getattr(o, "account", "") or ""), "con_id": _con(stop),
+            "ref": str(getattr(o, "orderRef", "") or ""), "action": str(getattr(o, "action", "") or ""),
+            "type": str(getattr(o, "orderType", "") or ""), "tif": str(getattr(o, "tif", "") or ""),
+            "qty": _num(getattr(o, "totalQuantity", None)), "aux": _num(getattr(o, "auxPrice", None)),
+            "parent_id": int(getattr(o, "parentId", 0) or 0),
+            "oca_group": str(getattr(o, "ocaGroup", "") or ""), "oca_type": int(getattr(o, "ocaType", 0) or 0)}
+    if not p or any((_num(r.get(k)) if k in ("qty", "aux") else r.get(k)) != v for k, v in want.items()):
+        return "the stop's raw open-order row does not match the record read"
+    if r.get("status") not in WORKING:
+        return "the stop's raw open-order status is not working"
+    rx = (status_rx or {}).get((client_id, group.stop_id))
+    if rx is None:
+        return "no orderStatus for the stop was received on this connection"
+    st = stop.orderStatus
+    if (int(rx.get("perm") or 0) != p or int(rx.get("parent_id") or 0) != group.parent_id
+            or rx.get("status") != r.get("status") or rx.get("status") != _status(stop)
+            or _num(rx.get("remaining")) != _num(getattr(st, "remaining", None))
+            or str(rx.get("why_held") or "") != str(getattr(st, "whyHeld", "") or "")):
+        return "the stop's received orderStatus disagrees with the open-order read"
     return None
 
 

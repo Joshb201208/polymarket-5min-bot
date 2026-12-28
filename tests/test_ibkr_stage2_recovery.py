@@ -513,6 +513,7 @@ async def _restart(ib, tmp_path):
     ib2._trades = [t for t in _die_ib._trades if id(t) not in _die_ib._held]
     ib2.positions, ib2.executions = list(_die_ib.positions), list(_die_ib.executions)
     ib2.next_perm, ib2.next_id = _die_ib.next_perm + 100, _die_ib.next_id + 100
+    ib2.status_on_listing = _die_ib.status_on_listing     # the same Gateway: status after each open row
     said: list = []
     c2.session.alert = lambda level, title, body, key: said.append(key)
     assert await c2.connect(), (c2.session.status_reason, c2.session.write_reason)

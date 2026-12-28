@@ -189,10 +189,15 @@ class _MiniWrapper:
             perm = t.order.permId or t.orderStatus.permId
             if (permId and perm == permId) or (t.order.orderId == orderId and t.order.clientId == clientId):
                 t.orderStatus.status, t.orderStatus.filled, t.orderStatus.remaining = status, filled, remaining
+                t.orderStatus.whyHeld = whyHeld
                 if permId:
                     t.orderStatus.permId = permId
                 t.log.append(LogEntry(self._ib.now, status))
                 return
+
+    def openOrder(self, orderId, contract, order, orderState):  # noqa: N803
+        """The raw openOrder message. As ib_async does for a known order, the cached Trade
+        keeps its status: the wire OrderState.status is not applied (wrapper.openOrder)."""
 
     def updateAccountValue(self, tag, val, currency, account):
         self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency))
@@ -235,6 +240,8 @@ class MiniIB:
                                       reqAccountSummary=self._summary, cancelAccountSummary=self._cancel,
                                       conn=Conn())
         self.wrapper = _MiniWrapper(self)
+        self.wire_status: dict[int, str] = {}   # orderId -> the wire OrderState.status of its open row
+        self.status_on_listing = False           # True: each open row is followed by its orderStatus (the Gateway)
         self.accounts = list(accounts)
         self.fail_connect = fail_connect
         self.actual_port: int | None = None
@@ -412,9 +419,18 @@ class MiniIB:
         return self.order_info_stalled or not self.all_open_answers
 
     async def reqAllOpenOrdersAsync(self):
+        """As the Gateway answers: an openOrder per listed order (its wire OrderState; a test
+        may make it differ via ``wire_status``), each followed by its orderStatus unless
+        ``status_on_listing`` is off (a repeat open row without a new status callback)."""
         if self._order_info("reqAllOpenOrders"):
             await asyncio.get_running_loop().create_future()
-        return self._listed()
+        listed = self._listed()
+        for t in listed:
+            wire = self.wire_status.get(t.order.orderId, t.orderStatus.status)
+            self.wrapper.openOrder(t.order.orderId, t.contract, t.order, SimpleNamespace(status=wire))
+            if self.status_on_listing:
+                self.status(t, t.orderStatus.status)
+        return listed
 
     async def reqOpenOrdersAsync(self):
         if self._order_info("reqOpenOrders"):
@@ -444,8 +460,8 @@ class MiniIB:
         st = trade.orderStatus
         f = st.filled if filled is None else filled
         self.wrapper.orderStatus(trade.order.orderId, status, f, max(float(trade.order.totalQuantity) - f, 0.0),
-                                 st.avgFillPrice, trade.order.permId or st.permId, 0, 0.0, trade.order.clientId,
-                                 "", 0.0)
+                                 st.avgFillPrice, trade.order.permId or st.permId, int(trade.order.parentId or 0),
+                                 0.0, trade.order.clientId, getattr(st, "whyHeld", ""), 0.0)
 
     async def reqExecutionsAsync(self, execFilter=None):
         return list(self.executions)
