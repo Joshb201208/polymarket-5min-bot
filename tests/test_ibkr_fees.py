@@ -1,13 +1,15 @@
 """IBKR option fee bound: dated schedule, refuses unconfirmed inputs (synthetic)."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, date, datetime
 from decimal import ROUND_CEILING, Decimal
 
 import pytest
 
 from stock_agent.broker import BrokerError
-from stock_agent.ibkr.fees import SCHEDULES, OptionFeeRoute, option_fee_bound, schedule_for, sell_proceeds_cap
+from stock_agent.ibkr.fees import (
+    SCHEDULES, IbkrOptionFeeSchedule, OptionFeeRoute, option_fee_bound, schedule_for, sell_proceeds_cap,
+)
 from stock_agent.options_families import Family, View
 from stock_agent.options_select import Selection, select
 from tests.test_options_select import _native_quotes, _pair, make_chain, req
@@ -85,7 +87,10 @@ def test_2027_row_exact_bounds_and_sell_adds_sec_reserve_plus_taf(symbol, route,
 
 
 def test_row_without_confirmed_cboe_taf_refuses_cboe_but_not_smart():
-    s = replace(SCHEDULES[1], cboe_taf_per_sell_contract=None)
+    row = {f.name: getattr(SCHEDULES[1], f.name) for f in fields(IbkrOptionFeeSchedule)
+           if f.name != "cboe_taf_per_sell_contract"}
+    s = IbkrOptionFeeSchedule(**row)
+    assert s.cboe_taf_per_sell_contract is None
     kw = dict(now=date(2027, 1, 4), schedule=s)
     for side in ("buy", "sell"):
         with pytest.raises(BrokerError, match="not covered by dated row"):
