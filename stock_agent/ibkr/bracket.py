@@ -159,7 +159,8 @@ def _identity(name: str, t: Any, ref: str, group: "BracketGroup", account: str, 
 def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, account: str | None = None,
                client_id: int | None = None, require_oca_echo: bool = True,
                open_intent: bool = False,
-               parent_proof: str | None = "the parent's fill provenance was not checked"
+               parent_proof: str | None = "the parent's fill provenance was not checked",
+               fresh_open: Iterable[Any] | None = None, cached: Iterable[Any] = ()
                ) -> tuple[Protection, str]:
     """The group's protection from one fresh broker read (all-client open + completed
     trades) and the broker position of the contract. Unknown is never safe.
@@ -174,7 +175,14 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
     group is unresolved (``open_intent``). A parent missing from the read (an earlier
     session) is read as filled only when the position is exactly the group qty and the stop
     is present and working for exactly that qty. ``require_oca_echo`` is kept for the
-    callers' signature; the launch bracket has no OCA group."""
+    callers' signature; the launch bracket has no OCA group.
+
+    ``fresh_open`` (Risk stop-ship (c) on 4b76a4b): this read's fresh all-client open-order
+    snapshot. When given, a stop in a non-terminal state counts (for PROTECTED and PENDING)
+    only if that exact order (this client id and order id, no conflicting permId) is in
+    the snapshot, is the very record read, and no cached copy of it reports another
+    status; else UNKNOWN (hold + page, never a replacement). Terminal rows from the cache
+    stay usable. None (the reconnect gate, whose rows are all fresh) = no such check."""
     del require_oca_echo
     if group.closed:
         return Protection.CLOSED, "closed"
@@ -197,6 +205,9 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
             return Protection.UNKNOWN, why
     if parent is not None and (getattr(parent.order, "action", "") != "BUY"):
         return Protection.UNKNOWN, "the parent is not a BUY"
+    if fresh_open is not None and stop is not None and _status(stop) not in TERMINAL:
+        if why := _fresh_stop(stop, group.stop_id, client_id, list(fresh_open), list(cached)):
+            return Protection.UNKNOWN, why
     if stop is not None:
         o = stop.order
         if int(getattr(o, "parentId", 0) or 0) != group.parent_id:
@@ -273,6 +284,34 @@ def protection(group: BracketGroup, trades: Iterable[Any], own_qty: Any, *, acco
     if rem != own:
         return Protection.UNPROTECTED, f"the stop has {rem} remaining for {own} owned"
     return Protection.PROTECTED, "one working GTC stop for exactly the position, no other SELL"
+
+
+def _perm(t: Any) -> int:
+    try:
+        return int(getattr(t.order, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
+    except Exception:  # noqa: BLE001 - unreadable = no permId
+        return 0
+
+
+def _fresh_stop(stop: Any, stop_id: int, client_id: int, fresh: list[Any], cached: list[Any]) -> str | None:
+    """Why a non-terminal stop is not proven working by this read's fresh open snapshot
+    (None: it is). Fixed texts only."""
+    def same(t: Any) -> bool:
+        o = getattr(t, "order", None)
+        return int(getattr(o, "orderId", 0) or 0) == stop_id and getattr(o, "clientId", None) == client_id
+    hits = [t for t in fresh if same(t)]
+    if not hits:
+        return "the stop is not in the fresh open-order read"
+    if len(hits) > 1 or hits[0] is not stop:
+        return "the stop's fresh open-order row is not the record read"
+    p = _perm(stop)
+    for t in cached:
+        if t is stop or not same(t):
+            continue
+        q = _perm(t)
+        if (p and q and p != q) or _status(t) != _status(stop):
+            return "the stop's cached record disagrees with the fresh open-order read"
+    return None
 
 
 def _stop_hold(stop: Any) -> str | None:

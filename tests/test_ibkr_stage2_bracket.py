@@ -1064,3 +1064,113 @@ def test_the_real_reservation_converts_once_after_a_restart(tmp_path, monkeypatc
         assert c.orders.s2_reservations() == [] and c.orders.s2_reservation("sa-b-1")["released_at"] == done
         await c.aclose()
     run(go())
+
+
+# ---- Risk stop-ship (c) on 4b76a4b: only THIS read's fresh open snapshot proves a working stop
+
+def test_risk_fixture_a_cache_only_working_stop_is_never_protected():
+    """Risk's zero-write fixture, verbatim in substance: the fresh all-client open read is
+    empty, the SDK cache holds a Filled parent and a PreSubmitted GTC stop for the one
+    owned share. Before the fix this was PROTECTED; now UNKNOWN with the fixed reason."""
+    from types import SimpleNamespace as NS
+
+    from stock_agent.ibkr.client import IbkrClient
+
+    contract = NS(conId=99)
+    parent = NS(contract=contract, order=NS(orderId=10, clientId=4, permId=100, account="MOCK", orderRef="ref",
+                                            action="BUY"),
+                orderStatus=NS(status="Filled", filled=1))
+    stop = NS(contract=contract, order=NS(orderId=11, clientId=4, permId=101, account="MOCK", orderRef="ref-sl",
+                                          action="SELL", orderType="STP", parentId=10, totalQuantity=1, transmit=True,
+                                          tif="GTC"),
+              orderStatus=NS(status="PreSubmitted", filled=0, remaining=1, whyHeld="trigger"))
+
+    def fake(opens):
+        async def _opens():
+            return list(opens)
+
+        async def positions():
+            return [NS(account="MOCK", contract=contract, position=1, avgCost=10)]
+        return NS(account="MOCK", _refresh_open=_opens, _positions=positions, ib=NS(trades=lambda: [parent, stop]))
+
+    group = bracket.BracketGroup("ref", "MOCK", 99, Decimal(1), 10, 0, 11, Decimal(9), Decimal(0), stop_transmit=True)
+
+    def prot(rows, own):
+        return bracket.protection(group, rows, own, account="MOCK", client_id=4, parent_proof=None,
+                                  fresh_open=rows.fresh_open, cached=rows.cached)
+    rows, pos = run(IbkrClient._bracket_read(fake([])))
+    assert prot(rows, pos[99]) == (Protection.UNKNOWN, "the stop is not in the fresh open-order read")
+    # the old call (no fresh snapshot given) was PROTECTED: the gap Risk reproduced
+    assert bracket.protection(group, rows, pos[99], account="MOCK", client_id=4,
+                              parent_proof=None)[0] == Protection.PROTECTED
+    rows, pos = run(IbkrClient._bracket_read(fake([stop])))     # listed fresh: the same record
+    assert prot(rows, pos[99]) == (Protection.PROTECTED, "one working GTC stop for exactly the position, no other SELL")
+
+
+def test_a_cache_only_working_stop_latches_pages_and_the_entry_gate_refuses(tmp_path, monkeypatch, s2):
+    """On the client: the parent filled (actual status received), the stop working in the
+    SDK cache but absent from the fresh all-client open read -> UNKNOWN, latched and paged,
+    the next entry refused, and nothing sent or cancelled (never a replacement)."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.PROTECTED and not latched               # the normal first-fill path
+        stop = _leg(ib, "-sl")
+        real = ib._listed
+        ib._listed = lambda: [t for t in real() if t is not stop]     # the fresh read no longer lists it
+        n, cancelled = len(ib.placed), list(ib.cancelled)
+        seen = []
+        orig = c.session._say
+        c.session._say = lambda lvl, title, body, key: (seen.append((lvl, title, body)), orig(lvl, title, body, key))
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and "the stop is not in the fresh open-order read" in why
+        assert "bracket_unprotected" in c.session.entry_blocks
+        assert any(lvl == "critical" and title == "IBKR bracket check" for lvl, title, _b in seen)
+        c.session.entry_blocks.pop("bracket_unprotected")              # the gate itself, not the latch
+        c.skip += 120                                                  # past the post-fill settle window
+        await c.get_account()                                          # a current permit for the gate
+        with pytest.raises(BrokerError, match=r"the SPYX bracket is unknown \(the stop is not in the fresh open-order read\)"):
+            await c._stage2_entry_gate("QQQX", 1000 + sum(map(ord, "QQQX")), qty=1)
+        assert len(ib.placed) == n and ib.cancelled == cancelled         # no replacement, no cancel
+        ib._listed = real                                              # listed again: protected again
+        assert (await c._group_protection(c.bracket_group("SPYX")))[0] == Protection.PROTECTED
+        await c.aclose()
+    run(go())
+
+
+def test_a_cached_copy_disagreeing_with_the_fresh_stop_row_is_unknown(tmp_path, monkeypatch, s2):
+    """The fresh read lists the exact stop, but the SDK cache holds another record of it
+    (same client, id and permId) with a different status: not proven working."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        stop = _leg(ib, "-sl")
+        stale = _t_clone(stop, stop.order.permId)
+        stale.orderStatus.status = "Cancelled"
+        real = ib._listed
+        ib._listed = lambda: [stale if t is stop else t for t in real()]
+        ib._trades[ib._trades.index(stop)] = stop                      # the cache keeps the callback record
+        stop.orderStatus.status = "PreSubmitted"
+        stale.orderStatus.status = "Submitted"                         # fresh row: Submitted; cache: PreSubmitted
+        p, why = await c._group_protection(c.bracket_group("SPYX"))
+        assert (p, why) == (Protection.UNKNOWN, "the stop's cached record disagrees with the fresh open-order read")
+        await c.aclose()
+    run(go())
+
+
+def test_a_flat_working_parent_with_a_cache_only_stop_is_not_pending(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        ib.status(_leg(ib, ""), "Submitted")
+        assert (await c._group_protection(c.bracket_group("SPYX")))[0] == Protection.PENDING
+        stop = _leg(ib, "-sl")
+        real = ib._listed
+        ib._listed = lambda: [t for t in real() if t is not stop]
+        assert await c._group_protection(c.bracket_group("SPYX")) == (
+            Protection.UNKNOWN, "the stop is not in the fresh open-order read")
+        await c.aclose()
+    run(go())

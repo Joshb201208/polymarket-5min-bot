@@ -518,6 +518,16 @@ def _attached(ev: Any, handler: Any) -> bool:
     except TypeError:
         return handler in (getattr(ev, "handlers", None) or [])
 
+
+class _BracketRows(list):
+    """One protection read's merged rows, plus the two inputs they came from: this read's
+    fresh all-client open snapshot (``fresh_open``) and the SDK's cached trades (``cached``).
+    Risk stop-ship (c) on 4b76a4b: only the fresh snapshot proves a stop is working."""
+
+    def __init__(self, rows: Any, *, fresh_open: list[Any], cached: list[Any]) -> None:
+        super().__init__(rows)
+        self.fresh_open, self.cached = fresh_open, cached
+
 class IbkrClient:
     """BROKER=ibkr. Construct with `ib=None` for a lazy real ib_async.IB."""
 
@@ -5960,7 +5970,7 @@ class IbkrClient:
             self.session._say("critical", "IBKR bracket echo mismatch", f"{ref}: {', '.join(bad)}; new entries "
                               "paused, the legs at IBKR are left working", f"bracket-echo:{ref}")
 
-    async def _bracket_read(self) -> tuple[list[Any], dict[int, Decimal]]:
+    async def _bracket_read(self) -> tuple[list[Any], dict[int, Decimal]]:  # rows: _BracketRows
         """A fresh broker read for protection: all-client open orders plus this session's
         trades (completed included), and the positions by conId (unknown raises)."""
         listed = await self._refresh_open()
@@ -5970,7 +5980,8 @@ class IbkrClient:
         # the fresher server copy winning. Two distinct records stay two: find_leg refuses them.
         out: list[Any] = []
         at: dict[tuple[Any, int], int] = {}
-        for t in list(self.ib.trades()) + list(listed):
+        cached = list(self.ib.trades())
+        for t in cached + list(listed):
             if any(t is x for x in out):
                 continue
             oid = int(getattr(t.order, "orderId", 0) or 0)
@@ -5993,7 +6004,9 @@ class IbkrClient:
                 pos[c] = pos.get(c, Decimal(0)) + (_dec(p.position) or Decimal(0))
                 avg[c] = _dec(getattr(p, "avgCost", None)) if c not in avg else None   # two rows: unknown
         self._bracket_avg = avg            # reqPositions avgCost per conId, for s2_convert
-        return out, pos
+        # Risk stop-ship (c) on 4b76a4b: a working stop counts only if THIS read's fresh
+        # all-client open snapshot lists that exact order (bracket.protection, fresh_open)
+        return _BracketRows(out, fresh_open=list(listed), cached=cached), pos
 
     async def _group_protection(self, g: dict[str, Any], *, require_oca_echo: bool = True,
                                 read: tuple[list[Any], dict[int, Decimal]] | None = None
@@ -6007,7 +6020,9 @@ class IbkrClient:
             proof = None                             # protection reads the same ambiguity as UNKNOWN
         got = bracket.protection(grp, trades, pos.get(g["con_id"], Decimal(0)), require_oca_echo=require_oca_echo,
                                  open_intent=self._bracket_open_intent(g), account=str(self.account or ""),
-                                 client_id=cid, parent_proof=proof)
+                                 client_id=cid, parent_proof=proof,
+                                 # a read without its fresh snapshot proves no working stop
+                                 fresh_open=getattr(trades, "fresh_open", ()), cached=getattr(trades, "cached", ()))
         if not grp.oca_seen and got[0] in (bracket.Protection.PENDING, bracket.Protection.PROTECTED):
             try:            # the first exact read pins the stop's OCA echo (an opaque digest)
                 stop = bracket.find_leg(trades, g["stop_id"], cid)
