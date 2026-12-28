@@ -115,7 +115,7 @@ class IbkrOptionFeeSchedule:
     smart_exchange_max_per_contract: Decimal | None = None
     smart_orf_per_contract: Decimal | None = None
     smart_taf_per_sell_contract: Decimal | None = None
-    cboe_taf_per_sell_contract: Decimal = D("0")  # 0 keeps the 2026 row unchanged
+    cboe_taf_per_sell_contract: Decimal | None = None  # None = unconfirmed -> no bound
 
 
 SCHEDULES: tuple[IbkrOptionFeeSchedule, ...] = (
@@ -132,6 +132,7 @@ SCHEDULES: tuple[IbkrOptionFeeSchedule, ...] = (
         smart_exchange_max_per_contract=D("2.00"),
         smart_orf_per_contract=D("0.024"),
         smart_taf_per_sell_contract=D("0"),  # IBKR holiday, Oct 1–Dec 31 inclusive
+        cboe_taf_per_sell_contract=D("0"),   # TAF holiday, Oct 1–Dec 31
     ),
     IbkrOptionFeeSchedule(
         effective=date(2027, 1, 1),

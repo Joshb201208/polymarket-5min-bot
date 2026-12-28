@@ -84,6 +84,17 @@ def test_2027_row_exact_bounds_and_sell_adds_sec_reserve_plus_taf(symbol, route,
     assert abs((sell - buy) - (Decimal("0.25") + Decimal("0.00329")) * Decimal("1.09")) < Decimal("0.0001")
 
 
+def test_row_without_confirmed_cboe_taf_refuses_cboe_but_not_smart():
+    s = replace(SCHEDULES[1], cboe_taf_per_sell_contract=None)
+    kw = dict(now=date(2027, 1, 4), schedule=s)
+    for side in ("buy", "sell"):
+        with pytest.raises(BrokerError, match="not covered by dated row"):
+            option_fee_bound(1, side=side, symbol="XSP", route=CBOE, **kw)
+    smart = dict(symbol="XYZ", route="SMART", us_equity_underlying=True, **kw)
+    assert option_fee_bound(1, side="buy", **smart) == Decimal("3.3247")
+    assert option_fee_bound(1, side="sell", **smart) == Decimal("3.6007")
+
+
 def test_2026_row_values_unchanged():
     s = SCHEDULES[0]
     assert (s.effective, s.through, s.base_max_per_contract, s.min_per_order, s.occ_per_contract,
