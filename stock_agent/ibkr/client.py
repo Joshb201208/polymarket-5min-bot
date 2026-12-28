@@ -387,6 +387,10 @@ CLOCK_SAMPLES = 3
 # cash total that still disagrees with a fresh summary after 3 min + 30 s alerts. Equal to
 # margin_capacity.ACCOUNT_MAX_AGE. The stream never enables entries.
 ACCOUNT_STREAM_LAG_S = 210.0
+# Lead (28 Dec, availability): an UNKNOWN bracket check is confirmed by up to this many
+# further complete fresh reads, this far apart, before the durable freeze and page
+BRACKET_CONFIRM_READS = 2
+BRACKET_CONFIRM_S = 1.0
 # Lead ruling F3: a permit's summary must be sent at least this long after the last
 # execution or commission callback (late corrections and reports land first).
 SETTLE_S = 5.0
@@ -567,6 +571,8 @@ class IbkrClient:
         self._account_mapper = account_mapper
         self._poll_s = poll_s
         self._clock = clock
+        self._bracket_confirm_s = BRACKET_CONFIRM_S
+        self._bracket_confirming: dict[str, int] = {}     # group ref -> checks confirming it now
         self._admission: Callable[[], str | None] | None = None
         self._entry_pause: Callable[[], str | None] | None = None
         # set by the scheduler after broker_preflight binds the book epoch (None = unbound)
@@ -6321,13 +6327,21 @@ class IbkrClient:
         if g is None:
             return None
         env = self.stage2_envelope()
+        gen0 = self.session.connection_generation
         read = await self._bracket_read()
         grp = bracket.BracketGroup.from_row(g)
         p, why = await self._group_protection(g, read=read)
+        read0 = read
         latch: list[tuple[str, str]] = []
-        if bracket.partial_parent(grp, read[0], int(self.settings.client_id)):
+        if bracket.partial_parent(grp, read0[0], int(self.settings.client_id)):    # first read only
             latch.append(("bracket_partial_parent", f"the {symbol} bracket parent filled in part (AON did not hold): "
-                          + await self._bracket_partial_incident(g, read)))
+                          + await self._bracket_partial_incident(g, read0)))
+        if p == bracket.Protection.UNKNOWN:
+            p, why, read = await self._bracket_confirm(g, symbol, gen0, why, read)
+        if not latch and read is not read0 and bracket.partial_parent(grp, read[0], int(self.settings.client_id)):
+            # seen only on a confirmation read: latched and paged, never acted on from there
+            latch.append(("bracket_partial_parent", f"the {symbol} bracket parent filled in part (AON did not hold): "
+                          "seen on a confirmation read, nothing sent: check at IBKR"))
         over = bracket.sell_overfill(grp, self._bracket_fills(g))
         if over:
             latch.append(("bracket_second_sell", f"{symbol}: {over}"))
@@ -6341,6 +6355,73 @@ class IbkrClient:
         if p == bracket.Protection.CLOSED and not latch:
             self.orders.bracket_close(g["ref"], why, at=datetime.now(timezone.utc))
         return p, "; ".join(t for _k, t in latch) or why, bool(latch)
+
+    async def _bracket_confirm(self, g: dict[str, Any], symbol: str, gen0: int, why: str,
+                               read: Any) -> tuple[Any, str, Any]:
+        """Lead (28 Dec, availability; Risk's shape): an UNKNOWN from one read is confirmed by
+        up to BRACKET_CONFIRM_READS further complete fresh reads (open orders + positions +
+        the full unchanged protection check), BRACKET_CONFIRM_S apart, before the caller's
+        durable freeze and page. New entries are refused in-process for the whole window
+        (set before the first await; counted per group so concurrent checks never lift it
+        early). It clears only when a re-read on the SAME generation independently returns
+        PROTECTED, or PENDING when the first read saw nothing owned (an owned group never
+        recovers to PENDING; CLOSED never clears here, the next check proves it). An
+        UNPROTECTED re-read ends it at once; a generation change, an error, cancellation or
+        the exhausted budget keep UNKNOWN. Nothing is sent. Returns (protection, why, read)."""
+        U, ref = bracket.Protection.UNKNOWN, str(g["ref"])
+        key = f"bracket_confirm:{ref}"
+        self._bracket_confirming[ref] = self._bracket_confirming.get(ref, 0) + 1
+        self.session.entry_blocks[key] = "a bracket check is being confirmed"     # in-process, no page
+        grp = bracket.BracketGroup.from_row(g)
+        filled_seen = self._bracket_fill_seen(g, read)       # sticky across the window
+        try:
+            for _ in range(BRACKET_CONFIRM_READS):
+                await asyncio.sleep(self._bracket_confirm_s)
+                if self.session.connection_generation != gen0:
+                    return U, why, read
+                try:
+                    again = await self._bracket_read()
+                    if self.session.connection_generation != gen0:
+                        return U, why, read
+                    p2, why2 = await self._group_protection(g, read=again)
+                    partial = bracket.partial_parent(grp, again[0], int(self.settings.client_id))
+                except Exception as e:  # noqa: BLE001 - an unreadable re-read never clears
+                    logger.warning("IBKR bracket check confirmation read failed: %s", type(e).__name__)
+                    return U, why, read
+                if p2 == bracket.Protection.UNPROTECTED:
+                    return p2, why2, again
+                filled_seen = filled_seen or self._bracket_fill_seen(g, again)
+                owned = again[1].get(g["con_id"], Decimal(0)) != 0
+                if not partial and (p2 == bracket.Protection.PROTECTED and owned
+                                    or p2 == bracket.Protection.PENDING and not filled_seen):
+                    logger.warning("IBKR bracket check: a transient unknown cleared on a fresh re-read: %s",
+                                   _safe_reason(why))
+                    return p2, why2, again
+            return U, why, read
+        except BaseException:      # cancelled mid-window: never a clear; freeze and page here
+            text = f"the {symbol} bracket is unknown: {why}"
+            self.freeze_entries("bracket_unprotected", text)
+            self.session._say("critical", "IBKR bracket check", f"{text}; new entries paused, nothing sent",
+                              f"bracket_unprotected:{ref}")
+            raise
+        finally:
+            n = self._bracket_confirming.get(ref, 1) - 1
+            if n > 0:
+                self._bracket_confirming[ref] = n
+            else:
+                self._bracket_confirming.pop(ref, None)
+                self.session.entry_blocks.pop(key, None)
+
+    def _bracket_fill_seen(self, g: dict[str, Any], read: Any) -> bool:
+        """Positive fill evidence in one read (Risk: never regressed to PENDING): shares owned
+        on the contract, or the parent leg with any fill or a Filled status. Unreadable = seen."""
+        try:
+            if read[1].get(g["con_id"], Decimal(0)) != 0:
+                return True
+            parent = self._leg(read[0], g["parent_id"])
+            return parent is not None and (bracket._filled(parent) > 0 or server_status(parent) == "Filled")
+        except Exception:  # noqa: BLE001 - fail closed: treated as filled
+            return True
 
     async def _bracket_partial_incident(self, g: dict[str, Any], read: Any) -> str:
         """Lead E5 (an incident, not a sizing path): IBKR's sources differ on whether a

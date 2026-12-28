@@ -1388,3 +1388,255 @@ def test_after_a_reconnect_the_stop_needs_a_status_from_the_new_connection(tmp_p
         assert p == Protection.PROTECTED and not latched, why
         await c.aclose()
     run(go())
+
+
+# --- Lead (28 Dec, availability): an UNKNOWN check is confirmed by fresh re-reads ---
+
+def _durable_freezes(c):
+    from stock_agent.ibkr import write_interlock as wil
+    path = wil.freeze_path(c.orders)
+    return wil.read_freezes(path) if path is not None else {}
+
+
+def _watch(c):
+    """Count the client's complete bracket reads and its pages (real reads, real check)."""
+    reads, pages = [], []
+    real_read, real_say = c._bracket_read, c.session._say
+
+    async def read(*a, **k):
+        reads.append(c.session.connection_generation)
+        for hook in list(_watch.hooks.get(id(c), ())):
+            await hook(len(reads))
+        return await real_read(*a, **k)
+    c._bracket_read = read
+    c.session._say = lambda lvl, title, body, key: (pages.append((lvl, title, key)), real_say(lvl, title, body, key))
+    return reads, pages
+
+
+_watch.hooks = {}
+
+
+def _hook(c, fn):
+    _watch.hooks.setdefault(id(c), []).append(fn)
+
+
+def _bracket_pages(pages):
+    return [p for p in pages if p[1] == "IBKR bracket check"]
+
+
+def test_a_transient_disagreement_clears_on_the_next_fresh_read_without_a_freeze(tmp_path, monkeypatch, s2, caplog):
+    """The stop moved PreSubmitted -> Submitted between the reply's open row and the status
+    copy (the row still says PreSubmitted, the received status Submitted): UNKNOWN on that
+    read; the next complete read agrees -> PROTECTED, no durable freeze, no page, entries
+    allowed again, a WARNING with the fixed reason."""
+    import logging
+
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        stop = _leg(ib, "-sl")
+        ib.status_on_listing = False
+        reads, pages = _watch(c)
+
+        async def race(n):
+            if n == 1:
+                ib.wire_status[stop.order.orderId] = "PreSubmitted"      # the row sent before the change
+            else:
+                ib.wire_status.clear()
+        _hook(c, race)
+        with caplog.at_level(logging.WARNING, logger="stock_agent.ibkr.client"):
+            p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.PROTECTED and not latched, why
+        assert len(reads) == 2 and _bracket_pages(pages) == []
+        assert "bracket_unprotected" not in c.session.entry_blocks and "bracket_unprotected" not in _durable_freezes(c)
+        assert not [k for k in c.session.entry_blocks if k.startswith("bracket_confirm")]
+        assert any("transient unknown cleared on a fresh re-read" in r.getMessage()
+                   and "the stop's received orderStatus disagrees with the open-order read" in r.getMessage()
+                   for r in caplog.records if r.levelno == logging.WARNING)
+        await c.aclose()
+    run(go())
+
+
+def test_a_persistent_wire_inactive_stop_freezes_and_pages_once_after_three_reads(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        ib.status_on_listing = False
+        ib.wire_status[_leg(ib, "-sl").order.orderId] = "Inactive"
+        n, cancelled = len(ib.placed), list(ib.cancelled)
+        reads, pages = _watch(c)
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and "the stop's raw open-order status is not working" in why
+        assert len(reads) == 3 and len(_bracket_pages(pages)) == 1
+        assert "bracket_unprotected" in c.session.entry_blocks and "bracket_unprotected" in _durable_freezes(c)
+        assert not [k for k in c.session.entry_blocks if k.startswith("bracket_confirm")]
+        assert len(ib.placed) == n and ib.cancelled == cancelled          # nothing sent during the window
+        await c.aclose()
+    run(go())
+
+
+def test_entries_are_refused_in_process_during_the_confirmation_window(tmp_path, monkeypatch, s2):
+    from stock_agent.broker import BrokerError as BE
+
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        stop = _leg(ib, "-sl")
+        ib.status_on_listing = False
+        reads, _pages = _watch(c)
+        refused = []
+
+        async def between(n):
+            if n == 1:
+                ib.wire_status[stop.order.orderId] = "PreSubmitted"
+                return
+            ib.wire_status.clear()
+            with pytest.raises(BE, match="a bracket check is being confirmed"):   # an entry between reads
+                c.session.require_write("submit")
+            refused.append(n)
+        _hook(c, between)
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.PROTECTED and not latched and refused == [2]
+        assert not [k for k in c.session.entry_blocks if k.startswith("bracket_confirm")]   # lifted on the clean read
+        await c.aclose()
+    run(go())
+
+
+def test_unprotected_freezes_at_once_without_a_re_read(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        ib.status(_leg(ib, "-sl"), "Inactive")              # IBKR rejected the stop: wire and status agree
+        reads, pages = _watch(c)
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNPROTECTED and latched
+        assert len(reads) == 1 and len(_bracket_pages(pages)) == 1 and "bracket_unprotected" in _durable_freezes(c)
+        await c.aclose()
+    run(go())
+
+
+def test_a_connection_change_during_the_window_freezes(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        stop = _leg(ib, "-sl")
+        ib.status_on_listing = False
+        reads, pages = _watch(c)
+
+        async def bump(n):
+            if n == 1:
+                ib.wire_status[stop.order.orderId] = "PreSubmitted"
+            elif n == 2:
+                ib.wire_status.clear()
+                ib.status_on_listing = True          # the next read would agree on any connection
+                gen = c.session.connection_generation
+                c.session.connection_generation = gen + 1     # the connection changed mid-window
+        _hook(c, bump)
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and "the stop's received orderStatus disagrees" in why
+        assert len(_bracket_pages(pages)) == 1 and "bracket_unprotected" in _durable_freezes(c)
+        await c.aclose()
+    run(go())
+
+
+def test_an_owned_group_never_recovers_to_pending_or_closed_in_the_window(tmp_path, monkeypatch, s2):
+    """Risk: no regression of positive evidence. A first read with shares owned that is
+    UNKNOWN does not clear on a PENDING or CLOSED re-read (conservatively kept UNKNOWN)."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        _fill_parent(ib, c)
+        reads, pages = _watch(c)
+        real = c._group_protection
+        seq = iter([(Protection.UNKNOWN, "the stop's received orderStatus disagrees with the open-order read"),
+                    (Protection.PENDING, "parent working, nothing filled"),
+                    (Protection.CLOSED, "nothing owned, no leg working, no open intent")])
+
+        async def scripted(g, *, read=None, **k):
+            await real(g, read=read, **k)                   # the real check still runs on each read
+            return next(seq)
+        c._group_protection = scripted
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and len(reads) == 3 and len(_bracket_pages(pages)) == 1
+        assert c.orders.bracket_groups()                    # never closed on a re-read
+        await c.aclose()
+    run(go())
+
+
+def test_the_confirmation_budget_is_two_reads_about_one_second_apart():
+    from stock_agent.ibkr import client as cl
+    from tests.ibkr_mini_fake import MiniIB
+    from tests.test_ibkr_equity import PersistentStore
+    assert (cl.BRACKET_CONFIRM_READS, cl.BRACKET_CONFIRM_S) == (2, 1.0)
+    c = cl.IbkrClient(ib=MiniIB(), settings=cl.IbkrSettings(account="U0000001"), order_store=PersistentStore())
+    assert c._bracket_confirm_s == 1.0            # production default (the test helpers set 0)
+
+
+def _scripted(c, results):
+    """The real check runs on every read; its verdicts are replaced in order (only to
+    reach states the fake cannot stage in one step)."""
+    real, seq = c._group_protection, iter(results)
+
+    async def scripted(g, *, read=None, **k):
+        await real(g, read=read, **k)
+        return next(seq)
+    c._group_protection = scripted
+
+
+def test_a_flat_first_read_with_a_filled_parent_never_clears_on_a_pending_re_read(tmp_path, monkeypatch, s2):
+    """Risk: positive fill evidence is pinned even while positions lag. The first read is
+    flat but shows the parent Filled; later PENDING re-reads never clear the veto."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        ib.status(_leg(ib, ""), "Filled", filled=1)              # filled; the position not yet reported
+        reads, pages = _watch(c)
+        _scripted(c, [(Protection.UNKNOWN, "the stop's received orderStatus disagrees with the open-order read"),
+                      (Protection.PENDING, "parent working, nothing filled"),
+                      (Protection.PENDING, "parent working, nothing filled")])
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNKNOWN and latched and len(reads) == 3 and len(_bracket_pages(pages)) == 1
+        assert "bracket_unprotected" in _durable_freezes(c)
+        await c.aclose()
+    run(go())
+
+
+def test_a_flat_unfilled_first_read_may_clear_on_a_pending_re_read(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        await _send(c)
+        reads, pages = _watch(c)
+        _scripted(c, [(Protection.UNKNOWN, "the stop's received orderStatus disagrees with the open-order read"),
+                      (Protection.PENDING, "parent working, nothing filled")])
+        p, _why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.PENDING and not latched and len(reads) == 2 and _bracket_pages(pages) == []
+        await c.aclose()
+    run(go())
+
+
+def test_a_partial_fill_seen_only_on_a_confirmation_read_latches_and_sends_nothing(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        monkeypatch.setattr(c, "_bracket_admission", lambda *a: None)     # a synthetic 2-share bracket
+        await _send(c, qty=2)
+        n, cancelled = len(ib.placed), list(ib.cancelled)
+        reads, pages = _watch(c)
+
+        async def part(k):
+            if k == 2:
+                ib.status(_leg(ib, ""), "Submitted", filled=1)      # AON did not hold
+        _hook(c, part)
+        _scripted(c, [(Protection.UNKNOWN, "the stop's received orderStatus disagrees with the open-order read"),
+                      (Protection.UNPROTECTED, "the stop has 2 remaining for 1 owned")])
+        p, why, latched = await c.bracket_check("SPYX")
+        assert p == Protection.UNPROTECTED and latched and len(reads) == 2
+        assert "seen on a confirmation read, nothing sent" in why
+        assert {"bracket_partial_parent", "bracket_unprotected"} <= set(_durable_freezes(c))
+        assert len(ib.placed) == n and ib.cancelled == cancelled          # no cancel, no resize from there
+        await c.aclose()
+    run(go())

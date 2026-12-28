@@ -49,6 +49,7 @@ def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
                      gateway_mode_file=_MARKER["path"], expected_regime="cash", entry_stage=3)
     # the client's local clock follows the fake gateway's (a skew test moves one of them)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
+    c._bracket_confirm_s = 0.0      # the bracket UNKNOWN confirmation reads run back to back here
     ib.values = proven_rows(pin)        # entries need a proven account read (account_proof)
     skip_clock(c)
     return ib, c
