@@ -1,7 +1,54 @@
 """Dated IBKR Singapore U.S. option fee reservation, not the actual fee ledger.
 
 Explicit direct CBOE and verified US equity/ETF SMART routes have separate
-allowances. Sources checked 2026-11-24:
+allowances.
+
+Row effective 2027-01-01, sources checked 2026-12-28:
+
+- IBKR SG commissions ($1/contract direct, Pro tiered .25/.50/.65, $1 minimum),
+  still $0.0003/contract CAT, GST 9%:
+  https://www.interactivebrokers.com.sg/en/pricing/commissions-options.php
+  https://www.iras.gov.sg/taxes/goods-services-tax-(gst)/basics-of-gst/current-gst-rates
+- OCC $0.025/contract: https://www.theocc.com/company-information/schedule-of-fees
+- IBKR ORF list as of December 1, 2026 (CBOE $0.01248, highest $0.024):
+  https://www.interactivebrokers.com/support/faq/content/options-regulatory-fee-orf-1112364993
+- FINRA TAF on options returns at $0.00329 per contract sold from January 1, 2027,
+  on every option sale whatever the venue, so the CBOE route reserves it too:
+  https://www.finra.org/sites/default/files/2026-09/SR-FINRA-2026-020.pdf
+  https://www.finra.org/sites/default/files/2026-09/SR-FINRA-2026-021.pdf
+  https://www.finra.org/rules-guidance/notices/26-30
+  https://www.finra.org/rules-guidance/rule-filings/sr-finra-2024-019/fee-adjustment-schedule
+- CAT Fee 2027-1 is $0.000008 per executed equivalent share for each CEBB and
+  CEBS, replacing CAT Fee 2026-1 ($0.000001), and is expected to run about six
+  months. Each listed option contract counts at its multiplier, "100 executed
+  equivalent shares or such other applicable multiplier" (SR-FINRA-2026-031,
+  page 11), so the prospective part is $0.0008 per 100-multiplier contract,
+  up $0.0007 from $0.0001:
+  https://www.finra.org/sites/default/files/2026-12/SR-FINRA-2026-031.pdf
+  https://www.sec.gov/file/34-107249
+  https://www.sec.gov/file/34-107334
+  https://www.finra.org/sites/default/files/2026-04/SR-FINRA-2026-010.pdf
+  IBKR has not published its 2027 per-contract pass-through. Assumed: IBKR's
+  $0.0003 already covers the 2026 prospective $0.0001 plus its historical CAT
+  assessment, and that assessment does not rise in 2027 (the filing does not
+  address historical assessments). The 2027 bound is $0.0003 + $0.0008 =
+  $0.0011, above the $0.0003 + $0.0007 = $0.0010 the filing implies. It holds
+  only for multipliers up to 100; every root this row admits (XSP, SPY, US
+  equity/ETF on SMART) is assumed to trade at 100.
+- SEC Section 31 $20.60/million, unchanged until 60 days after the FY2027
+  appropriation: https://www.sec.gov/rules-regulations/fee-rate-advisories/2026-2
+- Cboe C1 schedule effective December 14, fee codes dated December 27 (XB/MY
+  0.50; SPY RF 0.75, RJ 1.17; venue allowances unchanged):
+  https://www.cboe.com/us/options/membership/fee_schedule/cboe/
+  https://www.cboe.com/us/options/membership/fee_schedule/cboe/?csv=true&feedate=2026-12-27
+
+The 2027 row runs through 2027-03-31, inside CAT Fee 2027-1's six months:
+January exchange schedules, ORF notices and IBKR's CAT figure were not posted
+on 2026-12-28, Cboe reposts monthly, and Section 31 can move on 60 days'
+notice, so the row must be re-read in January and renewed for the second
+quarter rather than run to June on December reads.
+
+Row effective 2026-11-24 (history), sources checked 2026-11-24:
 
 - IBKR SG: direct $1/contract, $1 minimum per combo leg, OCC, CAT, GST, and
   Oct 1 through Dec 31 options TAF holiday:
@@ -20,7 +67,8 @@ allowances. Sources checked 2026-11-24:
 No rebates assumed. Venue allowances cover fee code uncertainty; a separate
 sell-side buffer covers $12,135.92 of proceeds per contract (or the supplied
 higher estimated premium). Reconcile real execId fees separately; never use
-the reservation as the live score. Expire the row at the end of the TAF holiday.
+the reservation as the live score. The 2026 row expires at the end of the TAF
+holiday; its numbers are never edited, so old trades keep their fees.
 """
 
 from __future__ import annotations
@@ -67,6 +115,7 @@ class IbkrOptionFeeSchedule:
     smart_exchange_max_per_contract: Decimal | None = None
     smart_orf_per_contract: Decimal | None = None
     smart_taf_per_sell_contract: Decimal | None = None
+    cboe_taf_per_sell_contract: Decimal = D("0")  # 0 keeps the 2026 row unchanged
 
 
 SCHEDULES: tuple[IbkrOptionFeeSchedule, ...] = (
@@ -83,6 +132,20 @@ SCHEDULES: tuple[IbkrOptionFeeSchedule, ...] = (
         smart_exchange_max_per_contract=D("2.00"),
         smart_orf_per_contract=D("0.024"),
         smart_taf_per_sell_contract=D("0"),  # IBKR holiday, Oct 1–Dec 31 inclusive
+    ),
+    IbkrOptionFeeSchedule(
+        effective=date(2027, 1, 1),
+        base_max_per_contract=D("1.00"), min_per_order=D("1.00"),
+        occ_per_contract=D("0.025"), cat_per_contract=D("0.0011"),  # see CAT in the module docstring
+        sec_rate_sell=D("0.0000206"), gst_multiplier=D("1.09"),
+        orf_per_contract=D("0.01248"),
+        exchange_max_per_contract=None,
+        through=date(2027, 3, 31), sec_sell_reserve=D("0.25"),
+        exchange_by_root=_CBOE_EXCHANGE_BOUND,
+        smart_exchange_max_per_contract=D("2.00"),
+        smart_orf_per_contract=D("0.024"),
+        smart_taf_per_sell_contract=D("0.00329"),  # FINRA TAF from January 1, 2027
+        cboe_taf_per_sell_contract=D("0.00329"),   # TAF applies whatever the venue
     ),
 )
 
@@ -147,7 +210,7 @@ def option_fee_bound(contracts: int = 1, *, side: str = "sell", premium: Decimal
                       D(".50") if price is not None and price < D(".10") else D(".65"))
         venue, orf, taf = s.smart_exchange_max_per_contract, s.smart_orf_per_contract, s.smart_taf_per_sell_contract
     else:
-        commission, orf, taf = s.base_max_per_contract, s.orf_per_contract, D(0)
+        commission, orf, taf = s.base_max_per_contract, s.orf_per_contract, s.cboe_taf_per_sell_contract
         venue = s.exchange_max_per_contract
         if venue is None:
             venue = dict(s.exchange_by_root).get(root)

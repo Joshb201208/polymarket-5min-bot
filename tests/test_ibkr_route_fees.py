@@ -196,9 +196,9 @@ def test_no_quote_source_refuses_an_open(world):
 
 def test_crossing_into_an_expired_schedule_refuses_an_open(world):
     w = world
-    w.clock.set_et(2027, 1, 4, 10, 0)  # past the dated row; the certification was for another day
+    w.clock.set_et(2027, 4, 5, 10, 0)  # past the last dated row; the certification was for another day
     assert "another route or day" in _no_new_open(w, "sa-fc-4")
-    w.opts._certified["AAA"] = (w.opts._certified["AAA"][0], "SMART", date(2027, 1, 4))
+    w.opts._certified["AAA"] = (w.opts._certified["AAA"][0], "SMART", date(2027, 4, 5))
     assert "no IBKR option fee schedule" in _no_new_open(w, "sa-fc-5")
     _exit_still_goes(w, "sa-fc-x4")
 
