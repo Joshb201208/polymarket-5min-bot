@@ -445,6 +445,87 @@ def test_old_minute_beats_and_an_early_tick_never_count_and_the_180_s_tick_does(
     _run(go())
 
 
+@real_sdk
+@pytest.mark.parametrize("p", [25.0, 180.0])
+def test_a_stale_connect_stamp_recovers_by_p_plus_180_with_the_regime_writable(tmp_path, p):
+    """Risk, 30 Dec 2026 (real Gateway A r6): the double's connect beat is made stale
+    (beat_first_s < 0: the minute 280 s before connect, > BEAT_OLD_S), the genuine ticks are
+    sent by hand three times each, every clock skewed together. p = 25 s: the first tick is
+    inside the 30 s floor from the stale receipt and the next (p + 180 = 205 s) takes the
+    credit; p = 180 s: the first tick takes it. The pinned regime stays fresh (download end
+    within 240 s) through the recovery, and a BUY stays denied: no spend proof without
+    liveness, then the read_only marker (not writable) even with it."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    from stock_agent.ibkr import settled_usd as su
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.ibkr.ib_api import make_ib
+    from stock_agent.ibkr.session import IbkrSettings
+    from tests.test_ibkr_equity import PersistentStore
+
+    async def go():
+        skew = [0.0]
+        gw = WireGateway(regime="STKNOPT", read_only_api=True, beat_auto=False, beat_first_s=-100.0)
+        await gw.start()
+        s = IbkrSettings(host="127.0.0.1", port=gw.port, account=ACCT, allow_live=True,
+                         gateway_mode_file=_marker(tmp_path), expected_regime="margin_no_borrow",
+                         entry_stage=3, connect_timeout=4, request_timeout=15)
+        c = IbkrClient(ib=make_ib(), settings=s, order_store=PersistentStore(), poll_s=0.01,
+                       clock=lambda: datetime.now(timezone.utc) + timedelta(seconds=skew[0]))
+        c.session._mono = lambda: time.monotonic() + skew[0]
+        st = c.stream
+
+        def move(dt):
+            skew[0] += dt
+            gw.clock_offset_s = skew[0]
+
+        async def tick():
+            stamp = datetime.fromtimestamp(time.time() + skew[0], ZoneInfo("America/New_York")).strftime("%H:%M")
+            for _ in range(3):                                # each tick delivered 3 times
+                gw.conns[0].beat_send(8, 1, stamp)
+            await asyncio.sleep(0.2)
+
+        async def spend():
+            await asyncio.sleep(1.1)                          # the double drops a clock sample < 1 s apart
+            _rows, _summary, sent_at, read = await c._account_bundle()
+            at, _proof = await c._check_clock_proven()
+            return c.spend_proof(min(at, sent_at), read)
+
+        try:
+            assert await asyncio.wait_for(c.connect(), 30)
+            await asyncio.sleep(0.2)
+            assert st.account_times and st._beat_at is None and st._beat_ref is None
+            assert st._beat_credit and st._beat_hwm is None and st._beat_held_at is not None
+            assert c._live_regime_state() == ("ok", None)
+            refused = await spend()
+            assert refused.state == su.REFUSED and "liveness" in refused.reason
+            assert c.session._mono() - st._beat_held_at < 5.0          # p is counted from here
+            t0 = c.session._mono()
+            move(p)
+            await tick()
+            if p < 30:
+                assert st._beat_at is None and st._beat_credit        # inside the floor
+                move(180.0)
+                assert c._live_regime_state() == ("ok", None)        # 205 s after download end
+                await tick()
+            assert st._beat_at is not None and not st._beat_credit
+            assert 0 <= st._beat_at - t0 - (p if p >= 30 else p + 180) < 1.0
+            assert st.reason() is None and c._live_regime_state() == ("ok", None)
+            move(180.0)
+            await tick()                                              # the next tick counts
+            assert st.reason() is None and c._live_regime_state() == ("ok", None)
+            proven = await spend()
+            assert proven.state == su.PROVEN
+            assert not c.writable and not c.exits_writable            # read_only marker: no BUY
+            log = gw.conns[0]
+            assert not log.order_calls and not log.unknown
+        finally:
+            await c.aclose()
+            await gw.stop()
+    _run(go())
+
+
 def _beats(stamps_at, proven0):
     """Rule 4 on a StreamProof with a proven clock: ``stamps_at`` = [(stamp, seconds after
     the first arrival)]; ``proven0`` = the proven clock at the first arrival. Returns, per
@@ -481,10 +562,14 @@ def test_the_heartbeat_rule_on_the_real_burst_sequence():
     assert _beats(seq, _ny(4, 36, 46)) == [True] + [False] * 10 + [False, True, True]
 
 
-def test_a_stale_first_beat_gets_no_credit_and_the_next_plausible_ticks_recover():
-    """Rule 4: an implausible first beat (00:40 at 04:36:46) is neither credit nor anchor;
-    the next plausible tick only anchors (no credit), and the one 180 s later counts."""
+def test_a_stale_first_beat_keeps_the_credit_for_the_next_plausible_tick():
+    """Rewritten (Risk, 30 Dec 2026, real Gateway A r6): an implausible first beat (00:40 at
+    04:36:46) is neither credit, anchor nor high-water mark, and the socket keeps its one
+    credit. R16's 30 s floor runs from the stale receipt: a tick at 16 s is ignored and the
+    196 s tick takes the credit (p < 30: p + 180); a tick at 40 s takes it at once (was:
+    it only anchored and liveness waited for the tick after it)."""
     assert _beats([("00:40", 0), ("04:37", 16), ("04:40", 196)], _ny(4, 36, 46)) == [False, False, True]
+    assert _beats([("00:40", 0), ("04:37", 40)], _ny(4, 36, 46)) == [False, True]
 
 
 def test_mini_fake_real_profile_switch_sends_the_old_minute_burst_before_the_summary_end():

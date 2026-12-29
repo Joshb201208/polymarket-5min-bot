@@ -182,6 +182,26 @@ An existing production epoch with a missing interlock is held and cannot be clea
 - Exit 0 means the readback agrees; 2 = no reason given; 3 = no orders DB; 4 = not verified (treat entries as locked). `status` shows the lock state. `init-orders-db` refuses to run over a lock file or its log.
 - `hold-all-writes` stays the separate emergency verb (it stops every write, exits included).
 
+## Live regime-proof lapse (`ibkr:regime-lapse`)
+
+This critical page (`IBKR: live regime proof lapsed, writes paused`, key `ibkr:regime-lapse`) fires at most once per lapse episode in live mode when:
+
+- A previously valid `TradingType-S` proof becomes older than 240 s (`HEARTBEAT_S`), or `TradingType-S` is not yet proven on the connection and a bot write is refused, and
+- Exposure exists, or a recent (`<= 240 s`), same-generation, coherent flat positions and all-client open-order cut is absent.
+
+During this transient window every automated bot write (entries, exits, stop raises and cancels) is refused without a durable latch. Resting broker-native `SELL STP GTC` stops already accepted at IBKR stay active independent of the client connection, but stock stops (`outsideRth = False`) trigger and protect during regular trading hours only (no extended-hours stop trigger). If a fresh complete `TradingType-S` proof arrives before the 420 s stale deadline (`LIVE_REGIME_STALE_LATCH_S`, or 240 s from an unproven connect), the veto clears and the alert re-arms; at the deadline every write latches durably and sends `IBKR: every write held` (`ibkr:all-writes-held`).
+
+### Operator steps
+
+1. Open IBKR Client Portal (web) on the live account and refresh Positions and Orders (Open Orders and Trades/Executions). Do not open a competing TWS desktop login unless taking full manual control after step 5, because a competing login disconnects IB Gateway.
+2. Check every non-zero stock position. Confirm each open position has one working (`Submitted` or `PreSubmitted`, not `Inactive`, `Cancelled` or `Rejected`) `SELL STP` order with `TIF = GTC`, `outsideRth = False` (regular trading hours protection only), `transmit = True`, matching symbol and account, and remaining quantity equal to the open share count, with no unexpected competing `BUY` or `SELL` order. Note: an empty hold reason or a `{trigger}`-type hold status (`whyHeld = trigger`, IBKR's resting simulated-stop marker; see `stock_agent/ibkr/bracket.py`) is compatible with a resting working stop and is NOT grounds to cancel or replace it; other hold tokens (such as `child` or `locate`) are unresolved and require step 5.
+3. If the account has zero positions, confirm there are also zero working or `Inactive` orders on the account.
+4. If every open position is covered by its working `SELL STP GTC` (or the account is flat with zero working orders), do not cancel, replace or place any order. Monitor until the next 3-minute account heartbeat restores the proof or the 420 s durable `IBKR: every write held` latch fires.
+5. If any open position is missing a valid working `SELL STP GTC`, has a mismatched or partial stop quantity, carries a non-`{trigger}` hold or `Inactive`/rejected status, or if broker state is uncertain:
+   - Follow phase E in the r10 operator pack: stop the engine first and verify it is stopped. Only then run `python -m stock_agent.ibkr_operator hold-all-writes --by NAME --reason "regime lapse protection missing"` and verify exit code `0`. If either step cannot be verified, do not take competing manual broker action; escalate immediately. The transient lapse page does not itself prove a durable all-writes hold.
+   - If an invalid, `Inactive` or mismatched `SELL` order exists at IBKR, remember that a cancel request is NOT a terminal cancel. Request cancellation only after `hold-all-writes` succeeded, wait until IBKR shows a confirmed terminal status (`Cancelled` or `ApiCancelled`), and if terminal status is not confirmed or any order state remains unresolved, do NOT send a competing `SELL` order; escalate immediately.
+   - Only after confirmed terminal status (or when zero `SELL` order existed), re-read Executions/Trades, Position, and all live or pending `SELL` orders at IBKR, verify zero live or pending `SELL` remains for those shares, and act only on the exact remaining uncovered share count during regular trading hours per Risk direction (never over-cover or create a short).
+
 ## Restore rules (summary)
 
 - Restore state files only with the bot stopped, the market closed and zero working orders.

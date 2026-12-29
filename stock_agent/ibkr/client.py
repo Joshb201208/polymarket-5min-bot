@@ -683,6 +683,7 @@ class IbkrClient:
         self._all_writes_latch: str | None = None
         self._regime_window_t0: float | None = None
         self._regime_proven_at: float | None = None   # last fresh heartbeat; a reconnect keeps it
+        self._regime_lapse_paged = False              # one critical page per non-ok regime episode
         self.session.write_vetoes.append(self._live_regime_veto)
         self.session.on_tick.append(self._live_regime_tick)
         # Risk Q1/Q4 (12-28): the unproven clock starts at connect / stream reset itself (not
@@ -792,6 +793,8 @@ class IbkrClient:
         self._hooks_missing: str | None = None    # lead R4: a relied-on IB event missing / not attached
         self._sig = 0                             # coherence: every order/position/execution/portfolio event
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
+        self._positions_cut: tuple[int, float, int, bool] | None = None
+        self._open_orders_cut: tuple[int, float, int, bool] | None = None
         self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
         self._probe_lane: dict[str, Any] | None = None          # P2: the one in-flight probe send
         self._unsafe_sells: dict[str, str] = {}                 # W9a: sticky invalid terminal records
@@ -884,7 +887,7 @@ class IbkrClient:
         if self._bootstrap_pending is not None:
             await self._admission_transport_failure()
         if ok and self.settings.allow_live is True:
-            self._live_regime_veto(True)       # Risk (12-28): a live non-cash pin latches at once
+            self._live_regime_veto(True, write_refused=False)  # Risk (12-28): a live non-cash pin latches at once
         return ok
 
     def _arm_interlock(self) -> None:
@@ -1268,12 +1271,15 @@ class IbkrClient:
         return (str(getattr(item, "account", "") or ""), IbkrClient._pos_con(item),
                 _dec(getattr(item, "position", None)), str(getattr(c, "symbol", "") or ""))
 
-    def _settle_capture(self, cap: list[Any], got: list[Any] | None) -> None:
+    def _settle_capture(self, cap: list[Any], got: list[Any] | None) -> bool:
         rows = None if got is None else [self._pos_key(r) for r in got]
+        unmatched = False
         for ev in cap:
             k = self._pos_key(ev)
             if rows is None or k[2] is None or not k[1] or k not in rows:
                 self._pos_bump(ev)
+                unmatched = True
+        return unmatched
 
     def coherence(self) -> tuple[int, int, int, int]:
         """Risk (1): what must not move between the first proof read and the durable write:
@@ -1332,6 +1338,9 @@ class IbkrClient:
                               "probe": st.get("probe") is not None or bool(st.get("probe_used")),
                               "fills": len(self.fills.exec_ids()) if self.fills is not None else 0}
         except Exception as e:  # noqa: BLE001 - unknown = not proven
+            self._last_positions = None
+            self._positions_cut = None
+            self._open_orders_cut = None
             out["error"] = exc_name(e)[:200]
             out["ok"] = False
             return out
@@ -3642,6 +3651,14 @@ class IbkrClient:
                                 "after connect")
     LIVE_REGIME_STALE_TEXT = "the live account's TradingType-S proof went stale (no account heartbeat in its bound)"
     LIVE_REGIME_LAPSED_TEXT = "the live account's TradingType-S proof is older than the account heartbeat bound"
+    LIVE_REGIME_LAPSE_KEY = "regime-lapse"
+    LIVE_REGIME_LAPSE_TITLE = "IBKR: live regime proof lapsed, writes paused"
+    LIVE_REGIME_LAPSE_BODY = (
+        "Every bot write (entries, exits, stop raises and cancels) is temporarily refused without a latch while "
+        "exposure exists or inventory or protection is unknown; a fresh regime proof clears this veto, or the "
+        "stale-proof deadline latches every write durably. Resting GTC stops at IBKR stay active; verify "
+        "positions and working stops directly at IBKR per docs/ibkr_operator_actions.md."
+    )
     # Risk (12-28): the ONE bounded observation window and the freshness bound once proven
     # both reuse the reviewed account-time heartbeat bound (account_proof.HEARTBEAT_S); no
     # new number. The window starts at the first unproven observation while connected and is
@@ -3716,6 +3733,7 @@ class IbkrClient:
                 return "latch", expired
             self._regime_window_t0 = None
             self._regime_proven_at = now - age
+            self._regime_lapse_paged = False
             return "ok", None
         if self._regime_window_t0 is None and self._regime_proven_at is None:
             self._regime_window_t0 = now                          # defensive: never unstamped
@@ -3725,7 +3743,107 @@ class IbkrClient:
             return "window", self.LIVE_REGIME_UNPROVEN_TEXT
         return "window", self.LIVE_REGIME_LAPSED_TEXT
 
-    def _live_regime_veto(self, act: bool) -> str | None:
+    def _regime_lapse_exposure_or_unknown(self) -> bool:
+        """True unless a recent (<= HEARTBEAT_S), same-generation, coherent, successful flat
+        positions cut AND all-client open-order cut hold with clean local state (no broker I/O)."""
+        try:
+            s = self.session
+            acct = str(self.account or "")
+            if not acct or not s.ready or self._hooks_missing or s.sent_unseen:
+                return True
+            if self._stage2_on():
+                unk = getattr(self, "order_state_unknown_reason", None)
+                if not callable(unk) or unk() is not None:
+                    return True
+                if self._reconcile_gate.durable_hold() is not None:
+                    return True
+            if self._bracket_confirming or any(
+                k.startswith("bracket_") or k in ("foreign_activity", "short_position", "entry_freeze_unsaved")
+                for k in s.entry_blocks
+            ):
+                return True
+            if self._last_positions is None or self._pos_unknown > 0:
+                return True
+            now = float(s._mono())
+            for cut in (self._positions_cut, self._open_orders_cut):
+                if cut is None:
+                    return True
+                c_gen, c_at, c_sig, c_flat = cut
+                if (
+                    not c_flat
+                    or c_gen != s.connection_generation
+                    or c_sig != self._sig
+                    or not (0.0 <= now - c_at <= HEARTBEAT_S)
+                ):
+                    return True
+            for p in self._last_positions:
+                pa = str(getattr(p, "account", "") or "")
+                if pa and pa != acct:
+                    continue
+                q = _dec(getattr(p, "position", None))
+                if q is None or q != 0:
+                    return True
+            for (pa, _con), q0 in self._portfolio_last.items():
+                if pa and pa != acct:
+                    continue
+                q = _dec(q0)
+                if q is None or q != 0:
+                    return True
+            orders = self.orders
+            if (
+                orders is None
+                or getattr(orders, "__dict__", {}).get("unavailable")
+                or not getattr(orders, "persistent", False)
+            ):
+                return True
+            if getattr(orders, "fence_rollback", lambda: None)() is not None:
+                return True
+            if (
+                orders.bracket_groups(open_only=True)
+                or orders.open_intents()
+                or orders.open_sell_intents()
+                or orders.quarantined()
+                or int(orders.pending_latches()) != 0
+                or orders.foreign_open()
+                or orders.short_position_open()
+            ):
+                return True
+            if self._probe_sent or self._probe_lane is not None:
+                return True
+            fst = orders.fence_state()
+            if fst.get("probe") is not None or bool(fst.get("probe_used")):
+                return True
+            db = getattr(orders, "_db", None)
+            lock = getattr(orders, "_lock", None)
+            if db is not None and lock is not None:
+                with lock:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='s2_res'").fetchone():
+                        if db.execute("SELECT 1 FROM s2_res WHERE released_at IS NULL LIMIT 1").fetchone():
+                            return True
+            return False
+        except Exception:  # noqa: BLE001 - unreadable local state counts as unknown
+            return True
+
+    def _maybe_page_regime_lapse(self, why: str | None, *, write_refused: bool) -> None:
+        if self._regime_lapse_paged or self._closing or self.session._closed:
+            return
+        try:
+            lapsed = why == self.LIVE_REGIME_LAPSED_TEXT or (
+                self._regime_proven_at is not None
+                and float(self.session._mono()) - self._regime_proven_at > HEARTBEAT_S
+            )
+            if not (lapsed or write_refused):
+                return
+            if not self._regime_lapse_exposure_or_unknown():
+                return
+            self._regime_lapse_paged = True
+            reason = self.LIVE_REGIME_LAPSED_TEXT if lapsed else self.LIVE_REGIME_UNPROVEN_TEXT
+            body = f"{reason}. {self.LIVE_REGIME_LAPSE_BODY}"
+            self.session._say("critical", self.LIVE_REGIME_LAPSE_TITLE, body, "regime-lapse")
+        except Exception:  # noqa: BLE001 - alert failure never raises into or blocks the veto path
+            logger.exception("IBKR live regime lapse page failed")
+
+    def _live_regime_veto(self, act: bool, *, write_refused: bool = True) -> str | None:
         """Risk (12-28) on Security 218be1e2 s.1: in LIVE mode every automated write (entries,
         exits, own cancels, stop raises) needs the pin cash AND a fresh broker TradingType-S
         readback of cash. An invalid pin, an observed drift / conflict / missing value, no
@@ -3745,12 +3863,14 @@ class IbkrClient:
         if state == "latch" and act:
             self._latch_all_writes(why or self.LIVE_REGIME_BROKER_TEXT)
             return self._all_writes_latch
+        if state == "window" and act:
+            self._maybe_page_regime_lapse(why, write_refused=write_refused)
         return why
 
     def _live_regime_tick(self) -> None:
         """Each supervisor pass (connected or not): the timeout / staleness latch needs no write."""
         try:
-            self._live_regime_veto(True)
+            self._live_regime_veto(True, write_refused=False)
         except Exception:  # noqa: BLE001 - the supervisor never dies; the write path re-checks
             logger.exception("IBKR live regime check failed")
 
@@ -3887,46 +4007,87 @@ class IbkrClient:
     async def _positions(self, what: str = "reqPositions") -> list[Any]:
         """N5: a newly requested positions snapshot; unknown raises. Position events during
         the request that the returned snapshot does not contain exactly move the mark."""
-        async with self._positions_lock:      # Risk: the capture boundary is inside the key lock
-            cap: list[Any] = []
-            self._pos_captures.append(cap)
-            got: list[Any] | None = None
-            try:
-                got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
-            finally:
-                self._pos_captures.remove(cap)
-                self._settle_capture(cap, got)
-        if why := _positions_unsound(got):       # risk on 3179d2b (class sweep): one strict intake
-            raise BrokerError("timeout", f"IBKR {what}: {why}: unknown, not evidence", uncertain=True,
-                              path=f"ibkr:{what}")
-        self._last_positions = got
+        try:
+            async with self._positions_lock:      # Risk: the capture boundary is inside the key lock
+                self._last_positions = None
+                self._positions_cut = None
+                gen = self.session.connection_generation
+                pos_mark0 = (dict(self._pos_epoch), self._pos_unknown)
+                cap: list[Any] = []
+                self._pos_captures.append(cap)
+                got: list[Any] | None = None
+                unmatched = False
+                try:
+                    got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+                finally:
+                    self._pos_captures.remove(cap)
+                    unmatched = self._settle_capture(cap, got)
+                if why := _positions_unsound(got):       # risk on 3179d2b (class sweep): one strict intake
+                    raise BrokerError("timeout", f"IBKR {what}: {why}: unknown, not evidence", uncertain=True,
+                                      path=f"ibkr:{what}")
+                self._last_positions = got
+                acct = str(self.account or "")
+                if (
+                    acct
+                    and gen == self.session.connection_generation
+                    and not unmatched
+                    and (self._pos_epoch, self._pos_unknown) == pos_mark0
+                    and self._pos_unknown == 0
+                ):
+                    flat = all(
+                        (q := _dec(getattr(p, "position", None))) is not None and q == 0
+                        for p in got
+                        if not (pa := str(getattr(p, "account", "") or "")) or pa == acct
+                    )
+                    self._positions_cut = (gen, float(self.session._mono()), self._sig, flat)
+        except BaseException:
+            self._last_positions = None
+            self._positions_cut = None
+            raise
         self._short_seen(got)                   # Risk S4: sync, never raises, entry-only
         return got
 
     async def _refresh_open(self) -> list[Any]:
         """Server re-read of every open order in the account (all clients; does not bind):
         https://interactivebrokers.github.io/tws-api/open_orders.html. N5: no list = raise."""
-        async with self._open_lock:           # Risk: the raw boundary (seq0) is inside the key lock
-            gen = self.session.connection_generation
-            seq0 = self._raw_open_seq
-            trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
-                                  "reqAllOpenOrders")
-            # the raw rows delivered from this request's dispatch to its end (copied, immutable);
-            # None when the connection changed meanwhile (no wire proof from this read)
-            wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
-        same = gen == self.session.connection_generation and all(r["gen"] == gen for r in wire)
-        out = _OpenRows(wire=tuple(wire) if same else None, gen=gen)
-        for t in trades:
-            if not self._in_account(t.order):
-                continue
-            self._seen[order_id_of(t.order, t.orderStatus)] = gen
-            self._learn_perm(t)
-            if not self._ours(getattr(t.order, "orderRef", ""), t.order.clientId,
-                              t.order.permId or t.orderStatus.permId):
-                self._foreign_seen(f"order:{t.order.permId or t.orderStatus.permId or t.order.orderId}",
-                                   f"open order not from this bot: {_page_order(t)}")
-            out.append(t)
-        return out
+        try:
+            async with self._open_lock:           # Risk: the raw boundary (seq0) is inside the key lock
+                self._open_orders_cut = None
+                gen = self.session.connection_generation
+                seq0 = self._raw_open_seq
+                trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
+                                      "reqAllOpenOrders")
+                # the raw rows delivered from this request's dispatch to its end (copied, immutable);
+                # None when the connection changed meanwhile (no wire proof from this read)
+                wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
+            same = gen == self.session.connection_generation and all(r["gen"] == gen for r in wire)
+            out = _OpenRows(wire=tuple(wire) if same else None, gen=gen)
+            for t in trades:
+                if not self._in_account(t.order):
+                    continue
+                self._seen[order_id_of(t.order, t.orderStatus)] = gen
+                self._learn_perm(t)
+                if not self._ours(getattr(t.order, "orderRef", ""), t.order.clientId,
+                                  t.order.permId or t.orderStatus.permId):
+                    self._foreign_seen(f"order:{t.order.permId or t.orderStatus.permId or t.order.orderId}",
+                                       f"open order not from this bot: {_page_order(t)}")
+                out.append(t)
+            acct = str(self.account or "")
+            if same and acct and gen == self.session.connection_generation:
+                flat = all(
+                    server_status(t) in _PROVEN_TERMINAL
+                    and str(getattr(getattr(t, "orderStatus", None), "status", "") or "") in _PROVEN_TERMINAL
+                    for t in out
+                ) and all(
+                    str(r.get("status") or "") in _PROVEN_TERMINAL
+                    for r in wire
+                    if not (ra := str(r.get("account") or "")) or ra == acct
+                )
+                self._open_orders_cut = (gen, float(self.session._mono()), self._sig, flat)
+            return out
+        except BaseException:
+            self._open_orders_cut = None
+            raise
 
     def _learn_perm(self, trade: Any) -> None:
         ref = getattr(trade.order, "orderRef", "") or ""
@@ -4995,7 +5156,7 @@ class IbkrClient:
                 gaps.append("IBKR_EXPECTED_REGIME not set (margin_no_borrow | cash | regt | portfolio)")
             elif regime != pin:
                 gaps.append(f"TradingType-S {regime or 'unknown'} is not the pinned {pin}")
-            if self.settings.allow_live is True and (why := self._live_regime_veto(True)) is not None:
+            if self.settings.allow_live is True and (why := self._live_regime_veto(True, write_refused=False)) is not None:
                 gaps.append(why)          # Risk (12-28): a live non-cash / drifted regime latches every write
             if self._last_capital_cb is not None and sent_mono - self._last_capital_cb < SETTLE_S:
                 gaps.append(f"settling: an execution or commission arrived under {SETTLE_S:.0f} s "
@@ -6273,6 +6434,7 @@ class IbkrClient:
             if _price(sells[0].order.auxPrice) != want:
                 return f"the stop price {sells[0].order.auxPrice!r} is not the recorded {want}"
             self._last_positions = None
+            self._positions_cut = None
             await self.own_held_qty(symbol, con)            # newly requested positions
             rows = self._last_positions
             if rows is None:
@@ -7444,6 +7606,11 @@ class IbkrClient:
         if why is None and not risk_reducing:
             why = broker_hold_reason(self.orders, self.settings)
         if why:
+            try:        # the lapse page never changes this refusal (Risk, 30 Dec 2026)
+                if getattr(self.settings, "allow_live", None) is True:
+                    self._live_regime_veto(True, write_refused=True)
+            except Exception:  # noqa: BLE001 - the refusal below is raised either way
+                logger.exception("IBKR live regime lapse check at the socket gate failed")
             raise BrokerError("guard", f"IBKR {op}: final socket gate: {why}; not sent (reservation kept)",
                               path=f"ibkr:{op}")
 
@@ -7764,6 +7931,7 @@ class IbkrClient:
             proven = {ref: why for ref, c in mine.items()
                       if not refused and (why := self._terminal_proof(ref, con, listed, intents[ref][1]))}
             self._last_positions = None
+            self._positions_cut = None
             held = await self.own_held_qty(symbol, con)     # newly requested, after the proof
             broker = 0.0     # W8e: that same positions read
             for p in self._last_positions if self._last_positions is not None else []:

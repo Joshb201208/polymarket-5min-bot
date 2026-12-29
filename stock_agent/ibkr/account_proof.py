@@ -282,8 +282,9 @@ class StreamProof:
         if new_socket or not hasattr(self, "_beat_credit"):
             self._beat_credit = bool(new_socket)
         if new_socket or not hasattr(self, "_beat_held_at"):
-            # R16: monotonic arrival of this socket's first plausible beat that the high-water
-            # mark rejected (its arrival credit then waits); kept across same-socket resets
+            # R16: monotonic arrival of this socket's first beat whose arrival credit waits (a
+            # plausible one the high-water mark rejected, or an implausible one); kept across
+            # same-socket resets
             self._beat_held_at: float | None = None
         self._beat_pending: tuple[str, float] | None = None   # first beat awaiting the clock proof
         self._accts: dict[str, _Acct] = {}
@@ -338,7 +339,10 @@ class StreamProof:
         2. the first beat after a new socket is PROVISIONAL: kept with its arrival time and
            judged once this transport's clock proof exists, as of its arrival (proven time
            minus monotonic elapsed). Plausible: the socket's one arrival credit (liveness
-           from its arrival) and the anchor. Not plausible / never proven: no credit, no anchor;
+           from its arrival) and the anchor. Not plausible: no credit, no anchor, and the
+           credit waits for the socket's next plausible beat (r6, 30 Dec 2026: a stale first
+           stamp must not cost the socket its credit; R16's floor starts at its receipt).
+           Never proven: no credit, no anchor;
         3. a later beat counts only when plausible, BEAT_GAP_S or more after the reference
            (one burst can never promote twice), and its advance d (minutes between the two
            beat instants) fits max(1, e - 4) <= d <= e + 4 (e: monotonic minutes since);
@@ -348,7 +352,8 @@ class StreamProof:
         5. (R13) a beat whose UTC minute is not newer than the high-water mark (the newest
            beat ever credited or anchored, kept across resets and sockets) never credits and
            never anchors;
-        6. (R16) after the socket's first plausible, high-water-rejected beat, a candidate for
+        6. (R16) after the socket's first plausible, high-water-rejected beat, or its first
+           implausible judged candidate (whichever comes first), a candidate for
            the waiting arrival credit arriving less than BEAT_GAP_S after that receipt is
            ignored: it neither consumes the credit nor moves that receipt."""
         self.account_times = (self.account_times + [str(timestamp)])[-10:]
@@ -387,7 +392,8 @@ class StreamProof:
     def clock_proven(self) -> None:
         """Judge the provisional first beat once the proven clock exists (called on arrival
         and by the owner after each clock proof). Its credit is consumed, except when the beat
-        is plausible but not newer than the high-water mark (R13): then the credit waits."""
+        is implausible, or plausible but not newer than the high-water mark (R13): then the
+        credit waits."""
         if self._beat_pending is None or not self._beat_credit:
             return
         stamp, arrived = self._beat_pending
@@ -404,7 +410,14 @@ class StreamProof:
             return
         at = beat_instant(stamp, at_arrival, self._beat_tz)
         if at is None:
-            return                                           # stale first beat: no credit, no anchor
+            # stale first beat (Risk, 30 Dec 2026, real Gateway A r6): no credit, no anchor, no
+            # high-water mark; the slot is freed and the one credit waits for the next candidate,
+            # judged at its own receipt. R16's floor starts at this receipt (set once, never
+            # moved), so a stale stamp cannot open a burst for a cached newer minute either.
+            self._beat_credit = True
+            if self._beat_held_at is None:
+                self._beat_held_at = arrived
+            return
         if self._beat_hwm is not None and at <= self._beat_hwm:
             # R13: a cached minute already credited/anchored (e.g. the connect batch after a
             # reconnect): no credit, no anchor; the socket's one arrival credit waits for the
@@ -420,7 +433,8 @@ class StreamProof:
 
     def _held(self, arrived: float) -> bool:
         """R16: a waiting arrival credit is not claimable by a receipt less than BEAT_GAP_S
-        after the socket's first plausible, high-water-rejected beat (or before it)."""
+        after the socket's first plausible, high-water-rejected or implausible judged
+        candidate (or before it)."""
         held = self._beat_held_at
         return held is not None and arrived - held < BEAT_GAP_S
 
