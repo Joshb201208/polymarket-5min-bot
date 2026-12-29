@@ -44,6 +44,11 @@ def _production(monkeypatch):
     _production_defaults(monkeypatch)
 
 
+# The live spend proof's settled date must be today in both UTC and New York (Risk, 29 Dec
+# 2026): the tests that need a permit run at a fixed weekday midday UTC, not the wall clock.
+MIDDAY = datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc)
+
+
 class Ops:
     """The operator's shell: one DATA_DIR, the witness path, the live-shaped settings."""
 
@@ -56,17 +61,18 @@ class Ops:
         self.config = SimpleNamespace(DATA_DIR=self.data, BROKER="ibkr",
                                       IBKR_STAGE2_WITNESS_FILE=str(wdir / "stage2.witness"))
         self.lock = self.data / (DB + ".write-interlock")
+        self.now: datetime | None = None   # None: real time; MIDDAY for a spend-proof permit
         self.clients: list = []
         self.sent: list = []
 
     def settings(self, _config=None):
         s = make()[1].settings
         assert s.allow_live is True and s.account == LIVE and s.port == mode_pin.LIVE_PORT   # live shape
-        return dataclasses.replace(s, expected_regime="cash", entry_stage=2)
+        return dataclasses.replace(s, expected_regime="margin_no_borrow", entry_stage=2)
 
     def _client(self, config, *, tweak=None):
         ib, c = make()
-        ib.now = datetime.now(timezone.utc)
+        ib.now = self.now or datetime.now(timezone.utc)
         c.clock = lambda: ib.now
         ib.positions = []
         if tweak:
@@ -139,7 +145,7 @@ def _to_clean(ops, dress):  # noqa: F811
 
     # the order the lead first ruled (envelope before the clear) refuses, changing nothing
     before = ops.lock.read_bytes()
-    code, body = ops("set-envelope", "--step", "1", "--regime", "cash")
+    code, body = ops("set-envelope", "--step", "1", "--regime", "margin_no_borrow")
     assert code == 1 and "set-envelope refused: the write interlock is bootstrap_unproven" in body["error"]
     code, body = ops("provision-stage2-witness")
     assert code != 0 and body["ok"] is False
@@ -167,16 +173,17 @@ def _to_clean(ops, dress):  # noqa: F811
 
 def test_fresh_live_install_chain_through_the_real_entry_points(tmp_path, dress):  # noqa: F811
     ops = Ops(tmp_path)
+    ops.now = MIDDAY
     clock = _to_clean(ops, dress)
 
     # offline verbs on CLEAN: the step 1 cash envelope, then the witness bound to it
-    code, body = ops("set-envelope", "--step", "1", "--regime", "cash")
+    code, body = ops("set-envelope", "--step", "1", "--regime", "margin_no_borrow")
     assert code == 0, body
     assert body["result"]["before_sha256"] == "none"
     assert "Stage 2 envelope set to step 1: 1250 USD per order, 5000 USD per day" in body["alert"]
     assert "first entry 500 USD" in body["alert"]
     env = ops.factory(ops.config).orders.fence_state()["envelope"]
-    assert env["account_mode"] == "live" and env["account_regime"] == "cash" and env["endpoint_port"] == 4001
+    assert env["account_mode"] == "live" and env["account_regime"] == "margin_no_borrow" and env["endpoint_port"] == 4001
     code, body = ops("provision-stage2-witness")
     assert code == 0 and body["ok"] is True, body
     assert Path(ops.config.IBKR_STAGE2_WITNESS_FILE).is_file()
@@ -222,7 +229,7 @@ def test_set_stage_2_on_the_read_only_gateway_burns_the_epoch_to_held(tmp_path, 
     CLEAN afterwards; this test then flips to assert the refusal."""
     ops = Ops(tmp_path)
     _to_clean(ops, dress)
-    assert ops("set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    assert ops("set-envelope", "--step", "1", "--regime", "margin_no_borrow")[0] == 0
     assert ops("provision-stage2-witness")[0] == 0
 
     Path(_MARKER["path"]).write_text("read_only\n")
@@ -252,7 +259,7 @@ def test_start_b_after_the_45_minutes_never_arms_and_needs_a_fresh_epoch(tmp_pat
 
     ops = Ops(tmp_path)
     _to_clean(ops, dress)
-    assert ops("set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    assert ops("set-envelope", "--step", "1", "--regime", "margin_no_borrow")[0] == 0
     assert ops("provision-stage2-witness")[0] == 0
     Path(_MARKER["path"]).write_text("write_enabled\n")
     assert ops("set-stage", "2")[0] == 0
@@ -283,16 +290,25 @@ def _observer_ledger(ops, tmp_path, monkeypatch):
     from stock_agent.ibkr import stage2_observer as obs
     monkeypatch.setattr(obs, "ROOT", tmp_path)
     monkeypatch.setattr(obs.os, "statvfs", lambda _p: SimpleNamespace(f_flag=os.ST_RDONLY))
-    scope = obs.Scope(epoch=ops.data, head="0" * 40, caps="caps", account=LIVE, bot_client=1)
-    return obs._read_ledger(scope, datetime.now(timezone.utc), need_gate=True)
+    scope = obs.Scope(epoch=ops.data, head="0" * 40, caps="caps", account=LIVE, bot_client=1, regime="margin_no_borrow")
+    if ops.now is not None:                 # the observer's gate freshness clock follows the pin
+        pinned = ops.now
+
+        class _Pinned(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return pinned.astimezone(tz) if tz is not None else pinned
+        monkeypatch.setattr(obs, "datetime", _Pinned)
+    return obs._read_ledger(scope, ops.now or datetime.now(timezone.utc), need_gate=True)
 
 
-def _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys):  # noqa: F811
+def _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys, now=None):  # noqa: F811
     """The runbook chain on a named Stage 2 epoch with the real install hold, up to set-stage 2."""
     from stock_agent import stage2_pause as pause
 
     (tmp_path / "data").mkdir()
     ops = Ops(tmp_path, name="data-ibkr-stage2-2027-01-04")
+    ops.now = now
     monkeypatch.setattr(pause, "ROOT", tmp_path)
     monkeypatch.setattr(pause, "_stopped", lambda: None)
     code, body = ops("init-orders-db")
@@ -307,7 +323,7 @@ def _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys):  # noqa: F811
     assert c._interlock_armed
     ops.stop(c)
     assert ops.state()["state"] == wil.CLEAN
-    assert ops("set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    assert ops("set-envelope", "--step", "1", "--regime", "margin_no_borrow")[0] == 0
     assert ops("provision-stage2-witness")[0] == 0
     Path(_MARKER["path"]).write_text("write_enabled\n")
     assert ops("set-stage", "2")[0] == 0
@@ -324,7 +340,7 @@ def test_a_fresh_start_b_from_clean_publishes_a_real_reconciled_the_observer_acc
     from datetime import timedelta
 
     from stock_agent.ibkr import reconcile_gate as rg
-    ops = _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys)
+    ops = _named_chain_to_stage2(tmp_path, dress, monkeypatch, capsys, now=MIDDAY)
 
     async def start_b(c):
         assert c._interlock_armed and c._armed_from == wil.CLEAN and c._stage2_on()
@@ -339,7 +355,7 @@ def test_a_fresh_start_b_from_clean_publishes_a_real_reconciled_the_observer_acc
         gate = _observer_ledger(ops, tmp_path, monkeypatch).gate
         assert gate is not None and gate.seq == s["seq"]
         # a long idle wait: heartbeats refresh the same true event, the tail never changes
-        t = {"now": datetime.now(timezone.utc)}
+        t = {"now": ops.now or datetime.now(timezone.utc)}
         c._clock = lambda: t["now"]
         for _ in range(12):
             t["now"] += timedelta(seconds=c.GATE_HEARTBEAT_S)

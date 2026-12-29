@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -153,6 +153,29 @@ CREATE TABLE IF NOT EXISTS foreign_activity (
   cleared_by TEXT,
   cleared_at TEXT
 );
+CREATE TABLE IF NOT EXISTS spend_negative (
+  key TEXT PRIMARY KEY,
+  detail TEXT NOT NULL,
+  at TEXT NOT NULL,
+  cleared_by TEXT,
+  cleared_at TEXT
+);
+CREATE TABLE IF NOT EXISTS short_position (
+  key TEXT PRIMARY KEY,
+  detail TEXT NOT NULL,
+  at TEXT NOT NULL,
+  cleared_by TEXT,
+  cleared_at TEXT
+);
+CREATE TABLE IF NOT EXISTS exec_coverage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session TEXT NOT NULL,
+  at TEXT NOT NULL,
+  after_close INTEGER NOT NULL,
+  working INTEGER NOT NULL,
+  exposure INTEGER NOT NULL,
+  last_send_seq INTEGER NOT NULL
+);
 """
 
 
@@ -241,6 +264,127 @@ class _ForeignLatch:
                 "UPDATE foreign_activity SET cleared_by=?, cleared_at=? WHERE cleared_at IS NULL",
                 (str(by), at.isoformat()))
             return cur.rowcount
+
+
+class _SpendNegativeLatch:
+    """Risk ruling 29 Dec 2026 (spend proof): a proven negative USD wallet or settled cash
+    on the live account latches "spend_negative". New entries stay refused until an
+    operator clears it (exits, stops and own cancels are never blocked). Durable: a
+    restart, a reconnect or a later positive reading keeps it. Same mechanism as the
+    foreign-activity latch, its own table and label."""
+
+    def latch_spend_negative(self, key: str, detail: str, *, at: datetime) -> bool:
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "INSERT OR IGNORE INTO spend_negative (key, detail, at) VALUES (?,?,?)",
+                (key, detail, at.isoformat()))
+            return cur.rowcount == 1
+
+    def spend_negative_open(self) -> list[tuple[str, str, str]]:
+        """Uncleared (key, detail, at), oldest first."""
+        return [tuple(r) for r in self._db.execute(  # type: ignore[attr-defined]
+            "SELECT key, detail, at FROM spend_negative WHERE cleared_at IS NULL ORDER BY at, key")]
+
+    def clear_spend_negative(self, *, by: str, at: datetime) -> int:
+        """Operator clear (the operator has reviewed the account): every open latch."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear spend_negative")
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE spend_negative SET cleared_by=?, cleared_at=? WHERE cleared_at IS NULL",
+                (str(by), at.isoformat()))
+            return cur.rowcount
+
+
+class _ShortPositionLatch:
+    """Risk S4 (29 Dec 2026): a negative (short) stock position on the live account
+    latches "short_position". New entries (every BUY) stay refused until an operator
+    clears it; nothing ever tries to cover. Exits, stops and own cancels on other holdings
+    are never blocked. Durable: a restart, a reconnect or a later flat reading keeps it.
+    Same mechanism as spend_negative, its own table and label."""
+
+    def latch_short_position(self, key: str, detail: str, *, at: datetime) -> bool:
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "INSERT OR IGNORE INTO short_position (key, detail, at) VALUES (?,?,?)",
+                (key, detail, at.isoformat()))
+            return cur.rowcount == 1
+
+    def short_position_open(self) -> list[tuple[str, str, str]]:
+        """Uncleared (key, detail, at), oldest first."""
+        return [tuple(r) for r in self._db.execute(  # type: ignore[attr-defined]
+            "SELECT key, detail, at FROM short_position WHERE cleared_at IS NULL ORDER BY at, key")]
+
+    def clear_short_position(self, *, by: str, at: datetime) -> int:
+        """Operator clear (the operator has reviewed the account): every open latch."""
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear short_position")
+        with self._lock:  # type: ignore[attr-defined]
+            cur = self._db.execute(  # type: ignore[attr-defined]
+                "UPDATE short_position SET cleared_by=?, cleared_at=? WHERE cleared_at IS NULL",
+                (str(by), at.isoformat()))
+            return cur.rowcount
+
+
+class _ExecCoverage:
+    """Lead PDT ruling P1 (29 Dec 2026): the durable execution-coverage stamp of a New York
+    session, appended ONLY by a successful execution reconciliation (client
+    reconcile_session_close: proven clock with the New York date still ``session``, a strict
+    execution read journalled, all-client open orders, completed orders and positions read,
+    no foreign execution). Append-only; nothing updates or deletes a row. ``working`` and
+    ``exposure`` are the working orders and the open same-day round-trip exposure at the
+    stamp; ``last_send_seq`` is the send_log high-water pinned before the reconciliation's
+    reads, and the stamp is written only if no send was logged since (Risk U2); a later
+    send that session voids coverage (b). Not in the Stage 2 witness.
+    Known limitation (state ledger L3, 29 Dec 2026): "append-only" holds for this file as
+    written. A restored OLDER database could bring back a stamp whose voiding sends are no
+    longer in its send_log; what stops that is the .hw send high-water hold (the sidecar
+    mismatch refuses writes; _log_send / the .hw checks below), not this table."""
+
+    def send_high_water(self) -> int:
+        """The send_log high-water now (pinned by the reconciliation before its reads)."""
+        return int(self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM send_log").fetchone()[0])  # type: ignore[attr-defined]
+
+    def stamp_exec_coverage(self, session: date, *, at: datetime, after_close: bool, working: int,
+                            exposure: int, send_seq: int) -> int:
+        """Append one stamp, atomically with the check that no send was logged after
+        ``send_seq`` (the high-water pinned before the reconciliation's reads; Risk U2).
+        Returns the row id, or 0 (nothing written) when a send was logged since."""
+        if (at.tzinfo is None or type(working) is not int or type(exposure) is not int or working < 0
+                or exposure < 0 or type(send_seq) is not int or send_seq < 0):
+            raise ValueError("an execution-coverage stamp needs an aware time and non-negative counts")
+        with self._lock:  # type: ignore[attr-defined]
+            db = self._db  # type: ignore[attr-defined]
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if int(db.execute("SELECT COALESCE(MAX(seq), 0) FROM send_log").fetchone()[0]) != send_seq:
+                    db.execute("ROLLBACK")
+                    return 0
+                cur = db.execute(
+                    "INSERT INTO exec_coverage (session, at, after_close, working, exposure, last_send_seq)"
+                    " VALUES (?,?,?,?,?,?)", (session.isoformat(), at.astimezone(UTC).isoformat(),
+                                             1 if after_close else 0, working, exposure, send_seq))
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            return int(cur.lastrowid)
+
+    def exec_coverage(self, session: date) -> list[tuple[str, bool, int, int, int]]:
+        """(at, after_close, working, exposure, last_send_seq) of every stamp of ``session``."""
+        return exec_coverage_rows(self._db, session)  # type: ignore[attr-defined]
+
+
+def exec_coverage_rows(db: Any, session: date) -> list[tuple[str, bool, int, int, int]]:
+    return [(str(a), bool(c), int(w), int(x), int(q)) for a, c, w, x, q in db.execute(
+        "SELECT at, after_close, working, exposure, last_send_seq FROM exec_coverage WHERE session=? ORDER BY id",
+        (session.isoformat(),))]
+
+
+def sends_after(db: Any, seq: int) -> list[str]:
+    """The ``at`` of every send_log row after ``seq`` (oldest first)."""
+    return [str(r[0]) for r in db.execute("SELECT at FROM send_log WHERE seq > ? ORDER BY seq", (int(seq),))]
 
 
 class _EntryIntents:
@@ -959,7 +1103,9 @@ class _Conn(sqlite3.Connection):
     s2_witness: Any = None
 
 
-class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _EntryIntents, _EntryFence):
+class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _SpendNegativeLatch, _ShortPositionLatch,
+                       _ExecCoverage, _EntryIntents,
+                       _EntryFence):
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.persistent = str(path) != ":memory:"
         if self.persistent:

@@ -38,7 +38,7 @@ def test_connect_batch_has_ready_regime_and_ledger_rows_in_usd_and_base_then_dow
         ib.wrapper.accountDownloadEnd = lambda a: (seen.append(("end", a)), orig_end(a))
         assert await c.connect()
         vals = {(v.tag, v.currency): v.value for v in ib.accountValues(LIVE)}
-        assert vals[("AccountReady", "")] == "true" and vals[("TradingType-S", "")] == "cash"
+        assert vals[("AccountReady", "")] == "true" and vals[("TradingType-S", "")] == "STKNOPT"
         ledger = {cur for (tag, cur) in vals if tag.startswith("$LEDGER-")}
         assert ledger == set(IBSG_LEDGER_CURRENCIES)
         for cur in IBSG_LEDGER_CURRENCIES:
@@ -66,7 +66,8 @@ def test_flat_account_is_silent_apart_from_180s_heartbeats_and_the_clock_is_cont
         assert ib.advance(420, heartbeats=True) == 2           # 180 s, 360 s
         assert 420 <= c.session._mono() - t0 < 425
         assert rows == []                                       # value silence while flat
-        assert ib.account_times == ["15:03", "15:06"] == c.stream.account_times[-2:]   # after the connect beat
+        # rule 4: the Gateway stamps in America/New_York (15:03 UTC on a December day is 10:03)
+        assert ib.account_times == ["10:03", "10:06"] == c.stream.account_times[-2:]   # after the connect beat
         assert ib.advance(5) == 0 and 425 <= c.session._mono() - t0 < 430
         assert IBSG_HEARTBEAT_S == 180.0
         await c.aclose()

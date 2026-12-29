@@ -246,6 +246,9 @@ class Account(_Model):
 
     @property
     def margin_enabled_at_broker(self) -> bool:
+        # Lead 29 Dec 2026: no production caller reads this (tests only). It stays False for
+        # the live margin_no_borrow account: that regime is neither REG_T nor PORTFOLIO and
+        # never borrows (MARGIN_ENABLED false). Do not use it as a capacity or PDT gate.
         if self.margin_capacity is not None:
             return self.margin_capacity.regime in {MarginRegime.REG_T, MarginRegime.PORTFOLIO}
         return self.multiplier is not None and self.multiplier > 1

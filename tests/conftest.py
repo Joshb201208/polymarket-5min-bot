@@ -88,6 +88,30 @@ def _ibkr_expected_regime(monkeypatch):
     import os
     if not os.environ.get("IBKR_EXPECTED_REGIME"):
         monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+        _live_regime_follows_the_real_profile(monkeypatch)
+
+
+def _live_regime_follows_the_real_profile(monkeypatch):
+    """Lead 29 Dec 2026: live runs only margin_no_borrow (TradingType-S STKNOPT, which the
+    FakeGateway's live account sends). A live client built from config under this default
+    pin gets that pin; paper keeps cash. A test that sets its own IBKR_EXPECTED_REGIME, or
+    replaces the settings, is kept."""
+    import dataclasses
+    import os
+
+    from stock_agent.ibkr.session import IbkrSettings
+
+    real = IbkrSettings.from_config.__func__
+
+    def from_config(cls, config=None, environ=None):
+        s = real(cls, config, environ)
+        env = os.environ if environ is None else environ
+        pin = env.get("IBKR_EXPECTED_REGIME") or os.environ.get("IBKR_EXPECTED_REGIME")
+        if s.allow_live is True and pin == "cash" and s.expected_regime == "cash":
+            s = dataclasses.replace(s, expected_regime="margin_no_borrow")
+        return s
+
+    monkeypatch.setattr(IbkrSettings, "from_config", classmethod(from_config))
 
 
 @pytest.fixture(autouse=True)

@@ -49,7 +49,7 @@ def _restore_logging_disable_level():
 
 
 AT = datetime(2027, 1, 4, 16, tzinfo=timezone.utc)
-SCOPE = obs.Scope(Path("/test-epoch"), "1" * 40, "2" * 64, ACCT, 17)
+SCOPE = obs.Scope(Path("/test-epoch"), "1" * 40, "2" * 64, ACCT, 17, "margin_no_borrow")
 GROUP = bracket.BracketGroup("entry", "XYZ", 100, D(1), 123456, 0, 123458, D(90), D(0))
 PARENT = obs.Order(0, 0, 301, 100, "entry", "BUY", "LMT", 0, "", 0, "DAY", D(1), D(1), D(0),
                    "Filled", D(100), D(0))
@@ -64,9 +64,9 @@ LEDGER = obs.Ledger(((GROUP, (301, 0, 303)),),
                     tuple((o.ref, 17, 100, o.action.lower()) for o in (PARENT, STOP)),
                     (PARENT.ref, STOP.ref), ("entry", "450"),
                     (("entry", 100, "1", "450", 1, "Filled", "1", "105", "settled"),), False, True, D(500),
-                    transmitted_stops=frozenset({GROUP.ref}))
+                    transmitted_stops=frozenset({GROUP.ref}), pdt_uncovered=())
 FLAT = obs.Book(AT, D(900), (), (), (), ())
-EMPTY = obs.Ledger((), (), (), (), None, (), True, True, D(500))
+EMPTY = obs.Ledger((), (), (), (), None, (), True, True, D(500), pdt_uncovered=())
 WRITER = {"boot_id": "12345678-4321-1234-4321-123456789abc", "pid": 85451, "start": 65432}
 GATE_OWNER = {"state": "running", "owner": WRITER, "nonce": "private-nonce", "epoch_id": "epoch-id"}
 GATE_STATE = {"schema": 1, "seq": 91, "updated_at": AT.isoformat(), "event": "reconciled", "writer": WRITER,
@@ -85,15 +85,100 @@ def _empty_gateway(gw):
     return ib
 
 
-def test_real_fake_gateway_readonly_cash_and_distinct_client(tmp_path, monkeypatch, observer_sdk_symbols):
+def _real_profile(tmp_path, monkeypatch, settled="9500.00"):
+    """The real Gateway's account profile (Security blocker 1): an IBSG summary with no
+    SettledCash row and its $LEDGER- rows labelled "All"; SettledCash is never forced."""
     clock, gw = _build(tmp_path, monkeypatch)
-    gw.behaviour.settled_cash_reported = True
-    gw.behaviour.trading_type = "cash"
+    gw.behaviour.summary_ledger_all = True
+    gw.behaviour.trading_type = "STKNOPT"
+    gw.behaviour.settled_cash_by_date = f"{clock.now_et():%Y%m%d}:{settled}" if settled else None
+    assert gw.behaviour.settled_cash_reported is None and gw.behaviour.entity == "IBSG"
+    return clock, gw
+
+
+def test_real_fake_gateway_readonly_cash_and_distinct_client(tmp_path, monkeypatch, observer_sdk_symbols):
+    clock, gw = _real_profile(tmp_path, monkeypatch)
     ib = _empty_gateway(gw)
+    real, seen = ib.accountSummaryAsync, []
+
+    async def summary(account=""):
+        seen.extend(await real(account))
+        return list(seen)
+    ib.accountSummaryAsync = summary
     book = asyncio.run(obs.collect(ib, SCOPE, 61, now=clock.now))
+    assert seen and not any(r.tag == "SettledCash" for r in seen)                 # the real profile
+    assert {r.account for r in seen if r.tag.startswith("$LEDGER-")} == {"All"}
     assert ib.readonly and not ib.isConnected()
     assert not gw.orders and not gw.what_if_requests
-    assert book.settled_cash == 10000 and book.open_orders == book.executions == book.completed == ()
+    # min($LEDGER-CashBalance USD 10000, settled USD 9500) from the request-scoped Multi
+    assert book.settled_cash == D("9500.00") and book.open_orders == book.executions == book.completed == ()
+    (req, account, model, ledger_nlv), = ib.client.multi_requests
+    assert (account, model, ledger_nlv) == (ACCT, "", False) and ib.client.multi_cancels == [req]
+
+
+def test_pre_release_cash_is_the_wallet_when_settled_is_higher(tmp_path, monkeypatch, observer_sdk_symbols):
+    clock, gw = _real_profile(tmp_path, monkeypatch, settled="12000.00")
+    book = asyncio.run(obs.collect(_empty_gateway(gw), SCOPE, 61, now=clock.now))
+    assert book.settled_cash == D("10000.00")
+
+
+@pytest.mark.parametrize("fault, match", [
+    ("no_end", "did not end"),
+    ("foreign", "incomplete, foreign or conflicting"),
+    ("shape", "settled USD cash not proven"),
+    ("missing", "settled USD cash not proven"),
+    ("negative", "proven negative USD cash"),
+])
+def test_pre_release_cash_refuses_without_a_clean_spend_proof(tmp_path, monkeypatch, observer_sdk_symbols,
+                                                             fault, match):
+    clock, gw = _real_profile(tmp_path, monkeypatch, settled={"shape": "9500", "missing": None}.get(fault, "9500.00"))
+    if fault == "no_end":
+        gw.behaviour.multi_end = False
+        real = obs.Settings
+        monkeypatch.setattr(obs, "Settings", lambda **kw: real(**{**kw, "step_timeout": 0.3}))
+    elif fault == "foreign":
+        gw.behaviour.multi_foreign_account = "U0000002"
+    elif fault == "negative":
+        gw.cash["USD"] = -50.0
+    ib = _empty_gateway(gw)
+    with pytest.raises(obs.Hold, match=match):
+        asyncio.run(obs.collect(ib, SCOPE, 61, now=clock.now))
+    (req, *_), = ib.client.multi_requests
+    assert ib.client.multi_cancels == [req] and not ib.isConnected()      # always cancelled
+    assert "accountUpdateMulti" not in vars(ib.wrapper)                    # hooks removed
+
+
+def _relabel(row, account):
+    """The same account row under another account label. The SDK row is a
+    named tuple; the SDK-free stand-in is a dataclass, so rebuild by field."""
+    return type(row)(account, row.tag, row.value, row.currency, row.modelCode)
+
+
+def test_a_summary_row_for_another_real_account_still_refuses(tmp_path, monkeypatch, observer_sdk_symbols):
+    clock, gw = _real_profile(tmp_path, monkeypatch)
+    ib = _empty_gateway(gw)
+    real = ib.accountSummaryAsync
+
+    async def summary(account=""):
+        rows = await real(account)
+        return rows + [_relabel(rows[0], "U0000002")]
+    ib.accountSummaryAsync = summary
+    with pytest.raises(obs.Hold, match="foreign account row"):
+        asyncio.run(obs.collect(ib, SCOPE, 61, now=clock.now))
+    assert ib.client.multi_requests == []
+
+
+def test_an_all_label_on_a_non_ledger_summary_row_refuses(tmp_path, monkeypatch, observer_sdk_symbols):
+    clock, gw = _real_profile(tmp_path, monkeypatch)
+    ib = _empty_gateway(gw)
+    real = ib.accountSummaryAsync
+
+    async def summary(account=""):
+        rows = await real(account)
+        return [_relabel(r, "All") if r.tag == "NetLiquidation" else r for r in rows]
+    ib.accountSummaryAsync = summary
+    with pytest.raises(obs.Hold, match="foreign account row"):
+        asyncio.run(obs.collect(ib, SCOPE, 61, now=clock.now))
 
 
 @pytest.mark.parametrize("client", [0, 17, 90, 91])
@@ -103,8 +188,11 @@ def test_reserved_clients_never_connect(client):
 
 
 def test_missing_settled_cash_does_not_fall_back_to_other_balances(tmp_path, monkeypatch, observer_sdk_symbols):
-    clock, gw = _build(tmp_path, monkeypatch)
-    with pytest.raises(obs.Hold, match="exact pinned USD SettledCash"):
+    """A summary SettledCash row (even forced) is never the cash: no settled schedule on the
+    request-scoped Multi read = no cash, never the summary figure or another balance."""
+    clock, gw = _real_profile(tmp_path, monkeypatch, settled=None)
+    gw.behaviour.settled_cash_reported = True
+    with pytest.raises(obs.Hold, match="settled USD cash not proven"):
         asyncio.run(obs.collect(_empty_gateway(gw), SCOPE, 61, now=clock.now))
 
 
@@ -223,7 +311,7 @@ def test_live_scope_refuses_non_live_u_pin_before_release_files(monkeypatch, tmp
     monkeypatch.setattr(obs, "EPOCH", path)
     monkeypatch.setattr(obs, "_private", lambda *_: pytest.fail("must reject non-U pin before reading release pins"))
     cfg = SimpleNamespace(DATA_DIR=path, BROKER="ibkr", IBKR_HOST="127.0.0.1", IBKR_PORT=4001, IBKR_CLIENT_ID=17,
-                          IBKR_ENTRY_STAGE="2", IBKR_EXPECTED_REGIME="cash", MARGIN_ENABLED=False,
+                          IBKR_ENTRY_STAGE="2", IBKR_EXPECTED_REGIME="margin_no_borrow", MARGIN_ENABLED=False,
                           OPTIONS_ENABLED=False, OPTIONS_DESK_ENABLED=False, OPTIONS_MODE="off", MODE="LIVE",
                           IBKR_ALLOW_LIVE=True, IBKR_READ_ONLY=False, IBKR_ACCOUNT=f"{prefix}0000001")
     with pytest.raises(obs.Hold, match="pinned live account missing"):
@@ -618,3 +706,172 @@ def test_release_holds_if_bot_reconcile_events_move_during_the_broker_read(monke
     assert obs.main(["pre-release"]) == 1
     out, err = capsys.readouterr()
     assert not out and "durable facts changed" in err and calls == [(92, True)]
+
+
+@pytest.mark.parametrize("kind", ["spend_negative", "short_position", "unreadable"])
+def test_readonly_ledger_refuses_while_an_entry_only_latch_is_open_or_unreadable(operator, monkeypatch, kind):
+    """Lead ruling 2 + Risk S4 (29 Dec 2026): the observer refuses while the bot's durable
+    spend_negative or short_position latch is open (or unreadable); an operator clear resumes."""
+    from stock_agent import stage2_pause as p
+    from stock_agent.ibkr import stage2_risk, write_interlock
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    epoch, run, _ = operator
+    assert run("install-hold") == 0
+    _stage2(epoch)
+    path = epoch / p.ORDER_DB
+    identity = "b" * 32
+    writer = SqliteOrderStore(path)
+    try:
+        stage2_risk.ensure(writer._db)
+        writer.put_state(write_interlock.EPOCH_KEY, identity, at=AT)
+    finally:
+        writer.close()
+    write_interlock.write_state(epoch / (p.ORDER_DB + ".write-interlock"), write_interlock.RUNNING,
+                                epoch_id=identity, init_complete=True, owner=WRITER)
+    monkeypatch.setattr(obs, "ROOT", epoch.parent)
+    monkeypatch.setattr(obs.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    scope = replace(SCOPE, epoch=epoch)
+    assert obs._read_ledger(scope, AT).held                      # no latch: read (pause held)
+
+    def store():
+        return SqliteOrderStore(path)
+    if kind == "unreadable":
+        from stock_agent.ibkr.orders_store import _ShortPositionLatch
+
+        def broken(self):
+            raise OSError("disk")
+        monkeypatch.setattr(_ShortPositionLatch, "short_position_open", broken)
+        with pytest.raises(obs.Hold, match="latched or unreadable"):
+            obs._read_ledger(scope, AT)
+        return
+    w = store()
+    try:
+        getattr(w, f"latch_{kind}")(f"{kind}:t", f"{kind} detail", at=AT)
+    finally:
+        w.close()
+    with pytest.raises(obs.Hold, match="latched or unreadable"):
+        obs._read_ledger(scope, AT)
+    w = store()
+    try:
+        assert getattr(w, f"clear_{kind}")(by="operator", at=AT) == 1
+    finally:
+        w.close()
+    assert obs._read_ledger(scope, AT).held
+
+
+# ------------------------------------------------------------------ lead PDT P5 (29 Dec 2026)
+
+WAIVER_ENV = {"IBKR_PDT_WAIVER_ANSWER": "no.20261228T150000Z", "IBKR_PDT_WAIVER_RECONFIRM": "no.20261229T150000Z",
+              "IBKR_PDT_WAIVER_EVIDENCE_SHA256": "ab" * 32}                       # synthetic
+
+
+@pytest.mark.parametrize("uncovered", [None, (datetime(2026, 12, 31).date(),)])
+def test_p5_a_release_checkpoint_holds_unless_the_window_is_proved_covered(uncovered):
+    gate = obs._gate_proof(GATE_STATE, GATE_HISTORY, GATE_OWNER, AT)
+    assert obs._evaluate("pre-release", SCOPE, FLAT, replace(EMPTY, gate=gate))[0]         # the control
+    with pytest.raises(obs.Hold, match="PDT session coverage of today's window is not proved"):
+        obs._evaluate("pre-release", SCOPE, FLAT, replace(EMPTY, gate=gate, pdt_uncovered=uncovered))
+    assert obs.Ledger((), (), (), (), None, (), True, True, D(500)).pdt_uncovered is None   # fail-closed default
+
+
+def _scope_harness(monkeypatch, tmp_path, env):
+    path = tmp_path / "epoch"
+    path.mkdir(mode=0o700)
+    monkeypatch.setattr(obs, "ROOT", tmp_path)
+    monkeypatch.setattr(obs, "EPOCH", path)
+    base = {"IBKR_EXPECTED_REGIME": "margin_no_borrow", "MARGIN_ENABLED": "false", "OPTIONS_ENABLED": "false",
+            "OPTIONS_DESK_ENABLED": "false", "OPTIONS_MODE": "off"}
+    caps = "".join(f"{k}={v}\n" for k, v in {**base, **env}.items()).encode("ascii")
+    pins = ("STAGE2_HEAD=" + "1" * 40 + "\nSTAGE2_CAPS_SHA256=" + hashlib.sha256(caps).hexdigest()
+            + "".join(f"\n{n}=" + "3" * 64 for n in ("BASE_NFT_SHA256", "STOCK_OBSERVER_SHA256",
+                                                       "RELEASE_ADAPTER_SHA256"))).encode("ascii")
+    monkeypatch.setattr(obs, "_private", lambda p, *_: pins if p.name == "release-pins" else caps)
+    for k, v in {**base, **env}.items():
+        monkeypatch.setenv(k, v)
+
+    def no_git(*_a, **_k):
+        raise obs.Hold("synthetic: past the caps checks")
+    monkeypatch.setattr(obs.subprocess, "run", no_git)
+    return SimpleNamespace(DATA_DIR=path, BROKER="ibkr", IBKR_HOST="127.0.0.1", IBKR_PORT=4001, IBKR_CLIENT_ID=17,
+                           IBKR_ENTRY_STAGE="2", IBKR_EXPECTED_REGIME="margin_no_borrow", MARGIN_ENABLED=False,
+                           OPTIONS_ENABLED=False, OPTIONS_DESK_ENABLED=False, OPTIONS_MODE="off", MODE="LIVE",
+                           IBKR_ALLOW_LIVE=True, IBKR_READ_ONLY=False, IBKR_ACCOUNT=ACCT, **env)
+
+
+@pytest.mark.parametrize("case", ["valid", "missing_key", "config_differs", "answer_not_no", "zero_hash",
+                                  "reconfirm_before_answer", "reconfirm_in_future"])
+def test_p5_the_scope_requires_the_three_pinned_waiver_keys_accepted_by_the_bot_parser(monkeypatch, tmp_path, case):
+    env = dict(WAIVER_ENV)
+    if case == "missing_key":
+        del env["IBKR_PDT_WAIVER_EVIDENCE_SHA256"]
+    elif case == "answer_not_no":
+        env["IBKR_PDT_WAIVER_ANSWER"] = "yes.20261228T150000Z"
+    elif case == "zero_hash":
+        env["IBKR_PDT_WAIVER_EVIDENCE_SHA256"] = "0" * 64
+    elif case == "reconfirm_before_answer":
+        env["IBKR_PDT_WAIVER_RECONFIRM"] = "no.20261227T150000Z"
+    elif case == "reconfirm_in_future":
+        env["IBKR_PDT_WAIVER_RECONFIRM"] = "no.29991229T150000Z"
+    cfg = _scope_harness(monkeypatch, tmp_path, env)
+    if case == "config_differs":
+        cfg.IBKR_PDT_WAIVER_RECONFIRM = "no.20261229T150001Z"
+    if case == "valid":
+        with pytest.raises(obs.Hold, match="synthetic: past the caps checks"):
+            obs._scope(cfg)
+    elif case in {"missing_key", "config_differs"}:
+        with pytest.raises(obs.Hold, match="caps overlay does not pin the PDT waiver keys"):
+            obs._scope(cfg)
+    else:
+        with pytest.raises(obs.Hold, match="PDT waiver keys are not accepted by the bot's parser"):
+            obs._scope(cfg)
+
+
+def test_p5_the_readonly_ledger_holds_on_two_reservations_today_and_computes_p1(operator, monkeypatch):
+    from stock_agent import stage2_pause as p
+    from stock_agent.ibkr import pdt_gate, stage2_risk, write_interlock
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    epoch, run, _ = operator
+    assert run("install-hold") == 0
+    _stage2(epoch)
+    path = epoch / p.ORDER_DB
+    identity = "c" * 32
+    writer = SqliteOrderStore(path)
+    try:
+        stage2_risk.ensure(writer._db)
+        writer.put_state(write_interlock.EPOCH_KEY, identity, at=AT)
+    finally:
+        writer.close()
+    write_interlock.write_state(epoch / (p.ORDER_DB + ".write-interlock"), write_interlock.RUNNING,
+                                epoch_id=identity, init_complete=True, owner=WRITER)
+    monkeypatch.setattr(obs, "ROOT", epoch.parent)
+    monkeypatch.setattr(obs.os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    scope = replace(SCOPE, epoch=epoch)
+    ny = AT.astimezone(pdt_gate.ET).date()
+    got = obs._read_ledger(scope, AT).pdt_uncovered
+    assert got == tuple(pdt_gate.window(ny)[:-1])                     # no stamps, no waiver: all uncovered
+    waiver = SimpleNamespace(reconfirm_at=AT)
+    assert obs._read_ledger(replace(scope, pdt_waiver=waiver), AT).pdt_uncovered == ()
+    assert obs._read_ledger(scope, datetime(2027, 1, 2, 16, tzinfo=timezone.utc)).pdt_uncovered is None  # Saturday
+    # the Stage 2 witness/high-water binding is out of scope here (its own tests): rows are
+    # written raw, so the rollback proof is stubbed for the count rule alone
+    monkeypatch.setattr(SqliteOrderStore, "_rollback_reason", lambda self, db: None)
+
+    def reserve(ref):
+        w = SqliteOrderStore(path)
+        try:
+            w._db.execute(
+                "INSERT INTO s2_res (ref, symbol, con_id, qty, cost, ny_day, at, first) VALUES (?,?,?,?,?,?,?,?)",
+                (ref, "SYNX", 100, "1", "10", ny.isoformat(), AT.isoformat(), 0))
+            w._db.commit()
+        finally:
+            w.close()
+    reserve("sa-p5-a")
+    try:                                    # one reservation: it may hold elsewhere, never on the count
+        obs._read_ledger(scope, AT)
+    except obs.Hold as e:
+        assert "more than one Stage 2 reservation" not in str(e)
+    reserve("sa-p5-b")
+    with pytest.raises(obs.Hold, match="more than one Stage 2 reservation in this New York session"):
+        obs._read_ledger(scope, AT)

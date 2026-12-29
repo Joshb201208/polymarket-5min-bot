@@ -32,7 +32,7 @@ from stock_agent.ibkr import write_interlock as wil
 from tests.fakes import ET
 from tests.test_ibkr_dress_rehearsal import _restore_logging  # noqa: F401
 from tests.test_ibkr_entry_fence import _alerts
-from tests.test_ibkr_equity import LIVE, _MARKER, _gateway_marker, req, run, stock  # noqa: F401
+from tests.test_ibkr_equity import LIVE, _MARKER, _gateway_marker, clock_spacing, req, run, stock  # noqa: F401
 from tests.test_ibkr_r15_e5d_fixes import _engine, _probe_with_stop
 
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
@@ -55,6 +55,7 @@ def _new_client(ib, c):
     c2 = IbkrClient(ib=ib, settings=c.settings, order_store=c.orders, fill_journal=c.fills, poll_s=0.01,
                     clock=lambda: ib.now)
     c2.session._mono = c.session._mono
+    clock_spacing(c2)            # the 1.1 s reqCurrentTime spacing on a skipped clock (make()'s too)
     return c2
 
 

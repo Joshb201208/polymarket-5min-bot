@@ -166,7 +166,7 @@ class IbkrBehaviour:
     delayed_enabled: bool = True
     # Value served for an absent bid/ask ("-1 values are common"; ib_async default nan).
     empty_quote_value: float = NAN
-    # Carrying entity (brief I17). "IBSG" (IBKR Singapore, Josh's likely entity): no
+    # Carrying entity (brief I17). "IBSG" (IBKR Singapore, the owner's likely entity): no
     # SettledCash tag (documented as US/Canada only), DayTradesRemaining -1 (not subject
     # to the PDT rule), GST added to commissions. "IBLLC": SettledCash present, legacy
     # day-trade rule (3 per rolling 5 business days below 25,000).
@@ -202,7 +202,9 @@ class IbkrBehaviour:
     # "false" while IB's servers reset. TradingType-S is the securities-segment account type;
     # the exact value IBSG sends is a first-contact check (ASSUMPTIONS FK-15).
     account_ready: str = "true"
-    trading_type: str = "CASH"       # Security 218be1e2: the live account is cash-only
+    # "auto" follows the real profiles (lead 29 Dec 2026): the live (U) account sends the
+    # exact STKNOPT, a paper account CASH. Any other str is sent verbatim.
+    trading_type: str = "auto"
     # LookAheadNextChange: "auto" = "0" while nothing is margined (a flat account has no
     # pending change; TWS sends 0) else the epoch second of the next 20:00 ET; any other str is
     # sent verbatim; None omits the row.
@@ -222,6 +224,15 @@ class IbkrBehaviour:
     # updateAccountTime ("HH:MM") is sent at connect and whenever the minute changes while
     # the stream is live (C4.1 S16: a flat account's only stream traffic). False: none.
     account_time_heartbeat: bool = True
+    # Real Gateway account summary (lead probe, 29 Dec 2026; Security blocker 1): True makes
+    # accountSummaryAsync answer as the real Gateway does: the pinned summary-tag rows (no
+    # SettledCash for IBSG) plus the $LEDGER- rows labelled account "All". False keeps the
+    # legacy answer (every pinned account row).
+    summary_ledger_all: bool = False
+    # The request-scoped reqAccountUpdatesMulti: False never sends its End; a str adds one
+    # row for that (other) account on the request id.
+    multi_end: bool = True
+    multi_foreign_account: str | None = None
 
 
 try:  # ib_async's request error when IB.RaiseRequestErrors is set
@@ -494,7 +505,8 @@ class FakeGateway:
             rows.pop("SettledCash")
         b = self.behaviour
         rows["AccountReady"] = (b.account_ready, "")
-        rows["TradingType-S"] = (b.trading_type, "")
+        rows["TradingType-S"] = ((("STKNOPT" if self.account.startswith("U") else "CASH")
+                                  if b.trading_type == "auto" else b.trading_type), "")
         if b.lookahead_next_change == "auto":
             rows["LookAheadNextChange"] = (self._lookahead_next_change(init, maint), "")
         elif b.lookahead_next_change is not None:
@@ -1036,7 +1048,7 @@ class FakeGateway:
         return new
 
     def manual_trade(self, contract: Contract, action: str, qty: float, price: float) -> Fill:
-        """Josh trading in TWS/mobile: clientId 0, orderId 0, no orderRef, permId 0 on the
+        """The owner trading in TWS/mobile: clientId 0, orderId 0, no orderRef, permId 0 on the
         API execution feed (foreign to the bot)."""
         cid = contract.conId
         fee = max(self.behaviour.option_min_per_leg, self.behaviour.option_commission_per_contract * qty) \
@@ -1207,6 +1219,8 @@ class _FakeClient:
         self._ib = ib
         self._next_req = 9000
         self.active_summaries: set[int] = set()
+        self.multi_requests: list[tuple] = []    # reqAccountUpdatesMulti calls, in order
+        self.multi_cancels: list[int] = []       # cancelAccountUpdatesMulti request ids
         from tests.ibkr_mini_fake import Conn
 
         self.conn = Conn()                   # ib_async Client.conn: every API byte goes through sendMsg
@@ -1243,6 +1257,26 @@ class _FakeClient:
 
     def cancelAccountSummary(self, reqId: int) -> None:
         self.active_summaries.discard(reqId)
+
+    def reqAccountUpdatesMulti(self, reqId: int, account: str, modelCode: str, ledgerAndNLV: bool) -> None:
+        """Risk 29 Dec 2026 spend proof: the request-scoped Multi answers on its own reqId
+        with the pinned account's rows (model "") then accountUpdateMultiEnd(reqId). The
+        real gateway also sends SettledCashByDate-S, sent here as a twin of each
+        SettledCashByDate row. https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        ib = self._ib
+        ib._require()
+        self.multi_requests.append((reqId, account, modelCode, ledgerAndNLV))
+        b = ib.gateway.behaviour
+        for row in ib.gateway.account_rows():
+            for tag in ((row.tag, f"{row.tag}-S") if row.tag == "SettledCashByDate" else (row.tag,)):
+                ib.wrapper.accountUpdateMulti(reqId, row.account, "", tag, row.value, row.currency)
+        if b.multi_foreign_account is not None:
+            ib.wrapper.accountUpdateMulti(reqId, b.multi_foreign_account, "", "$LEDGER-CashBalance", "1.00", "USD")
+        if b.multi_end:
+            ib.wrapper.accountUpdateMultiEnd(reqId)
+
+    def cancelAccountUpdatesMulti(self, reqId: int) -> None:
+        self.multi_cancels.append(reqId)
 
 
 class _FakeWrapper:
@@ -1495,6 +1529,12 @@ class FakeIbkr:
     async def accountSummaryAsync(self, account: str = "") -> list[AccountValue]:
         await self._io()
         rows = self.gateway.account_rows()
+        if self.gateway.behaviour.summary_ledger_all:
+            from stock_agent.ibkr.client import ACCOUNT_SUMMARY_TAGS
+
+            tags = set(ACCOUNT_SUMMARY_TAGS.split(","))
+            rows = [r for r in rows if r.tag in tags] + [
+                AccountValue("All", r.tag, r.value, r.currency, "") for r in rows if r.tag.startswith("$LEDGER-")]
         return [r for r in rows if not account or r.account == account]
 
     async def reqAccountUpdatesAsync(self, account: str = "") -> None:
@@ -1925,6 +1965,40 @@ def skip_settle(client: object) -> None:
     async def settle(seconds: float) -> None:
         client._skip += seconds  # type: ignore[attr-defined]
     client._settle_sleep = settle  # type: ignore[attr-defined]
+    # the reqCurrentTime spacing (CLOCK_SPACING_S) waits on its own skipped clock, not the
+    # session's, so no account or heartbeat age moves (as test_ibkr_equity.clock_spacing)
+    client._clock_skip = 0.0  # type: ignore[attr-defined]
+    pin_clock_round_trip(client, real, lambda: client._clock_skip)  # type: ignore[attr-defined]
+
+    async def clock_wait(seconds: float) -> None:
+        client._clock_skip += seconds  # type: ignore[attr-defined]
+    client._clock_sleep = clock_wait  # type: ignore[attr-defined]
+
+
+def pin_clock_round_trip(client: object, real: object, skip: object) -> None:
+    """The reqCurrentTime spacing clock ``real() + skip()``, with real time PINNED for the
+    duration of each round trip. The client compares local wall and monotonic elapsed over
+    a round trip (CLOCK_ELAPSED_TOL_S); here the wall is the fake's simulated clock, so real
+    monotonic time running on alone (an event-loop stall under load) would trip that check
+    by accident. Pinned, a round trip's monotonic elapsed is only what the test simulates
+    (skip), as its wall elapsed is. The product tolerance is unchanged."""
+    pin: list[float | None] = [None]
+    client._clock_mono = lambda: (real() if pin[0] is None else pin[0]) + skip()
+    inner = client._send_clock
+
+    def send() -> object:
+        pin[0] = real()
+        try:
+            fut = inner()            # stamps tx; the client's own callback stamps rx first
+        except BaseException:
+            pin[0] = None
+            raise
+
+        def unpin(_f: object) -> None:
+            pin[0] = None
+        fut.add_done_callback(unpin)
+        return fut
+    client._send_clock = send
 
 
 def reads_account_before_writes(client: object) -> object:
@@ -2016,3 +2090,12 @@ def sync_ibkr_config(monkeypatch: object, config_cls: object) -> None:
         monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL", lvl, raising=False)
         monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL_ACCOUNT_FP", fp, raising=False)
         monkeypatch.setattr(config_cls, "IBKR_OPTIONS_LEVEL_EPOCH_ID", ep, raising=False)
+
+    # lead 29 Dec 2026: live runs margin_no_borrow, which needs MARGIN_ENABLED false (no
+    # borrowing) and every options switch off; a live test that does not set one gets the
+    # real live value
+    if getattr(config_cls, "IBKR_ALLOW_LIVE", False) is True:
+        for key, live in (("MARGIN_ENABLED", False), ("OPTIONS_ENABLED", False),
+                          ("OPTIONS_DESK_ENABLED", False), ("OPTIONS_MODE", "off")):
+            if os.environ.get(key) is None:
+                monkeypatch.setattr(config_cls, key, live, raising=False)

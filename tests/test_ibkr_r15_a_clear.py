@@ -175,7 +175,8 @@ def _refuses(tmp_path, dress, monkeypatch, *, before_inv=None, during_refresh=No
             g0 = self.session.connection_generation
             before_inv(self)
             self.ib.errorEvent.emit(-1, 1102, "synthetic connectivity restored", None)
-            for _ in range(200):                      # the reconcile of the new generation
+            for _ in range(600):                      # the reconcile of the new generation (its
+                # clock check spaces 3 samples 1.1 s apart in real time here, plus a backoff)
                 if self.session.ready and self.session.connection_generation > g0 \
                         and self.reconciled_generation == self.session.connection_generation:
                     break

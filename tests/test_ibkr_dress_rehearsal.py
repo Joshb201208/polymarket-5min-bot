@@ -5,10 +5,12 @@ account id, and its tripwire fails the run if an order call reaches the socket l
 import importlib.util
 from datetime import datetime, timezone
 import os
+from zoneinfo import ZoneInfo
 
 import pytest
 from pathlib import Path
 from tests.test_ibkr_equity import _gateway_marker  # noqa: F401
+from tests.ibkr_mode_pin_shim import live_pin_env
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +56,7 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
 
     def mk():
         ib, _c = make()
+        ib.beat_zone = ZoneInfo("America/New_York")  # rule 4: the script runs the default beat tz
         holder["ib"] = ib
         return ib
 
@@ -88,8 +91,7 @@ def test_dress(tmp_path, monkeypatch, capsys, mode):
             monkeypatch.delenv(k)
     from tests.test_ibkr_equity import _MARKER
 
-    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", _MARKER["path"])   # the synthetic attested marker
-    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+    live_pin_env(monkeypatch, _MARKER["path"])   # the synthetic attested marker; the bot's live env
     if mode == "allow_live_env":
         monkeypatch.setenv("IBKR_ALLOW_LIVE", "true")
     m = _load(Path.cwd())
@@ -182,6 +184,7 @@ def test_dress_reports_the_real_write_interlock_and_copies_it_to_scratch(tmp_pat
     def mk():
         ib, _c = make()
         ib.now = datetime.now(timezone.utc)
+        ib.beat_zone = ZoneInfo("America/New_York")  # rule 4: the script runs the default beat tz
         holder["ib"] = ib
         return ib
 
@@ -201,8 +204,7 @@ def test_dress_reports_the_real_write_interlock_and_copies_it_to_scratch(tmp_pat
     for k in list(os.environ):
         if k.startswith("IBKR_"):
             monkeypatch.delenv(k)
-    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", _MARKER["path"])
-    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+    live_pin_env(monkeypatch, _MARKER["path"])
     before = {p.name: p.read_bytes() for p in data.iterdir() if p.is_file() and not p.name.endswith(("-wal", "-shm"))}
     rc = _load(Path.cwd()).main(["--data-dir", str(data), "--account-file", str(pin), "--timeout", "20"])
     out = capsys.readouterr().out

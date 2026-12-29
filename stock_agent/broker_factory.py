@@ -29,6 +29,10 @@ def make_broker(config: Any = None, *, environ: Any = None, **kw: Any) -> Broker
         from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
 
         client = IbkrClient(config=config, environ=environ, **kw)
+        # lead 29 Dec 2026: a live-pinned client needs the Config its margin and options
+        # vetoes read (MARGIN_ENABLED, OPTIONS_*); without one it is never built (fail closed)
+        if getattr(client.settings, "allow_live", None) is not False and client.config is None:
+            raise ValueError("a live IBKR client needs the configuration (margin and options switches)")
         attach_ibkr_options(client)
         return client
     from stock_agent.broker import AlpacaClient

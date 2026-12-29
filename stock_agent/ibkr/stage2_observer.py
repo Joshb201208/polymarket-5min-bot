@@ -11,7 +11,7 @@ import argparse
 import asyncio
 from copy import copy
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import hmac
@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from stock_agent.ibkr import bracket, entry_fence
+from stock_agent.ibkr import bracket, entry_fence, mode_pin, pdt_gate, pdt_waiver
 from stock_agent.ibkr.first_contact import ReadOnlyIb, Report, Settings, _Runner
 from stock_agent.ibkr.session import fingerprint
 
@@ -64,6 +64,11 @@ class Scope:
     caps: str
     account: str
     bot_client: int
+    # Security checklist 29 Dec item 10: the pinned live regime. The default "" is no live
+    # regime, so a Scope built without it (the Paper observer) never passes a live check.
+    regime: str = ""
+    # Lead PDT P5 (29 Dec 2026): the owner waiver parsed by the bot's own parser (None = none).
+    pdt_waiver: Any = None
 
 
 @dataclass(frozen=True)
@@ -154,11 +159,11 @@ def _scope(config: Any) -> Scope:
     _require(config.BROKER == "ibkr" and str(config.IBKR_HOST) == "127.0.0.1"
              and int(config.IBKR_PORT) == 4001 and int(config.IBKR_CLIENT_ID) == STOCK_CLIENT_ID
              and entry_fence.entry_stage(config.IBKR_ENTRY_STAGE) == 2
-             and config.IBKR_EXPECTED_REGIME == "cash" and not config.MARGIN_ENABLED
+             and config.IBKR_EXPECTED_REGIME in mode_pin.LIVE_REGIMES and config.MARGIN_ENABLED is False
              and not config.OPTIONS_ENABLED and not config.OPTIONS_DESK_ENABLED
              and str(config.OPTIONS_MODE).lower() == "off" and config.MODE == "LIVE"
              and config.IBKR_ALLOW_LIVE and not config.IBKR_READ_ONLY,
-             "effective broker, stage, cash or options scope does not match")
+             "effective broker, stage, regime, margin or options scope does not match")
     _require(re.fullmatch(r"U[0-9]{6,10}", config.IBKR_ACCOUNT or ""), "pinned live account missing")
     names = ("STAGE2_HEAD", "STAGE2_CAPS_SHA256", "BASE_NFT_SHA256",
              "STOCK_OBSERVER_SHA256", "RELEASE_ADAPTER_SHA256")
@@ -179,6 +184,18 @@ def _scope(config: Any) -> Scope:
                  "caps overlay not proved effective")
         seen.add(match[1])
     _require(seen, "empty caps overlay")
+    # Security checklist 29 Dec item 9: the regime, margin and options switches are hash-pinned
+    # in caps.env (STAGE2_CAPS_SHA256), not only read from the effective config.
+    _require(seen >= {"IBKR_EXPECTED_REGIME", "MARGIN_ENABLED", "OPTIONS_ENABLED", "OPTIONS_DESK_ENABLED",
+                      "OPTIONS_MODE"}, "caps overlay does not pin the regime, margin and options switches")
+    # Lead PDT P5 (29 Dec 2026): the three owner waiver keys are hash-pinned in caps.env, are the
+    # effective config, and the bot's one parser accepts them (the evidence hash is format-checked
+    # only; the observer never reads the evidence file).
+    _require(seen >= set(pdt_waiver.KEYS)
+             and all(str(getattr(config, k, "") or "") == os.environ.get(k) for k in pdt_waiver.KEYS),
+             "caps overlay does not pin the PDT waiver keys")
+    waiver, _why = pdt_waiver.check({k: os.environ.get(k) for k in pdt_waiver.KEYS}, datetime.now(UTC))
+    _require(waiver is not None, "PDT waiver keys are not accepted by the bot's parser")
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
     def git(*args: str) -> bytes:
@@ -189,7 +206,8 @@ def _scope(config: Any) -> Scope:
     _require(head == pins["STAGE2_HEAD"], "checkout SHA mismatch")
     git("diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--")
     git("diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--")
-    return Scope(EPOCH, head, caps, config.IBKR_ACCOUNT, int(config.IBKR_CLIENT_ID))
+    return Scope(EPOCH, head, caps, config.IBKR_ACCOUNT, int(config.IBKR_CLIENT_ID),
+                 regime=str(config.IBKR_EXPECTED_REGIME), pdt_waiver=waiver)
 
 
 def _decimal(value: Any) -> Decimal:
@@ -203,20 +221,79 @@ def _int(value: Any, *, allow_zero: bool = False) -> int:
     return value
 
 
-def _account_rows(summary: Any, stream: Any, account: str, *, need_cash: bool) -> Decimal | None:
+def _account_rows(summary: Any, stream: Any, account: str, *, need_cash: bool,
+                  regime: str = "") -> None:
+    """Rows of the account summary (read only when need_cash) and the pinned stream. The
+    cash is never taken from the summary: the real Gateway's summary has no SettledCash row
+    (Security blocker 1); _multi_cash proves it. Summary $LEDGER- rows labelled "All" are
+    the Gateway's group rows, which the client's account proof also never credits and
+    never refuses (account_proof.py:131, RequestRows: a summary row whose account is not
+    the pinned one is discarded; proof_gaps, account_proof.py:533). A summary row for any
+    other account refuses; every stream row must be the pinned account."""
     _require(isinstance(summary, (list, tuple)) and isinstance(stream, (list, tuple)),
              "account rows were not positively delivered")
-    _require(all(row.account == account for row in [*summary, *stream]), "foreign account row")
-    raw = [r.value for r in summary if r.tag == "SettledCash" and r.currency == "USD"]
-    _require(not need_cash or len(raw) == 1, "exact pinned USD SettledCash absent or ambiguous")
-    cash = _decimal(raw[0]) if need_cash else None
+    _require(all(row.account == account for row in stream)
+             and all(row.account == account or (row.account == "All" and str(row.tag).startswith("$LEDGER-"))
+                     for row in summary), "foreign account row")
+    _require(not need_cash or any(row.account == account for row in summary),
+             "pinned account summary absent")
     from stock_agent.ibkr.client import _norm_regime
 
     regimes = {_norm_regime(str(row.value)) for row in stream if row.tag == "TradingType-S"}
-    _require(regimes == {"cash"}, "cash regime not confirmed by broker")
+    _require(regime in mode_pin.LIVE_REGIMES and regimes == {regime}, "pinned regime not confirmed by broker")
     _require({str(r.value).lower() for r in stream if r.tag == "AccountReady"} == {"true"},
              "broker did not confirm the pinned account is ready")
-    return cash
+
+
+async def _multi_cash(ib_raw: Any, run: Any, account: str, at: datetime, held: list) -> Decimal:
+    """Security blocker 1: the pre-release cash, proven as the bot proves it
+    (client._spend_multi + spend_proof): one request-scoped
+    reqAccountUpdatesMulti(pinned account, model "", ledgerAndNLV=False) on this
+    connection, captured on its own reqId (installed before the send) up to its own End,
+    callback family bound, always cancelled, bounded by the observer's step timeout. Then
+    settled_usd.spend_proof as of ``at`` (the proven broker clock). Cash =
+    min(wallet, settled) only when PROVEN; REFUSED or NEGATIVE refuse (read-only: no latch).
+    ``held`` receives the request id while it is live (its 2100 warning is informational,
+    as on the client).
+    https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+    from stock_agent.ibkr import settled_usd as su
+    from stock_agent.ibkr.account_proof import RequestRows
+
+    wrapper, client = ib_raw.wrapper, ib_raw.client
+    names = ("accountSummary", "accountSummaryEnd", "accountUpdateMulti", "accountUpdateMultiEnd")
+    saved = {n: wrapper.__dict__[n] for n in names if n in vars(wrapper)}
+    rows = RequestRows(lambda: account)
+    rows.install(wrapper)
+    req_id = client.getReqId()
+    cap = rows.open(req_id, 0, "multi")
+    held.append(req_id)
+    try:
+        async def ask() -> None:
+            client.reqAccountUpdatesMulti(req_id, account, "", False)
+            await cap.done
+        try:
+            await run.call("reqAccountUpdatesMulti", ask)
+        except Hold:
+            raise
+        except Exception:  # noqa: BLE001 - no End within the bound = no cash proof
+            raise Hold("request-scoped account read did not end") from None
+    finally:
+        rows.close(cap)
+        try:
+            client.cancelAccountUpdatesMulti(req_id)
+        finally:
+            for n in names:
+                if n in saved:
+                    setattr(wrapper, n, saved[n])
+                else:
+                    vars(wrapper).pop(n, None)
+    _require(cap.ended and not cap.foreign and not cap.conflict,
+             "request-scoped account read incomplete, foreign or conflicting")
+    proof = su.spend_proof(list(cap.rows.values()), account=account, at=at, source="multi")
+    _require(proof.state != su.NEGATIVE, "proven negative USD cash")
+    _require(proof.state == su.PROVEN and proof.wallet is not None and proof.settled is not None,
+             "settled USD cash not proven")
+    return min(proof.wallet, proof.settled)
 
 
 def _contract(contract: Any) -> int:
@@ -387,7 +464,11 @@ async def collect(ib_raw: Any, scope: Scope, client_id: int, *, need_cash: bool 
                         step_timeout=8, deadline_s=45)
     run = _Runner(ib, settings, rep, now, time.monotonic)
 
+    multi_req: list[int] = []
+
     def on_error(_req: Any, code: int, *_: Any) -> None:
+        if code == 2100 and _req in multi_req:
+            return                       # informational on our own Multi request (client._spend_multi)
         rep.errors.append((code, ""))
 
     def clean() -> None:
@@ -411,12 +492,18 @@ async def collect(ib_raw: Any, scope: Scope, client_id: int, *, need_cash: bool 
         clean()
         _require(list(ib.managedAccounts()) == [scope.account], "managed account does not match pin")
         broker_clock = await read("reqCurrentTimeAsync")
+        clock_mono = time.monotonic()
         _require(isinstance(broker_clock, datetime) and broker_clock.tzinfo
                  and abs((now() - broker_clock).total_seconds()) <= 10, "broker clock not proved current")
         if identity_only:
             return Book(broker_clock, None, (), (), (), ())
-        cash = _account_rows(await read("accountSummaryAsync") if need_cash else (), ib.accountValues(),
-                             scope.account, need_cash=need_cash)
+        _account_rows(await read("accountSummaryAsync") if need_cash else (), ib.accountValues(),
+                      scope.account, need_cash=need_cash, regime=scope.regime)
+        cash = None
+        if need_cash:   # as of the proven broker clock, extrapolated by monotonic elapsed
+            at = broker_clock + timedelta(seconds=max(0.0, time.monotonic() - clock_mono))
+            cash = await _multi_cash(ib_raw, run, scope.account, at, multi_req)
+            clean()
         positions = _positions(await read("reqPositionsAsync"), scope)
         executions = _executions(await read("reqExecutionsAsync"), scope)
         callbacks.opens = []
@@ -649,6 +736,8 @@ class Ledger:
     oca_seen: tuple[tuple[str, str], ...] = ()
     transmitted_stops: frozenset[str] = frozenset()
     parent_fills: tuple[tuple[str, dict[str, Any]], ...] = ()
+    # Lead PDT P1/P5: today's earlier window sessions not covered (None = not proved).
+    pdt_uncovered: tuple[date, ...] | None = None
 
 
 def _read_ledger(scope: Scope, at: datetime, *, need_gate: bool = False) -> Ledger:
@@ -673,9 +762,19 @@ def _read_ledger(scope: Scope, at: datetime, *, need_gate: bool = False) -> Ledg
         _require(fence["stage"] == 2 and not store._rollback_reason(db), "durable stage or high-water proof missing")
         envelope = stage2_envelope.from_dict(fence["envelope"])
         _require(envelope.step == 1, "durable envelope is not Step 1")
+        # Security checklist 29 Dec item 10: the durable envelope names this live regime and port.
+        _require(envelope.account_mode == "live" and scope.regime in mode_pin.LIVE_REGIMES
+                 and envelope.account_regime == scope.regime and envelope.endpoint_port == mode_pin.LIVE_PORT,
+                 "durable envelope does not name the pinned live regime")
         _require(not store.pending_latches() and not store.foreign_open()
                  and not store.quarantined() and not store.open_intents() and not store.open_sell_intents(),
                  "unresolved durable intent, latch, quarantine or foreign activity")
+        try:   # lead ruling 2 + Risk S4 (29 Dec 2026): the bot's durable entry-only latches
+            entry_latched = bool(store.spend_negative_open()) or bool(store.short_position_open())
+        except Exception:  # noqa: BLE001 - unreadable latch = latched
+            entry_latched = True
+        _require(not entry_latched, "spend_negative or short_position is latched or unreadable; "
+                                    "an operator must review the account and clear it")
         freeze = write_interlock.freeze_path(store)
         if pause._present(freeze):
             _private(freeze)
@@ -723,6 +822,14 @@ def _read_ledger(scope: Scope, at: datetime, *, need_gate: bool = False) -> Ledg
                                        "FROM s2_res ORDER BY ref"))
         ny = at.astimezone(ZoneInfo("America/New_York")).date()
         loss = db.execute("SELECT tripped_at FROM s2_loss WHERE session=?", (ny.isoformat(),)).fetchone()
+        # Lead PDT D/P5: at most one Stage 2 reservation per New York session, and P1 read-only in
+        # this same mode=ro transaction with the bot's own rule (any error = not proved).
+        today_res = db.execute("SELECT COUNT(*) FROM s2_res WHERE ny_day=?", (ny.isoformat(),)).fetchone()[0]
+        _require(today_res <= 1, "more than one Stage 2 reservation in this New York session")
+        try:
+            pdt_uncovered: tuple[date, ...] | None = tuple(pdt_gate.uncovered(db, ny, scope.pdt_waiver))
+        except Exception:  # noqa: BLE001 - outside the calendar or unreadable = not proved
+            pdt_uncovered = None
         gate = None
         if need_gate:
             # One mode=ro transaction for ledger rows, status, and event tail.
@@ -734,7 +841,8 @@ def _read_ledger(scope: Scope, at: datetime, *, need_gate: bool = False) -> Ledg
                       reservations, held, loss == (None,), envelope.first_entry_usd, interlock["state"], gate,
                       confirmed, closed_groups, tuple((g["ref"], g.get("oca_seen", "")) for g in all_groups),
                       frozenset(g["ref"] for g in all_groups if g.get("stop_transmit") is True),
-                      tuple((g["ref"], g["parent_fill"]) for g in all_groups if g.get("parent_fill") is not None))
+                      tuple((g["ref"], g["parent_fill"]) for g in all_groups if g.get("parent_fill") is not None),
+                      pdt_uncovered)
     finally:
         store.close()
 
@@ -948,6 +1056,7 @@ def _release_facts(book: Book, ledger: Ledger) -> set[str]:
     _require(ledger.loss_clear, "current daily loss baseline absent or latched")
     _require(book.settled_cash is not None and book.settled_cash > 0, "positive USD SettledCash not proved")
     _require(ledger.gate, "current bot-observed generation and reconciliation evidence is not published")
+    _require(ledger.pdt_uncovered == (), "PDT session coverage of today's window is not proved")
     return {"settled_cash_present", "loss_latch_clear", "credit_available"}
 
 

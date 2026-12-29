@@ -144,7 +144,7 @@ def test_ibkr_settings_write_gate_reason_enforces_pin_live_and_read_only() -> No
     live_acct = "U0000001"
     paper_acct = "DU0000001"
     paper_marker = "/run/ibkr-paper-health/mode"
-    live = dict(allow_live=True, expected_regime="cash")
+    live = dict(allow_live=True, expected_regime="margin_no_borrow")
     paper = dict(allow_live=False, port=4002, expected_regime="cash", gateway_mode_file=paper_marker)
 
     assert IbkrSettings(account="", **live).write_gate_reason(
@@ -168,7 +168,8 @@ def test_ibkr_settings_write_gate_reason_enforces_pin_live_and_read_only() -> No
         is None
     )
     # paper gate G2 + Security 218be1e2 symmetric tuple: paper = DU on 127.0.0.1:4002 with
-    # regime cash or regt and the paper marker; live = U on 127.0.0.1:4001 with regime cash
+    # regime cash or regt and the paper marker; live = U on 127.0.0.1:4001 with regime
+    # margin_no_borrow (lead 29 Dec 2026)
     assert IbkrSettings(account=paper_acct, **paper).write_gate_reason(managed_accounts=[paper_acct]) is None
     assert IbkrSettings(account=paper_acct, **dict(paper, expected_regime="regt")).write_gate_reason(
         managed_accounts=[paper_acct]) is None
@@ -189,7 +190,10 @@ def test_ibkr_settings_write_gate_reason_enforces_pin_live_and_read_only() -> No
     ) == "live mode (IBKR_ALLOW_LIVE true) needs 127.0.0.1 and IBKR_PORT 4001"
     assert IbkrSettings(account=live_acct, allow_live=True, expected_regime="regt").write_gate_reason(
         managed_accounts=[live_acct]
-    ) == "live mode needs IBKR_EXPECTED_REGIME cash"
+    ) == "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"
+    assert IbkrSettings(account=live_acct, allow_live=True, expected_regime="cash").write_gate_reason(
+        managed_accounts=[live_acct]
+    ) == "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"
     assert IbkrSettings(account=live_acct, gateway_mode_file=paper_marker, **live).write_gate_reason(
         managed_accounts=[live_acct]
     ) == "live mode refuses the paper gateway health marker"

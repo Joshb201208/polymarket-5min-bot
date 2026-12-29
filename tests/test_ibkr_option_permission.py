@@ -23,7 +23,9 @@ from tests._preview_seam import previews_reenabled  # noqa: F401
 
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
 
-ACCOUNT = "U0000001"
+# lead 29 Dec 2026 (A): live runs no options, so the option seam runs in paper scope (DU,
+# 127.0.0.1:4002, the strict paper marker, regime cash)
+ACCOUNT = "DU0000001"
 EPOCH = "ep-000000000001"
 EXP = date(2026, 12, 18)
 SYM = {(k, r): f"AAA261218{r}000{k}000" for k in (45, 50, 55) for r in ("C", "P")}
@@ -47,7 +49,15 @@ def gw(world):
 
 @pytest.fixture(autouse=True)
 def _healthy_marker(tmp_path, monkeypatch):
-    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", write_gateway_marker(tmp_path / "ibkr-health"))
+    import os
+    from pathlib import Path
+
+    from stock_agent.ibkr import gateway_marker
+
+    marker = write_gateway_marker(tmp_path / "ibkr-health")
+    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", marker)
+    monkeypatch.setattr(gateway_marker, "PAPER_MODE_FILE", Path(marker))
+    monkeypatch.setattr(gateway_marker, "_paper_health_uid", os.geteuid)
 
 
 def _attest(monkeypatch, config, level: int | None, *, account: str = ACCOUNT, epoch: str = EPOCH) -> None:
@@ -78,7 +88,8 @@ def make(world, gw, monkeypatch, *, level: int | None = 3, account: str = ACCOUN
         from stock_agent.ibkr.options_exec_ibkr import attach_ibkr_options
     except ImportError:
         pytest.skip("IbkrClient / IbkrOptions are not on this branch yet")
-    env = {"BROKER": "ibkr", "IBKR_ACCOUNT": account, "IBKR_ALLOW_LIVE": "true", "IBKR_CLIENT_ID": "17"}
+    env = {"BROKER": "ibkr", "IBKR_ACCOUNT": account, "IBKR_ALLOW_LIVE": "false", "IBKR_CLIENT_ID": "17",
+           "IBKR_PORT": "4002"}
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     from stock_agent.config import Config
@@ -291,7 +302,7 @@ def test_closing_a_held_spread_is_never_gated_by_a_dark_family(world, gw, monkey
 
 # ------------------------------------------------------------ binding to account and epoch
 def test_attestation_for_another_account_is_pending(world, gw, monkeypatch):
-    b, alerts = make(world, gw, monkeypatch, level=3, attest_account="U0000002")
+    b, alerts = make(world, gw, monkeypatch, level=3, attest_account="DU0000002")
     assert run(_ok(b, DEBIT, 2)) == "pending"
     assert gw.orders == {} and alerts == []
 

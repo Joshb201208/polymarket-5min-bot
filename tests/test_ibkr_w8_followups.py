@@ -489,7 +489,7 @@ def test_w9_after_restart_a_completed_row_without_order_id_holds_with_the_alert(
         from stock_agent.ibkr.orders_store import SqliteOrderStore
         from tests.test_ibkr_equity import make, skip_clock
         _, c0 = make()
-        c2 = client_mod.IbkrClient(ib=ib, settings=dataclasses.replace(c0.settings, expected_regime="cash",
+        c2 = client_mod.IbkrClient(ib=ib, settings=dataclasses.replace(c0.settings, expected_regime="margin_no_borrow",
                                                                        entry_stage=2),
                                    order_store=SqliteOrderStore(tmp_path / "orders.sqlite3"), fill_journal=fills,
                                    poll_s=0.01, clock=lambda: ib.now)

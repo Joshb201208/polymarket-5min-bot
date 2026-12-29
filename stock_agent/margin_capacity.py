@@ -21,6 +21,9 @@ class MarginRegime(StrEnum):
     CASH = "cash"
     REG_T = "reg_t"
     PORTFOLIO = "portfolio"
+    # Lead 29 Dec 2026: the live account's exact TradingType-S STKNOPT. A margin account
+    # that never borrows (MARGIN_ENABLED false, so the cash_funded path); PDT applies (not CASH).
+    MARGIN_NO_BORROW = "margin_no_borrow"
 
 
 class SettledCashSource(StrEnum):

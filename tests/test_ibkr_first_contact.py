@@ -25,8 +25,8 @@ EXP = date(2026, 12, 18)
 
 def _build(tmp_path, monkeypatch, cash=10_000.0):
     clock = SimClock.at_et(2026, 11, 24, 10, 0)
-    # bare ledger names (the Gateway prefix setting off): the form these probe tests model
-    gw = FakeGateway(clock, cash=cash, account=ACCT, behaviour=IbkrBehaviour(ledger_prefix=False))
+    # prefixed ledger names ($LEDGER-CashBalance ...): the real pinned stream's form (29 Dec probe)
+    gw = FakeGateway(clock, cash=cash, account=ACCT, behaviour=IbkrBehaviour(ledger_prefix=True))
     spy = gw.add_stock("SPY", primary="ARCA")
     gw.price(spy, 600.00, 600.02)
     xsp = gw.add_index("XSP")
@@ -322,7 +322,7 @@ def test_no_account_values_after_connect_is_a_timeout(world):
     assert _status(rep, "S4") == ["TIMEOUT"] and rep.exit_code() == 1
 
 
-LEDGER = ("CashBalance", "TotalCashBalance", "ExchangeRate")
+LEDGER = ("$LEDGER-CashBalance", "$LEDGER-TotalCashBalance", "$LEDGER-ExchangeRate")
 
 
 def test_absent_ledger_on_an_unfunded_account_is_not_checked_and_says_why(tmp_path, monkeypatch):
@@ -341,7 +341,7 @@ def test_absent_ledger_on_a_funded_account_is_a_real_gap(world):
 
 
 def test_absent_exchange_rate_on_a_usd_only_ledger_is_not_checked_not_a_gap(world):
-    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"ExchangeRate"}))
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"$LEDGER-ExchangeRate"}))
     assert next(r for r in rep.rows if r.refs == "SG-01A").status == "PASS"
     fx = next(r for r in rep.rows if r.refs == "I17 FX" and "ExchangeRate" in r.detail)
     assert fx.status == "NOT_CHECKED" and "single-currency" in fx.detail
@@ -351,9 +351,52 @@ def test_absent_exchange_rate_with_foreign_cash_is_a_real_gap(world):
     clock, gw = world
     gw.set_fx("SGD", 0.75)
     gw.cash["SGD"] = 1000.0
-    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"ExchangeRate"}))
+    rep, *_ = _run(world, wrap=lambda ib: _Wrap(ib, drop_tags={"$LEDGER-ExchangeRate"}))
     fx = next(r for r in rep.rows if r.refs == "I17 FX" and "ExchangeRate" in r.detail)
     assert fx.status == "FAIL" and "SGD" in fx.detail
+
+
+class _Val:
+    def __init__(self, account, tag, value, currency):
+        self.account, self.tag, self.value, self.currency = account, tag, value, currency
+
+
+def _real_ledger(account, label="PINNED"):
+    """The 29 Dec real pinned stream's per-currency ledger keys (USD and BASE)."""
+    keys = ("CashBalance", "TotalCashBalance", "ExchangeRate", "RealCurrency", "Currency")
+    return [_Val(account, f"$LEDGER-{k}", "1.00" if k == "ExchangeRate" else "10000", cur)
+            for k in keys for cur in ("USD", "BASE")]
+
+
+def _sg01a(values, summ):
+    rep = fc.Report()
+    fc._ledger(rep, values, summ, ACCT)
+    return {r.refs: r for r in rep.rows}
+
+
+MONEY = [_Val(ACCT, "NetLiquidation", "10000", "USD"), _Val(ACCT, "TotalCashValue", "10000", "USD")]
+
+
+def test_sg01a_reads_the_pinned_streams_exact_prefixed_cash_balance_key():
+    rows = _sg01a(MONEY + _real_ledger(ACCT), None)
+    assert rows["SG-01A"].status == "PASS" and "BASE, USD" in rows["SG-01A"].detail
+    assert rows["I17 FX"].status == "PASS"
+
+
+def test_sg01a_never_counts_bare_names_as_the_ledger():
+    bare = [_Val(ACCT, "CashBalance", "10000", "USD"), _Val(ACCT, "ExchangeRate", "1.00", "USD")]
+    assert _sg01a(MONEY + bare, []).get("SG-01A").status == "FAIL"
+
+
+def test_sg01a_never_accepts_all_labelled_summary_rows_as_the_pinned_accounts():
+    summ = MONEY + [_Val("All", v.tag, v.value, v.currency) for v in _real_ledger(ACCT)]
+    rows = _sg01a(MONEY, summ)
+    assert rows["SG-01A"].status == "FAIL" and "real gap" in rows["SG-01A"].detail
+
+
+def test_sg01a_never_takes_another_accounts_stream_rows():
+    rows = _sg01a(MONEY + _real_ledger("U0000002"), [])
+    assert rows["SG-01A"].status == "FAIL"
 
 
 def test_rows_stream_as_produced_and_a_killed_run_leaves_evidence(world):

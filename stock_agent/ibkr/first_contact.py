@@ -78,6 +78,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from stock_agent.ibkr.account_proof import LEDGER_PREFIX
+
 PASS, FAIL, STOP, MANUAL, SKIP = "PASS", "FAIL", "STOP", "MANUAL", "SKIP"
 TIMEOUT, NOT_CHECKED, NOTE = "TIMEOUT", "NOT_CHECKED", "NOTE"
 FAILING = frozenset({FAIL, TIMEOUT})
@@ -224,7 +226,7 @@ class Settings:
     probe_resubscribe: bool = False  # opt-in S5R (lead ruling B); off = 9ad3b2b behaviour
     resubscribe_timeout: float = 10.0
     clock_samples: int = 3           # S3 reqCurrentTime samples
-    clock_gap_s: float = 1.0         # pause between S3 samples
+    clock_gap_s: float = 1.1         # pause between S3 samples (the real Gateway drops a reqCurrentTime < ~1 s after the last)
 
     @classmethod
     def from_env(cls, *, client_id: int, tick_wait: float, step_timeout: float = 15.0,
@@ -416,8 +418,8 @@ async def _after_connect(run: _Runner, Contract: Any) -> None:
     except Exception as e:  # noqa: BLE001
         run.outcome("S5", "E-3", "accountSummary", e)
     if values:
-        _freshness(rep, values, summ)
-        _ledger(rep, values, summ)
+        _freshness(rep, values, summ, acct)
+        _ledger(rep, values, summ, acct)
     if s.probe_resubscribe:
         await _probe_resubscribe(run, acct)
 
@@ -630,6 +632,12 @@ async def _account_values(run: _Runner, acct: str, values: list[Any]) -> None:
         rep.add("S4", "FK-15", FAIL, f"map_account refused: {type(e).__name__}")  # never the message
 
 
+def _pinned(values: list[Any], acct: str) -> list[Any]:
+    """Only rows labelled with the pinned account. accountSummary labels its $LEDGER rows
+    "All" (29 Dec probe: 50 keys, each twice): never the pinned account's evidence."""
+    return [v for v in values if str(getattr(v, "account", "")) == acct]
+
+
 def _first(values: list[Any], tag: str) -> float | None:
     for v in values:
         if v.tag == tag and v.currency != "BASE":
@@ -639,9 +647,10 @@ def _first(values: list[Any], tag: str) -> float | None:
     return None
 
 
-def _freshness(rep: Report, values: list[Any], summ: list[Any] | None) -> None:
+def _freshness(rep: Report, values: list[Any], summ: list[Any] | None, acct: str) -> None:
     """The subscription's values are this connection's (the IB object is new per run);
     prove they are current by matching a fresh accountSummary request."""
+    values, summ = _pinned(values, acct), (None if summ is None else _pinned(summ, acct))
     if not summ:
         rep.add("S4", "E-3", NOT_CHECKED, "freshness: no accountSummary to compare the subscription with")
         return
@@ -654,11 +663,16 @@ def _freshness(rep: Report, values: list[Any], summ: list[Any] | None) -> None:
             f"freshness: subscription NetLiquidation matches a fresh accountSummary: {ok}")
 
 
-def _ledger(rep: Report, values: list[Any], summ: list[Any] | None) -> None:
-    """SG-01A CashBalance and I17 ExchangeRate, with the absent case classified."""
+def _ledger(rep: Report, values: list[Any], summ: list[Any] | None, acct: str) -> None:
+    """SG-01A CashBalance and I17 ExchangeRate, with the absent case classified. The real
+    pinned stream key is "$LEDGER-CashBalance" (per-currency prefix setting on; 29 Dec probe:
+    USD and BASE rows, no bare names); summary rows count only when labelled with the pinned
+    account (its $LEDGER rows come as "All")."""
+    values = _pinned(values, acct)
+    summ = None if summ is None else _pinned(summ, acct)
     views = [("subscription", values)] + ([("summary $LEDGER", summ)] if summ else [])
-    cb = {name: sorted({v.currency for v in vs if v.tag == "CashBalance"}) for name, vs in views}
-    fx = {name: sorted({v.currency for v in vs if v.tag == "ExchangeRate"}) for name, vs in views}
+    cb = {name: sorted({v.currency for v in vs if v.tag == LEDGER_PREFIX + "CashBalance"}) for name, vs in views}
+    fx = {name: sorted({v.currency for v in vs if v.tag == LEDGER_PREFIX + "ExchangeRate"}) for name, vs in views}
     where = "; ".join(f"{n}: {', '.join(c) or 'none'}" for n, c in cb.items())
     money = [_num(v.value) for _, vs in views for v in vs if v.tag in ("TotalCashValue", "NetLiquidation")]
     known = [m for m in money if m is not None]

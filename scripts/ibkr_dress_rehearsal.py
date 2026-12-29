@@ -447,8 +447,14 @@ async def clear_bootstrap(rep: Report, args: argparse.Namespace, c: Any, setting
              next="start the bot (it re-proves an empty account before arming writes), then approve-probe")
 
 
-async def _raw(ib: Any, name: str, timeout: float) -> list[Any]:
-    got = await asyncio.wait_for(getattr(ib, name)(), timeout=timeout)
+async def _raw(ib: Any, name: str, timeout: float, lock: Any = None) -> list[Any]:
+    """``lock``: the adapter's lock for a request ib_async keys by a constant ("positions",
+    "openOrders"), so this raw read never overlaps the adapter's own on one connection."""
+    if lock is not None:
+        async with lock:
+            got = await asyncio.wait_for(getattr(ib, name)(), timeout=timeout)
+    else:
+        got = await asyncio.wait_for(getattr(ib, name)(), timeout=timeout)
     if not isinstance(got, (list, tuple)):
         raise TypeError(f"{name} gave {type(got).__name__}, not a list: unknown, not empty")
     return list(got)
@@ -461,7 +467,7 @@ async def inventories(rep: Report, args: argparse.Namespace, c: Any, ib: Any, ac
     order (any client). Executions use the adapter's strict journal path."""
     t = args.timeout
     try:
-        raw = [p for p in await _raw(ib, "reqPositionsAsync", t)
+        raw = [p for p in await _raw(ib, "reqPositionsAsync", t, c._positions_lock)
                if getattr(p, "account", None) == account and float(p.position)]
         mine = await asyncio.wait_for(c.get_positions(), timeout=t)
         same = sorted(int(p.contract.conId) for p in raw) == sorted(int(p.con_id or 0) for p in mine) \
@@ -475,7 +481,7 @@ async def inventories(rep: Report, args: argparse.Namespace, c: Any, ib: Any, ac
     except Exception as e:  # noqa: BLE001
         rep.line("positions", False, error=f"{type(e).__name__}: {e}"[:300])
     try:
-        raw = [x for x in await _raw(ib, "reqAllOpenOrdersAsync", t)
+        raw = [x for x in await _raw(ib, "reqAllOpenOrdersAsync", t, c._open_lock)
                if getattr(x.order, "account", "") in ("", account)]
         mine = await asyncio.wait_for(c.list_orders("open"), timeout=t)
         flat = not raw and not mine if args.expect_flat else True

@@ -39,6 +39,14 @@ def snap(at=None, *, equity=D(10000), settled=D(10000), gross=D(0), held=None, w
                       tuple(working), tuple(unknown), tuple(gaps))
 
 
+def pdt_ok(day, trades=0, exposure=0):
+    """Lead PDT rulings: passing live PDT inputs for ``day`` (a synthetic owner waiver
+    reconfirmed at 09:00 New York that day, so every earlier session of the window is covered)."""
+    from stock_agent.ibkr.pdt_gate import PdtInputs
+    from stock_agent.ibkr.pdt_waiver import Waiver
+    return PdtInputs(trades, exposure, Waiver(_t(day, 8, 0), _t(day, 9, 0), "ab" * 32))
+
+
 def order(ref, cost, *, symbol="AAA", at=None, day=DAY1, buy=True, qty=D(10)):
     at = at or _t(day, 10, 0, 10)
     return FenceOrder(ref=ref, stage=2, buy=buy, sec_type="STK", currency="USD", qty=qty, cost=D(cost), ny_day=day,
@@ -588,6 +596,15 @@ class SnapClient:
     async def _check_clock(self):
         return _t(DAY1, 10, 0, 1)
 
+    clock_proof = (1, 1, 0)        # positive clock evidence from the check (Risk R5)
+    proof_now = (1, 1, 0)          # the client's current clock state
+
+    async def _check_clock_proven(self):
+        return _t(DAY1, 10, 0, 1), self.clock_proof
+
+    def _clock_proof_ok(self, proof):
+        return proof is not None and proof == self.proof_now
+
     async def _positions(self):
         return self._p
 
@@ -605,6 +622,68 @@ def _stk(sym, con):
 def _trade(sym, ref, status, debit):
     return N(contract=_stk(sym, 9), order=N(orderRef=ref, action="BUY"), orderStatus=N(status=status), log=[],
              debit=debit)
+
+
+def test_snapshot_without_clock_proof_is_a_gap():
+    c = SnapClient()
+    c.clock_proof = None                         # ambiguous socket / skew / no verdict
+    s = asyncio.run(r.snapshot(c))
+    assert "the gateway clock is not proven for this snapshot" in s.gaps
+
+
+def test_snapshot_clock_proof_lapsing_during_its_reads_is_a_gap():
+    c = SnapClient()
+    real = c._refresh_open
+
+    async def lapse():
+        c.proof_now = (1, 1, 1)                  # a clock fault lands during the last await
+        return await real()
+    c._refresh_open = lapse
+    s = asyncio.run(r.snapshot(c))
+    assert "the gateway clock is not proven for this snapshot" in s.gaps
+
+
+def _trip_spy(c, *, durable):
+    calls = {"trip": 0, "cancel": 0, "latch": 0}
+
+    def trip(**kw):
+        calls["trip"] += 1
+        return {"tripped": True, "new_trip": True}
+
+    def latch(day):
+        calls["latch"] += 1
+        return {"session": day.isoformat(), "tripped_at": "2027-01-04T15:00:00+00:00" if durable else None}
+
+    async def cancel(reason):
+        calls["cancel"] += 1
+    c.orders.s2_send_trip, c.orders.s2_latch, c.cancel_working_entries = trip, latch, cancel
+    return calls
+
+
+def test_unproven_snapshot_makes_no_new_trip_and_no_cancel():
+    """Risk R12: an unproven snapshot never measures the latch on its dated NLV."""
+    c = SnapClient()
+    c.clock_proof = None
+    calls = _trip_spy(c, durable=False)
+    s = asyncio.run(r.snapshot(c))
+    assert "the gateway clock is not proven for this snapshot" in s.gaps
+    assert calls["trip"] == 0 and calls["cancel"] == 0
+
+
+def test_unproven_snapshot_still_retries_an_already_durable_trips_cancel():
+    """Risk R12: a trip already durable for that day keeps retrying its cancel (no write)."""
+    c = SnapClient()
+    c.clock_proof = None
+    calls = _trip_spy(c, durable=True)
+    asyncio.run(r.snapshot(c))
+    assert calls["trip"] == 0 and calls["latch"] == 1 and calls["cancel"] == 1
+
+
+def test_proven_snapshot_still_measures_the_send_time_trip():
+    c = SnapClient()
+    calls = _trip_spy(c, durable=False)
+    asyncio.run(r.snapshot(c))
+    assert calls["trip"] == 1 and calls["cancel"] == 1
 
 
 def test_snapshot_reads_marks_working_and_unknown():

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -50,6 +51,20 @@ REQUIRED_USD = (
 )
 REQUIRED_SCALAR = ("Cushion",)
 TRADING_TYPES = {"cash": "cash", "regt": "regt", "regtmargin": "regt", "portfoliomargin": "portfolio"}
+# Lead ruling 29 Dec 2026 (Risk rule 1, Security item 2): the live account's measured
+# TradingType-S "STKNOPT" pins the live regime "margin_no_borrow". Exact stripped,
+# case-sensitive wire string only: no folded or punctuation-stripped alias. IBKR documents
+# TradingType only as an internal trading-permission identifier, so it is pinned, not read.
+MARGIN_NO_BORROW = "margin_no_borrow"
+EXACT_TRADING_TYPES = {"STKNOPT": MARGIN_NO_BORROW}
+
+
+def regime_of(raw: object) -> str | None:
+    """The regime a broker TradingType-S value names (None: unknown)."""
+    text = str(raw).strip()
+    if text in EXACT_TRADING_TYPES:
+        return EXACT_TRADING_TYPES[text]
+    return TRADING_TYPES.get("".join(ch for ch in text.lower() if ch.isalnum()))
 
 
 @dataclass
@@ -60,6 +75,12 @@ class Capture:
     conflict: bool = False
     ended: bool = False
     done: asyncio.Future | None = None
+    # Risk 29 Dec 2026 (spend proof): a row on THIS request id for another account or a
+    # non-empty model. Discarded either way; a request-scoped Multi read is then refused.
+    foreign: bool = False
+    # Risk S3a (29 Dec 2026): the callback family bound at open ("summary" or "multi"). A
+    # row or End of the other family on this request id is not this capture's.
+    family: str = "summary"
 
     def add(self, row: Row) -> None:
         key = (row.tag, row.currency)
@@ -87,10 +108,11 @@ class RequestRows:
         if self._hooked is wrapper:
             return
         self._hooked = wrapper
-        for row_name, end_name, multi in (("accountSummary", "accountSummaryEnd", False),):
+        for row_name, end_name, multi in (("accountSummary", "accountSummaryEnd", False),
+                                          ("accountUpdateMulti", "accountUpdateMultiEnd", True)):
             orig_row, orig_end = getattr(wrapper, row_name, None), getattr(wrapper, end_name, None)
             setattr(wrapper, row_name, self._row_hook(orig_row, multi))
-            setattr(wrapper, end_name, self._end_hook(orig_end))
+            setattr(wrapper, end_name, self._end_hook(orig_end, multi))
 
     def _row_hook(self, orig: Any, multi: bool):
         def hook(req_id: int, *args: Any) -> None:
@@ -99,6 +121,8 @@ class RequestRows:
             else:
                 (account, tag, value, currency), model = args, ""
             cap = self.active.get(req_id)
+            if cap is not None and cap.family != ("multi" if multi else "summary"):
+                cap = None                   # another callback family on this id: not ours
             if cap is None or cap.ended:
                 self.discarded += 1
                 if cap is None and orig is not None:
@@ -106,21 +130,25 @@ class RequestRows:
                 return
             if account != self._account() or model:
                 self.discarded += 1
+                if multi:
+                    cap.foreign = True
                 return
             cap.add(Row(account, tag, value, currency, model))
         return hook
 
-    def _end_hook(self, orig: Any):
+    def _end_hook(self, orig: Any, multi: bool = False):
         def hook(req_id: int) -> None:
             cap = self.active.get(req_id)
-            if cap is not None:
-                cap.end()
+            if cap is not None and cap.family == ("multi" if multi else "summary"):
+                cap.end()                    # only this capture's own family ends it
             if orig is not None:
                 orig(req_id)
         return hook
 
-    def open(self, req_id: int, generation: int) -> Capture:
-        cap = Capture(req_id, generation, done=asyncio.get_running_loop().create_future())
+    def open(self, req_id: int, generation: int, family: str = "summary") -> Capture:
+        if family not in ("summary", "multi"):
+            raise ValueError(f"unknown capture family {family!r}")
+        cap = Capture(req_id, generation, done=asyncio.get_running_loop().create_future(), family=family)
         self.active[req_id] = cap
         return cap
 
@@ -141,6 +169,15 @@ STREAM_ONLY = frozenset({"AccountReady", "TradingType-S"})   # no summary tag ca
 
 
 HEARTBEAT_S = 240.0          # updateAccountTime cadence observed live: 180 s (C4.1 S16)
+# Rule 4 (lead ruling, amended 29 Dec 2026). updateAccountTime is "HH:MM" in the Gateway
+# process timezone (the server's Gateway runs with TZ=America/New_York; hb_probe: 04:34 at
+# ~09:34 UTC). The real gateway answers connect with a minute up to a cadence old, and a
+# reqAccountSummary triggers a burst of OLDER minutes (04:34, then 03:19 x6 and 00:40 x4
+# within 0.5 s, then 04:37 at 16 s and +3 min every 180 s).
+BEAT_OLD_S = 240.0           # a beat's minute START at most this old against the proven clock
+BEAT_AHEAD_S = 60.0          # and at most this far ahead of it (exact seconds, no minute floor)
+BEAT_SLACK_MIN = 4           # relative guard: max(1, e - 4) <= d <= e + 4 (e: elapsed minutes)
+BEAT_GAP_S = 30.0            # monotonic seconds since the anchor / last accepted beat
 LEDGER_PREFIX = "$LEDGER-"
 CURRENCY_OK = frozenset({"USD", "BASE"})
 
@@ -157,6 +194,34 @@ class _Acct:
         self.ledger: dict[tuple[str, str], str] = {}   # initial batch $LEDGER- rows only
         self.foreign: set[str] = set()     # any currency outside {USD, BASE}, any time
         self.schedule: set[str] = set()    # initial batch bare SettledCashByDate currencies
+
+
+def beat_instant(stamp: str, proven: datetime, tz: Any) -> datetime | None:
+    """Rule 4 absolute plausibility: the UTC instant of the start of an "HH:MM" beat read in
+    the Gateway beat timezone ``tz`` (zoneinfo: real dates, DST and midnight) whose age
+    against ``proven`` (the proven clock, exact seconds) is within -BEAT_AHEAD_S ..
+    BEAT_OLD_S; None when no reading fits (or no timezone / clock). Both readings of a
+    fall-back hour are candidates; a wall time the spring-forward gap skips is none."""
+    m = _minute(stamp)
+    if m is None or tz is None or proven is None or proven.utcoffset() is None:
+        return None
+    try:
+        now = proven.astimezone(timezone.utc)
+        local = now.astimezone(tz)
+        best = None
+        for day in (local.date() - timedelta(days=1), local.date(), local.date() + timedelta(days=1)):
+            for fold in (0, 1):
+                cand = datetime(day.year, day.month, day.day, m // 60, m % 60, tzinfo=tz, fold=fold)
+                utc = cand.astimezone(timezone.utc)
+                back = utc.astimezone(tz)                      # a real round trip through UTC
+                if (back.date(), back.hour, back.minute) != (day, m // 60, m % 60):
+                    continue                                   # a time the DST gap skips
+                age = (now - utc).total_seconds()
+                if -BEAT_AHEAD_S <= age <= BEAT_OLD_S and (best is None or abs(age) < abs(best[0])):
+                    best = (age, utc)
+        return None if best is None else best[1]
+    except Exception:  # noqa: BLE001 - unreadable = implausible
+        return None
 
 
 def _minute(stamp: str) -> int | None:
@@ -188,8 +253,19 @@ class StreamProof:
     reset(): a new socket connection or an upstream loss/restore (1100/1101/1102).
     """
 
-    def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any):
+    def __init__(self, account: Any, mono: Any, ttl_s: float, revoke: Any, *,
+                 proven_now: Any = None, beat_tz: Any = None):
         self._account, self._mono, self.ttl_s, self._revoke = account, mono, ttl_s, revoke
+        # rule 4: the proven clock (an aware datetime only while this transport's clock proof
+        # holds with no clock block, else None) and the Gateway beat timezone; either
+        # missing = no beat ever counts (entries off)
+        self._proven_now = proven_now if proven_now is not None else (lambda: None)
+        self._beat_tz = beat_tz
+        # rule 4 R13: strict high-water mark, the UTC minute start of the newest beat ever
+        # credited or anchored, for the life of this object (survives reset and new sockets);
+        # a beat at or below it never credits or anchors. Not categorical replay immunity: a
+        # plausibly NEWER cached value is indistinguishable from a tick on HH:MM alone.
+        self._beat_hwm: datetime | None = None
         self.on_recover: Any = None     # AccountReady true after a loss on this connection
         self.on_stamp: Any = None       # each counted download end / advancing beat, at receipt
         self._hooked: Any = None
@@ -198,13 +274,23 @@ class StreamProof:
         self.incarnation = 0
         self.reset()
 
-    def reset(self) -> None:
-        """Nothing from before counts (new socket, or IBKR upstream lost/restored)."""
+    def reset(self, new_socket: bool = True) -> None:
+        """Nothing from before counts (new socket, or IBKR upstream lost/restored). Rule 4:
+        only a new socket (session.on_connecting, before each connectAsync) grants the one
+        arrival-only beat credit; an upstream reset on the same socket does not."""
         self.incarnation += 1
+        if new_socket or not hasattr(self, "_beat_credit"):
+            self._beat_credit = bool(new_socket)
+        if new_socket or not hasattr(self, "_beat_held_at"):
+            # R16: monotonic arrival of this socket's first plausible beat that the high-water
+            # mark rejected (its arrival credit then waits); kept across same-socket resets
+            self._beat_held_at: float | None = None
+        self._beat_pending: tuple[str, float] | None = None   # first beat awaiting the clock proof
         self._accts: dict[str, _Acct] = {}
         self.account_times: list[str] = []   # updateAccountTime payloads (instrumented)
-        self._beat_minute: int | None = None
-        self._beat_at: float | None = None
+        self._beat_ref: datetime | None = None    # anchor / last accepted beat instant
+        self._beat_ref_at: float | None = None    # its receipt (monotonic)
+        self._beat_at: float | None = None        # last COUNTED beat receipt (liveness)
 
     def _pinned(self) -> _Acct:
         return self._accts.get(self._account() or "") or _Acct()
@@ -245,15 +331,98 @@ class StreamProof:
         wrapper.updateAccountValue, wrapper.accountDownloadEnd, wrapper.updateAccountTime = value, end, stamp
 
     def on_time(self, timestamp: str) -> None:
-        """The raw heartbeat (ib_async's own handler only stores it). Counts only when its
-        minute moved forward (by at most an hour, across midnight too)."""
+        """The raw heartbeat (ib_async's own handler only stores it). Rule 4 (lead ruling,
+        amended 29 Dec 2026):
+        1. every credit and every anchor needs absolute plausibility (beat_instant) against
+           the proven clock; no proof, a clock block, or no timezone = nothing counts;
+        2. the first beat after a new socket is PROVISIONAL: kept with its arrival time and
+           judged once this transport's clock proof exists, as of its arrival (proven time
+           minus monotonic elapsed). Plausible: the socket's one arrival credit (liveness
+           from its arrival) and the anchor. Not plausible / never proven: no credit, no anchor;
+        3. a later beat counts only when plausible, BEAT_GAP_S or more after the reference
+           (one burst can never promote twice), and its advance d (minutes between the two
+           beat instants) fits max(1, e - 4) <= d <= e + 4 (e: monotonic minutes since);
+        4. a plausible beat re-anchors (never a credit) only when liveness is already lost
+           (no counted beat within HEARTBEAT_S) or when d exceeds that window; implausible
+           beats are ignored outright and never become the anchor;
+        5. (R13) a beat whose UTC minute is not newer than the high-water mark (the newest
+           beat ever credited or anchored, kept across resets and sockets) never credits and
+           never anchors;
+        6. (R16) after the socket's first plausible, high-water-rejected beat, a candidate for
+           the waiting arrival credit arriving less than BEAT_GAP_S after that receipt is
+           ignored: it neither consumes the credit nor moves that receipt."""
         self.account_times = (self.account_times + [str(timestamp)])[-10:]
-        m = _minute(timestamp)
-        if m is None:
+        if _minute(timestamp) is None:
             return
-        if self._beat_minute is None or 0 < (m - self._beat_minute) % 1440 <= 60:
-            self._beat_minute, self._beat_at = m, self._mono()
+        now = self._mono()
+        if self._beat_ref is None and self._beat_credit:
+            if self._held(now):
+                return                                       # R16: inside the gap, credit kept
+            if self._beat_pending is None:
+                self._beat_pending = (str(timestamp), now)
+                self.clock_proven()
+            return                                           # later beats wait for the anchor
+        proven = self._proven_now()
+        at = beat_instant(timestamp, proven, self._beat_tz) if proven is not None else None
+        if at is None or (self._beat_hwm is not None and at <= self._beat_hwm):
+            return                                           # implausible / unproven / not newer
+        live = self._beat_at is not None and 0 <= now - self._beat_at <= HEARTBEAT_S
+        if self._beat_ref is None or self._beat_ref_at is None:
+            if not live:
+                self._beat_ref, self._beat_ref_at = at, now  # anchor only (no credit left)
+                self._beat_hwm = at
+            return
+        gap = now - self._beat_ref_at
+        if gap < BEAT_GAP_S:
+            return
+        e, d = gap / 60.0, (at - self._beat_ref).total_seconds() / 60.0
+        if max(1.0, e - BEAT_SLACK_MIN) <= d <= e + BEAT_SLACK_MIN:
+            self._beat_ref, self._beat_ref_at, self._beat_at = at, now, now
+            self._beat_hwm = at
             self._stamped()
+        elif d > e + BEAT_SLACK_MIN or not live:
+            self._beat_ref, self._beat_ref_at = at, now      # re-anchor, never a credit
+            self._beat_hwm = at
+
+    def clock_proven(self) -> None:
+        """Judge the provisional first beat once the proven clock exists (called on arrival
+        and by the owner after each clock proof). Its credit is consumed, except when the beat
+        is plausible but not newer than the high-water mark (R13): then the credit waits."""
+        if self._beat_pending is None or not self._beat_credit:
+            return
+        stamp, arrived = self._beat_pending
+        if self._held(arrived):
+            self._beat_pending = None                        # R16: ignored, credit kept
+            return
+        proven = self._proven_now()
+        if proven is None:
+            return                                           # still provisional
+        self._beat_pending, self._beat_credit = None, False
+        try:
+            at_arrival = proven - timedelta(seconds=max(0.0, self._mono() - arrived))
+        except Exception:  # noqa: BLE001 - unreadable = no credit
+            return
+        at = beat_instant(stamp, at_arrival, self._beat_tz)
+        if at is None:
+            return                                           # stale first beat: no credit, no anchor
+        if self._beat_hwm is not None and at <= self._beat_hwm:
+            # R13: a cached minute already credited/anchored (e.g. the connect batch after a
+            # reconnect): no credit, no anchor; the socket's one arrival credit waits for the
+            # next beat that is plausible AND newer (the next genuine tick, <= one cadence)
+            # arriving BEAT_GAP_S or more after this receipt (R16: a burst never jumps the gap)
+            self._beat_credit = True
+            if self._beat_held_at is None:
+                self._beat_held_at = arrived
+            return
+        self._beat_ref, self._beat_ref_at, self._beat_at = at, arrived, arrived
+        self._beat_hwm = at
+        self._stamped()
+
+    def _held(self, arrived: float) -> bool:
+        """R16: a waiting arrival credit is not claimable by a receipt less than BEAT_GAP_S
+        after the socket's first plausible, high-water-rejected beat (or before it)."""
+        held = self._beat_held_at
+        return held is not None and arrived - held < BEAT_GAP_S
 
     def _stamped(self) -> None:
         """A freshness stamp arrived: the owner judges it at receipt (a deadline that passed
@@ -294,7 +463,7 @@ class StreamProof:
                 if pinned:
                     self._revoke(f"AccountReady {str(val).strip() or 'empty'}")
         elif tag == "TradingType-S":
-            regime = TRADING_TYPES.get("".join(ch for ch in str(val).lower() if ch.isalnum()))
+            regime = regime_of(val)
             if regime is None or (a.regime is not None and regime != a.regime):
                 a.regime_conflict = True
                 if pinned or not self._account():

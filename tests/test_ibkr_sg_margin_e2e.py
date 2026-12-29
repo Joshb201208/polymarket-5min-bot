@@ -119,6 +119,7 @@ def test_flat_singapore_account_admits_small_entries_and_refuses_oversize(world,
     # nor the derived figure is the limit.
     now = world.clock.now()
     assert cap.project(now, borrowing=margin_enabled, flat=True) is not None   # usable, "0" is not 1970
+    # lead 29 Dec 2026 (B): RiskManager only; the live client was built and used with MARGIN_ENABLED false
     monkeypatch.setattr(Config, "MARGIN_ENABLED", margin_enabled, raising=False)
     risk = RiskManager(Config)
     stock, debit = _intents(now)

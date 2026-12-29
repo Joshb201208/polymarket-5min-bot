@@ -191,6 +191,28 @@ class FillJournal:
         return [{"exec_id": r[0], "perm_id": int(r[3] or 0), "shares": float(r[4]), "commission": r[5],
                  "currency": r[6]} for r in sorted(newest.values())]
 
+    def pdt_evidence_gaps(self, account: str, *, since: datetime) -> list[tuple[str, str]]:
+        """Risk V1 (29 Dec 2026), for the PDT gate and the coverage cut only (activities()
+        is unchanged): an UNFILTERED scan of the effective journal (the newest correction of
+        each execution, so a later enrichment or correction recovers). Returns (exec_time
+        ISO, why) for every effective row executed at or after ``since`` that is not pinned
+        evidence: an unresolved zero order identity (permId 0) or an account that is blank
+        or not exactly ``account``."""
+        rows = self._db.execute("SELECT correction_key, rank, perm_id, account, exec_time FROM execs").fetchall()
+        newest: dict[str, tuple] = {}
+        for r in rows:
+            if r[0] not in newest or r[1] > newest[r[0]][1]:
+                newest[r[0]] = r
+        out = []
+        for _k, _rank, perm, acct, at in sorted(newest.values(), key=lambda r: (r[4], r[0])):
+            if datetime.fromisoformat(at) < _aware(since):
+                continue
+            if not int(perm or 0):
+                out.append((at, "an execution without its order identity (permId 0)"))
+            elif not account or (acct or "") != account:
+                out.append((at, "an execution without exactly the pinned account"))
+        return out
+
     def activities(self, *, after: datetime | None = None, order_id: str | None = None) -> list[dict]:
         q = "SELECT * FROM execs"
         args: list[Any] = []
