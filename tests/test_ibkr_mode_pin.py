@@ -1173,3 +1173,440 @@ def test_each_stamp_is_judged_at_receipt_with_no_tick_between(tmp_path, monkeypa
         assert _latched_durably(c) and "proof went stale" in c._all_writes_latch
         await c.aclose()
     run(go())
+
+
+# --- Risk ruling (30 Dec): immediate deduplicated CRITICAL page at 240 s regime lapse ---
+
+async def _lapse_client(root, monkeypatch):
+    root.mkdir(parents=True, exist_ok=True)
+    ib, c, _seen, saved = await _window_client(root, monkeypatch)
+    base = float(c.session._mono())
+    c.offset = 0.0
+    c.session._mono = lambda: base + c.offset
+    for acct in c.stream._accts.values():
+        if getattr(acct, "download_at", None) is not None:
+            acct.download_at = base
+    c.stream._beat_at = base
+    c._regime_proven_at = base
+    await c._refresh_open()
+    await c._positions()
+    c._live_regime_tick()
+    pages = []
+    c.session.alert = lambda level, title, body, key: pages.append((level, title, body, key))
+    saved = {k: dataclasses.replace(v) if dataclasses.is_dataclass(v) else v for k, v in c.stream._accts.items()}
+    return ib, c, pages, saved
+
+
+def _with_exposure(ib, c, qty=10.0):
+    from stock_agent.ibkr.ib_types import Position
+    from tests.test_ibkr_equity import stock
+
+    row = Position(LIVE, stock("SPYX", 1340), float(qty), 52.34)
+    ib.positions = [row]
+    c._last_positions = [row]
+    c._positions_cut = (c.session.connection_generation, float(c.session._mono()), c._sig, False)
+
+
+def _lapse_pages(pages):
+    out = [p for p in pages if p[3] == "ibkr:regime-lapse"]
+    for lvl, title, body, _key in out:
+        assert lvl == "critical"
+        assert LIVE not in title + body
+        assert "SPYX" not in title + body
+        assert not re.search(r"\d", title + body)
+    return out
+
+
+def test_regime_lapse_key_reuses_durable_incident_page_plumbing(tmp_path):
+    from datetime import datetime, timezone
+    from stock_agent.alerts import AlertService
+    from stock_agent.ibkr.client import IbkrClient
+    from stock_agent.probe_policy import HOLD_PAGE_KEYS, is_incident_page_key
+
+    assert IbkrClient.LIVE_REGIME_LAPSE_KEY == "regime-lapse"
+    assert "regime-lapse" in HOLD_PAGE_KEYS and is_incident_page_key("ibkr:regime-lapse")
+    d = tmp_path / "inc"
+    d.mkdir(mode=0o700)
+    svc = AlertService(
+        outbox_path=d / "alert_outbox.json",
+        clock=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc),
+    )
+    svc.claim_incident_owner()
+    body = f"{IbkrClient.LIVE_REGIME_LAPSED_TEXT}. {IbkrClient.LIVE_REGIME_LAPSE_BODY}"
+    assert svc.alert("critical", IbkrClient.LIVE_REGIME_LAPSE_TITLE, body, key="ibkr:regime-lapse")
+    assert svc.alert("critical", IbkrClient.LIVE_REGIME_LAPSE_TITLE, body, key="ibkr:regime-lapse")
+    assert svc.outbox == [] and [it.event.key for it in svc.incidents.items] == [
+        "ibkr:regime-lapse",
+        "ibkr:regime-lapse",
+    ]
+
+
+def test_regime_lapse_fires_once_at_first_240s_lapse_with_exposure_and_unproven_refusal(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path / "lapsed", monkeypatch)
+        _with_exposure(ib, c)
+        c.offset = 240.0                                       # exact 240 s bound: still fresh
+        c._live_regime_tick()
+        c.session.require_write("cancel", risk_reducing=True)
+        assert pages == []
+        c.offset = 240.1                                       # first lapse past 240 s
+        c._live_regime_tick()
+        got = _lapse_pages(pages)
+        assert len(got) == 1 and _no_hold_row(c)
+        assert got[0][1] == c.LIVE_REGIME_LAPSE_TITLE
+        assert got[0][2] == f"{c.LIVE_REGIME_LAPSED_TEXT}. {c.LIVE_REGIME_LAPSE_BODY}"
+        await c.aclose()
+
+        ib2, c2, pages2, _saved2 = await _lapse_client(tmp_path / "unproven", monkeypatch)
+        _with_exposure(ib2, c2)
+        c2.offset = 10.0
+        _never_proven(c2)
+        _connect_attempt(c2)
+        c2._live_regime_tick()                                 # unproven, no write refused yet: quiet
+        assert pages2 == []
+        with pytest.raises(BrokerError, match="not yet proven on this connection"):
+            c2.session.require_write("cancel", risk_reducing=True)
+        got2 = _lapse_pages(pages2)
+        assert len(got2) == 1 and _no_hold_row(c2)
+        assert got2[0][2] == f"{c2.LIVE_REGIME_UNPROVEN_TEXT}. {c2.LIVE_REGIME_LAPSE_BODY}"
+        await c2.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize(
+    "unknown_kind",
+    [
+        "order_state_unknown",
+        "disconnected_bump",
+        "positions_none",
+        "pos_unknown_mark",
+        "bracket_block",
+        "bracket_confirming",
+        "open_intent",
+    ],
+)
+def test_regime_lapse_fires_when_inventory_or_protection_is_unknown(
+    tmp_path, monkeypatch, s2, unknown_kind
+):
+    from decimal import Decimal
+
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        assert ib.positions == [] and not c._regime_lapse_exposure_or_unknown()
+        if unknown_kind == "order_state_unknown":
+            c.order_state_unknown_reason = lambda: "IBKR order state unknown: reconciling"
+        elif unknown_kind == "disconnected_bump":
+            c.session._bump("synthetic socket loss")
+        elif unknown_kind == "positions_none":
+            c._last_positions = None
+        elif unknown_kind == "pos_unknown_mark":
+            c._pos_unknown = 1
+        elif unknown_kind == "bracket_block":
+            c.session.entry_blocks["bracket_unprotected"] = "stop coverage unverified"
+        elif unknown_kind == "bracket_confirming":
+            c._bracket_confirming["sa-b-1"] = 1
+        elif unknown_kind == "open_intent":
+            c.orders.reserve_intent("sa-i-1", Decimal("50"), Decimal("0"), at=c.now())
+        assert c._regime_lapse_exposure_or_unknown() is True
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_does_not_fire_when_flat_and_known(tmp_path, monkeypatch, s2):
+    async def go():
+        _ib, c, pages, _saved = await _lapse_client(tmp_path / "lapsed", monkeypatch)
+        assert not c._regime_lapse_exposure_or_unknown()
+        c.offset = 180.0
+        await c._refresh_open()
+        await c._positions()
+        for off in (241.0, 300.0, 419.0):
+            if off == 419.0:
+                c.offset = 360.0
+                await c._refresh_open()
+                await c._positions()
+            c.offset = off
+            assert not c._regime_lapse_exposure_or_unknown()
+            c._live_regime_tick()
+            with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+                c.session.require_write("cancel", risk_reducing=True)
+            with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+                c.session.require_write("submit")
+        assert _lapse_pages(pages) == [] and _no_hold_row(c)
+        await c.aclose()
+
+        _ib2, c2, pages2, _saved2 = await _lapse_client(tmp_path / "unproven", monkeypatch)
+        _never_proven(c2)
+        _connect_attempt(c2)
+        assert not c2._regime_lapse_exposure_or_unknown()
+        with pytest.raises(BrokerError, match="not yet proven on this connection"):
+            c2.session.require_write("cancel", risk_reducing=True)
+        assert _lapse_pages(pages2) == [] and _no_hold_row(c2)
+        await c2.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("which", ["positions_timeout", "positions_unsound", "open_orders_timeout"])
+def test_regime_lapse_pages_when_flat_snapshot_invalidated_by_failed_read(
+    tmp_path, monkeypatch, s2, which
+):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        c.offset = 180.0
+        await c._refresh_open()
+        await c._positions()
+        assert not c._regime_lapse_exposure_or_unknown()
+
+        c.offset = 200.0
+        if which == "positions_timeout":
+            async def bad_pos():
+                raise TimeoutError("positions timed out")
+            monkeypatch.setattr(ib, "reqPositionsAsync", bad_pos)
+            with pytest.raises(BrokerError):
+                await c._positions()
+            assert c._positions_cut is None and c._last_positions is None
+        elif which == "positions_unsound":
+            async def unsound_pos():
+                return [SimpleNamespace(account=LIVE, contract=None, position=float("nan"))]
+            monkeypatch.setattr(ib, "reqPositionsAsync", unsound_pos)
+            with pytest.raises(BrokerError):
+                await c._positions()
+            assert c._positions_cut is None and c._last_positions is None
+        else:
+            async def bad_open():
+                raise TimeoutError("open orders timed out")
+            monkeypatch.setattr(ib, "reqAllOpenOrdersAsync", bad_open)
+            with pytest.raises(BrokerError):
+                await c._refresh_open()
+            assert c._open_orders_cut is None
+
+        assert c._regime_lapse_exposure_or_unknown() is True
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_pages_when_event_arrives_after_flat_snapshot(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        c.offset = 180.0
+        await c._refresh_open()
+        await c._positions()
+        assert not c._regime_lapse_exposure_or_unknown()
+
+        c.offset = 190.0
+        ib.openOrderEvent.emit(SimpleNamespace())              # moves _sig after both cuts
+        assert c._regime_lapse_exposure_or_unknown() is True
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_pages_when_unmatched_known_conid_position_event_arrives_during_positions_read(
+    tmp_path, monkeypatch, s2
+):
+    from stock_agent.ibkr.ib_types import Position
+    from tests.test_ibkr_equity import stock
+
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        c.offset = 180.0
+
+        async def empty_pos_with_unmatched_event():
+            ib.positionEvent.emit(Position(LIVE, stock("SPYX", 1340), 5.0, 52.34))
+            return []
+
+        monkeypatch.setattr(ib, "reqPositionsAsync", empty_pos_with_unmatched_event)
+        got = await c._positions()
+        assert got == [] and c._pos_unknown == 0 and c._pos_epoch.get(1340, 0) == 1
+        assert c._positions_cut is None
+        assert await c._refresh_open() == []                   # empty all-open read takes post-event _sig
+        assert c._open_orders_cut is not None and c._open_orders_cut[2] == c._sig
+        assert c._regime_lapse_exposure_or_unknown() is True
+
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_pages_when_flat_snapshot_is_older_than_heartbeat_bound(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        _ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        c.offset = 240.0                                       # exact 240.0 s bound: flat cut still valid
+        assert not c._regime_lapse_exposure_or_unknown()
+        c.offset = 240.1                                       # flat cut from t=0 is now > 240 s old
+        assert c._regime_lapse_exposure_or_unknown() is True
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_dedupes_across_ticks_require_write_and_mid_episode_reconnect(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        _with_exposure(ib, c)
+        c.offset = 241.0
+        assert c.session.write_mode_reason(risk_reducing=True) is not None
+        assert pages == []                                     # side-effect-free inspection never pages
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1
+        for off in (241.5, 255.0, 310.0, 419.5):
+            c.offset = off
+            c._live_regime_tick()
+            for op, red in (("submit", False), ("modify_stop", True), ("cancel", True)):
+                with pytest.raises(BrokerError, match="older than|not yet proven"):
+                    c.session.require_write(op, risk_reducing=red)
+            if off == 310.0:
+                c.session._bump("mid-lapse reconnect")
+                _connect_attempt(c)                            # unproven reconnect does NOT re-arm
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_rearms_only_after_fresh_proof_recovery(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c, pages, saved = await _lapse_client(tmp_path, monkeypatch)
+        _with_exposure(ib, c)
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1
+
+        c.offset = 300.0
+        _prove(c, saved)                                       # fresh proof recovers state -> "ok"
+        c._live_regime_tick()
+        c.session.require_write("cancel", risk_reducing=True)
+        c.offset = 300.0 + 239.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1                   # still fresh: no second page yet
+
+        c.offset = 300.0 + 241.0                               # second lapse episode
+        c._live_regime_tick()
+        c._live_regime_tick()
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("modify_stop", risk_reducing=True)
+        assert len(_lapse_pages(pages)) == 2 and _no_hold_row(c)
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_keeps_420s_latch_boundary_and_existing_hold_page_unchanged(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+        _with_exposure(ib, c)
+        c.offset = 241.0
+        c._live_regime_tick()
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+
+        c.offset = c.LIVE_REGIME_STALE_LATCH_S                 # exact 420.0 s boundary: not yet expired
+        c._live_regime_tick()
+        assert _no_hold_row(c)
+        assert [p for p in pages if p[3] == "ibkr:all-writes-held"] == []
+        assert len(_lapse_pages(pages)) == 1
+
+        c.offset = c.LIVE_REGIME_STALE_LATCH_S + 0.1           # past 420 s: durable latch + existing page
+        c._live_regime_tick()
+        c._live_regime_tick()
+        assert _latched_durably(c) and "proof went stale" in c._all_writes_latch
+        held_pages = [p for p in pages if p[3] == "ibkr:all-writes-held"]
+        assert len(held_pages) == 1 and held_pages[0][1] == "IBKR: every write held"
+        assert "proof went stale" in held_pages[0][2]
+        assert len(_lapse_pages(pages)) == 1
+        await c.aclose()
+    run(go())
+
+
+def test_missed_3min_beat_refuses_and_pages_once_then_recovers_on_next_beat_and_late_burst(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        ib, c, pages, _saved = await _lapse_client(tmp_path, monkeypatch)
+
+        # (a) Late-burst start: downloadEnd proves at connect, first beat arrives >240 s but <420 s
+        await _reconnect_without_a_beat(ib, c)
+        _with_exposure(ib, c)
+        start = c.offset
+        t0 = ib.now
+        c.offset = start + 241.0
+        c._live_regime_tick()
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("modify_stop", risk_reducing=True)
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("cancel", risk_reducing=True)
+        assert len(_lapse_pages(pages)) == 1 and _no_hold_row(c)
+
+        c.offset = start + 300.0                               # late beat arrives at +300 s (< 420 s)
+        ib.now = t0 + timedelta(seconds=300.0)
+        ib.wrapper.updateAccountTime(ib.now.strftime("%H:%M"))
+        assert c._live_regime_veto(False) is None and _no_hold_row(c)
+        c.session.require_write("modify_stop", risk_reducing=True)
+        c.session.require_write("cancel", risk_reducing=True)
+
+        # (b) Steady-state missed 3-min beat (+480 s missed -> lapse at +541 s -> beat at +660 s)
+        c.offset = start + 541.0                               # 241 s after the +300 s beat
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("modify_stop", risk_reducing=True)
+        assert len(_lapse_pages(pages)) == 2 and _no_hold_row(c)
+
+        c.offset = start + 660.0                               # next 3-min beat (360 s < 420 s since +300 s)
+        ib.now = t0 + timedelta(seconds=660.0)
+        ib.wrapper.updateAccountTime(ib.now.strftime("%H:%M"))
+        assert c._live_regime_veto(False) is None and _no_hold_row(c)
+        c.session.require_write("modify_stop", risk_reducing=True)
+        assert len(_lapse_pages(pages)) == 2
+        await c.aclose()
+    run(go())
+
+
+def test_regime_lapse_swallows_alert_sender_exception_without_blocking_veto(
+    tmp_path, monkeypatch, s2
+):
+    async def go():
+        ib, c, _pages, saved = await _lapse_client(tmp_path, monkeypatch)
+        _with_exposure(ib, c)
+        calls = {"alert": 0, "say": 0}
+
+        def boom_alert(level, title, body, key):
+            calls["alert"] += 1
+            raise RuntimeError("pager transport down")
+
+        c.session.alert = boom_alert
+        c.offset = 241.0
+        c._live_regime_tick()                                  # never raises
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("cancel", risk_reducing=True)
+        assert calls["alert"] == 1 and _no_hold_row(c)
+
+        c.offset = 300.0
+        _prove(c, saved)
+        c._live_regime_tick()
+
+        def boom_say(*_a, **_kw):
+            calls["say"] += 1
+            raise RuntimeError("_say exploded")
+
+        monkeypatch.setattr(c.session, "_say", boom_say)
+        c.offset = 300.0 + 241.0
+        with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+            c.session.require_write("modify_stop", risk_reducing=True)
+        c._live_regime_tick()
+        assert calls["say"] == 1 and _no_hold_row(c)
+        await c.aclose()
+    run(go())

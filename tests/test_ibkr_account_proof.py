@@ -646,16 +646,21 @@ def test_rule4_a_same_burst_forward_pair_promotes_once():
 
 
 def test_rule4_a_stale_first_beat_gets_no_credit_no_anchor_then_ticks_recover():
+    """Risk 30 Dec 2026 (real Gateway A r6): a stale first beat is neither credit, anchor
+    nor high-water mark; it frees the slot and keeps the socket's one credit, and R16's
+    30 s floor starts at its receipt. The 16 s tick is inside that floor (ignored); the
+    196 s tick takes the waiting credit at its own receipt."""
     clk = _Clk((2026, 12, 29, 9, 36, 44))
     sp = _sp(clk)
     sp.on_time("00:40")                                       # hours old
-    assert sp._beat_at is None and sp._beat_ref is None
+    assert sp._beat_at is None and sp._beat_ref is None and sp._beat_hwm is None
+    assert sp._beat_credit and sp._beat_pending is None and sp._beat_held_at == 0.0
     clk.step(16.0)
-    sp.on_time("04:37")                                       # plausible: anchors, no credit
-    assert sp._beat_at is None and _hm(sp._beat_ref) == "04:37"
+    sp.on_time("04:37")                                       # inside the floor: ignored
+    assert sp._beat_at is None and sp._beat_ref is None and sp._beat_credit
     clk.step(180.0)
-    sp.on_time("04:40")                                       # the second genuine tick counts
-    assert sp._beat_at == 196.0
+    sp.on_time("04:40")                                       # the waiting credit
+    assert sp._beat_at == 196.0 and _hm(sp._beat_ref) == "04:40" and not sp._beat_credit
 
 
 def test_rule4_the_first_beat_is_credited_only_after_the_clock_proof():
@@ -929,5 +934,352 @@ def test_r14_the_beat_clock_extrapolates_and_refuses_a_wall_step():
         before = c.stream._beat_at
         ib.heartbeat(ib.now.strftime("%H:%M"))
         assert c.stream._beat_at == before                    # no time: no credit
+        await c.aclose()
+    run(go())
+
+
+# ------------------------------------------------------------------ Risk 30 Dec 2026: a stale first stamp keeps the credit
+
+
+def _fresh(wall=(2026, 12, 29, 20, 13, 5), ok=True):
+    """r6 phase: connect at 15:13:05 New York; the genuine ticks at hh:mm:30 (15:13, 15:16)."""
+    clk = _Clk(wall)
+    clk.ok = ok
+    return clk, _sp(clk)
+
+
+def _stale_only(sp):
+    assert sp._beat_at is None and sp._beat_ref is None and sp.heartbeat_age() is None
+
+
+@pytest.mark.parametrize("stale", ["15:09", "13:37"])       # (A) 245 s old connect stamp / (B) burst
+def test_fix_stale_first_then_genuine_on_a_fresh_socket_with_the_proof_present(stale):
+    clk, sp = _fresh()
+    sp.on_time(stale)
+    _stale_only(sp)
+    assert sp._beat_hwm is None and sp._beat_credit and sp._beat_held_at == 0.0
+    clk.step(25.0)
+    for _ in range(3):
+        sp.on_time("15:13")                                   # p = 25 s: inside the floor
+    _stale_only(sp)
+    assert sp._beat_credit and sp._beat_held_at == 0.0        # floor never moved
+    clk.step(180.0)
+    for _ in range(3):
+        sp.on_time("15:16")                                   # p + 180 = 205 s: the credit, once
+    assert sp._beat_at == 205.0 and _hm(sp._beat_ref) == "15:16" and not sp._beat_credit
+    assert sp.heartbeat_age() == 0.0
+
+
+def test_fix_stale_first_then_genuine_at_p_over_30_is_credited_at_its_own_receipt():
+    clk, sp = _fresh((2026, 12, 29, 20, 10, 35))              # 5 s after the 15:10 tick
+    sp.on_time("15:06")                                       # 275 s old: stale
+    _stale_only(sp)
+    clk.step(175.0)
+    for _ in range(3):
+        sp.on_time("15:13")                                   # p = 175 s
+    assert sp._beat_at == 175.0 and _hm(sp._beat_ref) == "15:13" and not sp._beat_credit
+
+
+def test_fix_stale_first_then_genuine_with_a_delayed_clock_proof():
+    clk, sp = _fresh(ok=False)
+    sp.on_time("15:09")                                       # provisional
+    assert sp._beat_pending is not None and sp._beat_credit
+    clk.step(3.0)
+    clk.ok = True
+    sp.clock_proven()                                         # judged as of its arrival: stale
+    _stale_only(sp)
+    assert sp._beat_pending is None and sp._beat_credit and sp._beat_held_at == 0.0
+    assert sp._beat_hwm is None
+    clk.step(202.0)
+    sp.on_time("15:16")
+    assert sp._beat_at == 205.0
+
+
+def test_fix_a_genuine_candidate_after_a_stale_one_waits_for_its_own_proof():
+    clk, sp = _fresh()
+    sp.on_time("15:09")                                       # stale, judged at once
+    clk.step(40.0)
+    clk.ok = False                                            # a clock block lands
+    sp.on_time("15:13")                                       # provisional, at its own receipt
+    _stale_only(sp)
+    assert sp._beat_pending == ("15:13", 40.0)
+    clk.step(5.0)
+    clk.ok = True
+    sp.clock_proven()
+    assert sp._beat_at == 40.0 and not sp._beat_credit        # as of its receipt, not the proof
+
+
+def test_fix_no_proof_or_no_callback_gives_no_credit():
+    clk, sp = _fresh(ok=False)
+    sp.on_time("15:09")
+    clk.step(40.0)
+    sp.on_time("15:13")                                       # the slot is held: ignored
+    clk.step(180.0)
+    sp.on_time("15:16")
+    _stale_only(sp)
+    assert sp._beat_hwm is None and sp._beat_credit
+    clk2, sp2 = _fresh()
+    sp2._proven_now = lambda: None                            # the owner never wired a clock
+    sp2.on_time("15:13")
+    clk2.step(180.0)
+    sp2.on_time("15:16")
+    _stale_only(sp2)
+
+
+@pytest.mark.parametrize("after_s, counts", [(29.0, False), (30.0, True)])
+def test_fix_the_floor_runs_from_the_stale_receipt(after_s, counts):
+    clk, sp = _fresh((2026, 12, 29, 20, 13, 20))
+    sp.on_time("15:09")                                       # 260 s old
+    clk.step(after_s)
+    sp.on_time("15:13")                                       # a plausibly newer minute
+    if counts:
+        assert sp._beat_at == after_s and not sp._beat_credit
+    else:
+        _stale_only(sp)
+        assert sp._beat_credit and sp._beat_held_at == 0.0
+
+
+def test_fix_stale_then_cached_newer_minute_in_one_burst_gets_no_credit():
+    clk, sp = _fresh()
+    sp.on_time("13:37")
+    clk.step(0.5)
+    for stamp in ["13:37"] * 5 + ["15:13"] * 3 + ["11:58"] * 4:   # one burst, a newer minute inside
+        sp.on_time(stamp)
+    _stale_only(sp)
+    assert sp._beat_hwm is None and sp._beat_credit and sp._beat_held_at == 0.0
+
+
+def test_fix_stale_first_then_genuine_on_a_reconnect_keeps_the_high_water_mark():
+    clk, sp = _fresh((2026, 12, 29, 20, 13, 35))
+    sp.on_time("15:13")                                       # socket A: credited
+    assert sp._beat_at == 0.0
+    hwm = sp._beat_hwm
+    clk.step(60.0)
+    sp.reset()                                                # socket B
+    sp.on_time("15:09")                                       # stale connect stamp
+    _stale_only(sp)
+    assert sp._beat_hwm == hwm and sp._beat_credit and sp._beat_held_at == 60.0
+    clk.step(35.0)
+    sp.on_time("15:13")                                       # the cached minute: HWM-rejected
+    _stale_only(sp)
+    assert sp._beat_credit and sp._beat_held_at == 60.0       # floor not moved
+    clk.step(85.0)
+    sp.on_time("15:16")                                       # newer, after the floor: credited
+    assert sp._beat_at == 180.0 and _hm(sp._beat_ref) == "15:16"
+
+
+def test_fix_stale_first_with_a_delayed_proof_on_a_reconnect():
+    clk, sp = _fresh((2026, 12, 29, 20, 13, 35))
+    sp.on_time("15:13")
+    clk.step(60.0)
+    sp.reset()
+    clk.ok = False
+    sp.on_time("15:09")
+    clk.step(2.0)
+    clk.ok = True
+    sp.clock_proven()
+    _stale_only(sp)
+    assert sp._beat_held_at == 60.0 and sp._beat_credit
+    clk.step(118.0)
+    sp.on_time("15:16")
+    assert sp._beat_at == 180.0
+
+
+def test_fix_no_second_credit_after_a_same_socket_reset():
+    clk, sp = _fresh()
+    sp.on_time("15:09")
+    clk.step(40.0)
+    sp.on_time("15:13")
+    assert sp._beat_at == 40.0 and not sp._beat_credit
+    clk.step(10.0)
+    sp.reset(new_socket=False)                                # 1100 on the same socket
+    sp.on_time("15:09")                                       # stale: never restores a credit
+    assert not sp._beat_credit
+    clk.step(40.0)
+    sp.on_time("15:14")                                       # newer: anchors only
+    assert sp._beat_at is None and _hm(sp._beat_ref) == "15:14"
+
+
+def test_fix_the_stale_floor_survives_a_same_socket_reset_but_not_a_new_socket():
+    clk, sp = _fresh()
+    sp.on_time("15:09")
+    clk.step(5.0)
+    sp.reset(new_socket=False)
+    clk.step(5.0)
+    sp.on_time("15:13")                                       # +10 s from the stale receipt
+    _stale_only(sp)
+    assert sp._beat_credit and sp._beat_held_at == 0.0
+    sp.reset()
+    assert sp._beat_held_at is None and sp._beat_credit
+
+
+def test_fix_a_stale_stamp_alone_never_proves_liveness():
+    from types import SimpleNamespace
+    clk, sp = _fresh()
+    w = SimpleNamespace(updateAccountValue=None, accountDownloadEnd=None, updateAccountTime=None)
+    sp.install(w)
+    w.updateAccountValue("AccountReady", "true", "", LIVE)
+    w.updateAccountValue("TradingType-S", "STKNOPT", "", LIVE)
+    w.accountDownloadEnd(LIVE)
+    for _ in range(3):
+        sp.on_time("15:09")
+        clk.step(60.0)
+        sp.on_time("13:37")
+        clk.step(60.0)
+    _stale_only(sp)
+    assert sp._beat_hwm is None and sp.reason() == "no account-time heartbeat in 240 s"
+    clk.step(30.0)
+    w.updateAccountTime("15:19")                              # genuine at 15:19:35: the credit
+    assert sp.reason() is None
+
+
+# ------------------------------------------------------------------ Risk YES on 6fc51a1: two more
+
+
+def _stop(cid="sa-stop-1", price=30.0):
+    return req(side="sell", qty=1, type="stop", stop_price=price, limit_price=None, time_in_force="gtc",
+               position_intent="sell_to_close", client_order_id=cid)
+
+
+def _minute(ib, back_s=0.0):
+    """MiniIB's "HH:MM" beat (UTC, make()'s gateway_beat_tz) of ib.now minus ``back_s``."""
+    return (ib.now - timedelta(seconds=back_s)).strftime("%H:%M")
+
+
+def _beat3(ib, stamp):
+    for _ in range(3):                                         # each tick delivered 3 times (real)
+        ib.heartbeat(stamp)
+
+
+LATER_BURST_B_S, LATER_BURST_TICK1_S, LATER_BURST_TICK2_S = 70.0, 90.0, 270.0
+
+
+def test_fix_later_burst_lapses_every_write_without_a_latch_then_recovers_before_420_s():
+    """Risk on 6fc51a1 (missing test 1). No connect beat; the first judged candidate is a
+    stale burst ``b`` = 70 s after download end (b > 30); a genuine tick 20 s later is inside
+    the 30 s floor and rejected; past 240 s the regime proof lapses: state "window", every
+    write refused (BUY, exit, stop, replace, own cancel), no durable latch; the next tick
+    (270 s) takes the kept credit and writes recover before 420 s. Nothing reached the fake
+    during the lapse and the resting native GTC stop is untouched throughout.
+    Alert hook (for the lapse-alert assertions, added when the branches are combined):
+    ``alerts`` collects every session alert (level, title, body, key); ``marks`` holds its
+    length at each phase ("lapse_start", "lapse_end")."""
+    async def go():
+        ib, c = make()
+        ib.heartbeat_ts = ""                                   # no connect beat at all
+        own_lot(c, ib, 2)
+        alerts: list[tuple] = []
+        c.session.alert = lambda *a: alerts.append(a)
+        marks: dict[str, int] = {}
+        assert await c.connect()
+        skip = _skip(c, ib)
+        await c.get_account()                                  # this connection's clock proof
+        st = c.stream
+        assert st._beat_at is None and st._beat_credit and c._live_regime_state() == ("ok", None)
+        placed_stop = await c.submit_order(_stop())            # the resting native protective stop
+        resting = ib._trades[-1]
+        assert resting.order.orderType == "STP" and resting.order.tif == "GTC"
+
+        def untouched():
+            assert resting.orderStatus.status == "PreSubmitted" and resting.order.auxPrice == 30.0
+            assert resting.order.orderId not in ib.cancelled
+
+        placed = len(ib.placed)
+        untouched()
+        skip[0] = LATER_BURST_B_S                              # b > 30 s after download end
+        for stamp in (_minute(ib, 93 * 60),) * 6 + (_minute(ib, 252 * 60),) * 4:
+            ib.heartbeat(stamp)                                # the stale burst (OLD minutes)
+        assert st._beat_at is None and st._beat_hwm is None and st._beat_credit
+        held_at = st._beat_held_at
+        assert held_at is not None and c.session._mono() - held_at < 1.0
+        skip[0] = LATER_BURST_TICK1_S                          # genuine, 20 s inside the floor
+        _beat3(ib, _minute(ib))
+        assert st._beat_at is None and st._beat_credit and st._beat_held_at == held_at
+        skip[0] = 241.0                                        # past the 240 s regime bound
+        marks["lapse_start"] = len(alerts)
+        state, why = c._live_regime_state()
+        assert state == "window" and why == c.LIVE_REGIME_LAPSED_TEXT
+        oid = placed_stop.id
+        # one live SELL per contract refuses a second exit/stop before this gate, so the
+        # exit and stop gates are pinned at require_write; replace and cancel run for real
+        for op in ("submit", "replace", "cancel"):
+            with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+                c.session.require_write(op, risk_reducing=True)
+        for call in (lambda: c.submit_order(req(client_order_id="sa-lapse-buy")),
+                     lambda: c.replace_order(oid, stop_price=31.0),
+                     lambda: c.cancel_order(oid)):
+            with pytest.raises(BrokerError, match="older than the account heartbeat bound"):
+                await call()
+        assert len(ib.placed) == placed and ib.cancelled == []  # nothing reached the fake
+        untouched()
+        assert c._all_writes_latch is None                     # no durable latch (option B)
+        assert not [a for a in alerts if a[3] == "ibkr:all-writes-held"]
+        skip[0] = LATER_BURST_TICK2_S                          # the next tick: the kept credit
+        _beat3(ib, _minute(ib))
+        assert st._beat_at is not None and not st._beat_credit and st.reason() is None
+        marks["lapse_end"] = len(alerts)
+        assert c.session._mono() - st._beat_at < 1.0
+        assert c._live_regime_state() == ("ok", None)          # before the 420 s latch
+        c.session.require_write("cancel", risk_reducing=True)  # writes recover
+        c.session.require_write("submit", risk_reducing=True)
+        assert c._all_writes_latch is None and len(ib.placed) == placed and ib.cancelled == []
+        untouched()
+        assert marks["lapse_start"] <= marks["lapse_end"] <= len(alerts)
+        assert not [a for a in alerts[:marks["lapse_start"]] if a[3] == "ibkr:regime-lapse"]
+        lapse_pages = [a for a in alerts[marks["lapse_start"]:marks["lapse_end"]] if a[3] == "ibkr:regime-lapse"]
+        assert len(lapse_pages) == 1
+        assert lapse_pages[0] == (
+            "critical",
+            c.LIVE_REGIME_LAPSE_TITLE,
+            f"{c.LIVE_REGIME_LAPSED_TEXT}. {c.LIVE_REGIME_LAPSE_BODY}",
+            "ibkr:regime-lapse",
+        )
+        assert not [a for a in alerts[marks["lapse_end"]:] if a[3] == "ibkr:regime-lapse"]
+        assert c._regime_lapse_paged is False                  # re-armed once proof recovered
+        skip[0] = LATER_BURST_TICK2_S + 241.0                  # a second lapse fires once again
+        c._live_regime_tick()
+        assert len([a for a in alerts if a[3] == "ibkr:regime-lapse"]) == 2
+        assert not [a for a in alerts if a[3] == "ibkr:all-writes-held"]
+        assert c._all_writes_latch is None
+        untouched()
+        await c.aclose()
+    run(go())
+
+
+def test_fix_write_mode_buy_waits_for_the_beat_credit_and_every_other_proof():
+    """Risk on 6fc51a1 (missing test 2), write_enabled marker, Read-Only API off. A stale
+    connect beat (280 s old) keeps the credit; a BUY is refused (nothing placed) before the
+    credit, inside the floor (p = 25 s), and with the credit but a failed spend read; it is
+    placed exactly once when every proof holds."""
+    async def go():
+        ib, c = make()
+        ib.heartbeat_ts = _minute(ib, 280.0)                   # the stale connect beat
+        assert await c.connect()
+        skip = _skip(c, ib)
+        st = c.stream
+        await c.get_account()
+        assert st._beat_at is None and st._beat_credit and st._beat_hwm is None
+        assert c.writable and c._live_regime_state() == ("ok", None)
+        with pytest.raises(BrokerError, match="stream liveness is not proven"):
+            await c.submit_order(req(client_order_id="sa-w-1"))
+        assert len(ib.placed) == 0
+        skip[0] = 25.0                                         # p = 25 s: inside the floor
+        _beat3(ib, _minute(ib))
+        assert st._beat_at is None and st._beat_credit
+        with pytest.raises(BrokerError, match="stream liveness is not proven"):
+            await c.submit_order(req(client_order_id="sa-w-2"))
+        assert len(ib.placed) == 0
+        skip[0] = 205.0                                        # p + 180: the credit
+        _beat3(ib, _minute(ib))
+        assert st._beat_at is not None and not st._beat_credit and st.reason() is None
+        ib.multi_answers = False                               # another proof fails: the spend read
+        with pytest.raises(BrokerError, match="request-scoped account read failed"):
+            await c.submit_order(req(client_order_id="sa-w-3"))
+        assert len(ib.placed) == 0
+        ib.multi_answers = True
+        assert c._live_regime_state() == ("ok", None)
+        await c.submit_order(req(client_order_id="sa-w-4"))    # every proof holds: placed once
+        assert len(ib.placed) == 1 and ib.placed[0][1].action == "BUY"
+        assert ib.cancelled == []
         await c.aclose()
     run(go())
