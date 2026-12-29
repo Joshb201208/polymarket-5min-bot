@@ -12,6 +12,7 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from stock_agent.broker import Account
+from stock_agent.ibkr.account_proof import MARGIN_NO_BORROW, regime_of
 from stock_agent.margin_capacity import FxToUsd, MarginCapacity, MarginRegime, SettledCashSource
 
 
@@ -110,13 +111,13 @@ def map_account(
     equity, cash = money("NetLiquidation"), money("TotalCashValue")
     if equity is None or cash is None:
         raise ValueError("missing USD account balances")
-    regime_key = "".join(ch for ch in (scalar("TradingType-S") or "").lower() if ch.isalnum())
+    # one regime reader (account_proof.regime_of): STKNOPT is exact, never a folded alias
     regime = {
         "cash": MarginRegime.CASH,
         "regt": MarginRegime.REG_T,
-        "regtmargin": MarginRegime.REG_T,
-        "portfoliomargin": MarginRegime.PORTFOLIO,
-    }.get(regime_key)
+        "portfolio": MarginRegime.PORTFOLIO,
+        MARGIN_NO_BORROW: MarginRegime.MARGIN_NO_BORROW,
+    }.get(regime_of(scalar("TradingType-S") or ""))
     readiness = {v.strip().casefold() for (tag, _), v in fields.items() if tag == "AccountReady"}
     foreign_balances = [
         _number(raw) for (tag, currency), raw in fields.items()

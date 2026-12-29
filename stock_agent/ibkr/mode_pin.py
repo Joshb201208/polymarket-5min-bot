@@ -33,7 +33,9 @@ from typing import Any
 HOST = "127.0.0.1"
 LIVE_PORT = 4001
 PAPER_PORT = 4002
-LIVE_REGIMES = frozenset({"cash"})
+# Lead ruling 29 Dec 2026 (Risk item 3 over Security): live runs exactly the pinned
+# margin-no-borrow regime of the real account (TradingType-S STKNOPT); live "cash" is dropped.
+LIVE_REGIMES = frozenset({"margin_no_borrow"})
 PAPER_REGIMES = frozenset({"cash", "regt"})
 LIVE_ACCOUNT_RE = re.compile(r"U\d{6,10}")
 PAPER_ACCOUNT_RE = re.compile(r"DU\d{6,10}")
@@ -64,7 +66,8 @@ def tuple_reason(*, allow_live: Any, account: Any, host: Any, port: Any, regime:
                  is_paper: Any = "unchecked") -> str | None:
     """The symmetric session tuple. ``is_paper`` is the broker-side flag, checked when given
     (``"unchecked"`` = before an account is known; never treated as a pass by callers that
-    have one)."""
+    have one). MARGIN_ENABLED is not part of the tuple: config.py refuses the live
+    margin_no_borrow pin unless it is false, and the client's live regime veto re-checks it."""
     mode = mode_of(allow_live)
     if mode is None:
         return "IBKR_ALLOW_LIVE is not a strict true/false (unknown mode)"
@@ -79,7 +82,7 @@ def tuple_reason(*, allow_live: Any, account: Any, host: Any, port: Any, regime:
         if host != HOST or port != LIVE_PORT or type(port) is not int:
             return "live mode (IBKR_ALLOW_LIVE true) needs 127.0.0.1 and IBKR_PORT 4001"
         if regime not in LIVE_REGIMES:
-            return "live mode needs IBKR_EXPECTED_REGIME cash"
+            return "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"
         return None
     if not PAPER_ACCOUNT_RE.fullmatch(acct):
         return "live account and IBKR_ALLOW_LIVE is not true"

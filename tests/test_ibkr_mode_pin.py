@@ -35,20 +35,20 @@ from tests.test_ibkr_stage2_bracket import _nothing_sent, _pause_action, _s2_cli
 # ------------------------------------------------------------------ the keyed binding
 
 def test_the_keyed_fingerprint_is_domain_separated_hmac_sha256():
-    want = hmac.new(TEST_LIVE_KEY, b"stage2-envelope:v1:LIVE:cash:4001:U0000001", hashlib.sha256).hexdigest()
-    fp = mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="cash", port=4001, account=LIVE)
+    want = hmac.new(TEST_LIVE_KEY, b"stage2-envelope:v1:LIVE:margin_no_borrow:4001:U0000001", hashlib.sha256).hexdigest()
+    fp = mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="margin_no_borrow", port=4001, account=LIVE)
     assert fp == "hmac-sha256:" + want and mode_pin.FP_RE.fullmatch(fp)
-    others = {mode_pin.keyed_fp(TEST_PAPER_KEY, allow_live=True, regime="cash", port=4001, account=LIVE),
+    others = {mode_pin.keyed_fp(TEST_PAPER_KEY, allow_live=True, regime="margin_no_borrow", port=4001, account=LIVE),
               mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=False, regime="cash", port=4001, account=LIVE),
               mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="regt", port=4001, account=LIVE),
-              mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="cash", port=4002, account=LIVE),
-              mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="cash", port=4001, account="U0000002")}
+              mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="margin_no_borrow", port=4002, account=LIVE),
+              mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=True, regime="margin_no_borrow", port=4001, account="U0000002")}
     assert fp not in others and len(others) == 5
     assert mode_pin.fp_matches(fp, fp) and not mode_pin.fp_matches(fp.upper(), fp)
     assert not mode_pin.fp_matches(None, fp) and not mode_pin.fp_matches(fp[:-1], fp)
     for bad in (b"short", TEST_LIVE_KEY + b"x", "x" * 32):
         with pytest.raises(ValueError):
-            mode_pin.keyed_fp(bad, allow_live=True, regime="cash", port=4001, account=LIVE)
+            mode_pin.keyed_fp(bad, allow_live=True, regime="margin_no_borrow", port=4001, account=LIVE)
     with pytest.raises(ValueError):
         mode_pin.keyed_fp(TEST_LIVE_KEY, allow_live=None, regime="cash", port=4001, account=LIVE)
     assert mode_pin.keys_distinct(TEST_LIVE_KEY, TEST_PAPER_KEY) and not mode_pin.keys_distinct(TEST_LIVE_KEY,
@@ -56,21 +56,23 @@ def test_the_keyed_fingerprint_is_domain_separated_hmac_sha256():
 
 
 @pytest.mark.parametrize("kw,ok", [
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4001), True),
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001), True),
     (dict(account_mode="paper", account_regime="cash", endpoint_port=4002), True),
     (dict(account_mode="paper", account_regime="regt", endpoint_port=4002), True),
-    (dict(account_mode="live", account_regime="regt", endpoint_port=4001), False),       # live: cash only
+    (dict(account_mode="live", account_regime="regt", endpoint_port=4001), False),       # live: margin_no_borrow only
+    (dict(account_mode="live", account_regime="cash", endpoint_port=4001), False),       # live cash: dropped 29 Dec
+    (dict(account_mode="paper", account_regime="margin_no_borrow", endpoint_port=4002), False),  # never paper
     (dict(account_mode="paper", account_regime="portfolio", endpoint_port=4002), False),
     (dict(account_mode="paper", account_regime="", endpoint_port=4002), False),
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4002), False),       # cross-wired port
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4002), False),       # cross-wired port
     (dict(account_mode="paper", account_regime="cash", endpoint_port=4001), False),
     (dict(account_mode="", account_regime="cash", endpoint_port=4001), False),
     (dict(account_mode="LIVE", account_regime="cash", endpoint_port=4001), False),
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4001, account_fp="hmac-sha256:" + "A" * 64),
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001, account_fp="hmac-sha256:" + "A" * 64),
      False),
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4001, account_fp="0" * 12), False),
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4001, epoch_id=""), False),
-    (dict(account_mode="live", account_regime="cash", endpoint_port=4001, epoch_id="a b"), False),
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001, account_fp="0" * 12), False),
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001, epoch_id=""), False),
+    (dict(account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001, epoch_id="a b"), False),
 ])
 def test_the_envelope_identity_shape(kw, ok):
     full = {"account_fp": "hmac-sha256:" + "0" * 64, "epoch_id": "e1", **kw}
@@ -128,7 +130,7 @@ def test_a_mode_pin_mismatch_refuses_the_bracket_before_any_write(tmp_path, monk
         elif bad == "other_account_fp":                # (a copied row: set-envelope itself refuses it)
             _store_raw_envelope(c, s2e.to_dict(bound_test_envelope(account="U0000002")))
         elif bad == "other_key_fp":                 # bound with the paper key: never the live key
-            fp = mode_pin.keyed_fp(TEST_PAPER_KEY, allow_live=True, regime="cash", port=4001, account=LIVE)
+            fp = mode_pin.keyed_fp(TEST_PAPER_KEY, allow_live=True, regime="margin_no_borrow", port=4001, account=LIVE)
             _store_raw_envelope(c, dict(s2e.to_dict(bound_test_envelope()), account_fp=fp))
         elif bad == "no_key":
             def no_key(settings, data_dir):
@@ -266,7 +268,7 @@ def test_a_live_envelope_copied_into_a_paper_store_refuses(tmp_path, monkeypatch
 def test_the_bootstrap_binding_carries_the_mode_and_regime(tmp_path, monkeypatch):
     _ib, live = make()
     live.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
-    assert live.bootstrap_binding()["allow_live"] is True and live.bootstrap_binding()["expected_regime"] == "cash"
+    assert live.bootstrap_binding()["allow_live"] is True and live.bootstrap_binding()["expected_regime"] == "margin_no_borrow"
     paper_marker(monkeypatch)
     _ib, paper = make((PAPER,), pin=PAPER, allow=False)
     paper.orders = live.orders
@@ -484,7 +486,7 @@ def test_fp_hex_is_the_one_strict_reader():
         with pytest.raises(ValueError, match="not hmac-sha256"):
             mode_pin.fp_hex(bad)
     with pytest.raises(ValueError, match="account_fp must be"):
-        s2e.bind(s2e.for_step(1), account_mode="live", account_regime="cash", endpoint_port=4001,
+        s2e.bind(s2e.for_step(1), account_mode="live", account_regime="margin_no_borrow", endpoint_port=4001,
                  account_fp="hmac-sha256:" + hexd.upper(), epoch_id="e1")
 
 
@@ -517,13 +519,15 @@ def test_the_dress_binds_the_mode_its_pinned_tuple_can_only_run_in():
     """The dress rehearsal process is forced read-only; its bootstrap clear binds the bot's
     mode from the pinned account + endpoint + regime, so a paper clear never validates live."""
     f = mode_pin.intended_allow_live
-    assert f(account=LIVE, host="127.0.0.1", port=4001, regime="cash") is True
+    assert f(account=LIVE, host="127.0.0.1", port=4001, regime="margin_no_borrow") is True
     assert f(account=PAPER, host="127.0.0.1", port=4002, regime="regt") is False
     assert f(account=PAPER, host="127.0.0.1", port=4002, regime="cash") is False
-    for acct, port, regime in ((LIVE, 4001, "regt"), (LIVE, 4002, "cash"), (PAPER, 4001, "cash"),
-                               (PAPER, 4002, "portfolio"), ("", 4001, "cash"), ("DF0000001", 4002, "cash")):
+    for acct, port, regime in ((LIVE, 4001, "regt"), (LIVE, 4002, "margin_no_borrow"), (PAPER, 4001, "cash"),
+                               (PAPER, 4002, "portfolio"), ("", 4001, "margin_no_borrow"),
+                               ("DF0000001", 4002, "cash"),
+                               (LIVE, 4001, "cash"), (PAPER, 4002, "margin_no_borrow")):   # 29 Dec: neither
         assert f(account=acct, host="127.0.0.1", port=port, regime=regime) is None
-    assert f(account=LIVE, host="localhost", port=4001, regime="cash") is None
+    assert f(account=LIVE, host="localhost", port=4001, regime="margin_no_borrow") is None
 
 
 
@@ -541,29 +545,80 @@ def _fixed_pages(seen, text):
     return crit
 
 
-@pytest.mark.parametrize("regime", ["", "regt", "portfolio"])
-def test_a_live_non_cash_pin_latches_every_write_durably_and_pages(tmp_path, monkeypatch, s2, regime):
+@pytest.mark.parametrize("regime", ["", "regt", "portfolio", "cash", "STKNOPT"])
+def test_a_live_pin_other_than_margin_no_borrow_latches_every_write_durably_and_pages(tmp_path, monkeypatch, s2, regime):
     async def go():
         ib, c = await _s2_client(tmp_path, monkeypatch)
         seen = []
         c.session.alert = lambda level, title, body, key: seen.append((level, title, body))
         c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime=regime)
         for op, reducing in (("submit", False), ("cancel", True), ("modify_stop", True)):   # entries, cancels, stops
-            with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+            with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"):
                 c.session.require_write(op, risk_reducing=reducing)
-        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"):
             await _send(c)
         assert _nothing_sent(ib, c, s2) and ib.cancelled == []
         assert _latched_durably(c)                                   # survives a restart (sticky HELD)
-        assert _fixed_pages(seen, "live mode needs IBKR_EXPECTED_REGIME cash")
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        assert _fixed_pages(seen, "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow")
         with pytest.raises(BrokerError, match="every write held"):  # never cleared in-process
             c.session.require_write("cancel", risk_reducing=True)
         await c.aclose()
     run(go())
 
 
-@pytest.mark.parametrize("drift", ["REGT", "PORTFOLIO", "conflict", "missing"])
+_LIVE_SWITCHES = dict(MARGIN_ENABLED=False, OPTIONS_ENABLED=False, OPTIONS_DESK_ENABLED=False, OPTIONS_MODE="off")
+
+
+@pytest.mark.parametrize("key,value,why", [
+    ("MARGIN_ENABLED", True, "MARGIN_ENABLED false"),
+    ("MARGIN_ENABLED", None, "MARGIN_ENABLED false"),
+    ("OPTIONS_ENABLED", True, "OPTIONS_ENABLED false"),
+    ("OPTIONS_ENABLED", 0, "OPTIONS_ENABLED false"),               # strictly False, not falsy
+    ("OPTIONS_DESK_ENABLED", True, "OPTIONS_DESK_ENABLED false"),
+    ("OPTIONS_DESK_ENABLED", None, "OPTIONS_DESK_ENABLED false"),
+    ("OPTIONS_MODE", "defined_risk", "OPTIONS_MODE off"),
+    ("OPTIONS_MODE", "close_only", "OPTIONS_MODE off"),
+    ("OPTIONS_MODE", "OFF", "OPTIONS_MODE off"),                    # exactly "off"
+])
+def test_a_live_margin_no_borrow_config_that_could_borrow_or_trade_options_latches_every_write(
+        tmp_path, monkeypatch, s2, key, value, why):
+    """Lead 29 Dec 2026 (Risk rule, ruling A): under the live pin the client veto latches
+    every write (entries, cancels, stops; durable, paged) unless MARGIN_ENABLED,
+    OPTIONS_ENABLED and OPTIONS_DESK_ENABLED are strictly False and OPTIONS_MODE is "off".
+    A patched Config cannot walk around it."""
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        seen = []
+        c.session.alert = lambda level, title, body, key: seen.append((level, title, body))
+        c.config = SimpleNamespace(**{**_LIVE_SWITCHES, key: value})
+        for op, reducing in (("submit", False), ("cancel", True), ("modify_stop", True)):
+            with pytest.raises(BrokerError, match=why):
+                c.session.require_write(op, risk_reducing=reducing)
+        with pytest.raises(BrokerError, match=why):
+            await _send(c)
+        assert _nothing_sent(ib, c, s2) and ib.cancelled == []
+        assert _latched_durably(c)
+        assert _fixed_pages(seen, why)
+        c.config = SimpleNamespace(**_LIVE_SWITCHES)
+        with pytest.raises(BrokerError, match="every write held"):  # never cleared in-process
+            c.session.require_write("cancel", risk_reducing=True)
+        await c.aclose()
+    run(go())
+
+
+def test_a_live_config_missing_an_options_switch_latches(tmp_path, monkeypatch, s2):
+    async def go():
+        ib, c = await _s2_client(tmp_path, monkeypatch)
+        c.session.alert = lambda *a, **k: None
+        c.config = SimpleNamespace(MARGIN_ENABLED=False, OPTIONS_ENABLED=False, OPTIONS_MODE="off")
+        with pytest.raises(BrokerError, match="OPTIONS_DESK_ENABLED false"):
+            c.session.require_write("cancel", risk_reducing=True)
+        await c.aclose()
+    run(go())
+
+
+@pytest.mark.parametrize("drift", ["REGT", "PORTFOLIO", "CASH", "conflict", "missing"])
 def test_a_live_broker_regime_drift_latches_every_write_durably_and_pages(tmp_path, monkeypatch, s2, drift):
     """The broker's TradingType-S readback, not only the pin: drifted, conflicting or missing
     after a completed account download = the same durable all-writes hold."""
@@ -572,20 +627,20 @@ def test_a_live_broker_regime_drift_latches_every_write_durably_and_pages(tmp_pa
         seen = []
         c.session.alert = lambda level, title, body, key: seen.append((level, title, body))
         a = c.stream._pinned()
-        assert a.download_done and a.regime == "cash"
+        assert a.download_done and a.regime == "margin_no_borrow"
         if drift == "conflict":
             a.regime_conflict = True
         elif drift == "missing":
             a.regime = None
         else:
             a.regime = drift.lower()
-        with pytest.raises(BrokerError, match="TradingType-S readback is not cash"):
+        with pytest.raises(BrokerError, match="TradingType-S readback is not the pinned regime"):
             c.session.require_write("cancel", risk_reducing=True)
         with pytest.raises(BrokerError):
             await _send(c)
         assert _nothing_sent(ib, c, s2) and ib.cancelled == []
         assert _latched_durably(c)
-        assert _fixed_pages(seen, "TradingType-S readback is not cash")
+        assert _fixed_pages(seen, "TradingType-S readback is not the pinned regime")
         await c.aclose()
     run(go())
 
@@ -904,7 +959,7 @@ def test_a_positive_drift_latches_at_once_at_any_time(tmp_path, monkeypatch, s2,
         acct = c.stream._pinned()
         acct.regime = "regt"                                   # the broker readback drifted
         c._live_regime_tick()
-        assert _latched_durably(c) and "readback is not cash" in c._all_writes_latch
+        assert _latched_durably(c) and "readback is not the pinned regime" in c._all_writes_latch
         await c.aclose()
     run(go())
 
@@ -914,8 +969,8 @@ def test_an_invalid_live_pin_latches_at_once_on_the_tick(tmp_path, monkeypatch, 
         ib, c, seen, _saved = await _window_client(tmp_path, monkeypatch)
         c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="regt")
         c._live_regime_tick()                                  # no write, no waiting for a window
-        assert _latched_durably(c) and "IBKR_EXPECTED_REGIME cash" in c._all_writes_latch
-        assert _fixed_pages(seen, "live mode needs IBKR_EXPECTED_REGIME cash")
+        assert _latched_durably(c) and "IBKR_EXPECTED_REGIME margin_no_borrow" in c._all_writes_latch
+        assert _fixed_pages(seen, "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow")
         await c.aclose()
     run(go())
 
@@ -953,7 +1008,7 @@ async def _reconnect_without_a_beat(ib, c):
     ib.disconnect()
     assert await c.connect() is True
     a = c.stream._pinned()
-    assert a.download_done and a.regime == "cash" and c.stream._beat_at is None
+    assert a.download_done and a.regime == "margin_no_borrow" and c.stream._beat_at is None
     return a
 
 
@@ -1005,7 +1060,7 @@ def test_a_conflict_in_the_download_still_latches_at_once(tmp_path, monkeypatch,
         ib.disconnect()
         await c.connect()
         c._live_regime_tick()
-        assert _latched_durably(c) and "readback is not cash" in c._all_writes_latch
+        assert _latched_durably(c) and "readback is not the pinned regime" in c._all_writes_latch
         await c.aclose()
     run(go())
 
@@ -1055,7 +1110,9 @@ def test_a_heartbeat_alone_without_this_connections_download_proves_nothing(tmp_
     async def go():
         ib, c, seen, _saved = await _window_client(tmp_path, monkeypatch)
         _connect_attempt(c)
-        ib.wrapper.updateAccountTime("15:07")                  # a beat, no download on this connection
+        ib.now += timedelta(seconds=60)                          # R13: newer than the credited minute
+        c.skip += 60
+        ib.wrapper.updateAccountTime(ib.now.strftime("%H:%M"))  # a (plausible) beat, no download here
         assert c.stream._beat_at is not None
         c._live_regime_tick()
         assert c._regime_window_t0 is not None
@@ -1066,11 +1123,11 @@ def test_a_heartbeat_alone_without_this_connections_download_proves_nothing(tmp_
 
 
 def test_a_cached_or_default_regime_is_not_proof(tmp_path, monkeypatch, s2):
-    """The SDK cache still carries TradingType-S cash, but this connection's download has no
+    """The SDK cache still carries TradingType-S STKNOPT, but this connection's download has no
     TradingType-S row: missing regime evidence, never a default."""
     async def go():
         ib, c, seen, _saved = await _window_client(tmp_path, monkeypatch)
-        assert any(v.tag == "TradingType-S" and v.value == "cash" for v in ib.values)   # cached
+        assert any(v.tag == "TradingType-S" and v.value == "STKNOPT" for v in ib.values)   # cached
         _connect_attempt(c)
         for v in ib.values:
             if v.account == LIVE and v.tag != "TradingType-S":
@@ -1080,7 +1137,7 @@ def test_a_cached_or_default_regime_is_not_proof(tmp_path, monkeypatch, s2):
         assert c.stream._pinned().regime is None
         assert c._live_regime_veto(False) is not None          # not proven
         c._live_regime_tick()
-        assert _latched_durably(c) and "readback is not cash" in c._all_writes_latch
+        assert _latched_durably(c) and "readback is not the pinned regime" in c._all_writes_latch
         await c.aclose()
     run(go())
 
@@ -1104,12 +1161,15 @@ def test_each_stamp_is_judged_at_receipt_with_no_tick_between(tmp_path, monkeypa
     the 420 s deadline (nothing evaluated between) latches at its receipt, never revives."""
     async def go():
         ib, c, seen, _saved = await _window_client(tmp_path, monkeypatch)
+        t0 = ib.now                                            # rule 4: beats track the proven clock
         for i in range(1, 5):
             c.offset = 180.0 * i
+            ib.now = t0 + timedelta(seconds=180.0 * i)
             ib.wrapper.updateAccountTime(f"15:{3 * i:02d}")
         assert c._all_writes_latch is None and c._live_regime_veto(False) is None
         c.offset = 720.0 + c.LIVE_REGIME_STALE_LATCH_S + 10    # the chain broke, no tick ran
-        ib.wrapper.updateAccountTime("15:25")
+        ib.now = t0 + timedelta(seconds=c.offset)
+        ib.wrapper.updateAccountTime("15:19")                  # 7 min on: a plausible advance
         assert _latched_durably(c) and "proof went stale" in c._all_writes_latch
         await c.aclose()
     run(go())

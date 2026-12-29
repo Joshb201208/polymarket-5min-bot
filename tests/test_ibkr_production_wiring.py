@@ -181,3 +181,24 @@ def test_se1_every_offline_verb_refuses_a_proof_started_record_naming_it(tmp_pat
     code, body = env("--by", "operator", *verb)
     assert code != 0 and "proof_started" in body["error"], body
     assert p.read_bytes() == before
+
+
+@real_sdk
+def test_the_factory_never_builds_a_live_client_without_its_config(env, monkeypatch):
+    """Lead 29 Dec 2026: the margin and options vetoes read Config; a live-pinned client
+    built with config None would skip them, so the factory refuses to build one. Paper is
+    unchanged."""
+    from stock_agent import ibkr_operator as op
+    from stock_agent.broker_factory import make_broker
+
+    monkeypatch.setenv("IBKR_ALLOW_LIVE", "true")
+    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "margin_no_borrow")
+    import os
+    with pytest.raises(ValueError, match="live IBKR client needs the configuration"):
+        make_broker(None, environ=dict(os.environ))
+    monkeypatch.setenv("IBKR_ALLOW_LIVE", "false")
+    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+    c = make_broker(None, environ=dict(os.environ))                  # paper: built as before
+    c.orders.close()
+    c = make_broker(op._load_config())                                # the bot's path: built as before
+    c.orders.close()

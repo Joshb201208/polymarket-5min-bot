@@ -157,7 +157,7 @@ def _identity(env: Envelope) -> None:
         return
     if env.account_mode == "live":
         if env.account_regime not in mode_pin.LIVE_REGIMES:
-            raise ValueError("a live envelope's account_regime must be \"cash\" (margin off)")
+            raise ValueError("a live envelope's account_regime must be \"margin_no_borrow\"")
         port = mode_pin.LIVE_PORT
     elif env.account_mode == "paper":
         if env.account_regime not in mode_pin.PAPER_REGIMES:

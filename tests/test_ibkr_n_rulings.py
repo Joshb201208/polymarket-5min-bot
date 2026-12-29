@@ -65,7 +65,7 @@ async def _restore(tmp_path, c, *, lot=29, name="backup"):
     shutil.copy(tmp_path / name, tmp_path / "orders.sqlite3")
     ib2, c2 = make()
     c2.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
-    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="cash", entry_stage=2)
+    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="margin_no_borrow", entry_stage=2)
     alerts = _alerts(c2)
     own_lot(c2, ib2, lot)
     return ib2, c2, alerts
@@ -78,7 +78,7 @@ async def _restart(tmp_path, c, ib, *, stage=2):
     c.orders.close()
     ib.connected = False
     _, c0 = make()
-    c2 = client_mod.IbkrClient(ib=ib, settings=dataclasses.replace(c0.settings, expected_regime="cash",
+    c2 = client_mod.IbkrClient(ib=ib, settings=dataclasses.replace(c0.settings, expected_regime="margin_no_borrow",
                                                                    entry_stage=stage),
                                order_store=SqliteOrderStore(tmp_path / "orders.sqlite3"), fill_journal=fills,
                                poll_s=0.01, clock=lambda: ib.now)
@@ -221,7 +221,7 @@ def test_n2_mf2_shares_of_another_conid_are_not_the_qualified_contract():
     """Risk MF2: own 29 SPYX under conId 5 while the order qualifies as 1340."""
     async def go():
         ib, c = make()
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash", entry_stage=2)
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow", entry_stage=2)
         _own_lot_con(c, ib, 29, 5)
         assert await c.connect()
         await c.get_account()

@@ -23,7 +23,7 @@ from stock_agent.ibkr.ib_types import Contract, Order
 from tests.ibkr_ibsg_fake import ibsg_summary_rows, make_ibsg
 from tests.ibkr_mini_fake import AccountValue, CommissionReport, Position, Trade, proven_rows
 from tests.test_ibkr_equity import (  # noqa: F401 - fixture
-    _MARKER, LIVE, PAPER, _gateway_marker, make, own_lot, paper_marker, req, run, stock)
+    _MARKER, LIVE, PAPER, _gateway_marker, a_minute_later, make, own_lot, paper_marker, req, run, stock)
 
 D = Decimal
 
@@ -32,11 +32,13 @@ def _sell():
     return req(side="sell", qty=1, position_intent="sell_to_close", client_order_id="sa-exit-1")
 
 
-async def _connected(prep=None, *, regime="cash", paper=False, **kw):
+async def _connected(prep=None, *, regime=None, paper=False, **kw):
     """``paper=True``: the paper tuple (DU, 4002, the paper marker; the caller patched it with
     paper_marker). Security 218be1e2: a Reg T regime runs only in paper mode."""
     if paper:
         kw = dict(kw, accounts=(PAPER,), pin=PAPER, allow=False)
+    if regime is None:   # lead 29 Dec 2026: live runs margin_no_borrow; paper keeps cash
+        regime = "cash" if paper else "margin_no_borrow"
     ib, c = make(**kw)
     c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime=regime,
                                                           port=4002 if paper else c.settings.port)
@@ -77,6 +79,12 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
     this refresh issues nothing; F4: neither does any later one on this connection.""" 
     async def go():
         ib, c = await _connected()
+        closes, real_disconnect = [], ib.disconnect
+
+        def disconnect():
+            closes.append(ib.connected)
+            real_disconnect()
+        ib.disconnect = disconnect
 
         def flap(kind, rid):
             if kind == "summary":
@@ -89,8 +97,12 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
             await c.submit_order(req())
         ib.after_end = None
         await asyncio.sleep(0)                         # R5: the flap closes this socket
-        assert not ib.connected and c.session.permit is None
+        # (it lands during the account read's spaced clock check now, so the supervisor
+        # may already have reconnected: the close itself is what is pinned)
+        assert closes[:1] == [True] and c.session.permit is None
+        a_minute_later(ib, c)
         assert await c.connect()
+        ib.heartbeat(ib.now.strftime("%H:%M"))         # R13: a cached connect beat waits for this tick
         await c.get_account()
         assert c.session.permit is not None
         await c.submit_order(req())
@@ -98,17 +110,18 @@ def test_account_ready_flap_after_the_summary_end_issues_no_permit():
     run(go())
 
 
-@pytest.mark.parametrize("pin", ["", "regt"])
+@pytest.mark.parametrize("pin", ["", "regt", "cash"])
 def test_missing_or_mismatched_regime_pin_means_no_entries(pin):
-    """Security 218be1e2 s.1: live is hard cash-only; a blank or Reg T pin in live mode is a
-    broken session tuple, so every write (entries AND exits) is refused."""
+    """Lead 29 Dec 2026 (was Security 218be1e2 s.1, cash-only): live runs only margin_no_borrow;
+    a blank, Reg T or cash pin in live mode is a broken session tuple, so every write (entries
+    AND exits) is refused."""
     async def go():
         ib, c = await _connected(regime=pin)
         await c.get_account()
         assert c.session.permit is None
-        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"):
             await c.submit_order(req())
-        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME cash"):
+        with pytest.raises(BrokerError, match="live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"):
             await c.submit_order(_sell())
         assert ib.placed == []
         await c.aclose()
@@ -165,13 +178,19 @@ def test_ibsg_account_without_settled_cash_gets_a_permit_and_a_buy_goes():
     ({"AvailableFunds": "66000", "LookAheadAvailableFunds": "66000", "SettledCash": "66000",
       "ExcessLiquidity": "66000", "LookAheadExcessLiquidity": "66000"}, True, D(20000)),  # (a) 2 x NLV
 ])
-def test_f1_spend_limit_is_the_minimum_of_the_caps(usd, borrowing, funds):
+def test_f1_spend_limit_is_the_minimum_of_the_caps(usd, borrowing, funds, monkeypatch):
+    """Lead 29 Dec 2026: borrowing (MARGIN_ENABLED true) is refused in live, so the borrowing
+    row runs in paper scope (Reg T); the others run on the live margin_no_borrow tuple."""
     async def go():
-        ib, c = await _connected()
         if borrowing:
+            ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows("3")), regime="regt",
+                                     paper=paper_marker(monkeypatch) is not None)
             c.config = SimpleNamespace(MARGIN_ENABLED=True, MAX_GROSS_EXPOSURE_PCT=2.0, MIN_FREE_CASH_PCT=0.02,
                                        MARGIN_MIN_EXCESS_PCT=0.25)
-        ib.summary_values = _rows(**usd)
+            ib.summary_values = _regt_rows("3", **usd)
+        else:
+            ib, c = await _connected()
+            ib.summary_values = _rows(**usd)
         await c.get_account()
         assert c.session.permit is not None and c.session.permit.funds == funds
         await c.aclose()
@@ -360,26 +379,33 @@ def test_a_fill_stays_held_until_positions_and_cash_both_reflect_it():
         assert c.holds.execs and c.session.permit is None      # counted twice until proven: no funds
         assert "no funds" in c.session.entry_blocks["account_proof"]
         ib.positions = [Position(LIVE, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
-        await c.get_account()                          # both reflect it
+        await c.get_account()                          # summary and positions reflect it, the Multi not
+        assert c.holds.execs                           # Risk S1: live needs the Multi to show it too
+        ib.multi_values = [AccountValue(LIVE, "$LEDGER-CashBalance", "4999.0000", "USD"),
+                           AccountValue(LIVE, "SettledCashByDate", "20261124:4999.0000000", "USD"),
+                           AccountValue(LIVE, "SettledCashByDate-S", "20261124:4999.0000000", "USD")]
+        await c.get_account()                          # all reflect it
         assert not c.holds.execs
         assert c.session.permit.funds == D(4999) - D(200)
         await c.aclose()
     run(go())
 
 
-def test_r1_stale_gross_position_value_keeps_the_fill_held_and_refuses_the_second_buy():
+def test_r1_stale_gross_position_value_keeps_the_fill_held_and_refuses_the_second_buy(monkeypatch):
     """Risk BLOCK a6b9647: REG T, 1.10 x 10000, no SettledCash. A 5000 buy fills; positions
     and TCV move but the same summary's GPV is still 0. The hold stays, so a 7000 buy is
-    refused (it would make >= 12000 gross against an 11000 cap)."""
+    refused (it would make >= 12000 gross against an 11000 cap). Lead 29 Dec 2026: borrowing
+    (MARGIN_ENABLED true) is refused in live, so this runs in paper scope (Reg T)."""
     async def go():
-        ib, c = await _connected()
+        ib, c = await _connected(lambda ib: setattr(ib, "values", _regt_rows("3")), regime="regt",
+                                 paper=paper_marker(monkeypatch) is not None)
         c.config = SimpleNamespace(MARGIN_ENABLED=True, MAX_GROSS_EXPOSURE_PCT=1.10, MIN_FREE_CASH_PCT=0.02,
                                    MARGIN_MIN_EXCESS_PCT=0.25)
         big = {"AvailableFunds": "66000", "LookAheadAvailableFunds": "66000", "ExcessLiquidity": "66000",
                "LookAheadExcessLiquidity": "66000"}
 
         def ibsg(**usd):                                         # IBSG: no SettledCash at all
-            return [r for r in _rows(**(big | usd)) if r.tag != "SettledCash"]
+            return [r for r in _regt_rows("3", **(big | usd)) if r.tag != "SettledCash"]
         ib.summary_values = ibsg()
         await c.get_account()
         await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-r1-a"))
@@ -387,7 +413,7 @@ def test_r1_stale_gross_position_value_keeps_the_fill_held_and_refuses_the_secon
         c._journal(f)
         c._on_commission(None, f, CommissionReport("0000e.01", 1.0, "USD"))
         c.skip += 6
-        ib.positions = [Position(LIVE, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
+        ib.positions = [Position(PAPER, stock(), 102, 5080.0 / 102)]   # IBKR: one row per conId (3179d2b)
         ib.summary_values = ibsg(TotalCashValue="4999", GrossPositionValue="0")
         await c.get_account()
         assert c.holds.held() == D(5001)                         # GPV did not move: not reflected
@@ -441,7 +467,7 @@ def test_an_unrelated_cash_drop_does_not_release_the_hold():
 def test_foreign_currency_state_must_be_proven_none(prep, state):
     async def go():
         ib, c = make()
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow")
         if state == "unknown":
             prep(ib)
         assert await c.connect()
@@ -455,6 +481,7 @@ def test_foreign_currency_state_must_be_proven_none(prep, state):
             await c.submit_order(req())
         if state == "some":
             ib.disconnect()
+            a_minute_later(ib, c)                      # R13: the reconnect's beat is a newer minute
             assert await c.connect()                   # a clean batch on a new connection
             await c.get_account()
             assert c.session.permit is not None
@@ -671,7 +698,7 @@ def test_r3_foreign_activity_latch_survives_a_restart_until_an_operator_clears_i
     async def up():
         ib, c = make()
         c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")     # the durable id map
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow")
         ib.positions = [Position(LIVE, stock(), 2, 40.0)]
         assert await c.connect()
         return ib, c
@@ -750,7 +777,7 @@ def _durable(tmp_path, **kw):
     async def up():
         ib, c = make(**kw)
         c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow")
         assert await c.connect()
         return ib, c
     return up

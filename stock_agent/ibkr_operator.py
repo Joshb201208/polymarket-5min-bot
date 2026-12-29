@@ -50,7 +50,7 @@ here: the running bot sends it, with its normal fill alert and stop placement.
 Stage 2 fast path (lead + Risk ruling 133b1567, 28 Dec 2026; probe waived): `set-envelope
 --step N --regime R` (offline) stores Risk's Stage 2 caps for ramp step N, optionally lower,
 never looser, bound to this config's mode (IBKR_ALLOW_LIVE), the explicit regime R (must be
-IBKR_EXPECTED_REGIME; live cash only, paper cash or regt), the mode's port, the keyed account
+IBKR_EXPECTED_REGIME; live margin_no_borrow only, paper cash or regt), the mode's port, the keyed account
 fingerprint (IBKR_STAGE2_ENVELOPE_KEY_FILE) and the orders DB's epoch, and prints the before
 and after sha256 digests and the read-back envelope. Steps are never applied automatically. `set-stage 2` then needs a CLEAN write interlock and a valid
 stored envelope; it is the same audited adapter stage action as `set-stage 1` (one
@@ -267,9 +267,9 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("stage", type=int, choices=(1, 2))
     v = sub.add_parser("set-envelope", help="store Risk's Stage 2 caps for a ramp step, optionally lower (offline)")
     v.add_argument("--step", required=True, type=int, choices=(1, 2, 3))
-    v.add_argument("--regime", required=True, choices=("cash", "regt"),
-                   help="the account regime this envelope pins: must equal IBKR_EXPECTED_REGIME (live: cash only; "
-                        "paper: cash or regt). Never adopted from the broker")
+    v.add_argument("--regime", required=True, choices=("margin_no_borrow", "cash", "regt"),
+                   help="the account regime this envelope pins: must equal IBKR_EXPECTED_REGIME (live: "
+                        "margin_no_borrow only; paper: cash or regt). Never adopted from the broker")
     for flag in ("max-order-usd", "max-day-usd", "max-gross-pct", "max-gross-usd", "max-symbols", "loss-pct",
                  "loss-usd", "first-entry-usd", "exit-margin-pct"):
         v.add_argument(f"--{flag}", default=None, help="lower than the step's value (never looser)")

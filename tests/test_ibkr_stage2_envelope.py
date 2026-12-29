@@ -19,7 +19,7 @@ D = Decimal
 FP = "hmac-sha256:" + "ab" * 32       # synthetic keyed fingerprint shape
 
 
-def _b(e, *, mode="live", regime="cash", port=4001, fp=FP, epoch="epoch-1"):
+def _b(e, *, mode="live", regime="margin_no_borrow", port=4001, fp=FP, epoch="epoch-1"):
     """``e`` bound to a synthetic identity (a stored envelope must be bound)."""
     return s2e.bind(e, account_mode=mode, account_regime=regime, endpoint_port=port, account_fp=fp, epoch_id=epoch)
 

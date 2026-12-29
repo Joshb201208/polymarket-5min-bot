@@ -86,10 +86,12 @@ from stock_agent.probe_policy import (
 )
 from stock_agent.ibkr.session import ACCOUNT_PROOF_TTL_S, IbkrSession, IbkrSettings, exc_name, fingerprint
 from stock_agent.ibkr.session import cross_mode_reason as _cross_mode_reason
-from stock_agent.ibkr.account_proof import HEARTBEAT_S, STREAM_ONLY, TRADING_TYPES, RequestRows, StreamProof, proof_gaps
+from stock_agent.ibkr.account_proof import (HEARTBEAT_S, MARGIN_NO_BORROW, STREAM_ONLY, RequestRows, StreamProof,
+                                            proof_gaps, regime_of)
 from stock_agent.margin_capacity import ENTRY_BUFFER
 from stock_agent.price_service import PROBE_FEEDS
 from stock_agent.ibkr import bracket
+from stock_agent.ibkr import mode_pin
 from stock_agent.ibkr import entry_fence
 from stock_agent.ibkr import entry_lock
 from stock_agent.ibkr import write_interlock as wil
@@ -98,6 +100,15 @@ from stock_agent.stage2_pause import broker_hold_reason
 
 SDK_PIN = ("ib_async", "2.1.0")     # the exact-frame renderer relies on this SDK's serializer
 
+
+def _beat_zone(settings: Any) -> Any:
+    """Rule 4: the Gateway beat timezone (IbkrSettings.gateway_beat_tz, default
+    America/New_York). Unknown or invalid = None: no beat is ever plausible (entries off)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(str(getattr(settings, "gateway_beat_tz", "America/New_York") or ""))
+    except Exception:  # noqa: BLE001 - invalid zone = no heartbeat
+        return None
 
 def sdk_pin_why() -> str | None:
     """Risk/lead on bca40e6 (a): the exact ib_async the frame renderer was proven against,
@@ -250,8 +261,18 @@ def _fee_minimum() -> Decimal:
 
 
 def _norm_regime(raw: str) -> str | None:
-    return TRADING_TYPES.get("".join(ch for ch in str(raw).lower() if ch.isalnum())) or (
-        raw if raw in {"cash", "regt", "portfolio"} else None)
+    """A broker TradingType-S value's regime (account_proof.regime_of: STKNOPT is exact)."""
+    return regime_of(raw) or (raw if raw in {"cash", "regt", "portfolio"} else None)
+
+
+PIN_REGIMES = frozenset({"cash", "regt", "portfolio", MARGIN_NO_BORROW})
+
+
+def _pin_regime(raw: object) -> str | None:
+    """The configured IBKR_EXPECTED_REGIME as one exact pin name (None: unset or unknown).
+    Never a broker string: STKNOPT names a broker value, not a pin."""
+    text = str(raw or "").strip().lower()
+    return text if text in PIN_REGIMES else None
 
 
 # security S-B2-1 / S-B3-1d: one definition of the page filters, shared with the
@@ -383,6 +404,46 @@ ACCOUNT_SUMMARY_TAGS = (
 # mid-session. https://interactivebrokers.github.io/tws-api/interfaceIBApi_1_1EWrapper.html
 MAX_CLOCK_SKEW_S = 5.0
 CLOCK_SAMPLES = 3
+# Lead 29 Dec (real Gateway 10.50): a reqCurrentTime sent less than about 1 s after the
+# previous one on the same connection is silently dropped (never answered). Samples, from
+# every caller on this client's connection, are therefore at least this far apart.
+CLOCK_SPACING_S = 1.1
+# Risk 29 Dec: a check seeds (or, after any failure or a new connection generation, reseeds)
+# with CLOCK_SAMPLES fresh spaced samples; after that each check takes ONE fresh sample and
+# judges the worst of it and the latest CLOCK_SAMPLES - 1 earlier samples of the same
+# generation, none older than this. A desk idea (10 s budget) reads the account twice.
+CLOCK_WINDOW_S = 210.0
+# Risk R3: wall and monotonic elapsed over one clock round trip may differ by at most this
+# (a wall step during the sample makes its midpoint meaningless: the check fails closed).
+CLOCK_ELAPSED_TOL_S = 0.25
+# Risk R1 / lead ruling 29 Dec: reqCurrentTime carries no request id, so a request that timed
+# out, was cancelled in flight or answered malformed leaves THIS physical socket's clock
+# ambiguous (a late answer could resolve any later request). Entries are vetoed at once, no
+# further clock request is sent on that socket, and the veto clears only after a clean
+# 3-sample seed on a NEW connection. The socket may be closed for the supervisor to replace,
+# at most once per CLOCK_FAULT_CLOSE_GAP_S and CLOCK_FAULT_CLOSES_MAX times per process; past
+# that the veto is sticky until a restart.
+CLOCK_FAULT_CLOSE_GAP_S = 300.0
+CLOCK_FAULT_CLOSES_MAX = 3
+# every clock fault state; any of them present = no positive clock evidence (Risk R5)
+STAMP_AFTER_CLOSE = "after_close"     # PDT coverage hook H4: what reconcile_session_close wrote
+STAMP_PRE_CLOSE = "pre_close"
+STAMP_NONE = "none"
+# Review K2 (30 Dec 2026): an optional dispatch gate, called by _req after its caller's key
+# lock and the pacing wait and immediately before the request is dispatched. None (every
+# caller but reconcile_session_close) = no check, behaviour unchanged. It raises
+# _DispatchAbandoned to abandon the request unsent. Review M1: owner-bound (the task that set
+# it); any other task, a child created during the reconcile included, ignores the inherited copy.
+_DISPATCH_GATE: contextvars.ContextVar[tuple[Any, Callable[[str], None]] | None] = contextvars.ContextVar(
+    "ibkr_dispatch_gate", default=None)
+
+
+class _DispatchAbandoned(Exception):
+    """Review K2: the optional PDT reconcile gave way at the dispatch point (not a BrokerError,
+    so no read helper's own error handling treats it as a broker answer)."""
+CLOCK_BLOCKS = ("clock_skew", "clock_ambiguous", "clock_measure", "clock_close_limit")
+CLOCK_UNPROVEN_GAP = "gateway clock not proven by this refresh"
+CLOCK_GAPS = frozenset({"gateway clock out of bounds", CLOCK_UNPROVEN_GAP})
 # The connect-time account stream pushes changed values at most every 3 minutes (IBKR); a
 # cash total that still disagrees with a fresh summary after 3 min + 30 s alerts. Equal to
 # margin_capacity.ACCOUNT_MAX_AGE. The stream never enables entries.
@@ -394,6 +455,9 @@ BRACKET_CONFIRM_S = 1.0
 # Lead ruling F3: a permit's summary must be sent at least this long after the last
 # execution or commission callback (late corrections and reports land first).
 SETTLE_S = 5.0
+# Risk ruling 29 Dec 2026: the request-scoped spend proof is usable for 240 s from its SEND.
+SPEND_PROOF_MAX_AGE_S = 240.0
+SPEND_SHAPES_LOGGED_MAX = 16
 # Refusals that clear on their own at the next refresh (no operator alert).
 _TRANSIENT_GAPS = ("settling:", "a capital event arrived during the refresh",
                    "ledger scope unknown: gateway settings not attested")   # the marker gate alerts
@@ -594,8 +658,11 @@ class IbkrClient:
         self.clock_skew_s: float | None = None  # worst signed gateway-minus-local, last check
         self._rows = RequestRows(lambda: self.account)   # per-reqId account rows
         # The connect-time legacy stream (readiness, regime, liveness), from raw callbacks.
+        self._clock_last_proof: tuple[int, int, int] | None = None   # rule 4: the latest proof
+        self._clock_last_judged: tuple[datetime, float] | None = None   # R14: (wall UTC, mono)
         self.stream = StreamProof(lambda: self.account, lambda: self.session._mono(),
-                                  ACCOUNT_STREAM_LAG_S, self.session.account_unproven)
+                                  ACCOUNT_STREAM_LAG_S, self.session.account_unproven,
+                                  proven_now=self._beat_clock, beat_tz=_beat_zone(self.settings))
         if getattr(ib, "wrapper", None) is not None:
             self.stream.install(ib.wrapper)
             self._rows.install(ib.wrapper)
@@ -737,6 +804,26 @@ class IbkrClient:
         self._order_state: dict[str, tuple[str, str, str, str]] = {}
         self._clock_lock = asyncio.Lock()                # reqCurrentTime uses one fixed key
         self._completed_lock = asyncio.Lock()            # so does reqCompletedOrders
+        # lead 29 Dec (real Gateway): and reqAllOpenOrders ("openOrders") and reqPositions
+        # ("positions"): a second request while one is in flight replaces ib_async's single
+        # future for the key and the first never resolves. One at a time per connection.
+        self._open_lock = asyncio.Lock()
+        self._positions_lock = asyncio.Lock()
+        self._clock_sent: float | None = None            # monotonic: the last reqCurrentTime sent
+        self._clock_tx: tuple[datetime, float] | None = None   # (wall, mono) at the actual send
+        self._clock_rx: tuple[datetime, float] | None = None   # (wall, mono) at the actual receive
+        self._clock_spacing_s = CLOCK_SPACING_S
+        # (sent mono, generation, signed delta s, half round trip s), the rolling clock window
+        self._clock_win: list[tuple[float, int, float, float]] = []
+        self._clock_fault_seq: int | None = None   # session.transport_seq of the ambiguous socket
+        self._clock_closes: list[float] = []       # monotonic times of clock-fault closes
+        self._clock_close_exhausted = False
+        self._clock_close_task: asyncio.Task[None] | None = None
+        self._clock_tx_seq: int | None = None      # transport of the clock request in flight (R7)
+        self._clock_epoch = 0                      # +1 on every clock fault: voids earlier proofs
+        self._clock_measure_bad = False            # an answered but untrustworthy measurement (R6)
+        self._clock_sleep = asyncio.sleep
+        self._clock_mono: Callable[[], float] = lambda: self.session._mono()   # the spacing's clock
         self._contracts: dict[str, Any] = {}
         # M1: one per-account lock serialises every order write (send, replace) from the
         # reduction check to the socket write; released before the ack wait.
@@ -1211,22 +1298,24 @@ class IbkrClient:
             if not (self.session.connected() and self.session.ready and gen0 > 0):
                 raise BrokerError("guard", "not connected and ready")
             self._proof_dispatched = True          # T3: from here a failure is account evidence
-            pos = _strict_list(await self._req(self.ib.reqPositionsAsync, "reqPositions"), "reqPositions")
+            pos = _strict_list(await self._keyed(self._positions_lock, self.ib.reqPositionsAsync, "reqPositions"),
+                               "reqPositions")
             if why := _positions_unsound(pos):   # lead A2 on 3179d2b: the one strict intake, zero rows too
                 raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
             mine = [p for p in pos if getattr(p, "account", None) == self.account]
             out["positions"] = sum(1 for p in mine if not (math.isfinite(float(p.position))
                                                           and float(p.position) == 0))
             out["positions_other_accounts"] = len(pos) - len(mine)
-            out["open_orders"] = len(_strict_list(await self._req(self.ib.reqAllOpenOrdersAsync,
-                                                                  "reqAllOpenOrders"), "reqAllOpenOrders"))
+            out["open_orders"] = len(_strict_list(await self._keyed(self._open_lock, self.ib.reqAllOpenOrdersAsync,
+                                                                    "reqAllOpenOrders"), "reqAllOpenOrders"))
             out["executions"] = len(_strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"),
                                                  "reqExecutions"))
             # Risk repro 1: an order or position that appears while a later request is in
             # flight is not in the earlier counts and may raise no event; re-read both last.
-            again = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
+            again = _strict_list(await self._keyed(self._open_lock, self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
                                  "reqAllOpenOrders")
-            pos2 = _strict_list(await self._req(self.ib.reqPositionsAsync, "reqPositions"), "reqPositions")
+            pos2 = _strict_list(await self._keyed(self._positions_lock, self.ib.reqPositionsAsync, "reqPositions"),
+                                "reqPositions")
             if why := _positions_unsound(pos2):
                 raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
             out["open_orders"] = max(out["open_orders"], len(again))
@@ -1325,7 +1414,7 @@ class IbkrClient:
                 "endpoint": f"{s.host}:{s.port}/{s.client_id}",
                 # Security 218be1e2 s.2(3): a clear made in one mode / regime never validates in another
                 "allow_live": s.allow_live if isinstance(s.allow_live, bool) else None,
-                "expected_regime": _norm_regime(str(s.expected_regime or "")),
+                "expected_regime": _pin_regime(s.expected_regime),
                 **wil.build_ids()}
 
     def _orders_db_path(self) -> Path:
@@ -1646,6 +1735,8 @@ class IbkrClient:
     async def aclose(self) -> None:
         self._raw_off = True           # a closed client records no more broker evidence
         self._cancel_pacing_waiters()  # Risk R1: no pacing waiter acquires once close began
+        if self._clock_close_task is not None:
+            self._clock_close_task.cancel()   # no clock-fault close after shutdown began
         # risk R5: close begins: no background retry may write or upgrade from here on.
         # Cancelling the task does not stop a worker thread already inside an attempt, so
         # close joins it through the retry gate (its final checks see _closing first).
@@ -2256,16 +2347,57 @@ class IbkrClient:
             if not t.done() and not t.cancelling() and t.cancel():
                 closed.add(t)
 
-    async def _req(self, aw_fn: Callable[[], Any], what: str) -> Any:
+    async def _keyed(self, lock: asyncio.Lock, aw_fn: Callable[[], Any], what: str) -> Any:
+        """A request ib_async keys by a constant (one future per key per connection): one at
+        a time on this client, so a second request never replaces the first one's future."""
+        async with lock:
+            return await self._req(aw_fn, what)
+
+    async def _req(self, aw_fn: Callable[[], Any], what: str, *, refused_321: bool = False) -> Any:
         await self._paced(what)
+        if (gate := _DISPATCH_GATE.get()) is not None and gate[0] is asyncio.current_task():
+            gate[1](what)    # review K2/M1: owner task only; after the key lock and pacing, before dispatch
         try:
-            return await asyncio.wait_for(aw_fn(), timeout=self.settings.request_timeout)
+            aw = self._unless_321(aw_fn, what) if refused_321 else aw_fn()
+            return await asyncio.wait_for(aw, timeout=self.settings.request_timeout)
         except BrokerError:
             raise
         except TimeoutError as e:
             raise BrokerError("timeout", f"IBKR {what} timed out", path=f"ibkr:{what}") from e
         except Exception as e:  # noqa: BLE001
             raise BrokerError("network", f"IBKR {what} failed: {exc_name(e)}", path=f"ibkr:{what}") from e
+
+    async def _unless_321(self, aw_fn: Callable[[], Any], what: str) -> Any:
+        """An order-information read the read-only Gateway refuses: it sends error 321 with
+        reqId -1 and never ends the request (the SDK future is keyed by a constant, so it is
+        never failed). A 321 while this read is in flight fails it at once, exactly as its
+        timeout would (no answer, never "no orders"), instead of waiting request_timeout.
+        R15: the listener is attached BEFORE the request is dispatched (ib_async sends it
+        synchronously), and an observed 321 wins even when the SDK future is also ready."""
+        loop = asyncio.get_running_loop()
+        refused = loop.create_future()
+
+        def on_error(req_id: Any, code: Any, *_rest: Any) -> None:
+            if code == 321 and req_id == -1 and not refused.done():
+                refused.set_result(None)
+        ev = getattr(self.ib, "errorEvent", None)
+        if ev is None:                 # no error stream to watch: the timeout alone bounds it
+            return await aw_fn()
+        ev += on_error
+        main = None
+        try:
+            main = asyncio.ensure_future(aw_fn())          # dispatched with the listener on
+            if not refused.done():
+                await asyncio.wait({main, refused}, return_when=asyncio.FIRST_COMPLETED)
+            if not refused.done() and main.done():
+                return main.result()
+            raise BrokerError("timeout", f"IBKR {what} refused (error 321, read-only API): no answer",
+                              path=f"ibkr:{what}")
+        finally:
+            ev -= on_error
+            refused.cancel()
+            if main is not None and not main.done():
+                main.cancel()
 
     def _install_raw_status(self, wrapper: Any) -> None:
         """N1: record each raw orderStatus callback before ib_async applies it."""
@@ -3499,8 +3631,12 @@ class IbkrClient:
         back its own durable all-writes HOLD (pages pick the verified or the local-only text)."""
         return self._all_writes_latch is not None and self._latch_durable is True
 
-    LIVE_REGIME_CONFIG_TEXT = "live mode needs IBKR_EXPECTED_REGIME cash"
-    LIVE_REGIME_BROKER_TEXT = "the live account's TradingType-S readback is not cash (drifted, conflicting or missing)"
+    LIVE_REGIME_CONFIG_TEXT = "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"
+    LIVE_MARGIN_CONFIG_TEXT = "live margin_no_borrow needs MARGIN_ENABLED false (no borrowing)"
+    LIVE_OPTIONS_CONFIG_TEXT = ("live margin_no_borrow needs OPTIONS_ENABLED false, OPTIONS_DESK_ENABLED false "
+                                "and OPTIONS_MODE off (no options)")
+    LIVE_REGIME_BROKER_TEXT = ("the live account's TradingType-S readback is not the pinned regime "
+                               "(drifted, conflicting or missing)")
     LIVE_REGIME_UNPROVEN_TEXT = "the live account's TradingType-S is not yet proven on this connection"
     LIVE_REGIME_TIMEOUT_TEXT = ("the live account's TradingType-S was not proven within the account heartbeat bound "
                                 "after connect")
@@ -3545,8 +3681,15 @@ class IbkrClient:
     def _live_regime_state(self) -> tuple[str, str | None]:
         """("ok" | "window" | "latch", reason). Independent of the identity/tuple gate (Risk
         Q3): that gate may deny writes but never freezes or suppresses this clock."""
-        if _norm_regime(str(self.settings.expected_regime or "")) != "cash":
+        pin = _pin_regime(self.settings.expected_regime)
+        if pin not in mode_pin.LIVE_REGIMES:                      # lead 29 Dec: exactly margin_no_borrow
             return "latch", self.LIVE_REGIME_CONFIG_TEXT          # an invalid pin: at once
+        if self.config is not None and getattr(self.config, "MARGIN_ENABLED", None) is not False:
+            return "latch", self.LIVE_MARGIN_CONFIG_TEXT          # the pin never borrows: at once
+        if self.config is not None and not (getattr(self.config, "OPTIONS_ENABLED", None) is False
+                                            and getattr(self.config, "OPTIONS_DESK_ENABLED", None) is False
+                                            and getattr(self.config, "OPTIONS_MODE", None) == "off"):
+            return "latch", self.LIVE_OPTIONS_CONFIG_TEXT         # lead 29 Dec (A): no options: at once
         s = self.session
         try:
             a = self.stream._pinned()
@@ -3558,7 +3701,7 @@ class IbkrClient:
             stamps = [t for t in (dl_at, self.stream._beat_at) if t is not None]
         except Exception:  # noqa: BLE001 - unreadable proof = drifted
             done, regime, conflict, stamps, dl_at = True, None, True, [], None
-        if done and (conflict or regime != "cash"):
+        if done and (conflict or regime != pin):
             return "latch", self.LIVE_REGIME_BROKER_TEXT          # observed drift: at once
         now = float(s._mono())
         age = (now - max(stamps)) if stamps else None
@@ -3744,30 +3887,33 @@ class IbkrClient:
     async def _positions(self, what: str = "reqPositions") -> list[Any]:
         """N5: a newly requested positions snapshot; unknown raises. Position events during
         the request that the returned snapshot does not contain exactly move the mark."""
-        cap: list[Any] = []
-        self._pos_captures.append(cap)
-        got: list[Any] | None = None
-        try:
-            got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
-        finally:
-            self._pos_captures.remove(cap)
-            self._settle_capture(cap, got)
+        async with self._positions_lock:      # Risk: the capture boundary is inside the key lock
+            cap: list[Any] = []
+            self._pos_captures.append(cap)
+            got: list[Any] | None = None
+            try:
+                got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+            finally:
+                self._pos_captures.remove(cap)
+                self._settle_capture(cap, got)
         if why := _positions_unsound(got):       # risk on 3179d2b (class sweep): one strict intake
             raise BrokerError("timeout", f"IBKR {what}: {why}: unknown, not evidence", uncertain=True,
                               path=f"ibkr:{what}")
         self._last_positions = got
+        self._short_seen(got)                   # Risk S4: sync, never raises, entry-only
         return got
 
     async def _refresh_open(self) -> list[Any]:
         """Server re-read of every open order in the account (all clients; does not bind):
         https://interactivebrokers.github.io/tws-api/open_orders.html. N5: no list = raise."""
-        gen = self.session.connection_generation
-        seq0 = self._raw_open_seq
-        trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
-                              "reqAllOpenOrders")
-        # the raw rows delivered from this request's dispatch to its end (copied, immutable);
-        # None when the connection changed meanwhile (no wire proof from this read)
-        wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
+        async with self._open_lock:           # Risk: the raw boundary (seq0) is inside the key lock
+            gen = self.session.connection_generation
+            seq0 = self._raw_open_seq
+            trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
+                                  "reqAllOpenOrders")
+            # the raw rows delivered from this request's dispatch to its end (copied, immutable);
+            # None when the connection changed meanwhile (no wire proof from this read)
+            wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
         same = gen == self.session.connection_generation and all(r["gen"] == gen for r in wire)
         out = _OpenRows(wire=tuple(wire) if same else None, gen=gen)
         for t in trades:
@@ -3852,13 +3998,16 @@ class IbkrClient:
         gen = self.session.connection_generation   # W7b: proof rows of this connection only
         try:
             async with self._completed_lock:  # ib_async keys it "completedOrders": one at a time
-                got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders")
+                got = await self._req(lambda: self.ib.reqCompletedOrdersAsync(False), "reqCompletedOrders",
+                                      refused_321=True)
         except BrokerError as e:
             logger.warning("IBKR completed orders unavailable (%s); missing orders stay unknown", e)
             got = None
         if not isinstance(got, (list, tuple)) or self.session.connection_generation != gen:
-            # N5: no answer is not "no completed orders"; W9c: and no earlier row is proof now
+            # N5: no answer is not "no completed orders"; W9c: and no earlier row is proof now;
+            # R15: nor is an earlier list known now (a miss must not read as "not today")
             self._completed_rows, self._completed_at = {}, None
+            self._completed_known, self._completed = False, []
             logger.warning("IBKR completed orders gave no list; missing orders stay unknown")
             return False
         self._completed = list(got)
@@ -3902,6 +4051,191 @@ class IbkrClient:
             self._journal(fill, strict=strict)
         return list(fills)
 
+    def session_close_stamped(self, day: date) -> bool | None:
+        """Scheduler hook H5 (30 Dec 2026): whether the durable store already holds a
+        qualifying AFTER-CLOSE coverage stamp of ``day`` (pdt_gate rule (a): after_close and
+        at or after the calendar close, on that New York date). None = unreadable."""
+        from stock_agent.ibkr import pdt_gate
+
+        try:
+            close = pdt_gate.close_utc(day)
+            for at, after_close, _w, _x, _q in self.orders.exec_coverage(day):
+                t = datetime.fromisoformat(at)
+                if after_close and t.tzinfo is not None and t >= close and t.astimezone(cal.ET).date() == day:
+                    return True
+            return False
+        except Exception:  # noqa: BLE001 - unreadable = not known (the hook then runs it)
+            return None
+
+    def _reused_clock(self) -> tuple[datetime, tuple[int, int, int]] | None:
+        """Scheduler hook H1: the client's existing positive clock proof, reused instead of a
+        new reqCurrentTime when it still holds on this transport/generation/epoch with no
+        clock block (_clock_proof_ok) and was judged at most CLOCK_WINDOW_S ago (the same
+        freshness the rolling-window rule uses); the time is _beat_clock's extrapolation
+        (judged instant plus monotonic elapsed; None on a wall-clock step). Read only."""
+        judged, proof = self._clock_last_judged, self._clock_last_proof
+        if judged is None or proof is None or not self._clock_proof_ok(proof):
+            return None
+        try:
+            age = float(self.session._mono()) - judged[1]
+        except Exception:  # noqa: BLE001
+            return None
+        if not 0 <= age <= CLOCK_WINDOW_S:
+            return None
+        at = self._beat_clock()
+        return None if at is None else (at, proof)
+
+    async def reconcile_session_close(self, *, stop: Callable[[], bool] | None = None) -> str:
+        """Lead PDT ruling P1 (29 Dec 2026): the read-only post-close execution
+        reconciliation that writes the durable execution-coverage stamp of today's New York
+        session. Sends nothing; no order path. Live only (paper: False, no stamp).
+
+        One coherent cut (Risk U1/U2, 29 Dec 2026): a positively proven gateway clock (Risk
+        R5) whose New York date is a session ``s`` is read FIRST; ``after_close`` is that
+        clock at or after the calendar close of ``s`` (so the execution request is sent
+        after the close). Then the send high-water and, after the execution read, the event
+        mark (fills, order changes, corrections, position changes, the connection) are
+        pinned; the reads are a strict execution read with a strict journal write
+        (https://www.interactivebrokers.com/docs/tws-api/doc/order-management/execution-details),
+        all-client open orders, completed orders known and positions. After the last read:
+        the same connection, the same event mark, a still-proven clock on the same New York
+        date; the stamp is written only if no send was logged since the pin (atomically,
+        orders_store). Exposure comes from this cut: the journal (just reconciled), the open
+        BUY orders of this read, unresolved intents and any position of this read bought
+        today. Refused (False, nothing written): an execution or a journalled fill today
+        whose account is not this account (Risk U3: an empty acctNumber is not pinned
+        evidence), a foreign execution, a short position, or a non-durable store.
+        Raises only what the reads raise (the scheduler hook contains it).
+
+        Result (scheduler hook H4, 30 Dec 2026): STAMP_AFTER_CLOSE only when a stamp with
+        after_close True was written (rule (a)); STAMP_PRE_CLOSE when a stamp was written
+        from a clock still before the close (it may serve rule (b); the hook keeps retrying);
+        STAMP_NONE when nothing was written. ``stop`` (the scheduler's: shutdown began, or
+        protective work is pending or running; review J3) is checked before EVERY request:
+        true abandons with STAMP_NONE, no stamp, before any further request.
+
+        Requests and locks (review H1/H2, J2/J3, 30 Dec 2026): it issues NO clock request:
+        both clock reads reuse the client's existing positive proof (_reused_clock: proof
+        still holding and judged at most CLOCK_WINDOW_S ago); none fresh = STAMP_NONE, retried
+        later (normal clock-fault handling elsewhere is unchanged). Its requests are the
+        strict executions read, all-client open orders, completed orders and positions, each
+        the client's standard one bounded by settings.request_timeout through _req. No lock is
+        held across requests: each takes only its own key lock (_open_lock, _completed_lock,
+        _positions_lock; executions none) for that one request. So it can contend with
+        protective work, bounded by one standard request per lock (at most request_timeout),
+        and the stop check keeps it from starting another request while protective work is
+        pending; a change by protective work in between refuses the stamp (event mark,
+        generation).
+
+        Session and dispatch (review K1/K2, 30 Dec 2026): it runs only on an ALREADY-ready
+        session (_session_ready_now: started, connected, reconciled for the current
+        generation, no resync running), else STAMP_NONE; it never calls _started, so it never
+        connects, resyncs or (through a resync) asks the clock. ``stop``, the generation and
+        readiness are re-checked again at each request's actual dispatch point, inside _req
+        after the key lock and the pacing wait (the completed-orders wrapper included), via
+        the _DISPATCH_GATE context variable set for this call only and bound to the task
+        running it (review M1): abandoned there, the request is not sent, the result is
+        STAMP_NONE and nothing is stamped. Every other caller of those read helpers, and
+        every other task (a child or callback created during the reconcile, which inherits
+        the variable, included), is not gated (unchanged)."""
+        none = STAMP_NONE
+        halt = stop if stop is not None else (lambda: False)
+        if getattr(self.settings, "allow_live", None) is not True:
+            return none
+        if (getattr(self.fills, "persistent", False) is not True
+                or getattr(self.orders, "persistent", False) is not True):
+            return none
+        if not self._session_ready_now():        # K1: never connects, resyncs or asks the clock
+            return none
+        gen = self.session.connection_generation
+
+        def gate(_what: str) -> None:            # K2: re-checked at the dispatch point itself
+            if halt() or gen != self.session.connection_generation or not self._session_ready_now():
+                raise _DispatchAbandoned(_what)
+        token = _DISPATCH_GATE.set((asyncio.current_task(), gate))   # M1: bound to this task
+        try:
+            return await self._reconcile_session_close(halt, gen)
+        except _DispatchAbandoned:
+            return none
+        finally:
+            _DISPATCH_GATE.reset(token)
+
+    def _session_ready_now(self) -> bool:
+        """Review K1: an ALREADY-ready session: started, connected, reconciled for the
+        current generation (no resync pending) and no resync running. Read only."""
+        s = self.session
+        try:
+            lock = getattr(s, "_resync_lock", None)
+            return bool(s.started and s.connected() and s.ready
+                        and not (lock is not None and lock.locked()))
+        except Exception:  # noqa: BLE001 - unknown = not ready
+            return False
+
+    async def _reconcile_session_close(self, halt: Callable[[], bool], gen: int) -> str:
+        from stock_agent.ibkr import pdt_gate
+        from stock_agent.ibkr.mapping import bot_symbol, server_status
+
+        none = STAMP_NONE
+        reused = self._reused_clock()                        # J2: never a clock request of its own
+        if reused is None:
+            return none
+        clock, proof = reused
+        day = clock.astimezone(cal.ET).date()
+        if cal._hours(day) is None:
+            return none
+        after = clock >= pdt_gate.close_utc(day)            # U1: proven BEFORE the execution request
+        seq = self.orders.send_high_water()                 # U2: pinned before the reads
+        if halt():
+            return none
+        fills = await self._journal_executions(strict=True)
+        mark = self.probe_event_mark()                      # U2: after the read's own journal writes
+        if halt():
+            return none
+        opens = await self._refresh_open()
+        if halt() or not await self._load_completed():
+            return none
+        if halt():
+            return none
+        positions = await self._positions()
+        if (reused := self._reused_clock()) is None:
+            return none
+        clock2, proof2 = reused
+        if (proof2 is None or not self._clock_proof_ok(proof2) or gen != self.session.connection_generation
+                or self.probe_event_mark() != mark or clock2.astimezone(cal.ET).date() != day):
+            return none
+        for fill in fills:
+            ex = fill.execution
+            if (ex.acctNumber or "") != self.account:
+                return none                      # U3: not positively this account
+            if not self._ours(getattr(ex, "orderRef", "") or "", ex.clientId, ex.permId):
+                return none                      # foreign activity: no coverage from this read
+        activities = [a for a in self.fills.activities()
+                      if datetime.fromisoformat(str(a["transaction_time"])).astimezone(cal.ET).date() == day]
+        if any(a.get("account") != self.account or a.get("foreign") for a in activities):
+            return none
+        if pdt_gate.evidence_gap(self.fills, self.account, day) is not None:
+            return none                          # Risk V1: an unfiltered effective row is not pinned
+        held: set[str] = set()
+        for p in positions:
+            if p.account != self.account:
+                continue
+            qty = _dec(p.position)
+            if qty is None or qty < 0:
+                return none
+            if qty > 0:
+                held.add(bot_symbol(p.contract).upper())
+        working = [t for t in opens if self._in_account(t.order) and server_status(t) not in _PROVEN_TERMINAL]
+        buys = [(getattr(t.order, "orderRef", "") or str(getattr(t.order, "orderId", "")), bot_symbol(t.contract))
+                for t in working if str(getattr(t.order, "action", "")).upper() == "BUY"]
+        shown = {getattr(t.order, "orderRef", "") or "" for t in opens}
+        buys += [(ref, f"?{ref}") for ref in self.orders.open_intents() if ref not in shown]
+        loose, per = pdt_gate.exposure_by_symbol(activities, day, buys)
+        exposure = loose + sum(per.values()) + len((held & pdt_gate.bought_today(activities, day)) - set(per))
+        if not self.orders.stamp_exec_coverage(day, at=clock2, after_close=after, working=len(working),
+                                               exposure=exposure, send_seq=seq):
+            return none
+        return STAMP_AFTER_CLOSE if after else STAMP_PRE_CLOSE
+
     async def _require_completed(self, what: str) -> None:
         """A lookup miss only means "not today" once completed orders are known. An
         unanswered request is retried at most once a minute so reads stay bounded."""
@@ -3919,42 +4253,274 @@ class IbkrClient:
 
     async def _check_clock(self) -> datetime:
         """Read time for the account view, with a defined behaviour for a drifting gateway
-        clock: CLOCK_SAMPLES reqCurrentTime round trips, each compared with the local (NTP)
-        clock at its midpoint; the worst signed delta is kept in ``clock_skew_s``. Beyond
+        clock: reqCurrentTime round trips spaced CLOCK_SPACING_S, each compared with the local
+        (NTP) clock at its midpoint. Rolling window (Risk 29 Dec): CLOCK_SAMPLES fresh samples
+        seed it (first check, a new generation, history older than CLOCK_WINDOW_S, or after any
+        failed sample, which also fails this check); otherwise one fresh sample plus the latest
+        CLOCK_SAMPLES - 1 of the same generation. The worst signed delta of those is kept in
+        ``clock_skew_s``, so an out-of-bounds fresh sample counts at once. Beyond
         MAX_CLOCK_SKEW_S (+1 s rounding, + half the round trip) new trades pause with a
         critical alert and the local clock is used; exits still go. Back within bounds the
         pause clears. The gateway time is never silently trusted. Serialized: ib_async keys
         every reqCurrentTime future "currentTime", so overlapping samples would orphan one."""
-        async with self._clock_lock:
-            return await self._check_clock_locked()
+        return (await self._check_clock_proven())[0]
 
-    async def _check_clock_locked(self) -> datetime:
-        worst: float | None = None
-        gw_last = mid_last = None
-        allowance = 0.0
-        for _ in range(CLOCK_SAMPLES):
-            before = self.now()
-            gw = await self._req(self.ib.reqCurrentTimeAsync, "reqCurrentTime")
-            after = self.now()
+    async def _check_clock_proven(self) -> tuple[datetime, tuple[int, int, int] | None]:
+        """(time, proof): proof is POSITIVE clock evidence from this very check (Risk R5),
+        (transport, generation, clock epoch) of a judged in-bounds window with no clock fault
+        state left, else None (ambiguous socket, skew, a bad measurement, the close limit,
+        no verdict across a reconnect). Callers re-check it with _clock_proof_ok after their
+        last await before relying on it."""
+        async with self._clock_lock:
+            got = await self._check_clock_locked()
+        if got[1] is not None:
+            self._clock_last_proof = got[1]
+            # R14: the judged instant (local wall, just validated against the gateway) and
+            # its monotonic time; the beat clock extrapolates from here, never reads wall alone
+            self._clock_last_judged = (self.now().astimezone(timezone.utc), float(self.session._mono()))
+            self.stream.clock_proven()            # rule 4: a provisional first beat is judged
+        return got
+
+    def _beat_clock(self) -> datetime | None:
+        """Rule 4: the proven clock for heartbeat plausibility, only while the latest clock
+        proof still holds on this transport/generation/epoch with no clock block (a judged
+        in-bounds window), else None (no beat counts). R14: the last judged instant plus the
+        monotonic time elapsed since; if the wall clock has stepped away from that by more
+        than MAX_CLOCK_SKEW_S, None (the proof token alone carries no time)."""
+        judged = self._clock_last_judged
+        if judged is None or not self._clock_proof_ok(self._clock_last_proof):
+            return None
+        try:
+            elapsed = float(self.session._mono()) - judged[1]
+            if elapsed < 0:
+                return None
+            proven = judged[0] + timedelta(seconds=elapsed)
+            if abs((self.now().astimezone(timezone.utc) - proven).total_seconds()) > MAX_CLOCK_SKEW_S:
+                return None                                  # a wall-clock step: no time, no credit
+            return proven
+        except Exception:  # noqa: BLE001 - unknown clock = no credit
+            return None
+
+    def _clock_proof_ok(self, proof: tuple[int, int, int] | None) -> bool:
+        return (proof is not None
+                and proof == (self.session.transport_seq, self.session.connection_generation, self._clock_epoch)
+                and not any(k in self.session.entry_blocks for k in CLOCK_BLOCKS))
+
+    async def _check_clock_locked(self) -> tuple[datetime, tuple[int, int, int] | None]:
+        gen = self.session.connection_generation
+        if self._clock_ambiguous():
+            # No request on this socket and no verdict: local (trusted) time, entries stay
+            # vetoed; a rate-limited close may now be due. Readers (resync, exits) go on.
+            self._clock_close()
+            return self.now().astimezone(timezone.utc), None
+        priors = self._clock_priors(gen)
+        self._clock_win = list(priors)
+        fresh: list[tuple[float, int, float, float]] = []
+        while True:
+            sample, gw, mid = await self._clock_sample(gen)
+            fresh.append(sample)
+            if self.session.connection_generation != gen:
+                # No verdict across a reconnect: nothing kept, the pause state left as it is,
+                # local time returned. The new generation is unreconciled until its own
+                # resync, whose check reseeds; callers' generation guards see the change too.
+                self._clock_win = []
+                self._clock_epoch += 1
+                return mid.astimezone(timezone.utc), None
+            if abs(sample[2]) > MAX_CLOCK_SKEW_S + 1.0 + sample[3]:
+                self._clock_win = []                  # only a fresh 3-sample seed clears it
+                self.clock_skew_s = sample[2]
+                self._clock_skew_block(sample[2])
+                return mid.astimezone(timezone.utc), None
+            priors = self._clock_priors(gen, priors)
+            self._clock_win = list(priors) + fresh
+            if len(self._clock_win) >= CLOCK_SAMPLES:
+                break
+        judged = self._clock_win[-CLOCK_SAMPLES:]
+        worst = max((w[2] for w in judged), key=abs)
+        allowance = max(w[3] for w in judged)
+        gw_last, mid_last = gw, mid
+        self.clock_skew_s = worst
+        if abs(worst) > MAX_CLOCK_SKEW_S + 1.0 + allowance:    # (each was within its own bound)
+            self._clock_win = []
+            self._clock_skew_block(worst)
+            return mid_last.astimezone(timezone.utc), None
+        self.session.unblock_entries("clock_skew")
+        if self._clock_measure_bad and len(fresh) >= CLOCK_SAMPLES:
+            self._clock_measure_bad = False     # R6: a pure 3-good reseed, no reconnect needed
+            self.session.unblock_entries("clock_measure")
+        if self._clock_fault_seq is not None and not self._clock_close_exhausted:
+            self._clock_fault_seq = None          # a clean 3-sample seed on a NEW connection
+            self.session.unblock_entries("clock_ambiguous")
+        if any(k in self.session.entry_blocks for k in CLOCK_BLOCKS):
+            return gw_last.astimezone(timezone.utc), None
+        return gw_last.astimezone(timezone.utc), (self.session.transport_seq, gen, self._clock_epoch)
+
+    def _clock_priors(self, gen: int, priors: Any = None) -> list[tuple[float, int, float, float]]:
+        """THE rolling-window rule (Risk 29 Dec), one place: the CLOCK_SAMPLES - 1 latest earlier
+        samples count only if every one is from this generation (so this socket) and at most
+        CLOCK_WINDOW_S old now (monotonic); otherwise none count and the check seeds fresh."""
+        want = CLOCK_SAMPLES - 1
+        got = list(self._clock_win[-want:] if priors is None else priors)
+        now_m = self._clock_mono()
+        if len(got) == want and all(w[1] == gen and 0 <= now_m - w[0] <= CLOCK_WINDOW_S for w in got):
+            return got
+        return []
+
+    async def _clock_sample(self, gen: int) -> tuple[tuple[float, int, float, float], datetime, datetime]:
+        """One spaced reqCurrentTime: ((sent mono, gen, signed delta, half RTT), gw, mid). A
+        timeout or malformed reply empties the window and marks a late answer possible."""
+        gw, tx, rx, rtt = await self._clock_request()
+        mid = tx[0] + (rx[0] - tx[0]) / 2
+        return (tx[1], gen, (gw - mid).total_seconds(), rtt / 2), gw, mid
+
+    async def _clock_request(self) -> tuple[datetime, Any, Any, float]:
+        """THE one reqCurrentTime round trip, for every clock path (check samples and
+        get_clock): spaced, sent, then validated. (gw, tx, rx, monotonic rtt). Sent and then
+        unanswered, cancelled or malformed: _clock_fault on the transport it was SENT on.
+        Answered with wall and monotonic elapsed disagreeing: _clock_measure_fault."""
+        await self._clock_space()
+        self._clock_tx = self._clock_rx = None
+        self._clock_tx_seq = None
+        try:
+            gw = await self._req(self._send_clock, "reqCurrentTime")
             if not isinstance(gw, datetime) or gw.utcoffset() is None:
                 raise BrokerError("bad_response", "gateway time was not timezone-aware", path="ibkr:reqCurrentTime")
-            mid = before + (after - before) / 2
-            delta = (gw - mid).total_seconds()
-            allowance = max(allowance, (after - before).total_seconds() / 2)
-            if worst is None or abs(delta) > abs(worst):
-                worst = delta
-            gw_last, mid_last = gw, mid
-        assert worst is not None and gw_last is not None and mid_last is not None
-        self.clock_skew_s = worst
-        if abs(worst) > MAX_CLOCK_SKEW_S + 1.0 + allowance:
-            self.session.block_entries(
-                "clock_skew", f"gateway clock off by {worst:+.0f} s",
-                "IBKR gateway clock disagrees with the server clock",
-                f"Gateway time is {worst:+.0f} s from the server's clock (limit {MAX_CLOCK_SKEW_S:.0f} s). "
-                "New trades paused; exits and stops still attempted. Check the gateway host's time sync.")
-            return mid_last.astimezone(timezone.utc)
-        self.session.unblock_entries("clock_skew")
-        return gw_last.astimezone(timezone.utc)
+            tx, rx = self._clock_tx, self._clock_rx
+            if tx is None or rx is None:
+                raise BrokerError("bad_response", "gateway time round trip not measured", path="ibkr:reqCurrentTime")
+        except BaseException as e:
+            self._clock_win = []
+            if self._clock_tx_seq is not None:    # sent: unanswered, cancelled or malformed
+                self._clock_fault(f"{type(e).__name__}", self._clock_tx_seq)
+            raise
+        rtt = rx[1] - tx[1]                          # monotonic transport round trip
+        wall = (rx[0] - tx[0]).total_seconds()
+        if rtt < 0 or abs(wall - rtt) > CLOCK_ELAPSED_TOL_S:
+            self._clock_measure_fault()              # answered: vetoed, but not ambiguous
+            raise BrokerError("bad_response", "local wall and monotonic clocks disagree over a round trip",
+                              path="ibkr:reqCurrentTime")
+        return gw, tx, rx, rtt
+
+    def _clock_ambiguous(self) -> bool:
+        return self._clock_fault_seq is not None and self._clock_fault_seq == self.session.transport_seq
+
+    def _clock_measure_fault(self) -> None:
+        """Risk R6: an answered reply whose round trip cannot be trusted (local wall and
+        monotonic elapsed disagree). Entries vetoed (sticky, paged once) and the permit
+        revoked through the same path as every clock fault; the socket is not ambiguous, so
+        no close: a pure 3-good reseed clears it."""
+        self._clock_win = []
+        self._clock_epoch += 1
+        self._clock_measure_bad = True
+        self.session.block_entries(
+            "clock_measure", "local clocks disagreed over a gateway clock round trip",
+            "IBKR clock measurement failed",
+            "Local wall and monotonic clocks disagreed over a gateway clock round trip. New trades "
+            "paused until three good samples; exits and stops still attempted.")
+        self.session.account_unproven("a gateway clock measurement failed", quiet=True)
+        logger.warning("IBKR clock measurement failed: local clocks disagreed")
+
+    def _clock_fault(self, kind: str, seq: int) -> None:
+        """THE clock-fault entry point (Risk R1/R2), for every reqCurrentTime path: the
+        request was sent (on transport ``seq``) and timed out, was cancelled in flight, or
+        answered malformed. That physical socket's clock is ambiguous: entries vetoed
+        (sticky, paged once), the permit revoked, the window emptied, then a rate-limited
+        close. Exits, own cancels and stop upkeep are untouched. R7: a request sent on a
+        socket since replaced poisons nothing: the new socket never carried it."""
+        self._clock_win = []
+        self._clock_epoch += 1
+        if seq != self.session.transport_seq:
+            logger.warning("IBKR clock request failed (%s) on a connection already replaced", kind)
+            return
+        self._clock_fault_seq = seq
+        self.session.block_entries(
+            "clock_ambiguous", "a gateway clock request failed on this connection",
+            "IBKR gateway clock request failed",
+            "A gateway clock request went unanswered or was malformed. New trades paused until a "
+            "new gateway connection proves the clock again; exits and stops still attempted.")
+        self.session.account_unproven("a gateway clock request failed on this connection", quiet=True)
+        logger.warning("IBKR clock request failed (%s); this connection's clock is ambiguous", kind)
+        self._clock_close()
+
+    def _clock_close(self) -> None:
+        """Close the ambiguous socket for the supervisor to replace (rate-limited). The close
+        waits for the order-write lock, so it never lands between a write's checks and its
+        socket write; acks in flight are then resolved by the new connection's resync,
+        exactly as after any other reconnect."""
+        if not self._clock_ambiguous() or self._clock_close_exhausted:
+            return
+        if self._clock_close_task is not None and not self._clock_close_task.done():
+            return
+        if (len(self._clock_closes) < CLOCK_FAULT_CLOSES_MAX and self._clock_closes
+                and float(self.session._mono()) - self._clock_closes[-1] < CLOCK_FAULT_CLOSE_GAP_S):
+            return                                   # cheap pre-filter; decided under the lock
+        seq = self.session.transport_seq
+
+        async def close() -> None:
+            async with self._write_lock:
+                # R7: the limits are checked and the close counted HERE, at the actual close
+                # (the lock wait may have been long), synchronously with the disconnect
+                if not (self._clock_fault_seq == seq == self.session.transport_seq and self.session.connected()):
+                    return
+                if self._clock_close_exhausted:
+                    return
+                if len(self._clock_closes) >= CLOCK_FAULT_CLOSES_MAX:
+                    self._clock_close_exhausted = True
+                    self._clock_epoch += 1               # uniform with every clock fault (R9 audit)
+                    self.session.account_unproven("gateway clock faults exceeded the reconnect limit",
+                                                  quiet=True)
+                    self.session.block_entries(
+                        "clock_close_limit", "gateway clock faults exceeded the reconnect limit",
+                        "IBKR gateway clock faults: reconnect limit reached",
+                        "Gateway clock requests kept failing; no further reconnects for this. New trades "
+                        "stay paused until the service restarts; exits and stops still attempted.")
+                    return
+                now = float(self.session._mono())
+                if self._clock_closes and now - self._clock_closes[-1] < CLOCK_FAULT_CLOSE_GAP_S:
+                    return
+                self._clock_closes.append(now)
+                logger.warning("IBKR closing the connection: gateway clock request failed")
+                self.session._safe_disconnect()
+        try:
+            self._clock_close_task = asyncio.get_running_loop().create_task(close())
+        except RuntimeError:
+            pass
+
+    def _clock_skew_block(self, worst: float) -> None:
+        """Risk R9: skew is a clock fault like the others: the window emptied (by callers),
+        the epoch bumped (every earlier proof token void) and the permit revoked."""
+        self._clock_epoch += 1
+        self._clock_win = []
+        self.session.account_unproven("gateway clock out of bounds", quiet=True)
+        self.session.block_entries(
+            "clock_skew", f"gateway clock off by {worst:+.0f} s",
+            "IBKR gateway clock disagrees with the server clock",
+            f"Gateway time is {worst:+.0f} s from the server's clock (limit {MAX_CLOCK_SKEW_S:.0f} s). "
+            "New trades paused; exits and stops still attempted. Check the gateway host's time sync.")
+
+    async def _clock_space(self) -> None:
+        """Hold (under _clock_lock) until CLOCK_SPACING_S has passed since the last
+        reqCurrentTime on this client, whatever the generation (an upstream bump keeps the
+        socket). Monotonic; a clock that runs backwards waits the full interval."""
+        if self._clock_sent is None or self._clock_spacing_s <= 0:
+            return
+        gap = self._clock_mono() - self._clock_sent
+        wait = self._clock_spacing_s if gap < 0 else self._clock_spacing_s - gap
+        if wait > 0:
+            await self._clock_sleep(min(wait, self._clock_spacing_s))
+
+    def _send_clock(self) -> Any:
+        """Send one reqCurrentTime, stamping the send time first (a dropped or timed-out
+        sample still spaces the next one). Risk R3: wall and monotonic time are stamped at
+        the actual send (after any pacing wait) and at the actual receive (the future's
+        completion), so the round trip is the transport's, not the queue's."""
+        self._clock_rx = None
+        self._clock_tx_seq = self.session.transport_seq     # R7: the transport it went out on
+        self._clock_tx = (self.now(), self._clock_mono())
+        self._clock_sent = self._clock_tx[1]
+        fut = asyncio.ensure_future(self.ib.reqCurrentTimeAsync())
+        fut.add_done_callback(lambda _f: setattr(self, "_clock_rx", (self.now(), self._clock_mono())))
+        return fut
 
     async def _capture(self, what: str, gen: int, send: Callable[[int], None],
                        cancel: Callable[[int], None]) -> Any:
@@ -3963,7 +4529,7 @@ class IbkrClient:
         self._rows.install(self.ib.wrapper)
         await self._paced(what)
         req_id = self.ib.client.getReqId()
-        cap = self._rows.open(req_id, gen)
+        cap = self._rows.open(req_id, gen, "multi" if what == "reqAccountUpdatesMulti" else "summary")
         try:
             send(req_id)
             await self._req(lambda: cap.done, what)
@@ -3976,12 +4542,22 @@ class IbkrClient:
         return cap
 
     async def _account_view(self) -> tuple[list[Any], Any, datetime]:
+        """_account_bundle without the spend read (callers that never size a BUY)."""
+        rows, summary, sent_at, _read = await self._account_bundle()
+        return rows, summary, sent_at
+
+    async def _account_bundle(self) -> tuple[list[Any], Any, datetime, Any]:
         """This refresh's account bundle: one reqAccountSummary (summary tags + $LEDGER:ALL)
         captured by its own reqId up to its own end (see account_proof), plus only the
         stream's readiness/regime/-S rows (StreamProof.mapper_rows), which have no summary
         tag. No second reqAccountUpdatesMulti: connectAsync already holds one whose rows
         share ib.accountValues keys with the stream. No answer means unknown: BrokerError,
-        never a cache. Returns rows, the capture and the send time of the request."""
+        never a cache. Returns rows, the capture, the send time of the request and, live,
+        this refresh's own request-scoped Multi read (_spend_multi; None otherwise). Risk S2
+        (29 Dec 2026): the read travels only in this return value, so a concurrent refresh
+        can never swap it; callers pass it to spend_proof explicitly and re-check it after
+        their last await. self._spend_read is a record for diagnostics and tests only and
+        is never read by a decision."""
         async with self._account_lock:
             self._account_rows = []           # unknown until this read is proven
             gen = self.session.connection_generation
@@ -4005,7 +4581,166 @@ class IbkrClient:
             self._account_rows = list(merged.values())
             # lead A1 on 3179d2b: what clear_account_reason judges, with its own send time
             self._clear_summary, self._clear_summary_mono = summary, sent_mono
-            return self._account_rows, summary, sent_at
+            read = None
+            if self.settings.allow_live is True:     # Risk 29 Dec 2026: the live spend proof
+                read = await self._spend_multi(gen)
+            self._spend_read = read                  # record only (diagnostics, tests)
+            return self._account_rows, summary, sent_at, read
+
+    async def _spend_multi(self, gen: int) -> SimpleNamespace:
+        """Risk ruling 29 Dec 2026 (spend proof): one request-scoped
+        reqAccountUpdatesMulti(pinned account, model "", ledgerAndNLV=False) per refresh,
+        caller holds _account_lock. The capture is installed before the send (_capture),
+        keeps only rows on its own request id up to its own End, and is always cancelled.
+        Pinned from send through use: transport, connection generation and stream
+        incarnation. Never raises a read failure: the reason is kept and only BUYs are
+        refused (exits, stops and cancels never read this). Warning 2100 on our own
+        request id is informational; any other error code on it refuses the read.
+        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        token = (self.session.transport_seq, gen, self.stream.incarnation)
+        read = SimpleNamespace(rows=[], token=token, sent=float(self.session._mono()), ended=None, why=None,
+                               req_id=None)
+        seen: list[tuple[Any, Any]] = []
+
+        def on_error(req_id: Any, code: Any, *_rest: Any) -> None:
+            seen.append((req_id, code))
+        ev = getattr(self.ib, "errorEvent", None)
+        if ev is not None:
+            ev += on_error
+        c = self.ib.client
+        try:
+            cap = await self._capture(
+                "reqAccountUpdatesMulti", gen,
+                lambda r: c.reqAccountUpdatesMulti(r, self.settings.account, "", False),
+                c.cancelAccountUpdatesMulti)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - no answer = no spend proof (BUY only)
+            read.why = f"the request-scoped account read failed ({type(e).__name__})"
+            return read
+        finally:
+            if ev is not None:
+                ev -= on_error
+        read.ended, read.req_id = float(self.session._mono()), cap.req_id
+        if any(r == cap.req_id and str(code).strip() != "2100" for r, code in seen):
+            read.why = "the request-scoped account read returned an error"
+        elif cap.foreign:
+            read.why = "the request-scoped account read carried another account or a model"
+        elif cap.conflict:
+            read.why = "the request-scoped account read carried conflicting rows"
+        elif cap.generation != self.session.connection_generation or not cap.ended:
+            read.why = "the request-scoped account read did not end on this connection"
+        read.rows = list(cap.rows.values())
+        return read
+
+    SPEND_NEGATIVE_TITLE = "IBKR proven negative USD"
+
+    def _spend_negative(self, reason: str | None) -> None:
+        """A proven negative USD wallet or settled cash (lead + Risk 29 Dec 2026): the
+        durable "spend_negative" latch is written first, then the page. Entry-only: BUY
+        admission is refused (no permit); exits, stops and own cancels are untouched. Not
+        cleared by a later positive reading, a reconnect or a restart: only by an operator
+        (clear_spend_negative). A latch write failure still holds entries in-process."""
+        detail = f"spend proof: {reason or 'proven negative USD'}"
+        body = ("The live account shows negative USD cash. New trades held; exits still attempted. "
+                "An operator must review the account and clear spend_negative.")
+        try:
+            new = not self.orders.spend_negative_open() and self.orders.latch_spend_negative(
+                f"spend_negative:{datetime.now(timezone.utc).isoformat()}", detail, at=datetime.now(timezone.utc))
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.exception("IBKR spend_negative latch write failed: %s", e)
+            self.session.block_entries("spend_negative", f"{detail}; latch not saved", self.SPEND_NEGATIVE_TITLE, body)
+            return
+        if new:
+            logger.warning("IBKR spend_negative latched: %s", detail)
+        self.session.block_entries("spend_negative", detail, self.SPEND_NEGATIVE_TITLE, body)
+
+    SHORT_POSITION_TITLE = "IBKR short stock position"
+
+    def _short_seen(self, positions: list[Any]) -> None:
+        """Risk S4 (29 Dec 2026): a negative (short) stock quantity on the live account in
+        any fresh positions read. The durable "short_position" latch is written first, then
+        one page. Entry-only: every BUY is refused, so nothing ever tries to cover it;
+        exits, stops and own cancels on other holdings are untouched. Not cleared by a
+        later flat reading, a reconnect or a restart: only by an operator
+        (clear_short_position). A latch write failure still holds entries in-process.
+        Never raises (it runs inside reads that exits use). The position callback:
+        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/positions (that page
+        does not say a negative pos is a short; any negative stock quantity latches)."""
+        if self.settings.allow_live is not True:
+            return
+        try:
+            shorts = sorted({bot_symbol(p.contract) for p in positions
+                             if p.account == self.account and getattr(p.contract, "secType", "") == "STK"
+                             and (_dec(p.position) or Decimal(0)) < 0})
+        except Exception as e:  # noqa: BLE001 - unknown = held in-process
+            logger.exception("IBKR short position check failed: %s", e)
+            shorts = ["unknown"]
+        if not shorts:
+            return
+        detail = "short stock position: " + ", ".join(shorts)
+        body = ("The live account shows a short stock position. New trades held; nothing will try to cover it; "
+                "exits on other holdings still attempted. An operator must review the account and clear "
+                "short_position.")
+        try:
+            now = datetime.now(timezone.utc)
+            new = not self.orders.short_position_open() and self.orders.latch_short_position(
+                f"short_position:{now.isoformat()}", detail, at=now)
+        except Exception as e:  # noqa: BLE001 - fail closed
+            logger.exception("IBKR short_position latch write failed: %s", e)
+            self.session.block_entries("short_position", f"{detail}; latch not saved", self.SHORT_POSITION_TITLE,
+                                       body)
+            return
+        if new:
+            logger.warning("IBKR short_position latched: %s", detail)
+        self.session.block_entries("short_position", detail, self.SHORT_POSITION_TITLE, body)
+
+    def clear_short_position(self, *, by: str) -> int:
+        """Operator clear of the short_position latch (after reviewing the account); entries
+        resume only after the next fully verified refresh, which re-reads positions."""
+        n = self.orders.clear_short_position(by=by, at=datetime.now(timezone.utc))
+        self.session.unblock_entries("short_position")
+        logger.warning("IBKR short_position cleared by %s (%d entries)", by, n)
+        return n
+
+    def clear_spend_negative(self, *, by: str) -> int:
+        """Operator clear of the spend_negative latch (after reviewing the account); entries
+        resume only after the next fully verified refresh, which re-reads the spend proof."""
+        n = self.orders.clear_spend_negative(by=by, at=datetime.now(timezone.utc))
+        self.session.unblock_entries("spend_negative")
+        logger.warning("IBKR spend_negative cleared by %s (%d entries)", by, n)
+        return n
+
+    def spend_proof(self, at: datetime, read: Any) -> Any:
+        """The live USD spend proof for a BUY (settled_usd.SpendProof), from the caller's
+        own request-scoped Multi read (_account_bundle; passed explicitly, never looked up
+        on self: Risk S2). Usable only on the same
+        transport, connection generation and stream incarnation it was sent on, within
+        SPEND_PROOF_MAX_AGE_S of its SEND (older than its End), with the stream's rule-4
+        liveness valid, judged now: callers call it again after their last await, right
+        before use. Callers bound BUY room by it with min() only."""
+        from stock_agent.ibkr import settled_usd as su
+
+        if read is None:
+            return su.SpendProof(su.REFUSED, source="multi", reason="no request-scoped account read in this refresh")
+        if read.why is not None:
+            return su.SpendProof(su.REFUSED, source="multi", reason=read.why)
+        if read.token != (self.session.transport_seq, self.session.connection_generation, self.stream.incarnation):
+            return su.SpendProof(su.REFUSED, source="multi",
+                                 reason="the connection or the account stream changed since the account read")
+        age = float(self.session._mono()) - read.sent        # the send is older than the End: it governs
+        if not 0 <= age <= SPEND_PROOF_MAX_AGE_S:
+            return su.SpendProof(su.REFUSED, source="multi", reason="the request-scoped account read is too old")
+        if self.stream.reason() is not None:
+            return su.SpendProof(su.REFUSED, source="multi", reason="the account stream liveness is not proven")
+        proof = su.spend_proof(read.rows, account=self.settings.account, at=at, source="multi")
+        if proof.shape is not None:      # an unobserved shape: logged once, digits masked, bounded
+            seen = self.__dict__.setdefault("_spend_shapes_logged", set())
+            key = (proof.reason, proof.shape)
+            if key not in seen and len(seen) < SPEND_SHAPES_LOGGED_MAX:
+                seen.add(key)
+                logger.warning("IBKR spend proof refused (no BUY): %s; value shape %s", proof.reason, proof.shape)
+        return proof
 
     def _hold_book(self) -> ExecBook:
         """The execution hold book, restored once from the durable order store before
@@ -4236,10 +4971,11 @@ class IbkrClient:
         cap = None
         try:
             self._hold_book()
-            rows, summary, sent_at = await self._account_view()
+            rows, summary, sent_at, read = await self._account_bundle()
             for fill in await self._req(self.ib.reqExecutionsAsync, "reqExecutions") or []:
                 self._journal(fill)              # request-scoped: foreign and missed fills too
-            at = min(await self._check_clock(), sent_at).astimezone(timezone.utc)
+            clock_at, clock_proof = await self._check_clock_proven()
+            at = min(clock_at, sent_at).astimezone(timezone.utc)
             account = self._map(rows, at)
             gaps = proof_gaps(summary)
             if (why := self.stream.reason()) is not None:
@@ -4251,10 +4987,12 @@ class IbkrClient:
                 gaps.append(f"foreign-currency state {state}")
             if "clock_skew" in self.session.entry_blocks:
                 gaps.append("gateway clock out of bounds")
+            elif clock_proof is None:             # Risk R5: positive evidence, not absence of a block
+                gaps.append(CLOCK_UNPROVEN_GAP)
             regime = self.stream.regime()
-            pin = _norm_regime(self.settings.expected_regime) if self.settings.expected_regime else None
+            pin = _pin_regime(self.settings.expected_regime)
             if pin is None:
-                gaps.append("IBKR_EXPECTED_REGIME not set (cash | regt | portfolio)")
+                gaps.append("IBKR_EXPECTED_REGIME not set (margin_no_borrow | cash | regt | portfolio)")
             elif regime != pin:
                 gaps.append(f"TradingType-S {regime or 'unknown'} is not the pinned {pin}")
             if self.settings.allow_live is True and (why := self._live_regime_veto(True)) is not None:
@@ -4263,6 +5001,13 @@ class IbkrClient:
                 gaps.append(f"settling: an execution or commission arrived under {SETTLE_S:.0f} s "
                             "before the summary was sent")
             gaps += self._ledger_scope_gaps()
+            spend = None
+            if self.settings.allow_live is True:  # Risk 29 Dec 2026: BUYs only; exits never read it
+                spend = self.spend_proof(at, read)
+                if spend.state == "negative":
+                    self._spend_negative(spend.reason)
+                if spend.state != "proven":
+                    gaps.append(f"spend proof: {spend.reason}")
             budget = None if gaps else await self._permit_budget(at)
             if self.stream.incarnation != token:
                 gaps.append("account readiness changed during the refresh")
@@ -4273,15 +5018,24 @@ class IbkrClient:
             if not gaps and budget is None:
                 gaps.append("an open order has no executable bound")
             if not gaps:                 # R3: this refresh's open-order read may have latched
-                gaps += [g for g in self._ledger_scope_gaps() if g.startswith("foreign activity")]
+                gaps += [g for g in self._ledger_scope_gaps()       # Risk S4: and its positions read
+                         if g.startswith(("foreign activity", "short_position"))]
+            if not gaps and not self._clock_proof_ok(clock_proof):
+                gaps.append(CLOCK_UNPROVEN_GAP)   # R5: re-checked after the last await
+            if not gaps and spend is not None:   # Risk S2: age, token and liveness after the last await
+                spend = self.spend_proof(at, read)
+                if spend.state != "proven":
+                    gaps.append(f"spend proof: {spend.reason}")
             if not gaps:
                 commit_cost, commit_margin, seen, positions = budget
+                live = spend is not None          # Risk S1: live releases need the Multi to show the debit
                 self.holds.cover(cash=_usd(summary, "TotalCashValue"), positions=positions,
                                  sent=sent_mono, settle=SETTLE_S, gpv=_usd(summary, "GrossPositionValue"),
-                                 settled=_usd(summary, "SettledCash"))                # fully verified only
+                                 settled=spend.settled if live else _usd(summary, "SettledCash"),
+                                 wallet=spend.wallet if live else None, live=live)    # fully verified only
                 if (why := self._holds_bad or self._save_hold_book()) is not None:
                     gaps.append(why)
-                funds, excess = self._spend_limit(summary, commit_cost, commit_margin, self.holds.held())
+                funds, excess = self._spend_limit(summary, commit_cost, commit_margin, self.holds.held(), spend)
                 if funds is None:
                     gaps.append("a summary amount is not explicitly USD")
                 elif funds <= 0 or excess <= 0:
@@ -4290,9 +5044,11 @@ class IbkrClient:
         except BaseException as e:
             self.session.account_unproven(f"account read failed: {type(e).__name__}")
             raise
+        if not gaps and not self._clock_proof_ok(clock_proof):
+            gaps.append(CLOCK_UNPROVEN_GAP)       # R5: and once more, right before issuing
         if gaps:
             self.session.account_unproven("account not proven: " + ", ".join(gaps),
-                                          quiet=quiet or gaps == ["gateway clock out of bounds"]
+                                          quiet=quiet or all(g in CLOCK_GAPS for g in gaps)
                                           or all(g.startswith(_TRANSIENT_GAPS) for g in gaps))
             if cap is not None and cap.ready:   # reporting and exits only; never sizes an entry
                 account = account.model_copy(update={"margin_capacity": dataclasses.replace(cap, ready=False)})
@@ -4301,7 +5057,10 @@ class IbkrClient:
                 gen, token, regime, funds, sent_mono, sent_mono + ACCOUNT_PROOF_TTL_S, excess,
                 capacity=cap, committed=commit_cost + self.holds.held(),
                 options_today=self._options_today(at)), seen)
-            await self._s2_observe(summary, at)           # item 4: daily loss latch (never raises)
+            if self._clock_proof_ok(clock_proof):         # R5: no baseline stamp without clock proof
+                await self._s2_observe(summary, at)       # item 4: daily loss latch (never raises)
+            else:
+                self.session.account_unproven("account not proven: " + CLOCK_UNPROVEN_GAP, quiet=True)
         return account
 
     def _ledger_scope_gaps(self) -> list[str]:
@@ -4333,6 +5092,19 @@ class IbkrClient:
         if latched:
             gaps.append(f"foreign activity latched ({len(latched)}: {latched[0][1]}); "
                         "an operator must review and clear it")
+        try:
+            negative = self.orders.spend_negative_open()
+        except Exception as e:  # noqa: BLE001 - unreadable latch = latched
+            negative = [("unreadable", type(e).__name__, "")]
+        if negative:
+            gaps.append(f"spend_negative latched ({negative[0][1]}); an operator must review and clear it")
+        if self.settings.allow_live is True:      # Risk S4: the durable short_position latch
+            try:
+                short = self.orders.short_position_open()
+            except Exception as e:  # noqa: BLE001 - unreadable latch = latched
+                short = [("unreadable", type(e).__name__, "")]
+            if short:
+                gaps.append(f"short_position latched ({short[0][1]}); an operator must review and clear it")
         return gaps
 
     def _foreign_seen(self, key: str, detail: str) -> None:
@@ -4515,7 +5287,7 @@ class IbkrClient:
         return n
 
     def _spend_limit(self, summary: Any, commits: Decimal, commit_margin: Decimal,
-                     holds: Decimal) -> tuple[Decimal | None, Decimal]:
+                     holds: Decimal, spend: Any = None) -> tuple[Decimal | None, Decimal]:
         """Lead ruling F1 (3 Dec 2026), every amount from this refresh's pinned, reqId-keyed
         summary and explicitly USD (None: one is not):
         (a) G x NetLiquidation - GrossPositionValue - commitments - holds, G = 0.98 with
@@ -4523,7 +5295,9 @@ class IbkrClient:
         (b) min(AvailableFunds, LookAheadAvailableFunds) - commitments - holds - 2% NetLiq;
         (c) borrowing off: TotalCashValue - commitments - holds - 2% NetLiq (trade-date
             cash: no intended loan);
-        (d) when SettledCash is delivered: SettledCash - commitments - holds - 2% NetLiq.
+        (d) when SettledCash is delivered: SettledCash - commitments - holds - 2% NetLiq;
+        (e) live (Risk 29 Dec 2026): the spend proof's USD wallet and settled cash, each
+            - commitments - holds - 2% NetLiq (a bound that only ever lowers funds).
         Funds = the minimum. The margin-excess budget is min(ExcessLiquidity,
         LookAheadExcessLiquidity) above max(ENTRY_BUFFER, MARGIN_MIN_EXCESS_PCT) x NetLiq,
         less the commitments' margin use and the holds."""
@@ -4545,6 +5319,10 @@ class IbkrClient:
             if settled is None:
                 return None, Decimal(0)
             limits.append(settled - used - floor)
+        if spend is not None:          # (e) live: the request-scoped spend proof, min() only
+            if spend.state != "proven":
+                return None, Decimal(0)
+            limits += [spend.wallet - used - floor, spend.settled - used - floor]
         excess = min(el, la_el) - nlv * max(ENTRY_BUFFER, _min_excess(self.config)) - commit_margin - holds
         return min(limits), excess
 
@@ -4614,7 +5392,7 @@ class IbkrClient:
             return
         if code not in (1100, 1101, 1102):
             return
-        self.stream.reset()
+        self.stream.reset(new_socket=False)   # rule 4: no second arrival-only beat credit
         self._live_regime_unproven()
         self._capital_event(f"IBKR upstream {code}")
         if code != 1100:
@@ -4976,6 +5754,8 @@ class IbkrClient:
                 why = f"the limit {order.lmtPrice} is not the bound price {lane['price']}"
             elif not _book_age_ok(now, lane["quote_at"]):
                 why = f"the bound quote is not 0..{PROBE_QUOTE_MAX_AGE_S}s old"
+            elif not self._clock_proof_ok(lane.get("clock_proof")):
+                why = "the gateway clock proof changed since the probe was prepared"   # R11: bound at consume
         except Exception as e:  # noqa: BLE001 - unknown = no send
             why = f"the bound probe could not be checked ({type(e).__name__})"
         if why:
@@ -5330,8 +6110,8 @@ class IbkrClient:
             return out(f"write interlock held ({held})")
         if self.session.entry_blocks:
             return out("new trades are paused: " + "; ".join(sorted(self.session.entry_blocks)))
-        await self._check_clock()
-        if "clock_skew" in self.session.entry_blocks:
+        _at, proof = await self._check_clock_proven()
+        if not self._clock_proof_ok(proof):           # R5: positive clock evidence only
             return out("the gateway clock is not verified")
         now = self.now()
         try:
@@ -5353,12 +6133,15 @@ class IbkrClient:
         cur, why = await self._probe_current_proof()
         if why:
             return out(why)
+        if not self._clock_proof_ok(proof) or self.session.entry_blocks:   # R11: after the last await
+            return out("the gateway clock is not verified")
         ref = entry_fence.PROBE_REF_PREFIX + uuid.uuid4().hex[:12]
         req = OrderRequest(symbol=tk["symbol"], side="buy", qty=1, type="limit", time_in_force="day",
                            limit_price=float(price), client_order_id=ref, position_intent="buy_to_open")
         self._probe_lane = {"ref": ref, "ticket_rev": st["ticket_rev"], "not_after": not_after,
                             "quote_at": q.as_of, "price": price, "symbol": str(tk["symbol"]).upper(),
-                            "con_id": int(tk["con_id"]), "session": str(tk["session"]), "current": cur}
+                            "con_id": int(tk["con_id"]), "session": str(tk["session"]), "current": cur,
+                            "clock_proof": proof}
         return {"req": req, "ref": ref, "reason": f"1 {tk['symbol']} at {price}", "not_after": not_after}
 
     PROBE_STOP_WAIT_S = 10.0     # risk (6): a stop not proven working within this = not protected
@@ -5704,7 +6487,7 @@ class IbkrClient:
     def _fence_order(self, ref: str, order: Any, contract: Any, cost: Decimal | None) -> Any:
         """F6 inputs from the order as built for the socket (never the caller's intent)."""
         day = at = None
-        if "clock_skew" not in self.session.entry_blocks:
+        if not any(k in self.session.entry_blocks for k in CLOCK_BLOCKS):   # any clock fault: unknown day
             try:
                 at = self.now()
                 day = at.astimezone(_NY).date()
@@ -7642,9 +8425,23 @@ class IbkrClient:
         """Gateway time + the NYSE table (no Alpaca call under BROKER=ibkr)."""
         if not self.session.connected():
             raise BrokerError("network", "IBKR gateway not connected for the clock", path="ibkr:clock")
-        now = await self._req(self.ib.reqCurrentTimeAsync, "reqCurrentTime")
-        if not isinstance(now, datetime) or now.utcoffset() is None:
-            raise BrokerError("bad_response", "gateway time was not timezone-aware", path="ibkr:reqCurrentTime")
+        async with self._clock_lock:     # one "currentTime" future, spaced like every sample
+            if self._clock_ambiguous():
+                # Risk R2: nothing is sent on an ambiguous socket. The market clock comes from
+                # the local (trusted) clock the gateway's was last proven against, so exits and
+                # cancels keep their session gate; entries are vetoed separately.
+                self._clock_close()
+                return cal.market_clock(self.now())
+            gen = self.session.connection_generation
+            now, tx, rx, rtt = await self._clock_request()     # the shared send, fault and elapsed path
+            if self.session.connection_generation != gen:
+                raise BrokerError("network", "IBKR connection changed during the clock read", path="ibkr:clock")
+            mid = tx[0] + (rx[0] - tx[0]) / 2
+            delta = (now - mid).total_seconds()
+            if abs(delta) > MAX_CLOCK_SKEW_S + 1.0 + rtt / 2:    # R10: the same per-sample bound
+                self.clock_skew_s = delta
+                self._clock_skew_block(delta)
+                return cal.market_clock(self.now())               # local fallback under the veto
         return cal.market_clock(now)
 
     async def get_calendar(self, start: date, end: date) -> list[CalendarDay]:

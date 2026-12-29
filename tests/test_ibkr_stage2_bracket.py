@@ -307,6 +307,7 @@ async def _s2_client(tmp_path, monkeypatch, *, ok=True):
     assert _pause_action(epoch, "install-hold", "--install-id", "test-install") == 0
     end = (stage2_pause._now() + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert _pause_action(epoch, "release", "--expires", end) == 0
+    pdt_ready(c, ib, epoch, monkeypatch)
     if ok:
         c.reconcile_freeze_reason = lambda: None
         c.order_state_unknown_reason = lambda: None
@@ -314,6 +315,22 @@ async def _s2_client(tmp_path, monkeypatch, *, ok=True):
     else:                                    # item 5 absent (shadows the real accessors)
         c.reconcile_freeze_reason = c.order_state_unknown_reason = c.reconcile_symbol_block = None
     return ib, c
+
+
+def pdt_ready(c, ib, data, monkeypatch):
+    """Lead PDT rulings: a durable fill journal (so the day-trade count is known) and a
+    synthetic owner waiver reconfirmed one minute before the fake clock, which covers every
+    earlier session of the window. The client here has no config object (None keeps the
+    paper/live config checks as they are), so the waiver values are served in place of
+    pdt_waiver.from_config; test_ibkr_pdt_wiring tests from_config on the real Settings."""
+    from stock_agent.ibkr import pdt_waiver
+    from stock_agent.ibkr.fills import FillJournal
+
+    c.fills = FillJournal(data / "ibkr_fills.sqlite3")
+    c.fills.our_client_id = c.settings.client_id
+    stamp = "no." + (ib.now - timedelta(minutes=1)).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    values = {pdt_waiver.ANSWER_KEY: stamp, pdt_waiver.RECONFIRM_KEY: stamp, pdt_waiver.EVIDENCE_KEY: "ab" * 32}
+    monkeypatch.setattr(pdt_waiver, "from_config", lambda config: dict(values))
 
 
 def _pause_action(epoch, verb, *args):

@@ -91,7 +91,8 @@ class ExecBook:
     execs: dict[str, _Exec] = field(default_factory=dict)
     cancel_holds: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # order -> (amount, filled)
     # (cash, positions, sent, gpv, settled cash or None), taken when nothing is held
-    baseline: tuple[Decimal, dict[int, Decimal], float, Decimal, Decimal | None] | None = None
+    # (cash, positions, sent, gpv, settled, wallet); wallet: the live Multi USD wallet
+    baseline: tuple[Decimal, dict[int, Decimal], float, Decimal, Decimal | None, Decimal | None] | None = None
     covered: dict[str, tuple[int, Decimal, Decimal | None]] = field(default_factory=dict)  # base -> (rev, debit, fee)
     order_shares: dict[str, dict[str, Decimal]] = field(default_factory=dict)   # order -> base -> shares
     _fixes: int = 0
@@ -180,7 +181,7 @@ class ExecBook:
                           d(e.commission), e.con] for k, e in self.execs.items()},
             "cancel_holds": {k: [str(a), str(f)] for k, (a, f) in self.cancel_holds.items()},
             "baseline": None if b is None else [str(b[0]), {str(c): str(q) for c, q in b[1].items()},
-                                                 b[2] - now, str(b[3]), d(b[4])],
+                                                 b[2] - now, str(b[3]), d(b[4]), d(b[5])],
             "covered": {k: [r, str(x), d(f)] for k, (r, x, f) in self.covered.items()},
             "order_shares": {o: {k: str(v) for k, v in m.items()} for o, m in self.order_shares.items()},
             "fixes": self._fixes}, sort_keys=True)
@@ -195,13 +196,15 @@ class ExecBook:
         self.cancel_holds = {k: (Decimal(a), Decimal(f)) for k, (a, f) in j["cancel_holds"].items()}
         b = j["baseline"]
         self.baseline = None if b is None else (Decimal(b[0]), {int(c): Decimal(q) for c, q in b[1].items()},
-                                                now + float(b[2]), Decimal(b[3]), d(b[4]))
+                                                now + float(b[2]), Decimal(b[3]), d(b[4]),
+                                                d(b[5]) if len(b) > 5 else None)   # older dump: no wallet
         self.covered = {k: (int(r), Decimal(x), d(f)) for k, (r, x, f) in j["covered"].items()}
         self.order_shares = {o: {k: Decimal(v) for k, v in m.items()} for o, m in j["order_shares"].items()}
         self._fixes = int(j["fixes"])
 
     def cover(self, *, cash: Decimal | None, positions: dict[int, Decimal], sent: float,
-              settle: float = 0.0, gpv: Decimal | None = None, settled: Decimal | None = None) -> None:
+              settle: float = 0.0, gpv: Decimal | None = None, settled: Decimal | None = None,
+              wallet: Decimal | None = None, live: bool = False) -> None:
         """Apply one fully verified refresh (lead ruling F3): ``cash`` is its summary's USD
         TotalCashValue, ``positions`` its fresh positions read (conId -> quantity), its
         summary sent at ``sent``. The held batch is covered only when every execution in it
@@ -210,14 +213,18 @@ class ExecBook:
         by the batch's debits within COVER_TOLERANCE (either way: an unrelated deposit or
         drop keeps the hold), the same summary's GrossPositionValue ``gpv`` moved by the
         batch's signed notional within the GPV band, and, where SettledCash is delivered
-        (``settled``), it moved by the debits too (lead ruling R1). Nothing else releases it."""
+        (``settled``), it moved by the debits too (lead ruling R1). Live (Risk S1, 29 Dec
+        2026): ``wallet`` and ``settled`` are the USD wallet and settled cash of the same
+        request-scoped Multi read, and BOTH must be known at the baseline and now and BOTH
+        must have moved by the debits; unknown is never covered in live. Nothing else
+        releases it."""
         for order, (_, filled) in list(self.cancel_holds.items()):
             if self.order_filled(order) >= filled:
                 del self.cancel_holds[order]           # every reported fill is accounted for
         if cash is None or gpv is None:
             return
         if self.execs and self.baseline is not None:
-            cash0, pos0, sent0, gpv0, settled0 = self.baseline
+            cash0, pos0, sent0, gpv0, settled0, wallet0 = self.baseline
             batch = list(self.execs.values())
             moved: dict[int, Decimal] = {}
             for e in batch:
@@ -232,9 +239,14 @@ class ExecBook:
             band = (COVER_TOLERANCE + GPV_FILL_TOLERANCE * sum((e.shares * e.price for e in trades), ZERO)
                     + GPV_DRIFT_TOLERANCE * abs(gpv0))
             gpv_ok = abs((gpv - gpv0) - signed) <= band
-            settled_ok = (settled is None and settled0 is None) or (
-                settled is not None and settled0 is not None
-                and abs((settled0 - settled) - debit) <= COVER_TOLERANCE)
+            if live:            # Risk S1: the Multi wallet and settled cash both show the debit
+                settled_ok = all(v is not None for v in (settled, settled0, wallet, wallet0)) and (
+                    abs((settled0 - settled) - debit) <= COVER_TOLERANCE
+                    and abs((wallet0 - wallet) - debit) <= COVER_TOLERANCE)
+            else:
+                settled_ok = (settled is None and settled0 is None) or (
+                    settled is not None and settled0 is not None
+                    and abs((settled0 - settled) - debit) <= COVER_TOLERANCE)
             if (timely and shares_ok and gpv_ok and settled_ok
                     and abs((cash0 - cash) - debit) <= COVER_TOLERANCE):
                 for key, e in self.execs.items():
@@ -242,4 +254,4 @@ class ExecBook:
                         self.covered[key] = (e.rev, self._debit(e), e.commission)
                 self.execs.clear()
         if not self.execs:
-            self.baseline = (cash, dict(positions), sent, gpv, settled)
+            self.baseline = (cash, dict(positions), sent, gpv, settled, wallet)

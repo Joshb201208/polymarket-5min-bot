@@ -84,6 +84,68 @@ class MemoryOrderStore:
         return sorted(((k, v[0], v[1]) for k, v in self.__dict__.get("foreign", {}).items() if v[2] is None),
                       key=lambda r: (r[2], r[0]))
 
+    # spend_negative latch (Risk 29 Dec 2026; process memory only, SqliteOrderStore keeps it durable)
+    def latch_spend_negative(self, key: str, detail: str, *, at: datetime) -> bool:
+        latches = self.__dict__.setdefault("spend_negative", {})
+        if key in latches:
+            return False
+        latches[key] = [detail, at.isoformat(), None]
+        return True
+
+    def spend_negative_open(self) -> list[tuple[str, str, str]]:
+        return sorted(((k, v[0], v[1]) for k, v in self.__dict__.get("spend_negative", {}).items()
+                       if v[2] is None), key=lambda r: (r[2], r[0]))
+
+    def clear_spend_negative(self, *, by: str, at: datetime) -> int:
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear spend_negative")
+        n = 0
+        for v in self.__dict__.get("spend_negative", {}).values():
+            if v[2] is None:
+                v[2], n = by, n + 1
+        return n
+
+    # short_position latch (Risk S4, 29 Dec 2026; process memory only, SqliteOrderStore keeps it durable)
+    def latch_short_position(self, key: str, detail: str, *, at: datetime) -> bool:
+        latches = self.__dict__.setdefault("short_position", {})
+        if key in latches:
+            return False
+        latches[key] = [detail, at.isoformat(), None]
+        return True
+
+    def short_position_open(self) -> list[tuple[str, str, str]]:
+        return sorted(((k, v[0], v[1]) for k, v in self.__dict__.get("short_position", {}).items()
+                       if v[2] is None), key=lambda r: (r[2], r[0]))
+
+    def clear_short_position(self, *, by: str, at: datetime) -> int:
+        if not str(by or "").strip():
+            raise ValueError("an operator name is required to clear short_position")
+        n = 0
+        for v in self.__dict__.get("short_position", {}).values():
+            if v[2] is None:
+                v[2], n = by, n + 1
+        return n
+
+    # PDT execution-coverage stamps (lead P1, 29 Dec 2026; process memory only, append-only;
+    # the memory store's send high-water counts record_send calls)
+    def send_high_water(self) -> int:
+        return int(self.__dict__.get("_send_seq", 0))
+
+    def stamp_exec_coverage(self, session: Any, *, at: datetime, after_close: bool, working: int,
+                            exposure: int, send_seq: int) -> int:
+        if (at.tzinfo is None or type(working) is not int or type(exposure) is not int or working < 0
+                or exposure < 0 or type(send_seq) is not int or send_seq < 0):
+            raise ValueError("an execution-coverage stamp needs an aware time and non-negative counts")
+        if send_seq != self.send_high_water():
+            return 0
+        rows = self.__dict__.setdefault("_exec_coverage_rows", [])
+        rows.append((session.isoformat(), at.astimezone(timezone.utc).isoformat(), bool(after_close),
+                     working, exposure, send_seq))
+        return len(rows)
+
+    def exec_coverage(self, session: Any) -> list[tuple[str, bool, int, int, int]]:
+        return [r[1:] for r in self.__dict__.get("_exec_coverage_rows", []) if r[0] == session.isoformat()]
+
     # R2 write-ahead entry intents and adapter state (process memory only)
     def reserve_intent(self, client_order_id: str, cost: Any, margin: Any, *, at: datetime) -> None:
         if not client_order_id:
@@ -103,6 +165,7 @@ class MemoryOrderStore:
         if sell is not None and (not sell[0] or not int(sell[2] or 0)):
             raise ValueError("a sell reservation needs a symbol and a qualified conId")
         self.record_intent(client_order_id, client_id=client_id, submitted_at=submitted_at, qty=qty)
+        self.__dict__["_send_seq"] = self.send_high_water() + 1
         if sell is not None:
             self.__dict__.setdefault("sell_intents", []).append([client_order_id, sell[0], sell[1], None, sell[2]])
 

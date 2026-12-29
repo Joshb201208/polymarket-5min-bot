@@ -88,7 +88,7 @@ class Env:
 
     def settings(self, config):
         assert config is self.config
-        return dataclasses.replace(make()[1].settings, expected_regime="cash", entry_stage=self.stage)
+        return dataclasses.replace(make()[1].settings, expected_regime="margin_no_borrow", entry_stage=self.stage)
 
     def factory(self, config):
         assert config is self.config
@@ -376,25 +376,26 @@ def test_set_envelope_stores_step_1_with_digests_and_readback_and_refuses_looser
     from tests.ibkr_mode_pin_shim import bound_test_envelope
 
     env = Env(tmp_path)
-    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash", "--max-order-usd", "1300")
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "margin_no_borrow", "--max-order-usd", "1300")
     assert code == 1 and "looser" in body["error"] and env.store().fence_state()["envelope"] is None
-    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "margin_no_borrow")
     r = body["result"]
     assert code == 0 and r["before_sha256"] == "none" and r["envelope"] == s2e.to_dict(bound_test_envelope())
     assert r["after_sha256"] == s2e.digest(env.store().fence_state()["envelope"])
     assert "Stage 2 envelope set to step 1: 1250 USD per order, 5000 USD per day" in body["alert"]
-    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash", "--max-order-usd", "1000")
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "margin_no_borrow", "--max-order-usd", "1000")
     assert code == 0 and body["result"]["before_sha256"] == r["after_sha256"]
     assert env.store().fence_state()["envelope"]["max_order_usd"] == "1000"
     assert all(ib.placed == [] and ib.cancelled == [] for ib, _c in env.clients)
 
 
 @pytest.mark.parametrize("regime,cfg,why", [
-    ("regt", "cash", "not the pinned IBKR_EXPECTED_REGIME"),       # no adoption, no mismatch
-    ("regt", "regt", "live mode needs IBKR_EXPECTED_REGIME cash"),  # live is cash only
-    ("cash", "", "not the pinned IBKR_EXPECTED_REGIME"),
+    ("regt", "margin_no_borrow", "not the pinned IBKR_EXPECTED_REGIME"),       # no adoption, no mismatch
+    ("regt", "regt", "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"),  # live is margin_no_borrow only
+    ("cash", "cash", "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow"),  # live cash: dropped 29 Dec
+    ("margin_no_borrow", "", "not the pinned IBKR_EXPECTED_REGIME"),
 ])
-def test_set_envelope_binds_only_the_pinned_regime_and_live_is_cash_only(tmp_path, regime, cfg, why):
+def test_set_envelope_binds_only_the_pinned_regime_and_live_is_margin_no_borrow_only(tmp_path, regime, cfg, why):
     """Risk addendum 78a2c069 item 1 / Security 218be1e2 s.1: the regime is an explicit operator
     value equal to the pin; live never stores regt; nothing is stored on a refusal."""
     env = Env(tmp_path)
@@ -415,7 +416,7 @@ def test_set_envelope_refuses_without_an_envelope_key(tmp_path, monkeypatch):
         raise ValueError("the envelope key is missing or unreadable")
     monkeypatch.setattr(mode_pin, "KEY_PROVIDER", no_key)
     env = Env(tmp_path)
-    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")
+    code, body = env("--by", "operator", "set-envelope", "--step", "1", "--regime", "margin_no_borrow")
     assert code == 1 and "envelope key is missing" in body["error"] and env.store().fence_state()["envelope"] is None
 
 
@@ -423,7 +424,7 @@ def test_set_stage_2_needs_a_clean_interlock_then_is_the_audited_adapter_action(
     from stock_agent.ibkr import write_interlock as wil
 
     env = Env(tmp_path, stage=2)
-    assert env("--by", "operator", "set-envelope", "--step", "1", "--regime", "cash")[0] == 0
+    assert env("--by", "operator", "set-envelope", "--step", "1", "--regime", "margin_no_borrow")[0] == 0
     p = tmp_path / (op.ORDER_DB + ".write-interlock")
     wil.write_state(p, wil.HELD, by="test-fixture", why="synthetic hold")
     code, body = env("--by", "operator", "set-stage", "2")

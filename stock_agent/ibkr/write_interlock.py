@@ -639,7 +639,10 @@ def never_admitted(db: Path, rec: dict[str, Any], *, allow_ref: str | None = Non
         return ["the orders DB is missing"]
     gaps: list[str] = []
     bound = rec.get("bound_ticket")
-    may_have_rows = {"entry_fence", "entry_fence_log", "send_log", "adapter_state", "sqlite_sequence"}
+    # state ledger L1 (29 Dec 2026): a PDT exec_coverage stamp is a read-only reconciliation
+    # (no send); its deletes are still caught by sqlite_sequence. short_position still holds.
+    may_have_rows = {"entry_fence", "entry_fence_log", "send_log", "adapter_state", "sqlite_sequence",
+                     "exec_coverage"}
     if allow_ref:
         may_have_rows |= {"orders", "entry_intents"}
 

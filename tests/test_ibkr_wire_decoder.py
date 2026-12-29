@@ -370,7 +370,11 @@ def test_account_summary_capture_and_stream_on_decoded_rows(sv, decoder_errors):
         real = _ib()
         rows = RequestRows(lambda: ACCT)
         rows.install(real.wrapper)
-        stream = StreamProof(lambda: ACCT, lambda: 0.0, 60.0, lambda *a: None)
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        stream = StreamProof(lambda: ACCT, lambda: 0.0, 60.0, lambda *a: None,   # rule 4: 14:35 New York
+                             proven_now=lambda: datetime(2026, 12, 29, 19, 35, 20, tzinfo=timezone.utc),
+                             beat_tz=ZoneInfo("America/New_York"))
         stream.install(real.wrapper)
         cap = rows.open(7, 1)
         d = Decoder(real.wrapper, sv)

@@ -1762,6 +1762,9 @@ class StockAgentScheduler:
                 self._schedule_job(name, key, callback, timeout=timeout, replay=name not in {
                     "morning_brief", "daily_summary",
                 })
+        # lead PDT P1 hook, after this tick's close reporting was scheduled (H3); never
+        # awaited here, never raises
+        self._drive_pdt_coverage()
 
     async def _run_news_slot(self):
         return await self._run_held_news_check()
@@ -2502,6 +2505,119 @@ class StockAgentScheduler:
                     await self._alert("critical", f"{name} could not persist its outcome",
                                       type(task.exception()).__name__, key=f"job-write:{name}")
 
+    PDT_COVERAGE_DELAY = timedelta(minutes=10)     # hook H3: close reporting goes first
+    PDT_CLOSE_REPORTING = ("drawdown_close", "daily_summary")
+
+    def _drive_pdt_coverage(self) -> None:
+        """Lead PDT ruling P1 (29 Dec 2026), reviewed 30 Dec (H1-H5): after the regular close
+        of today's New York session, start client.reconcile_session_close() (read-only; it
+        sends nothing and writes the durable execution-coverage stamp) at most once per tick
+        until it reports an AFTER-CLOSE stamp (H4) while the New York date is still that
+        session's; then never again that session. IBKR session broker on a live client only.
+
+        Not started: once shutdown began (H1); while the protection lane, the options lane
+        or the execution engine has anything in flight or queued (H2); before close + 10 min,
+        or while a close-drawdown or daily-summary job of today is running or still owed (H3);
+        when the store already holds a qualifying after-close stamp of today (H5: after a
+        restart; an unreadable store runs it). No outer timeout: every read inside is the
+        client's standard request_timeout-bounded one (and it issues no clock request, J2),
+        so nothing here can cancel a request mid-flight; before each of its requests it
+        abandons (no stamp, retried later) once shutdown began or protective work is pending
+        or running (J3). Called at the end of the tick and from the completion of this tick's
+        protection task (J1), which is created every tick. It never raises into the tick."""
+        try:
+            if self._shutdown or not self._session_broker():
+                return
+            broker = self.broker
+            run = getattr(broker, "reconcile_session_close", None)
+            if not callable(run) or getattr(getattr(broker, "settings", None), "allow_live", None) is not True:
+                return
+            if "pdt-coverage" in self._job_tasks:
+                return                                  # the previous attempt is still running
+            from stock_agent.ibkr import pdt_gate
+            now = _now_utc()
+            day = now.astimezone(ET).date()
+            if getattr(self, "_pdt_covered", None) == day:
+                return
+            try:
+                close = pdt_gate.close_utc(day)
+            except ValueError:                          # a closed day (outside the calendar raises BrokerError)
+                return
+            if now < close + self.PDT_COVERAGE_DELAY:
+                return
+            if self._pdt_protective_busy() or self._pdt_close_reporting_owed(now.astimezone(ET)):
+                return
+            stamped = getattr(broker, "session_close_stamped", None)
+            if callable(stamped) and stamped(day) is True:
+                self._pdt_covered = day                 # H5: already covered (e.g. before a restart)
+                return
+            self._job_tasks["pdt-coverage"] = asyncio.create_task(self._pdt_coverage(run, day),
+                                                                   name="stock-agent:pdt-coverage")
+        except Exception as exc:  # noqa: BLE001 - never raises into the scheduler tick
+            self._pdt_coverage_failed(None, type(exc).__name__)
+
+    def _pdt_after_protection(self, _task: asyncio.Task) -> None:
+        """Review J1: a non-awaiting completion callback of this tick's protection task; the
+        same guarded start (every guard applies). Never raises."""
+        try:
+            self._drive_pdt_coverage()
+        except Exception:  # noqa: BLE001 - _drive_pdt_coverage already contains its own errors
+            pass
+
+    def _pdt_protective_busy(self) -> bool:
+        """H2: any exit, cancel, stop placement or verification in flight or queued. Unknown = busy."""
+        for task in (getattr(self, "_order_task", None), getattr(self, "_options_task", None)):
+            if task is not None and not task.done():
+                return True
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            try:
+                if getattr(engine, "_in_flight") or getattr(engine, "_busy"):
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+        return False
+
+    def _pdt_close_reporting_owed(self, now_et: datetime) -> bool:
+        """H3: today's close drawdown or daily summary is running, or due and not yet final
+        (done, skipped or out of attempts). Unknown = owed."""
+        try:
+            key = now_et.date().isoformat()
+            for name in self.PDT_CLOSE_REPORTING:
+                if name in self._job_tasks:
+                    return True
+                due = self._should_send_daily_summary if name == "drawdown_close" else self._summary_ready
+                if not due(now_et):
+                    continue
+                row = self.ledger.job_status(name, key)
+                if row is None or not (row.status in {JobStatus.DONE, JobStatus.SKIPPED}
+                                       or row.attempts >= MAX_JOB_ATTEMPTS):
+                    return True
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+
+    async def _pdt_coverage(self, run: Any, day: date) -> None:
+        try:
+            got = await run(stop=lambda: self._shutdown or self._pdt_protective_busy())   # J3
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed attempt is retried next tick
+            self._pdt_coverage_failed(day, type(exc).__name__)
+            return
+        if got == "after_close" and _now_utc().astimezone(ET).date() == day:
+            self._pdt_covered = day                      # H4: only a qualifying post-close stamp
+        elif got != "after_close" and not self._shutdown:
+            self._pdt_coverage_failed(day, "no after-close stamp")
+
+    def _pdt_coverage_failed(self, day: date | None, why: str) -> None:
+        """Once per session at WARNING, without figures."""
+        if getattr(self, "_pdt_warned", None) == (day or _now_utc().astimezone(ET).date()):
+            return
+        self._pdt_warned = day or _now_utc().astimezone(ET).date()
+        logger.warning("IBKR PDT session-close reconciliation did not stamp this session yet (%s); "
+                       "retried every tick until the New York date changes", why)
+
     PROBE_MONITOR_REFRESH_S = 60.0     # risk (c): hard max between read-only re-checks
 
     async def _monitor_probe_stops(self) -> None:
@@ -2612,6 +2728,9 @@ class StockAgentScheduler:
                 and not self._shutdown and self._should_monitor(now)):
             self._last_monitor_time = now
             self._order_task = asyncio.create_task(self._run_execution_cycle(), name="stock-agent:protection")
+            # PDT hook review J1: the protection task is created every tick (after the close
+            # too), so the PDT attempt starts from its completion, never ahead of it
+            self._order_task.add_done_callback(self._pdt_after_protection)
 
     def _session_protection_key(self, now: datetime) -> tuple[int, date] | None:
         if not self._session_broker() or (generation := self._broker_read_generation()) is None:
@@ -3930,12 +4049,15 @@ class StockAgentScheduler:
         """Cut off new work, drain order paths, then release network and database resources."""
         self.shutdown()
         notify_systemd("STOPPING=1\nSTATUS=Draining trading tasks")
-        passive = [task for name, task in self._job_tasks.items() if name != "options"]
+        # PDT hook H1: the coverage read is never cancelled into a clock fault; it sees
+        # _shutdown and stops before its next read, so it drains with the active work
+        passive = [task for name, task in self._job_tasks.items() if name not in {"options", "pdt-coverage"}]
         if self._telemetry_task is not None:
             passive.append(self._telemetry_task)
         for task in passive:
             task.cancel()
-        active = [task for task in (self._order_task, self._options_task, self._job_tasks.get("options"))
+        active = [task for task in (self._order_task, self._options_task, self._job_tasks.get("options"),
+                                    self._job_tasks.get("pdt-coverage"))
                   if task is not None]
         if self.engine is not None:
             active.append(asyncio.create_task(self.engine.drain(EXECUTION_DRAIN_SECONDS)))

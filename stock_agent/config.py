@@ -779,9 +779,11 @@ class Settings(BaseModel):
     # checkout, in a 0700 directory owned by the bot (Ops: /var/lib/ibkr-stage2-witness).
     # Unset = no Stage 2 write (hold).
     IBKR_STAGE2_WITNESS_FILE: str = ""
-    # The account's securities regime as the operator expects it (cash | regt |
-    # portfolio). Entries need TradingType-S to equal it; unset = no new trades.
-    IBKR_EXPECTED_REGIME: Literal["", "cash", "regt", "portfolio"] = ""
+    # The account's securities regime as the operator expects it (margin_no_borrow | cash |
+    # regt | portfolio). Entries need TradingType-S to equal it; unset = no new trades.
+    # Lead 29 Dec: live runs margin_no_borrow only (the broker's exact TradingType-S STKNOPT),
+    # valid only with LIVE + IBKR_ALLOW_LIVE + MARGIN_ENABLED false + every options switch off.
+    IBKR_EXPECTED_REGIME: Literal["", "margin_no_borrow", "cash", "regt", "portfolio"] = ""
     # Lead ruling F6: the staged entry budget (1 = the one-share probe, 2 = small US stock
     # longs, 3 = policy caps). Unset, or anything but 1/2/3, = stage 1 (entry_fence).
     IBKR_ENTRY_STAGE: str = ""
@@ -789,6 +791,11 @@ class Settings(BaseModel):
     # lower Risk's code ceilings (stage2_caps). A day beyond the list = no new entry.
     IBKR_S2_POSITION_CAPS_USD: str = "1000,1000,1250,1250,1250"
     IBKR_S2_INVESTED_CAPS_USD: str = "3000,3000,4000,4000,4000"
+    # Lead PDT rulings (29 Dec 2026): the owner's PDT waiver (stock_agent.ibkr.pdt_waiver);
+    # no.<YYYYMMDDTHHMMSSZ> twice and the evidence sha256. Unset = no waiver coverage.
+    IBKR_PDT_WAIVER_ANSWER: str = ""
+    IBKR_PDT_WAIVER_RECONFIRM: str = ""
+    IBKR_PDT_WAIVER_EVIDENCE_SHA256: str = ""
     IBKR_OPTIONS_LEVEL: IbkrAttestedOptionsLevel = "unknown"
     IBKR_OPTIONS_LEVEL_ACCOUNT_FP: str = ""
     IBKR_OPTIONS_LEVEL_EPOCH_ID: str = ""
@@ -1289,6 +1296,22 @@ class Settings(BaseModel):
             )
         else:
             object.__setattr__(self, "OPTIONS_ENABLED", self.OPTIONS_MODE != "off")
+
+        # Lead ruling 29 Dec 2026 (Risk rule 1, Security item 1): the margin_no_borrow pin is a
+        # live-only, no-borrow, stock-only pin. Any other combination refuses to load. Checked
+        # after OPTIONS_ENABLED / OPTIONS_MODE are reconciled above.
+        if self.IBKR_EXPECTED_REGIME == "margin_no_borrow" and not (
+            self.MODE == "LIVE"
+            and self.IBKR_ALLOW_LIVE is True
+            and self.MARGIN_ENABLED is False
+            and self.OPTIONS_ENABLED is False
+            and self.OPTIONS_DESK_ENABLED is False
+            and self.OPTIONS_MODE == "off"
+        ):
+            raise ValueError(
+                "IBKR_EXPECTED_REGIME=margin_no_borrow needs STOCK_AGENT_MODE LIVE, IBKR_ALLOW_LIVE true, "
+                "MARGIN_ENABLED false, OPTIONS_ENABLED false, OPTIONS_DESK_ENABLED false and OPTIONS_MODE off."
+            )
 
         if not (self.STOP_LOSS_PCT_MIN <= self.STOP_LOSS_PCT <= self.STOP_LOSS_PCT_MAX):
             raise ValueError(

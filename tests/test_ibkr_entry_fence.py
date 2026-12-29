@@ -83,7 +83,7 @@ async def _client(tmp_path=None, *, stage, durable=None, lot=2):
     ib, c = make()
     if tmp_path is not None:
         c.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
-    c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash", entry_stage=stage)
+    c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow", entry_stage=stage)
     if lot:
         own_lot(c, ib, lot)
     else:
@@ -134,7 +134,7 @@ def test_m3_a_fresh_db_sends_nothing_until_an_operator_ticket(monkeypatch):
 
     async def go():
         ib, c = make()                       # the helper's config says stage 3
-        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="cash")
+        c.settings = c.session.settings = dataclasses.replace(c.settings, expected_regime="margin_no_borrow")
         assert await c.connect()
         await c.get_account()
         with pytest.raises(BrokerError, match="ordinary openings are disabled"):     # P2
@@ -1016,7 +1016,7 @@ async def _restore_and_restart(tmp_path, c):
     shutil.copy(tmp_path / "backup", tmp_path / "orders.sqlite3")
     ib2, c2 = make()
     c2.orders = SqliteOrderStore(tmp_path / "orders.sqlite3")
-    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="cash", entry_stage=1)
+    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="margin_no_borrow", entry_stage=1)
     alerts = _alerts(c2)
     own_lot(c2, ib2, 2)
     assert await c2.connect()

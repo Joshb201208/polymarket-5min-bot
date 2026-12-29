@@ -17,6 +17,7 @@ from tests.fakes.ibkr import FakeGateway, FakeIbkr, client_kwargs, write_gateway
 pytestmark = pytest.mark.world_start(datetime(2026, 11, 23, 10, 0, tzinfo=ET))
 
 ACCOUNT = "U0000001"
+PAPER = "DU0000001"
 
 
 def run(coro):
@@ -38,6 +39,27 @@ def gw(world):
     g.add_stock("AAA")
     g.price(g.stock("AAA"), 49.99, 50.01)
     return g
+
+
+@pytest.fixture
+def paper_gw(world, monkeypatch, marker_dir):
+    """Lead 29 Dec 2026 (A): live runs no options, so the option cases run on the paper
+    tuple (DU, 127.0.0.1:4002, the strict paper marker path, regime cash)."""
+    import os
+    from pathlib import Path
+
+    from stock_agent.ibkr import gateway_marker
+
+    monkeypatch.setattr(gateway_marker, "PAPER_MODE_FILE", Path(marker_dir) / "mode")
+    monkeypatch.setattr(gateway_marker, "_paper_health_uid", os.geteuid)
+    g = FakeGateway(world.clock, account=PAPER, cash=10_000.0)
+    g.behaviour.settled_cash_reported = True
+    g.add_stock("AAA")
+    g.price(g.stock("AAA"), 49.99, 50.01)
+    return g
+
+
+PAPER_ENV = {"IBKR_ACCOUNT": "DU0000001", "IBKR_ALLOW_LIVE": "false", "IBKR_PORT": "4002"}
 
 
 @pytest.fixture
@@ -278,7 +300,8 @@ def test_invalid_marker_blocks_exits(world, gw, monkeypatch, marker_dir):
     run(go())
 
 
-def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world, gw, monkeypatch, marker_dir):
+def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world, paper_gw, monkeypatch, marker_dir):
+    gw = paper_gw                                   # paper scope (lead 29 Dec 2026, A)
     from datetime import date
 
     from stock_agent.options_exec import close_legs, open_legs, order_body
@@ -290,7 +313,7 @@ def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world,
     s_sym, l_sym = "AAA261218P00050000", "AAA261218P00045000"
 
     async def go():
-        b = make(world, gw, monkeypatch)
+        b = make(world, gw, monkeypatch, **PAPER_ENV)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
         await b.get_account()  # connect first: the underlying proof reads contract details
@@ -313,7 +336,8 @@ def test_stale_after_latch_allows_closing_a_bot_option_spread_not_opening(world,
     run(go())
 
 
-def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, gw, monkeypatch, marker_dir):
+def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, paper_gw, monkeypatch, marker_dir):
+    gw = paper_gw                                   # paper scope (lead 29 Dec 2026, A)
     from datetime import date
 
     from stock_agent.options_exec import open_legs, order_body
@@ -323,7 +347,7 @@ def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, g
         gw.price(gw.add_option("AAA", exp, k, "P"), bid, ask)
 
     async def go():
-        b = make(world, gw, monkeypatch)
+        b = make(world, gw, monkeypatch, **PAPER_ENV)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
         await b.get_account()  # connect first: the underlying proof reads contract details
@@ -344,7 +368,8 @@ def test_stale_after_latch_allows_cancelling_a_resting_bot_option_order(world, g
     run(go())
 
 
-def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, gw, monkeypatch):
+def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, paper_gw, monkeypatch):
+    gw = paper_gw                                   # paper scope (lead 29 Dec 2026, A)
     from datetime import date
 
     from stock_agent.options_exec import open_legs, order_body
@@ -354,7 +379,7 @@ def test_pending_combo_id_still_cancels_after_the_perm_id_arrives(world, gw, mon
         gw.price(gw.add_option("AAA", exp, k, "P"), bid, ask)
 
     async def go():
-        b = make(world, gw, monkeypatch)
+        b = make(world, gw, monkeypatch, **PAPER_ENV)
         if getattr(b, "options", None) is None:
             pytest.skip("IbkrOptions is not attachable on this branch (broker_execution_engineer)")
         await b.get_account()  # connect first: the underlying proof reads contract details
@@ -390,7 +415,7 @@ def test_no_submit_while_upstream_is_lost_or_before_resync(world, gw, monkeypatc
             await b.submit_order(buy("ls-lost-1"))
         assert gw.orders == {}
         gw.restore_upstream(data_lost=True)
-        world.clock.advance(30)
+        world.clock.advance(60)                     # R13: the reconnect's beat is a newer minute
         await asyncio.sleep(0)
         with pytest.raises(BrokerError):            # R5: restore closes the socket
             await b.submit_order(buy("ls-lost-2"))

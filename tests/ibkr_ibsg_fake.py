@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from stock_agent.ibkr.client import IbkrClient
@@ -103,9 +104,22 @@ class IbsgIB(MiniIB):
         self.summary_values = ibsg_summary_rows(acct, nlv=nlv, cash=cash, gpv=gpv, available=available)
         self.stream_values = ibsg_stream_rows(acct, cash=nlv if cash is None else cash, regime=regime,
                                               ready=ready, currencies=currencies)
+        # Risk 29 Dec 2026 spend proof: the request-scoped Multi in the shapes measured that
+        # day ($LEDGER-CashBalance 4 decimals; SettledCashByDate(-S) one date:amount, 7 decimals)
+        usd = Decimal(nlv if cash is None else cash)
+        self.multi_values = [AccountValue(acct, "$LEDGER-CashBalance", f"{usd:.4f}", "USD")] + [
+            AccountValue(acct, tag, f"{self.now.astimezone(timezone.utc):%Y%m%d}:{usd:.7f}", "USD") for tag in IBSG_BARE_PER_CURRENCY_TAGS]
+
+    def beat_minute(self) -> str:
+        """Rule 4: the real Gateway stamps updateAccountTime "HH:MM" in its process timezone
+        (America/New_York on the server), from gateway time."""
+        from zoneinfo import ZoneInfo
+        return (self.now + self.gateway_clock_offset).astimezone(ZoneInfo("America/New_York")).strftime("%H:%M")
 
     async def connectAsync(self, *a: Any, **kw: Any):
         self.stream_cache = {}   # ib_async's wrapper.reset() on a new connection
+        if self.heartbeat_ts:
+            self.heartbeat_ts = self.beat_minute()   # the connect batch's beat: this minute
         return await super().connectAsync(*a, **kw)
 
     def accountValues(self, account=""):
@@ -128,7 +142,7 @@ class IbsgIB(MiniIB):
 
     def heartbeat(self, ts: str | None = None) -> str:
         """One updateAccountTime via MiniIB.heartbeat. The default is "HH:MM" of gateway time."""
-        ts = ts if ts is not None else (self.now + self.gateway_clock_offset).strftime("%H:%M")
+        ts = ts if ts is not None else self.beat_minute()
         self.account_times.append(ts)
         super().heartbeat(ts)
         return ts
@@ -163,15 +177,16 @@ class IbsgIB(MiniIB):
         self.errorEvent.emit(-1, code, msg or f"synthetic connectivity {code}", None)
 
 
-def make_ibsg(accounts=("U0000001",), *, pin="U0000001", marker: str, regime: str = "cash",
+def make_ibsg(accounts=("U0000001",), *, pin="U0000001", marker: str, regime: str = "STKNOPT",
               settings: dict[str, Any] | None = None, **ib_kw: Any) -> tuple[IbsgIB, IbkrClient]:
     """Like tests.test_ibkr_equity.make(), but with the IBSG gateway. `marker` is the mode file
     the autouse _gateway_marker fixture wrote (tests.test_ibkr_equity._MARKER["path"])."""
-    from tests.test_ibkr_equity import PersistentStore
+    from stock_agent.ibkr.account_proof import regime_of   # lead 29 Dec 2026: live STKNOPT -> margin_no_borrow
+    from tests.test_ibkr_equity import PersistentStore, clock_spacing
 
     ib = IbsgIB(accounts, regime=regime, **ib_kw)
     s = IbkrSettings(account=pin, allow_live=True, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
-                     gateway_mode_file=marker, expected_regime=regime, entry_stage=3)
+                     gateway_mode_file=marker, expected_regime=regime_of(regime) or regime, entry_stage=3)
     if settings:
         s = dataclasses.replace(s, **settings)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
@@ -179,4 +194,5 @@ def make_ibsg(accounts=("U0000001",), *, pin="U0000001", marker: str, regime: st
     for obj in (c.session, getattr(c, "stream", None), getattr(c, "_rows", None)):
         if obj is not None and hasattr(obj, "_mono"):
             obj._mono = ib.monotonic
+    clock_spacing(c)         # the 1.1 s reqCurrentTime spacing waits on a skipped clock, like make()
     return ib, c

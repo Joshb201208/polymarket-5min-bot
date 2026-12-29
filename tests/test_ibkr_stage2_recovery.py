@@ -347,7 +347,7 @@ from pathlib import Path  # noqa: E402
 from stock_agent.ibkr import client as cl  # noqa: E402
 from stock_agent.ibkr.orders_store import SqliteOrderStore  # noqa: E402
 from tests.test_ibkr_bootstrap_interlock import DB, _epoch, _phase_marker, dress  # noqa: E402,F401
-from tests.test_ibkr_equity import _MARKER, _gateway_marker, make, run  # noqa: E402,F401
+from tests.test_ibkr_equity import _MARKER, _gateway_marker, a_minute_later, make, run  # noqa: E402,F401
 
 
 
@@ -509,7 +509,7 @@ async def _restart(ib, tmp_path):
     _die_ib = ib
     ib2, c2 = make()
     c2.orders = SqliteOrderStore(_db(tmp_path))
-    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="cash", entry_stage=2)
+    c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="margin_no_borrow", entry_stage=2)
     ib2._trades = [t for t in _die_ib._trades if id(t) not in _die_ib._held]
     ib2.positions, ib2.executions = list(_die_ib.positions), list(_die_ib.executions)
     ib2.next_perm, ib2.next_id = _die_ib.next_perm + 100, _die_ib.next_id + 100
@@ -651,6 +651,7 @@ def test_disconnect_daily_restart_and_1101_freeze_at_once_then_lift_after_reconc
         assert c.reconcile_freeze_reason() is None
         n = len(ib.placed)
         connects = ib.connect_calls
+        a_minute_later(ib, c)                       # R13: the reconnect's beat is a newer minute
         if event == "socket":                       # IBKR's daily Gateway restart closes the socket
             ib.disconnect()
         elif event == "1101":                       # on the SDK's errorEvent, as the Gateway sends it
@@ -738,6 +739,7 @@ def test_after_1101_entries_stay_frozen_until_the_account_subscription_is_live_a
         assert c.order_state_unknown_reason() is None or "unknown" in c.order_state_unknown_reason()
         ib.download_ends = True                     # a later reconnect proves it: lifted
         ib.disconnect()
+        a_minute_later(ib, c)                       # R13: the reconnect's beat is a newer minute
         assert await c.connect()
         assert c.reconcile_freeze_reason() is None
         assert len(ib.placed) == n and ib.cancelled == []
@@ -803,6 +805,7 @@ def test_the_gate_status_row_follows_bump_and_reconcile_and_reads_from_the_real_
         assert s["event"] == "bump" and s["freeze_class"] == "bump" and s["generation"] == gen0 + 1
         assert s["reconciled_generation"] != s["generation"]           # the observer must not pass
         await asyncio.sleep(0)
+        a_minute_later(ib, c)                                          # R13: a newer connect beat
         assert await c.connect()
         s2_, ev = rg.read_status(db)["status"], rg.read_status(db)["events"]
         assert s2_["event"] == "reconciled" and s2_["freeze_class"] == "none"
@@ -823,6 +826,8 @@ def test_a_mismatch_publishes_its_class_and_the_reader_never_writes(tmp_path, mo
         last = rg.read_status(db)["events"]["last_seq"]
         ib.errorEvent.emit(-1, 1101, "connectivity restored, data lost", None)
         await asyncio.sleep(0)
+        async with c.session._resync_lock:       # a resync already in flight (single-flight,
+            pass                                 # spaced clock) publishes before the reconnect's
         ib.add_foreign(symbol="SPYX", action="SELL", qty=10, client_id=0, order_id=0)
         await c.connect()
         out = rg.read_status(db)

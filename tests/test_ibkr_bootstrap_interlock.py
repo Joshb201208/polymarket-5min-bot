@@ -23,6 +23,7 @@ import pytest
 from stock_agent.broker import BrokerError
 from stock_agent.ibkr import write_interlock as wil
 from stock_agent.ibkr.orders_store import SqliteOrderStore
+from tests.ibkr_mode_pin_shim import live_pin_env
 from tests.test_ibkr_dress_rehearsal import _load, _restore_logging  # noqa: F401
 from tests.test_ibkr_entry_fence import _alerts, _client, _exit
 from tests.test_ibkr_equity import _MARKER, _gateway_marker, make, run, write_marker  # noqa: F401
@@ -208,8 +209,7 @@ def dress(tmp_path, monkeypatch, capsys):
     mdir = tmp_path / "marker"
     mdir.mkdir()
     holder["mode"] = Path(write_marker(mdir, mode="read_only\n"))
-    monkeypatch.setenv("IBKR_GATEWAY_MODE_FILE", str(holder["mode"]))
-    monkeypatch.setenv("IBKR_EXPECTED_REGIME", "cash")
+    live_pin_env(monkeypatch, holder["mode"])
 
     def go(data, *extra, clear=True):
         args = ["--data-dir", str(data), "--account-file", str(pin), "--timeout", "20"]

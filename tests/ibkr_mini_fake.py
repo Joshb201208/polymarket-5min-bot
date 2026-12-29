@@ -7,8 +7,11 @@ the ib_async 2.1.0 surface, with synthetic account ids only (DU0000001 / U000000
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -155,7 +158,9 @@ def proven_rows(account: str, *, nlv: str = "10000", cash: str | None = None) ->
     # bare settlement schedule, USD + BASE (C4.2.1 key forms)
     rows += [AccountValue(account, "SettledCashByDate", f"20261124:{cash}", cur) for cur in ("USD", "BASE")]
     rows += [AccountValue(account, t, v, "") for t, v in (
-        ("Cushion", "1"), ("LookAheadNextChange", "1893456000"), ("AccountReady", "true"), ("TradingType-S", "cash"),
+        ("Cushion", "1"), ("LookAheadNextChange", "1893456000"), ("AccountReady", "true"),
+        # lead 29 Dec 2026: the live (U) account's real TradingType-S is STKNOPT; paper is cash
+        ("TradingType-S", "STKNOPT" if account.startswith("U") else "cash"),
         ("DayTradesRemaining", "-1"))]
     return rows
 
@@ -222,6 +227,11 @@ class MiniIB:
         self.account_subscribed = False  # ib_async subscribes inside connectAsync
         self.summary_answers = True      # False: accountSummaryEnd never arrives
         self.summary_values: list[AccountValue] | None = None  # None: same as values
+        # Risk 29 Dec 2026 spend proof: the request-scoped reqAccountUpdatesMulti answers
+        # with these rows (None: values in the measured real shapes, see _multi), then its End.
+        self.multi_values: list[AccountValue] | None = None
+        self.multi_answers = True        # False: accountUpdateMultiEnd never arrives
+        self.summary_stale_beats: tuple[str, ...] = ()   # updateAccountTime stamps sent before a summary's End
         self._req_id = 9000
         self._futures: dict[int, Any] = {}
         self.active_summaries: set[int] = set()
@@ -238,7 +248,8 @@ class MiniIB:
         self.summary_ids: list[int] = []
         self.client = SimpleNamespace(reqAccountUpdates=self._sub, getReqId=self._get_req_id,
                                       reqAccountSummary=self._summary, cancelAccountSummary=self._cancel,
-                                      conn=Conn())
+                                      reqAccountUpdatesMulti=self._multi,
+                                      cancelAccountUpdatesMulti=lambda req_id: None, conn=Conn())
         self.wrapper = _MiniWrapper(self)
         self.wire_status: dict[int, str] = {}   # orderId -> the wire OrderState.status of its open row
         self.status_on_listing = False           # True: each open row is followed by its orderStatus (the Gateway)
@@ -285,6 +296,26 @@ class MiniIB:
         self.bracket_oca_type = 3
         self.oca_cancels = True
         self._held: set[int] = set()                  # id() of trades held untransmitted
+        # Real-Gateway fidelity (lead measurements, 29 Dec 2026, IB Gateway 10.50.1h):
+        # ib_async keys reqAllOpenOrders/reqOpenOrders ("openOrders"), reqPositions
+        # ("positions"), reqCompletedOrders ("completedOrders") and reqCurrentTime
+        # ("currentTime") by a constant: a second request in flight overwrites the first
+        # future, which is then never resolved (orphaned). Answers arrive a loop turn later.
+        self.sdk_keys = True
+        self._keyed_futs: dict[str, Any] = {}
+        self.orphaned: list[str] = []
+        # reqCurrentTime sent < clock_min_gap after the last answered one on this connection
+        # is dropped by the Gateway (never answered). Measured on ``mono`` (make() wires the
+        # client session's monotonic clock); None = no drop rule. A subclass that defines
+        # ``mono`` as a float property (the IBSG fake) keeps it, and the rule stays off there
+        # until its factory wires the client's clock spacing (only a callable mono enforces it).
+        if not isinstance(getattr(type(self), "mono", None), property):
+            self.mono = None
+        self.clock_min_gap = 1.0
+        self._clock_last: float | None = None
+        self.clock_dropped = 0
+        # the Gateway's farm notices at API start (error events, reqId -1, informational)
+        self.notices = True
 
     # connection
     async def connectAsync(self, host="127.0.0.1", port=4001, clientId=1, timeout=4, readonly=False, account=""):
@@ -317,6 +348,22 @@ class MiniIB:
                 self.wrapper.updateAccountTime(self.heartbeat_ts)
             if self.download_ends:
                 self.wrapper.accountDownloadEnd(acct)
+        self._clock_last = None                   # the drop rule is per connection
+        if self.notices:
+            from tests.fakes.gateway_wire import FARM_NOTICES
+            for code, text in FARM_NOTICES:
+                self.errorEvent.emit(-1, code, text, None)
+
+    def use_real_profile(self, *, regime: str = "STKNOPT", stale_beats: bool = True) -> "MiniIB":
+        """Opt in to the real 29 Dec account (tests/fakes/gateway_wire.real_profile): the
+        stream and summary tag sets, TradingType-S ``regime`` (real: "STKNOPT"), and the
+        old-minute updateAccountTime burst the Gateway sent right after a summary
+        (6x 03:19, 4x 00:40 after a 04:34 connect beat). The default stays the cash view."""
+        from tests.fakes.gateway_wire import real_profile
+
+        self.values, self.summary_values = real_profile(self.accounts[0], regime=regime)
+        self.summary_stale_beats = ("03:19",) * 6 + ("00:40",) * 4 if stale_beats else ()
+        return self
 
     def heartbeat(self, ts):
         """One updateAccountTime ("HH:MM"); IBKR sends it about every 180 s (C4.1 S16)."""
@@ -331,8 +378,21 @@ class MiniIB:
         was = self.connected
         self.connected = False
         self.client.conn.open = False
+        # ib_async IB.disconnect (local): Client.reset() runs before connection_lost, so
+        # isReady() is False there and Wrapper.connectionClosed is NOT called: requests in
+        # flight stay pending (the caller's own timeout ends them). peer_close() is the
+        # Gateway closing a ready socket, which fails them with ConnectionError.
         if was:
             self.disconnectedEvent.emit()
+
+    def peer_close(self):
+        """The Gateway closes a ready API socket (ib_async connectionClosed)."""
+        if self.connected:
+            for fut in self._keyed_futs.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("Socket disconnect"))
+            self._keyed_futs.clear()
+        self.disconnect()
 
     def isConnected(self):
         return self.connected
@@ -340,8 +400,41 @@ class MiniIB:
     def managedAccounts(self):
         return list(self.accounts)
 
+    async def _keyed(self, key, produce, *, answer=True):
+        """ib_async startReq(key)/_endReq(key) for a constant key (see sdk_keys)."""
+        if not self.sdk_keys:
+            if not answer:
+                await asyncio.get_running_loop().create_future()
+            return produce()
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        old = self._keyed_futs.get(key)
+        if old is not None and not old.done():
+            self.orphaned.append(key)
+        self._keyed_futs[key] = fut
+
+        def end():
+            cur = self._keyed_futs.pop(key, None)
+            if cur is not None and not cur.done():
+                try:
+                    cur.set_result(produce())
+                except Exception as e:  # noqa: BLE001
+                    cur.set_exception(e)
+        if answer:
+            loop.call_soon(end)
+        return await fut
+
     async def reqCurrentTimeAsync(self):
-        return self.now + self.gateway_clock_offset
+        answer = True
+        mono = self.mono
+        if callable(mono):
+            t = mono()
+            if self._clock_last is not None and t - self._clock_last < self.clock_min_gap:
+                answer = False
+                self.clock_dropped += 1
+            else:
+                self._clock_last = t
+        return await self._keyed("currentTime", lambda: self.now + self.gateway_clock_offset, answer=answer)
 
     # account
     def _get_req_id(self):
@@ -363,6 +456,8 @@ class MiniIB:
             return
         for v in (self.values if self.summary_values is None else self.summary_values):
             self.wrapper.accountSummary(req_id, v.account, v.tag, v.value, v.currency)
+        for ts in self.summary_stale_beats:
+            self.wrapper.updateAccountTime(ts)
         if self.after is not None:
             self.after("summary", req_id)
         self.wrapper.accountSummaryEnd(req_id)
@@ -371,6 +466,34 @@ class MiniIB:
 
     def _cancel(self, req_id):
         self.active_summaries.discard(req_id)
+
+    def _multi(self, req_id, account, model, ledger_and_nlv):
+        """reqAccountUpdatesMulti on its own reqId, model "": rows then End. Default rows are
+        the stream's (stream_values, else values) in the shapes measured on the real gateway
+        29 Dec 2026: $LEDGER-CashBalance with 4 decimals, SettledCashByDate(-S) one
+        date:amount with 7 decimals dated by this fake's clock (a -S twin when the stream
+        has none).
+        https://www.interactivebrokers.com/docs/tws-api/doc/accounts/updates"""
+        rows = self.multi_values
+        if rows is None:
+            src = self.values if self.stream_values is None else self.stream_values
+            has_s = any(v.tag == "SettledCashByDate-S" for v in src)
+            rows = []
+            for v in src:
+                if v.tag == "$LEDGER-CashBalance" and re.fullmatch(r"-?\d+(\.\d+)?", v.value):
+                    rows.append(dataclasses.replace(v, value=f"{Decimal(v.value):.4f}"))
+                elif v.tag.startswith("SettledCashByDate") and re.fullmatch(r"\d{8}:-?\d+(\.\d+)?", v.value):
+                    amount = v.value.split(":")[1]          # dated by this fake's clock (UTC day)
+                    rows.append(dataclasses.replace(v, value=f"{self.now.astimezone(timezone.utc):%Y%m%d}:"
+                                                              f"{Decimal(amount):.7f}"))
+                    if not has_s and v.tag == "SettledCashByDate":
+                        rows.append(dataclasses.replace(rows[-1], tag="SettledCashByDate-S"))
+                else:
+                    rows.append(v)
+        for v in rows:
+            self.wrapper.accountUpdateMulti(req_id, v.account, "", v.tag, v.value, v.currency)
+        if self.multi_answers:
+            self.wrapper.accountUpdateMultiEnd(req_id)
 
     def _sub(self, subscribe, account):
         if not subscribe:
@@ -391,7 +514,7 @@ class MiniIB:
         return []
 
     async def reqPositionsAsync(self):
-        return list(self.positions)
+        return await self._keyed("positions", lambda: list(self.positions))
 
     # orders
     def trades(self):
@@ -415,6 +538,10 @@ class MiniIB:
             return False
         if what in ("reqOpenOrders", "reqCompletedOrders"):
             self.order_info_stalled = True
+            # real 29 Dec probe: error 321 with reqId -1 and no End; the SDK future (keyed
+            # by a constant, not the reqId) is never failed, so the caller waits it out
+            self.errorEvent.emit(-1, 321, "Error validating request.-'bN' : cause - The API interface is "
+                                 "currently in Read-Only mode.", None)
             return True
         return self.order_info_stalled or not self.all_open_answers
 
@@ -424,6 +551,9 @@ class MiniIB:
         ``status_on_listing`` is off (a repeat open row without a new status callback)."""
         if self._order_info("reqAllOpenOrders"):
             await asyncio.get_running_loop().create_future()
+        return await self._keyed("openOrders", self._all_open_rows)
+
+    def _all_open_rows(self):
         listed = self._listed()
         for t in listed:
             wire = self.wire_status.get(t.order.orderId, t.orderStatus.status)
@@ -435,7 +565,8 @@ class MiniIB:
     async def reqOpenOrdersAsync(self):
         if self._order_info("reqOpenOrders"):
             await asyncio.get_running_loop().create_future()
-        return [t for t in self._listed() if t.order.clientId == self.client_id]
+        return await self._keyed("openOrders",
+                                 lambda: [t for t in self._listed() if t.order.clientId == self.client_id])
 
     async def reqCompletedOrdersAsync(self, apiOnly):
         """ib_async's completed-orders shape: fresh objects, the cumulative only in
@@ -444,6 +575,11 @@ class MiniIB:
 
         if self._order_info("reqCompletedOrders") or not self.completed_answers:
             await asyncio.get_running_loop().create_future()
+        return await self._keyed("completedOrders", self._completed_rows)
+
+    def _completed_rows(self):
+        import dataclasses
+
         out = []
         for t in self._trades:
             if t.orderStatus.status in ("Filled", "Cancelled", "ApiCancelled", "Inactive") \

@@ -491,3 +491,39 @@ def test_a_future_dated_book_is_never_sent(tmp_path):
         assert not got["sent"] and "not fresh" in got["reason"] and ib.placed == []
         await c.aclose()
     run(go())
+
+
+# ================================================================== the clock proof (Risk R11)
+
+def test_a_clock_fault_during_the_quote_read_arms_no_lane(tmp_path):
+    async def go():
+        ib, c = await _armed(tmp_path)
+        real = _quote(ib)
+
+        async def quote(sym):
+            c._clock_measure_fault()                 # lands while prepare_probe awaits the quote
+            return await real(sym)
+        got = await c.prepare_probe(quote=quote)
+        assert got["req"] is None and "clock" in got["reason"] and c._probe_lane is None
+        await c.aclose()
+    run(go())
+
+
+def test_the_prepared_lane_is_bound_to_its_clock_proof_at_consume(tmp_path):
+    """A skew episode cleared by a clean reseed, and a fresh account proof, between prepare
+    and submit: the lane's clock token is void, so nothing is sent and the ticket stays."""
+    async def go():
+        ib, c = await _armed(tmp_path)
+        prep = await c.prepare_probe(quote=_quote(ib))
+        assert prep["req"] is not None
+        ib.gateway_clock_offset = timedelta(seconds=60)
+        await c._check_clock()
+        ib.gateway_clock_offset = timedelta(0)
+        await c._check_clock()
+        await c.get_account()
+        assert c.session.permit is not None and not c.session.entry_blocks
+        with pytest.raises(BrokerError, match="clock proof changed"):
+            await c.submit_order(prep["req"])
+        assert ib.placed == [] and c.orders.fence_state()["ticket"] is not None
+        await c.aclose()
+    run(go())

@@ -60,6 +60,7 @@ from stock_agent.ibkr.entry_fence import FenceRefused, session_hours
 logger = logging.getLogger(__name__)
 
 SNAP_MAX_AGE = timedelta(seconds=30)       # snapshot -> send, on the gateway-checked clock
+FINAL_GROSS = Decimal("0.98")              # Risk S5: 0.98 x NetLiq - GPV (borrowing off in live)
 BASELINE_EARLIEST = timedelta(hours=6)     # before the NY open
 BASELINE_LATEST = timedelta(minutes=15)    # after the NY open
 DEFINITIVE = frozenset({"Filled", "Cancelled", "ApiCancelled"})
@@ -175,6 +176,12 @@ class Snapshot:
     working: tuple[tuple[str, str, Decimal], ...] = ()              # (ref, symbol, open debit)
     unknown: tuple[tuple[str, str, Decimal], ...] = ()              # unresolved intents
     gaps: tuple[str, ...] = ()
+    # Risk S5 (29 Dec 2026), live only: the final bundle's own terms for the BUY room cap
+    live: bool = False
+    wallet_usd: Decimal | None = None      # this snapshot's own Multi: $LEDGER-CashBalance USD
+    cash_usd: Decimal | None = None        # this snapshot's own summary: TotalCashValue USD
+    holds: Decimal | None = None           # own fills not yet shown by the account (ExecBook)
+    pdt: Any = None                        # lead PDT rulings: pdt_gate.PdtInputs (live only)
 
     @property
     def ny_day(self) -> date | None:
@@ -185,24 +192,68 @@ class Snapshot:
 async def snapshot(client: Any) -> Snapshot:
     """Fresh account summary, positions with marks, all-client open orders and unresolved
     write-ahead intents. Any failure or unknown amount is a gap (check_and_reserve refuses)."""
+    from stock_agent.ibkr.account_proof import proof_gaps
     from stock_agent.ibkr.client import _usd
     from stock_agent.ibkr.mapping import bot_symbol, server_status
 
+    proven = False                      # Risk R12: this snapshot's own clock evidence held
+    coherent = False                    # Risk T4: this snapshot's own summary passed proof_gaps
     gaps: list[str] = []
-    at = equity = settled = gpv = None
+    at = equity = settled = gpv = wallet = cash = holds = pdt = None
+    raw_execs: list[Any] | None = None
     held: dict[str, Decimal] = {}
     working: list[tuple[str, str, Decimal]] = []
     unknown: list[tuple[str, str, Decimal]] = []
+    live = getattr(getattr(client, "settings", None), "allow_live", None) is True
+    read = None
+    epoch = getattr(client, "_capital_epoch", None)   # Risk T2: bound across every await below
     try:
-        _rows, summary, sent_at = await client._account_view()
-        clock = await client._check_clock()
+        if live:                # Risk S2: this snapshot's own Multi read, never a shared attribute
+            _rows, summary, sent_at, read = await client._account_bundle()
+        else:
+            _rows, summary, sent_at = await client._account_view()
+        clock, clock_proof = await client._check_clock_proven()   # Risk R5: positive clock evidence
         at = min(clock, sent_at).astimezone(timezone.utc)
         equity, settled, gpv = (_usd(summary, t) for t in ("NetLiquidation", "SettledCash", "GrossPositionValue"))
+        if live:
+            # Risk 29 Dec 2026: live settled cash comes only from the request-scoped spend
+            # proof (the real gateway sends no summary SettledCash): min(wallet, settled).
+            spend = client.spend_proof(at, read)
+            settled = min(spend.wallet, spend.settled) if spend.state == "proven" else None
+            wallet = spend.wallet if spend.state == "proven" else None
+            cash = _usd(summary, "TotalCashValue")
+            if cash is None:
+                gaps.append("TotalCashValue is not a USD amount in this refresh")
+            # Risk T1 (29 Dec 2026): the final summary itself must be coherent (no conflicting
+            # duplicate of a pinned row: Capture.add keeps the last value) and complete
+            pg = proof_gaps(summary)
+            gaps += [f"final account summary: {g}" for g in pg]
+            coherent = not pg
+            if gpv is not None and gpv < 0:
+                gaps.append("GrossPositionValue is negative")
+            if spend.state == "negative":
+                client._spend_negative(spend.reason)
+            if settled is None:
+                gaps.append(f"spend proof: {spend.reason}")
+            try:                          # the durable latch also holds Stage 2 BUYs after a restart
+                negative = client.orders.spend_negative_open()
+            except Exception as e:  # noqa: BLE001 - unreadable latch = latched
+                negative = [("unreadable", type(e).__name__, "")]
+            if negative:
+                gaps.append("spend_negative latched; an operator must review and clear it")
+            try:                          # Risk S4: the durable short_position latch
+                short = client.orders.short_position_open()
+            except Exception as e:  # noqa: BLE001 - unreadable latch = latched
+                short = [("unreadable", type(e).__name__, "")]
+            if short:
+                gaps.append("short_position latched; an operator must review and clear it")
         for name, v in (("NetLiquidation", equity), ("SettledCash", settled), ("GrossPositionValue", gpv)):
             if v is None:
                 gaps.append(f"{name} is not a USD amount in this refresh")
         if equity is not None and equity <= 0:
             gaps.append("NetLiquidation is not positive")
+        if live:            # PDT P4: today's executions journalled (strict) before the last reads
+            raw_execs = await client._journal_executions(strict=True)
         positions = await client._positions()
         portfolio = {int(getattr(i.contract, "conId", 0) or 0): i for i in client.ib.portfolio(client.account)}
         for p in positions:
@@ -217,6 +268,8 @@ async def snapshot(client: Any) -> Snapshot:
             sym = bot_symbol(p.contract)
             if qty < 0:
                 gaps.append(f"{sym}: a short position (Stage 2 is long only)")
+                if live and not short:    # Risk S4: _positions latches it; this snapshot holds too
+                    gaps.append("short_position latched; an operator must review and clear it")
                 continue
             item = portfolio.get(int(getattr(p.contract, "conId", 0) or 0))
             mv = _dec(getattr(item, "marketValue", None)) if item is not None else None
@@ -240,13 +293,93 @@ async def snapshot(client: Any) -> Snapshot:
         for ref, (cost, _m) in client.orders.open_intents().items():
             if ref not in seen:
                 unknown.append((ref, f"?{ref}", Decimal(str(cost))))
+        if live:   # Risk T2: holds read AFTER the last read, and no capital event since the start
+            try:                          # Risk S5: own fills the account does not show yet
+                book = client._hold_book()
+                holds = None if client._holds_bad else book.held()
+            except Exception as e:  # noqa: BLE001 - unknown holds = refuse
+                logger.warning("Stage 2 hold book unreadable: %s", type(e).__name__)
+            if holds is None:
+                gaps.append("the own-fill hold book is unreadable")
+            if epoch is None or getattr(client, "_capital_epoch", None) != epoch:
+                gaps.append("a capital event arrived during the Stage 2 snapshot")
+            pdt = _pdt_inputs(client, at, working, unknown, raw_execs)
+        if live and settled is not None:   # Risk S2: age, token and liveness after the last await
+            spend = client.spend_proof(at, read)
+            if spend.state != "proven":
+                settled = wallet = None
+                gaps.append(f"spend proof: {spend.reason}")
+        if not client._clock_proof_ok(clock_proof):      # re-checked after the last await
+            gaps.append("the gateway clock is not proven for this snapshot")
+        else:
+            proven = True
     except Exception as e:  # noqa: BLE001 - unknown = refuse
         gaps.append(f"the Stage 2 snapshot failed ({type(e).__name__})")
-    snap = Snapshot(at, equity, settled, gpv, held, tuple(working), tuple(unknown), tuple(gaps))
+    final = {"live": live, "wallet_usd": wallet, "cash_usd": cash, "holds": holds, "pdt": pdt}
+    snap = Snapshot(at, equity, settled, gpv, held, tuple(working), tuple(unknown), tuple(gaps), **final)
     if at is not None and equity is not None and equity > 0:
-        if (why := await send_trip(client, snap)) is not None:
-            snap = Snapshot(at, equity, settled, gpv, held, tuple(working), tuple(unknown), tuple(gaps) + (why,))
+        if not proven or (live and not coherent):
+            # Risk R12: an unproven date/NLV never measures or trips the latch; only a trip
+            # that is already durable for that day retries its cancel (the gap refuses anyway).
+            # Risk T4 (29 Dec 2026): nor does a live summary proof_gaps rejected (a conflicting
+            # duplicate NLV keeps only its last value): no new trip, no new cancel.
+            await durable_trip_cancel(client, snap)
+        elif (why := await send_trip(client, snap)) is not None:
+            snap = Snapshot(at, equity, settled, gpv, held, tuple(working), tuple(unknown), tuple(gaps) + (why,),
+                            **final)
     return snap
+
+
+def _pdt_inputs(client: Any, at: datetime, working: list[tuple[str, str, Decimal]],
+                unknown: list[tuple[str, str, Decimal]], raw_execs: list[Any] | None = None) -> Any:
+    """Lead PDT rulings P2/P4/E: this snapshot's own PDT evidence, computed after its last
+    read. The day-trade count comes only from a durable fill journal (else None = refuse);
+    exposure from today's journalled fills plus outstanding BUY orders and unresolved
+    intents; the waiver from the effective config. Never raises (unknown = None parts)."""
+    from stock_agent.ibkr import day_trades, pdt_gate, pdt_waiver
+    from stock_agent.ibkr.calendar import ET
+
+    trades = exposure = None
+    try:
+        today = at.astimezone(ET).date()
+        first = pdt_gate.window(today)[0]
+        activities = client.fills.activities()
+        recent = [a for a in activities
+                  if datetime.fromisoformat(str(a["transaction_time"])).astimezone(ET).date() >= first]
+        gap = (pdt_gate.raw_scope_gap(raw_execs, client.account) if raw_execs is not None
+               else "no strict execution read in this snapshot")                    # Risk V2
+        gap = gap or pdt_gate.evidence_gap(client.fills, client.account, first)      # Risk V1
+        if gap is None and any(a.get("account") != client.account for a in recent):
+            gap = "a journalled fill in the window has no pinned account"            # Risk U3
+        if gap is not None:
+            logger.warning("Stage 2 PDT inputs unknown: %s", gap)
+        else:
+            if getattr(client.fills, "persistent", False) is True:
+                trades = day_trades.count(activities, at)[0]
+            exposure = pdt_gate.exposure(recent, today,
+                                         [(r, s) for r, s, _ in working] + [(r, s) for r, s, _ in unknown])
+    except Exception as e:  # noqa: BLE001 - unknown = refuse
+        logger.warning("Stage 2 PDT inputs unreadable: %s", type(e).__name__)
+    waiver, why = pdt_waiver.check(pdt_waiver.from_config(getattr(client, "config", None)), at)
+    return pdt_gate.PdtInputs(trades, exposure, waiver, why)
+
+
+async def durable_trip_cancel(client: Any, snap: Snapshot) -> None:
+    """Read only: when the snapshot day's latch is ALREADY tripped (durably, by a proven
+    measurement), retry the cancel of working entries. Writes nothing; never trips."""
+    try:
+        row = client.orders.s2_latch(snap.ny_day) if snap.ny_day is not None else None
+    except Exception as e:  # noqa: BLE001 - unreadable: no new side effect (entries refused by the gap)
+        logger.warning("Stage 2 latch read failed on an unproven snapshot: %s", type(e).__name__)
+        return
+    if not row or row.get("tripped_at") is None:
+        return
+    cancel = getattr(client, "cancel_working_entries", None)
+    if cancel is not None:
+        try:
+            await cancel("daily loss latch")
+        except Exception as e:  # noqa: BLE001 - entries stay refused either way; observe retries
+            logger.exception("Stage 2 cancel of working entries failed: %s", e)
 
 
 async def send_trip(client: Any, snap: Snapshot) -> str | None:
@@ -373,6 +506,10 @@ def check_and_reserve(db: Any, o: Any, snap: Snapshot, env: Any) -> None:
     # (c) the latch, durable and re-measured on this snapshot (a trip is written by observe)
     if (why := _latch_reason(db, snap.ny_day)) is not None:
         raise FenceRefused(why)
+    if snap.live:           # lead PDT rulings P1-P5 (paper unchanged; exits never reach here)
+        from stock_agent.ibkr import pdt_gate
+        if (why := pdt_gate.check(db, snap.ny_day, snap.pdt)) is not None:
+            raise FenceRefused(why)
     row = db.execute("SELECT baseline, baseline_at, threshold FROM s2_loss WHERE session=?",
                      (snap.ny_day.isoformat(),)).fetchone()
     flows = _flows_since(db, row[1])
@@ -409,6 +546,15 @@ def check_and_reserve(db: Any, o: Any, snap: Snapshot, env: Any) -> None:
         raise FenceRefused("gross long + pending + this order would exceed the gross cap")
     if snap.settled_usd - pend - cost < 0:
         raise FenceRefused("settled USD does not cover pending commitments and this order")
+    if snap.live:   # Risk S5: the final bundle's BUY room, in addition to the permit
+        if snap.wallet_usd is None or snap.cash_usd is None or snap.holds is None:
+            raise FenceRefused("Stage 2 inputs unknown (USD wallet, TotalCashValue or own-fill holds)")
+        room = min(snap.wallet_usd, snap.cash_usd, snap.settled_usd,
+                   FINAL_GROSS * snap.equity - snap.gross_long) - pend - snap.holds
+        if room - cost < 0:
+            raise FenceRefused("the final account bundle's BUY room (min of USD wallet, TotalCashValue, settled "
+                               "cash, 0.98 x NetLiq - GrossPositionValue, less commitments and holds) does not "
+                               "cover this order")
     if day_used(db, o.ny_day) + cost > e["max_day_usd"]:
         raise FenceRefused("today's new-entry debits would exceed the daily cap")
     # (b) the reservation (and (d) the first entry), committed with the fence debit

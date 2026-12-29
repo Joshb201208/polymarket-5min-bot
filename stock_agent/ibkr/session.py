@@ -113,6 +113,9 @@ class IbkrSettings:
     entry_stage: int = 1
     # Security dca98859: the Stage 2 envelope HMAC key (live default in mode_pin).
     stage2_envelope_key_file: str = ""
+    # Rule 4: updateAccountTime is "HH:MM" in the Gateway process timezone (zoneinfo name;
+    # the server's Gateway runs with TZ=America/New_York). Invalid = no heartbeat (entries off).
+    gateway_beat_tz: str = "America/New_York"
 
     @classmethod
     def from_config(cls, config: Any = None, environ: Mapping[str, str] | None = None) -> IbkrSettings:
@@ -140,6 +143,7 @@ class IbkrSettings:
             entry_stage=_entry_stage(pick("ibkr_entry_stage", "IBKR_ENTRY_STAGE", "1")),
             stage2_envelope_key_file=str(pick("ibkr_stage2_envelope_key_file", "IBKR_STAGE2_ENVELOPE_KEY_FILE",
                                               "")).strip(),
+            gateway_beat_tz=str(pick("ibkr_gateway_beat_tz", "IBKR_GATEWAY_BEAT_TZ", cls.gateway_beat_tz)).strip(),
         )
 
     def problem(self) -> str | None:
@@ -230,6 +234,17 @@ class IbkrSession:
         self.on_tick: list[Callable[[], None]] = []   # every supervisor pass, connected or not; never raises here
         self._reconciled_cbs: list[Callable[[int], Any]] = []
         self._lock = asyncio.Lock()
+        # Lead 29 Dec (real Gateway, defect 1): one resync at a time on this session. connect()'s
+        # own resync and the supervisor's raced on one generation and the second reqAllOpenOrders
+        # replaced ib_async's single "openOrders" future (the first then timed out). A caller
+        # that asked while a resync of the same generation ran joins its outcome (no second run).
+        self._resync_lock = asyncio.Lock()
+        # Risk R1: +1 on every successful connectAsync (ib_async opens a new asyncio transport
+        # each time): the physical-socket identity a clock-request fault is bound to. A logical
+        # generation bump (1101/1102 on the same socket) never changes it.
+        self.transport_seq = 0
+        self._resync_runs = 0                 # finished resync runs (any outcome)
+        self._resync_gen = -1                 # the generation the last finished run was for
         self._wake: asyncio.Event | None = None
         self._supervisor: asyncio.Task | None = None
         self._closed = False
@@ -618,10 +633,11 @@ class IbkrSession:
         if self._closed:
             return False
         self._ensure_supervisor()
+        asked = self._resync_runs
         if not self.connected():
             await self._attempt()
-        elif self.reconciled_generation != self.connection_generation:
-            await self._resync()
+        if self.connected() and self.reconciled_generation != self.connection_generation:
+            await self._resync(since=asked)   # joins a run already going (the supervisor's), else runs
         return self.ready
 
     @property
@@ -658,9 +674,11 @@ class IbkrSession:
             # A read_only marker (Gateway phase A, Read-Only API on): connect as ib_async's
             # documented read-only client, so connectAsync sends no reqOpenOrders and no
             # reqCompletedOrders (ib_async ib.py connectAsync "if not readonly"). IBKR rejects
-            # reqOpenOrders in that mode and never answered reqCompletedOrders live (3 Dec);
-            # after both went unanswered on 9 Dec, reqAllOpenOrders went unanswered too. Writes
-            # stay refused by the marker itself ("stop" is in no write set).
+            # reqOpenOrders in that mode and never answered reqCompletedOrders live (3 Dec).
+            # reqAllOpenOrders IS answered in read-only mode (real Gateway 29 Dec: n=0 in < 5 ms,
+            # twice): its earlier "unanswered" was two concurrent resyncs replacing ib_async's one
+            # "openOrders" future (see _resync), not the mode. Writes stay refused by the marker
+            # itself ("stop" is in no write set).
             # https://www.interactivebrokers.com/docs/tws-api/doc/order-management/open-orders
             ro = self.marker().kind == "stop"
             try:
@@ -683,6 +701,7 @@ class IbkrSession:
             self.connect_failure = None
             self._failures = 0
             self.upstream_lost = False
+            self.transport_seq += 1
             self._bump("connected; validating account")
             self._validate_account()
         if self.account is not None:
@@ -737,7 +756,25 @@ class IbkrSession:
             self._gate_reason = (cross_mode_reason(self.settings, self.account, self.is_paper_account)
                                  or self.endpoint_reason())
 
-    async def _resync(self) -> None:
+    async def _resync(self, *, since: int | None = None) -> None:
+        """Single-flight per session. ``since``: the finished-run count when the caller first
+        asked (default: now). A run on the current generation that finished after that (it
+        was in flight, or ran on the caller's behalf) is the caller's outcome: no second
+        run. An already reconciled generation is a no-op. Never concurrent with another."""
+        asked = self._resync_runs if since is None else since
+        async with self._resync_lock:
+            if self._resync_gen == self.connection_generation and self._resync_runs != asked:
+                return
+            if self.reconciled_generation == self.connection_generation:
+                return
+            gen = self.connection_generation          # the generation this run is for
+            try:
+                await self._resync_once()
+            finally:
+                self._resync_gen = gen
+                self._resync_runs += 1
+
+    async def _resync_once(self) -> None:
         gen = self.connection_generation
         if not self.connected() or self.upstream_lost or self.account is None:
             return

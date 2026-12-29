@@ -46,13 +46,48 @@ def _gateway_marker(tmp_path):
 def make(accounts=(LIVE,), *, pin=LIVE, allow=True, **ib_kw):
     ib = MiniIB(accounts, **ib_kw)
     s = IbkrSettings(account=pin, allow_live=allow, ack_timeout=0.2, connect_timeout=0.5, request_timeout=1.0,
-                     gateway_mode_file=_MARKER["path"], expected_regime="cash", entry_stage=3)
+                     gateway_mode_file=_MARKER["path"], entry_stage=3,
+                     # lead 29 Dec 2026: live pins margin_no_borrow; paper keeps cash
+                     expected_regime="margin_no_borrow" if allow is True else "cash",
+                     gateway_beat_tz="UTC")     # rule 4: MiniIB's "HH:MM" beats follow ib.now (UTC)
     # the client's local clock follows the fake gateway's (a skew test moves one of them)
     c = IbkrClient(ib=ib, settings=s, order_store=PersistentStore(), poll_s=0.01, clock=lambda: ib.now)
     c._bracket_confirm_s = 0.0      # the bracket UNKNOWN confirmation reads run back to back here
     ib.values = proven_rows(pin)        # entries need a proven account read (account_proof)
     skip_clock(c)
+    connect_beat_follows_now(ib)
     return ib, c
+
+
+def a_minute_later(ib, c):
+    """R13: a reconnect a minute later (wall and monotonic together, R14), so its connect
+    beat is a newer minute than the one already credited, as a real one is after the next
+    tick; the same cached minute would (rightly) wait for that tick."""
+    from datetime import timedelta
+    ib.now += timedelta(seconds=60)
+    c.skip += 60
+
+
+def connect_beat_follows_now(ib):
+    """Rule 4: the Gateway stamps the connect batch's updateAccountTime with its current
+    minute. While a test leaves MiniIB's default connect beat alone, send ib.now's "HH:MM"
+    (in ib.beat_zone; UTC as make()'s settings, or the production default where a test runs
+    the real settings) instead, so a test that moves ib.now still gets a plausible beat. A
+    test that sets heartbeat_ts or calls heartbeat() keeps its own value."""
+    default, inner = ib.heartbeat_ts, ib.connectAsync
+    ib.beat_zone = timezone.utc
+
+    async def connect(*a, **kw):
+        if ib.heartbeat_ts == default and default:
+            stamp = ib.now.astimezone(ib.beat_zone).strftime("%H:%M")
+            ib.heartbeat_ts = stamp
+            try:
+                return await inner(*a, **kw)
+            finally:
+                if ib.heartbeat_ts == stamp:
+                    ib.heartbeat_ts = default
+        return await inner(*a, **kw)
+    ib.connectAsync = connect
 
 
 def skip_clock(c):
@@ -65,6 +100,21 @@ def skip_clock(c):
     async def settle(seconds):
         c.skip += seconds
     c._settle_sleep = settle
+    clock_spacing(c)
+
+
+def clock_spacing(c):
+    """The reqCurrentTime spacing (CLOCK_SPACING_S) waits on its own skipped clock, not the
+    session's (so no account/heartbeat age moves); the fake Gateway's gap rule reads it."""
+    from tests.fakes.ibkr import pin_clock_round_trip
+    c.clock_skip = 0.0
+    pin_clock_round_trip(c, c.session._mono, lambda: c.clock_skip)   # wall and monotonic simulated together
+
+    async def wait(seconds):
+        c.clock_skip += seconds
+    c._clock_sleep = wait
+    if hasattr(c.ib, "mono") and not isinstance(getattr(type(c.ib), "mono", None), property):
+        c.ib.mono = c._clock_mono    # (the IBSG fake's own ``mono`` is its clock property, left alone)
 
 
 def run(coro):
@@ -136,23 +186,24 @@ def paper_marker(monkeypatch):
 
 
 @pytest.mark.parametrize("accounts,pin,allow,writable,reason,port,regime", [
-    ((LIVE,), LIVE, True, True, None, 4001, "cash"),
+    ((LIVE,), LIVE, True, True, None, 4001, "margin_no_borrow"),
     ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE", 4001, "cash"),
-    ((LIVE,), "", True, False, "not pinned", 4001, "cash"),
-    ((LIVE,), "U0000009", True, False, "does not match", 4001, "cash"),
+    ((LIVE,), "", True, False, "not pinned", 4001, "margin_no_borrow"),
+    ((LIVE,), "U0000009", True, False, "does not match", 4001, "margin_no_borrow"),
     ((PAPER,), PAPER, False, True, None, 4002, "cash"),
     ((PAPER,), PAPER, False, True, None, 4002, "regt"),            # Security 218be1e2: paper may pin regt
     # paper gate G2: never cross-wired, in either direction; a port is not identity
     ((PAPER,), PAPER, False, False, "IBKR_PORT 4002", 4001, "cash"),       # paper id, live port
     ((PAPER,), PAPER, True, False, "live mode refuses a paper identity", 4001, "cash"),
     ((PAPER,), PAPER, True, False, "live mode refuses a paper identity", 4002, "cash"),
-    ((LIVE,), LIVE, True, False, "IBKR_PORT 4001", 4002, "cash"),          # live id, paper port
+    ((LIVE,), LIVE, True, False, "IBKR_PORT 4001", 4002, "margin_no_borrow"),   # live id, paper port
     ((LIVE,), LIVE, False, False, "IBKR_ALLOW_LIVE is not true", 4002, "cash"),  # live id, paper config
     ((PAPER,), "DU0000002", False, False, "does not match", 4002, "cash"),       # wrong paper id, right port
     ((PAPER,), PAPER, False, False, "exactly cash or regt", 4002, "portfolio"),
     ((PAPER,), PAPER, False, False, "exactly cash or regt", 4002, ""),
-    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME cash", 4001, "regt"),   # live is cash only
-    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME cash", 4001, ""),
+    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow", 4001, "regt"),   # live is margin_no_borrow only
+    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow", 4001, ""),
+    ((LIVE,), LIVE, True, False, "live mode needs IBKR_EXPECTED_REGIME margin_no_borrow", 4001, "cash"),   # lead 29 Dec 2026
     ((LIVE,), LIVE, None, False, "unknown mode", 4001, "cash"),               # neither true nor false
     ((PAPER,), PAPER, None, False, "unknown mode", 4002, "cash"),
 ])
@@ -232,7 +283,7 @@ def test_paper_mode_never_reads_its_marker_non_strictly(monkeypatch, tmp_path):
 def test_memory_id_map_keeps_client_read_only():
     async def go():
         ib = MiniIB()
-        c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True, expected_regime="cash"))
+        c = IbkrClient(ib=ib, settings=IbkrSettings(account=LIVE, allow_live=True, expected_regime="margin_no_borrow"))
         await connected(c)
         assert c.ready and not c.writable and "id map" in c.write_reason
         await c.aclose()
@@ -275,7 +326,9 @@ def test_1100_bumps_generation_and_blocks_until_resync():
             await c.list_orders()
         ib.errorEvent.emit(-1, 1102, "restored", None)
         assert not c.ready  # restored but not yet reconciled
-        for _ in range(100):
+        # the reconnect for a fresh proof can land mid-resync (keyed reads answer a loop turn
+        # later), so allow one supervisor backoff (0.5-1 s) before the next resync
+        for _ in range(300):
             if c.ready:
                 break
             await asyncio.sleep(0.01)
@@ -385,7 +438,7 @@ def test_sell_guard_counts_resting_stop_and_refuses_short():
         ib, c = make()
         ib.positions = [Position(LIVE, stock(), 3, 40.0)]
         await connected(c)
-        ib.add_foreign(symbol="SPYX", action="SELL", qty=2, client_id=0)  # Josh's phone stop
+        ib.add_foreign(symbol="SPYX", action="SELL", qty=2, client_id=0)  # the owner's phone stop
         p = await c.get_position("SPYX")
         assert p.qty == 3 and p.qty_available == 1 and await c.free_shares("SPYX") == 1
         with pytest.raises(BrokerError) as e:
