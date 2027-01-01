@@ -86,6 +86,24 @@ def test_default_settings_are_paper_and_safe() -> None:
     assert Config.DRAWDOWN_PAUSE_MAX_SESSIONS == 21
 
 
+@pytest.mark.parametrize("configured", [
+    {"Semiconductors": ["AVGO"], "Other": ["XYZ"]},
+    {"Other": ["XYZ"]},
+])
+def test_cluster_override_cannot_remove_core_semiconductor_exposure(configured) -> None:
+    s = Settings(SYMBOL_CLUSTERS=configured)
+    assert {"NVDA", "AMD", "SMH", "SOXX"} <= set(s.SYMBOL_CLUSTERS["Semiconductors"])
+    assert s.SYMBOL_CLUSTERS["Other"] == ["XYZ"]
+    if "Semiconductors" in configured:
+        assert s.SYMBOL_CLUSTERS["Semiconductors"] == ["AVGO", "NVDA", "AMD", "SMH", "SOXX"]
+        assert configured["Semiconductors"] == ["AVGO"]
+
+
+def test_symbol_clusters_env_override_is_rejected_not_silently_ignored() -> None:
+    with pytest.raises(SettingsError, match="SYMBOL_CLUSTERS"):
+        load_settings({"SYMBOL_CLUSTERS": '{"Semiconductors":["NVDA","AMD"]}'})
+
+
 def test_starts_cleanly_with_only_todays_server_env_names() -> None:
     assert "DRAWDOWN_ROLLING_SESSIONS" not in SERVER_ENV_SUMMARY_SYNTHETIC
     assert "DRAWDOWN_PAUSE_MAX_SESSIONS" not in SERVER_ENV_SUMMARY_SYNTHETIC
@@ -649,4 +667,3 @@ def test_branch_diff_contains_no_leaked_secret_patterns() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     findings = _scan_commit_range_for_secret_patterns(repo_root, base_ref="origin/master")
     assert not findings, f"Secret pattern(s) detected in branch commits: {findings}"
-

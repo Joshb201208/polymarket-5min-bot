@@ -151,6 +151,39 @@ def test_benchmark_paired_stats_mature_after_20_sessions() -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("etf_sector", [None, "Financial Services"])
+def test_morning_brief_sector_concentration_uses_the_risk_classifier(
+    world: FakeWorld, tmp_path: Path, etf_sector: str | None,
+) -> None:
+    async def _run() -> None:
+        ledger = make_ledger(tmp_path, world)
+        now = datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc)
+        holdings = tuple(
+            Holding(symbol, Decimal(qty), Decimal(qty), Decimal(100), Decimal(100), True,
+                    Decimal(qty * 100), None, meta=PositionMeta("id-" + symbol, symbol, sector=sector))
+            for symbol, qty, sector in (
+                ("NVDA", 130, "Technology"), ("AMD", 130, "Information Technology"), ("AVGO", 120, "Technology"),
+                ("SMH", 40, etf_sector), ("SOXX", 10, etf_sector),
+                ("TLT", 60, etf_sector), ("SPY", 40, etf_sector),
+            )
+        )
+        snap = BookSnapshot(
+            as_of=now, run_id="sector-test", equity=Decimal(100000), cash=Decimal(47000),
+            long_mv=Decimal(53000), short_mv=Decimal(0), options_mv=Decimal(0),
+            last_equity=None, buying_power=Decimal(47000), holdings=holdings, legs=(), open_orders=(), diffs=(),
+        )
+        try:
+            rb = ReportBuilder(Config(DATA_DIR=tmp_path), ledger=ledger, clock=lambda: now)
+            embeds = await rb.build_morning_brief(snapshot=snap)
+            field, = [f["value"] for embed in embeds for f in embed["fields"]
+                      if f["name"] == "Sector Concentration (40% Limit)"]
+            assert field == "Information Technology: 43.0% ⚠️ >40% cap | Unknown: 10.0%"
+        finally:
+            ledger.store.close()
+
+    asyncio.run(_run())
+
+
 def test_morning_brief_ignores_last_equity_flags_premarket_options_and_separates_shorts(
     world: FakeWorld, tmp_path: Path
 ) -> None:

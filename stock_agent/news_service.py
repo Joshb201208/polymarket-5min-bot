@@ -72,6 +72,10 @@ _SEC_FILING_FORMS: frozenset[str] = frozenset(
 )
 _PUNCT_RE = re.compile(r"[^a-z0-9\s]+")
 
+# Corporate CIK feeds do not establish fund-level identity for these ETFs.
+# Do not assign trust-level filings or company concepts to an individual fund.
+SEC_CORPORATE_DATA_EXEMPT_ETFS = frozenset({"SMH", "TLT", "SPY"})
+
 # Built-in CIK fallback for major US equities and ADR focus issuers when AssetRegistry lacks CIKs
 DEFAULT_CIK_MAP: dict[str, str] = {
     "AAPL": "0000320193",
@@ -337,6 +341,8 @@ class NewsService:
 
     def _lookup_cik(self, symbol: str) -> str | None:
         clean = symbol.strip().upper()
+        if clean in SEC_CORPORATE_DATA_EXEMPT_ETFS:
+            return None
         if self._cik_lookup is not None:
             cik = self._cik_lookup(clean)
             if cik:
@@ -543,11 +549,12 @@ class NewsService:
                 errors["finnhub"] = fh_err
 
         # 3. Tertiary: SEC EDGAR filings (8-K, 10-Q, 10-K) when enabled
-        if self.enable_sec_filings and priority_symbols and not self.health.is_blocked(
+        sec_priority = [symbol for symbol in priority_symbols if symbol not in SEC_CORPORATE_DATA_EXEMPT_ETFS]
+        if self.enable_sec_filings and sec_priority and not self.health.is_blocked(
             "sec", "edgar", now=now_utc
         ):
             sec_items = await self._fetch_sec_filings(
-                priority_symbols[:10],
+                sec_priority[:10],
                 since_utc=default_start,
                 now_utc=now_utc,
                 target_set=target_set,
@@ -1270,9 +1277,10 @@ class NewsService:
         if self.health.is_blocked("sec", "edgar", now=now_utc):
             return {}
         since_day_iso = (now_utc.astimezone(ET).date() - timedelta(days=lookback_days)).isoformat()
-        all_resolved = list(
-            dict.fromkeys(self._resolve_symbol(str(s)) for s in symbols if s and str(s).strip())
-        )
+        all_resolved = [
+            symbol for symbol in dict.fromkeys(self._resolve_symbol(str(s)) for s in symbols if s and str(s).strip())
+            if symbol not in SEC_CORPORATE_DATA_EXEMPT_ETFS
+        ]
         cap = max(1, int(max_symbols))
         if len(all_resolved) > cap:
             dropped = tuple(all_resolved[cap:])

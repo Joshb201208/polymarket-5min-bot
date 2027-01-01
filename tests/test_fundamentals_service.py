@@ -284,6 +284,20 @@ def test_company_unavailable_when_no_core_source(world):
         run_svc(lambda s: s.fetch_company("AAA"), assets=Assets([Meta("AAA")]))
 
 
+@pytest.mark.parametrize("symbol", ["SMH", "TLT", "SPY"])
+@pytest.mark.parametrize("registry_cik", [None, "0000123456"])
+def test_etf_fundamentals_never_request_corporate_sec_data(world, monkeypatch, symbol, registry_cik):
+    from stock_agent.news_service import DEFAULT_CIK_MAP
+
+    monkeypatch.setattr(Config, "SEC_USER_AGENT", "Research test contact@example.org")
+    monkeypatch.setitem(DEFAULT_CIK_MAP, symbol, "0000123456")
+    world.finnhub.fail("/api/v1/stock/metric", "5xx", times=None)
+    with pytest.raises(SourceUnavailable):
+        run_svc(lambda s: s.fetch_company(symbol), assets=Assets([Meta(symbol, cik=registry_cik)]))
+    assert world.net.requests(service="finnhub", path="/api/v1/stock/metric")
+    assert not world.net.requests(service="sec")
+
+
 def test_fmp_profile_skipped_while_plan_blocked(world):
     assets = _seed_company(world)
     world.fmp.fail("/stable/profile", "status", status=402, body={"Error Message": "plan"}, times=None)
@@ -447,4 +461,3 @@ def test_fetch_company_uses_default_cik_map_only_when_sec_user_agent_set(world):
         )
         == 1
     )
-

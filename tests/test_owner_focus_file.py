@@ -32,6 +32,17 @@ def test_nvda_owner_generation_starts_on_date_directive_was_given(monkeypatch):
     assert directive.added == date(2026, 11, 25)
 
 
+def test_semiconductor_etf_owner_directive_after_nvda(monkeypatch):
+    monkeypatch.setattr(research_focus, "load_focus", lambda *, now: load_focus(now=now, path=FOCUS_PATH))
+    start = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    assert "SMH" not in research_focus.owner_backed(now=_NOW)
+    directives = research_focus.owner_backed(now=start)
+    assert list(directives) == ["NVDA", "SMH"]
+    smh = directives["SMH"]
+    assert (smh.stance, smh.owner_conviction, smh.cadence) == ("bullish", 8, "live")
+    assert (smh.added, smh.expires) == (date(2026, 12, 3), date(2027, 3, 31))
+
+
 def test_focus_cadence_and_first_three_active_directives(monkeypatch, tmp_path, caplog):
     path = tmp_path / "focus.json"
     rows = [
