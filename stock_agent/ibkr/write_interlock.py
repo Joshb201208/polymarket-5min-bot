@@ -62,20 +62,25 @@ CLEAN, RUNNING, FAULT = "clean", "running", "fault"
 BOOTSTRAP = "bootstrap_unproven"     # init-orders-db: an empty directory is not broker evidence
 HELD = "held_unproven"               # missing / corrupt at connect, a failed re-proof: NOT clearable here
 CLEARED = "cleared_bootstrap"        # the dress bootstrap clear; the bot re-proves it before RUNNING
-KNOWN = (CLEAN, RUNNING, FAULT, BOOTSTRAP, HELD, CLEARED)
+# Risk 30 Dec (clear-all-writes-hold): a reviewed re-arm of an all-writes HELD record on a
+# NON-empty account; the next start re-proves the same inventory, then RUNNING (never admission)
+REARMED = "rearmed_reviewed"
+KNOWN = (CLEAN, RUNNING, FAULT, BOOTSTRAP, HELD, CLEARED, REARMED)
+REARM_TTL_S = 45 * 60                # non-renewable, from the re-arm (issued_at) to the re-proof CAS (R6)
 CLEAR_TTL_S = 45 * 60                # risk: non-renewable, from the dress clear to the final paused arm
 EPOCH_KEY = "ibkr_bootstrap_epoch"   # adapter_state row init-orders-db writes: the epoch identity
 # the epoch identity and the dress clear's provenance: carried unchanged into every later
 # record of the epoch (cas), never authorisation by themselves; bound_ticket: approve-probe
 PROVENANCE = ("run_id", "binding", "cleared_at", "expires_at", "first_read_at")
 IMMUTABLE = ("epoch_id", *PROVENANCE)
-CARRY = ("epoch_id", "init_complete", *PROVENANCE, "bound_ticket")
+CARRY = ("epoch_id", "init_complete", *PROVENANCE, "bound_ticket", "rearm_spent", "rearm_origin", "rearmed_from")
 PROBE_TTL_S: float | None = None     # risk: a probe-time TTL is parameterised, off in this release
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _HOLD = {RUNNING: "the previous process did not close cleanly (crash or lost write)",
          BOOTSTRAP: "a new orders DB has no broker proof yet (init-orders-db)",
          HELD: "the record was missing, corrupt or failed a bootstrap re-proof (no tool clear in this release)",
-         CLEARED: "a bootstrap clear waits for this process to re-prove an empty account"}
+         CLEARED: "a bootstrap clear waits for this process to re-prove an empty account",
+         REARMED: "a reviewed all-writes re-arm waits for this process to re-prove the same account"}
 
 
 # Hold-all-writes (risk pre-ruling on the 4 Dec design 9fd63906): one shared, bounded write
@@ -287,6 +292,219 @@ def freeze_path(store: Any) -> Path | None:
     return None if hw is None else Path(str(hw).removesuffix(".hw") + ".entry-freeze")
 
 
+FREEZE_AUDIT_DONE = frozenset({"cleared", "resolved"})   # the audit states of a finished freeze clear
+FREEZE_AUDIT_MAX_BYTES = 256 * 1024
+
+
+def freeze_audit_path(fpath: Path | None) -> Path | None:
+    return None if fpath is None else Path(str(fpath) + "-audit")
+
+
+def read_freeze_audit(fpath: Path | None) -> tuple[list[dict[str, Any]], str | None]:
+    """(records, None) or ([], why) for the bracket-freeze clear audit beside ``fpath`` (the
+    entry-freeze file). Missing = no record. Security on 259f76c (4): opened O_NOFOLLOW |
+    O_NONBLOCK, a regular file only, size-capped, a JSON list of objects; anything else is
+    reported (callers hold entries on it), never hidden."""
+    ap = freeze_audit_path(fpath)
+    if ap is None:
+        return [], None
+    try:
+        body = read_private_json(ap, FREEZE_AUDIT_MAX_BYTES, "the freeze audit")
+    except FileNotFoundError:
+        return [], None
+    except ValueError as e:
+        return [], str(e)
+    if not isinstance(body, list) or not all(isinstance(r, dict) for r in body):
+        return [], "the freeze audit has an unexpected shape"
+    return body, None
+
+
+def read_private_json(path: Path | str, cap: int, what: str) -> Any:
+    """Security on b3ed837 (5): one JSON document from an operator / bot private file.
+    O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC (a FIFO or symlink never blocks or redirects), a
+    regular file only, no group / other permission bits (st_mode & 0o077 == 0), at most
+    ``cap`` bytes read in a loop, UTF-8, and no repeated JSON key. FileNotFoundError when
+    absent; anything else is ValueError with fixed text (no content)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise ValueError(f"{what} is unreadable ({type(e).__name__})") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{what} is not a regular file")
+        if st.st_mode & 0o077:
+            raise ValueError(f"{what} is readable or writable by group or others (chmod 600)")
+        if st.st_size > cap:
+            raise ValueError(f"{what} exceeds {cap} bytes")
+        chunks: list[bytes] = []
+        n = 0
+        while n <= cap:
+            try:
+                b = os.read(fd, min(65536, cap + 1 - n))
+            except BlockingIOError:
+                raise ValueError(f"{what} is unreadable (BlockingIOError)") from None
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > cap:
+        raise ValueError(f"{what} exceeds {cap} bytes")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except Exception as e:  # noqa: BLE001 - reported, fixed text
+        raise ValueError(f"{what} is not valid JSON ({type(e).__name__})") from None
+
+
+def rearm_audit_path(path: Path) -> Path:
+    return Path(str(path) + "-rearm-audit")
+
+
+REARM_AUDIT_DONE = frozenset({"rearmed", "refused"})
+
+
+def read_rearm_audit(path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """The clear-all-writes-hold audit beside the interlock ``path`` (as read_freeze_audit:
+    O_NOFOLLOW, a regular file, capped, a JSON list of objects; else the reason)."""
+    got, why = read_freeze_audit(Path(str(rearm_audit_path(path))[: -len("-audit")]))
+    return got, (None if why is None else why.replace("freeze audit", "re-arm audit"))
+
+
+_OCA = re.compile(r"oca:(none|[0-9a-f]{16})")
+_DEC = re.compile(r"-?[0-9]{1,12}(\.[0-9]{1,8})?")
+
+
+def _canon_dec(v: Any, what: str) -> str:
+    from decimal import Decimal
+
+    s = str(v).strip()
+    if not _DEC.fullmatch(s):
+        raise ValueError(f"{what} is not a plain decimal")
+    d = Decimal(s).normalize()
+    return format(d if d != 0 else Decimal(0), "f")
+
+
+def _canon_int(v: Any, what: str) -> int:
+    if type(v) is not int or v <= 0:
+        raise ValueError(f"{what} is not a positive integer")
+    return v
+
+
+def rearm_canonical(inv: Any) -> dict[str, Any]:
+    """The canonical whole-account inventory a re-arm binds (Risk 30 Dec): positions,
+    working orders (with each stop's permId and OCA digest, never the raw group), and
+    executions. Raises ValueError on any other shape (unknown keys too)."""
+    if not isinstance(inv, dict) or set(inv) - {"positions", "orders", "executions"} \
+            or not all(isinstance(inv.get(k), list) for k in ("positions", "orders", "executions")):
+        raise ValueError("the readback needs exactly positions, orders and executions lists")
+    pos, ords, exe = [], [], []
+    for r in inv["positions"]:
+        if not isinstance(r, dict) or set(r) != {"con_id", "qty"}:
+            raise ValueError("a position needs exactly con_id and qty")
+        q = _canon_dec(r["qty"], "a position qty")
+        if q != "0":
+            pos.append({"con_id": _canon_int(r["con_id"], "a position con_id"), "qty": q})
+    for r in inv["orders"]:
+        keys = {"perm", "con_id", "action", "type", "qty", "aux", "oca_digest", "tif", "outside_rth", "parent_perm",
+                "status", "remaining"}
+        if not isinstance(r, dict) or set(r) != keys:
+            raise ValueError("a working order needs exactly " + ", ".join(sorted(keys)))
+        if r["action"] not in ("BUY", "SELL") or not isinstance(r["type"], str) or not r["type"].isalnum():
+            raise ValueError("a working order's action or type is malformed")
+        if not (isinstance(r["oca_digest"], str) and _OCA.fullmatch(r["oca_digest"])):
+            raise ValueError("a working order's oca_digest is malformed")
+        # Risk on b3ed837 (3): the exact protective fields: GTC, RTH, linkage, status, remaining
+        if not (isinstance(r["tif"], str) and r["tif"].isalnum()) or type(r["outside_rth"]) is not bool \
+                or not (isinstance(r["status"], str) and r["status"].isalnum()):
+            raise ValueError("a working order's tif, outside_rth or status is malformed")
+        if type(r["parent_perm"]) is not int or r["parent_perm"] < 0:
+            raise ValueError("a working order's parent_perm is malformed")
+        ords.append({"perm": _canon_int(r["perm"], "an order perm"), "con_id": _canon_int(r["con_id"], "an order con_id"),
+                     "action": r["action"], "type": r["type"].upper(), "qty": _canon_dec(r["qty"], "an order qty"),
+                     "aux": _canon_dec(r["aux"], "an order aux"), "oca_digest": r["oca_digest"],
+                     "tif": r["tif"].upper(), "outside_rth": r["outside_rth"], "parent_perm": r["parent_perm"],
+                     "status": r["status"], "remaining": _canon_dec(r["remaining"], "an order remaining")})
+    for r in inv["executions"]:
+        keys = {"exec_id", "perm", "con_id", "side", "shares"}
+        if not isinstance(r, dict) or set(r) != keys:
+            raise ValueError("an execution needs exactly " + ", ".join(sorted(keys)))
+        if not (isinstance(r["exec_id"], str) and 0 < len(r["exec_id"]) <= 64 and r["exec_id"].isprintable()) \
+                or r["side"] not in ("BOT", "SLD"):
+            raise ValueError("an execution's exec_id or side is malformed")
+        exe.append({"exec_id": r["exec_id"], "perm": _canon_int(r["perm"], "an execution perm"),
+                    "con_id": _canon_int(r["con_id"], "an execution con_id"), "side": r["side"],
+                    "shares": _canon_dec(r["shares"], "an execution shares")})
+    for name, rows, key in (("position", pos, "con_id"), ("order", ords, "perm"), ("execution", exe, "exec_id")):
+        if len({r[key] for r in rows}) != len(rows):
+            raise ValueError(f"a {name} is listed twice")
+    order = (lambda r: json.dumps(r, sort_keys=True))
+    return {"positions": sorted(pos, key=order), "orders": sorted(ords, key=order), "executions": sorted(exe, key=order)}
+
+
+def freeze_state(fpath: Path | None) -> tuple[str | None, str | None]:
+    """(sha256 of the durable entry-freeze file's bytes, or "none" when absent; why not
+    usable). An unreadable file or an unfinished freeze-clear audit is not usable. Bound at
+    re-arm issue and re-checked at its consumption (Risk on b3ed837 (3))."""
+    if fpath is None:
+        return None, "no durable entry-freeze file path"
+    try:
+        sha = file_sha256(fpath) if fpath.exists() else "none"
+    except OSError as e:
+        return None, f"the entry freezes are unreadable ({type(e).__name__})"
+    audit, why = read_freeze_audit(fpath)
+    if why is not None:
+        return None, why
+    if any(r.get("state") not in FREEZE_AUDIT_DONE for r in audit):
+        return None, "an entry-freeze clear did not finish (its audit is open)"
+    return sha, None
+
+
+def rearm_digest(inv: Any) -> str:
+    """"rearm:" + sha256 of the canonical inventory (no ids or amounts leave in the clear)."""
+    body = json.dumps(rearm_canonical(inv), sort_keys=True, separators=(",", ":"))
+    return "rearm:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+REARM_NEVER_CLEARS = ("proof_started", "bootstrap_burned", "rearm_proof_started")
+"""Security on b3ed837 (2): the hold flags clear-all-writes-hold never clears. A record that
+carries one is refused (it stays HELD). The re-arm clears exactly REARM_CLEARS, each named in
+rearm_cleared, rearmed_from and the audit; post_probe only when the orders DB shows no probe
+was ever used (the caller checks the fence: hold_all_writes stamps it on every bound epoch)."""
+REARM_CLEARS = ("all_writes", "post_probe", "operator_hold", "held_from")
+
+
+def rearm_blockers(rec: Any) -> list[str]:
+    return [k for k in REARM_NEVER_CLEARS if isinstance(rec, dict) and rec.get(k)]
+
+
+def issue_rearm(path: Path, *, basis: dict[str, Any], basis_sha256: str, token: dict[str, Any]) -> dict[str, Any]:
+    """clear-all-writes-hold's one durable step (Risk 30 Dec): compare-and-clear the EXACT
+    all-writes HELD record (``basis`` and the file's sha256) to REARMED, under the write
+    mutex. The epoch, provenance and ticket are carried; the hold's evidence is kept in
+    ``rearmed_from``; the token (single-use, never seen spent) binds the old nonce."""
+    with mutex(path):
+        rec, why = read_record(path)
+        if rec is None or rec != basis or file_sha256(path) != basis_sha256:
+            raise RuntimeError(f"the write interlock changed ({why or 'another record'})")
+        if rec["state"] != HELD or not rec.get("all_writes"):
+            raise RuntimeError("only an all-writes HELD record is re-armed")
+        if blocked := rearm_blockers(rec):          # Security on b3ed837 (2): never dropped
+            raise RuntimeError(f"the held record carries a hold the re-arm never clears ({', '.join(blocked)})")
+        if token.get("token_id") in (rec.get("rearm_spent") or []) or token.get("from_nonce") != rec["nonce"]:
+            raise RuntimeError("the re-arm token is spent or bound to another hold")
+        carried = {k: rec[k] for k in CARRY if k in rec}
+        carried["rearmed_from"] = {k: rec.get(k) for k in ("state", "nonce", "at", "why", "all_writes", "post_probe",
+                                                            "operator_hold", "held_from", "prior")}
+        carried["rearm_cleared"] = sorted(k for k in REARM_CLEARS if k in rec)
+        return write_state(path, REARMED, **carried, rearm=token)
+
+
 def _write(path: Path, body: dict[str, Any]) -> None:
     """Security S1B: a unique temp file (O_CREAT|O_EXCL|O_NOFOLLOW, 0600), fsync, atomic
     replace, directory fsync; the final file is 0600."""
@@ -414,7 +632,10 @@ def owner_dead(rec: dict[str, Any] | None) -> bool:
     return now is not None and now["start"] != own["start"]
 
 
-TAKEOVER_BLOCKERS = ("post_probe", "all_writes", "proof_started", "operator_hold", "bootstrap_burned")
+TAKEOVER_BLOCKERS = ("post_probe", "all_writes", "proof_started", "operator_hold", "bootstrap_burned",
+                     "rearm_origin")
+"""Security on b3ed837 (1): a re-armed run's RUNNING record is never taken over (its admission
+is this process's own re-proof); after a crash it stays held for the staffed re-arm route."""
 
 
 def takeover_running(path: Path, basis: dict[str, Any], *, epoch_id: Any, audit: dict[str, Any]) -> dict[str, Any]:
@@ -510,6 +731,32 @@ def _cas_fields(rec: dict[str, Any], state: str, extra: dict[str, Any]) -> dict[
             raise RuntimeError("a record with a start proof in progress never returns to clean or cleared")
         if state in (HELD, FAULT):
             carried["proof_started"] = rec["proof_started"]      # kept for audit
+    if rec.get("state") == REARMED:
+        # Risk 30 Dec: a re-arm token is single-use: whatever follows, it is spent; only the
+        # re-proving start (rearm_proof = the token) reaches RUNNING, every failure is HELD
+        tok = (rec.get("rearm") or {}).get("token_id")
+        if state == REARMED:
+            # Security on b3ed837 (3): the ONE same-state step, the re-proof's durable mark
+            # before its first broker read (a crash from here is a spent token at next start)
+            if rec.get("rearm_proof_started") is not None or not extra.get("rearm_proof_started"):
+                raise RuntimeError("a re-armed record is only re-marked once, by its re-proof's start")
+            if set(extra) - {"rearm_proof_started"}:
+                raise RuntimeError("the re-proof mark carries nothing else")
+            return {**carried, "rearm": rec.get("rearm"), "rearm_proof_started": extra["rearm_proof_started"]}
+        if state not in (RUNNING, HELD, FAULT):
+            raise RuntimeError("a re-armed record only goes to running (re-proved), held or fault")
+        if state == RUNNING and (not tok or extra.get("rearm_proof") != tok):
+            raise RuntimeError("only the re-proof of this re-arm token reaches running")
+        if state == RUNNING:                     # Risk on b3ed837 (3): the expiry, inside the CAS
+            # Risk on c30a336 (R6): the 45 minutes bound the COMPLETION of the re-proof (this
+            # CAS, under the write mutex), measured from the token's issued_at at the re-arm;
+            # never the process start. A start in time whose reads finish late is HELD.
+            exp = _parse_at((rec.get("rearm") or {}).get("expires_at"))
+            if exp is None or datetime.now(timezone.utc) >= exp:
+                raise RuntimeError("the re-arm token expired")
+        carried["rearm_spent"] = [*list(rec.get("rearm_spent") or []), tok]
+        if state != RUNNING:
+            carried["all_writes"] = True          # a failed re-proof is the all-writes hold again
     if rec.get("post_probe"):                    # risk on 335cbf1 (1): the all-writes hold sticks
         if state in (CLEAN, CLEARED, RUNNING):
             raise RuntimeError("a post-probe hold never returns to clean, cleared or running")

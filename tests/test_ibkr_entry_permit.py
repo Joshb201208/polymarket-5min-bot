@@ -260,7 +260,7 @@ def test_open_buys_and_unbounded_buys_reduce_or_void_the_next_permit():
         await c.submit_order(req(qty=100, limit_price=50.0, client_order_id="sa-a"))
         await c.get_account()                          # the resting buy is reserved, fees too
         assert c.session.permit.funds == D(9800) - D(5000) - stock_fee_reserve(D(100), D(50), D(1))
-        ib._trades[-1].order.lmtPrice = 0              # a manual buy with no executable bound
+        ib.wire_order(ib._trades[-1]).lmtPrice = 0     # the broker's copy: a manual buy with no executable bound
         await c.get_account()
         assert c.session.permit is None
         await c.aclose()

@@ -7,6 +7,7 @@ the ib_async 2.1.0 surface, with synthetic account ids only (DU0000001 / U000000
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import re
 from dataclasses import dataclass, field
@@ -200,9 +201,22 @@ class _MiniWrapper:
                 t.log.append(LogEntry(self._ib.now, status))
                 return
 
+    # ib_async 2.1.0 wrapper.openOrder, for a Trade it already knows: ONLY these fields of
+    # the raw order are copied onto the cached order; everything else on the raw row (the
+    # broker-assigned ocaGroup / ocaType included: first real fill, 30 Dec 2026) and the
+    # wire OrderState.status never reach the cached Trade.
+    OPEN_ORDER_COPIES = ("permId", "totalQuantity", "lmtPrice", "auxPrice", "orderType", "orderRef")
+
     def openOrder(self, orderId, contract, order, orderState):  # noqa: N803
-        """The raw openOrder message. As ib_async does for a known order, the cached Trade
-        keeps its status: the wire OrderState.status is not applied (wrapper.openOrder)."""
+        """The raw openOrder message: ``order`` is a fresh object (the decoder's), never the
+        cached one; for a known Trade only OPEN_ORDER_COPIES are copied onto it."""
+        for t in self._ib._trades:
+            if t.order.orderId == orderId and t.order.clientId == order.clientId and orderId > 0 or \
+                    orderId <= 0 and order.permId and t.order.permId == order.permId:
+                for name in self.OPEN_ORDER_COPIES:
+                    if hasattr(order, name):
+                        setattr(t.order, name, getattr(order, name))
+                return
 
     def updateAccountValue(self, tag, val, currency, account):
         self._ib.accountValueEvent.emit(AccountValue(account, tag, val, currency))
@@ -296,6 +310,19 @@ class MiniIB:
         self.bracket_oca_type = 3
         self.oca_cancels = True
         self._held: set[int] = set()                  # id() of trades held untransmitted
+        # The broker's own copy of each transmitted order (id(trade) -> a separate Order):
+        # what openOrder rows carry. The bot's cached order is never the same object (real
+        # SDK). Broker-assigned fields (the bracket OCA echo) live here only.
+        self._wire: dict[int, Any] = {}
+        # reqAllOpenOrders whose openOrderEnd never comes (the rows still arrive, ib_async
+        # leaves the "openOrders" future and results behind): the next N requests. Real
+        # Gateway, 30 Dec 2026: 4 times in 6 h. all_open_late_end: the withheld End arrives
+        # right after the NEXT reqAllOpenOrders is sent, before that request's rows, so
+        # ib_async resolves the next read with whatever its new container holds (nothing):
+        # INFERRED arrival point (the late End itself is Risk's case, its timing not measured).
+        self.all_open_drop_ends = 0
+        self.all_open_late_end = False
+        self._late_end_owed = False
         # Real-Gateway fidelity (lead measurements, 29 Dec 2026, IB Gateway 10.50.1h):
         # ib_async keys reqAllOpenOrders/reqOpenOrders ("openOrders"), reqPositions
         # ("positions"), reqCompletedOrders ("completedOrders") and reqCurrentTime
@@ -335,6 +362,8 @@ class MiniIB:
         if not readonly:                         # ib_async connectAsync startup fetch (ib.py 2057-2063)
             self._order_info("reqOpenOrders")
             self._order_info("reqCompletedOrders")
+        for row in list(self.positions):         # LR7: connectAsync always runs reqPositionsAsync (ib.py 2056)
+            self.positionEvent.emit(row)
         self.connected = True
         self.client_id = clientId
         self.client.clientId = clientId          # ib_async: Client.clientId of this socket
@@ -514,7 +543,12 @@ class MiniIB:
         return []
 
     async def reqPositionsAsync(self):
-        return await self._keyed("positions", lambda: list(self.positions))
+        def rows():
+            got = list(self.positions)
+            for row in got:     # LR7: ib_async 2.1.0 wrapper.position emits each request row
+                self.positionEvent.emit(row)
+            return got
+        return await self._keyed("positions", rows)
 
     # orders
     def trades(self):
@@ -551,13 +585,28 @@ class MiniIB:
         ``status_on_listing`` is off (a repeat open row without a new status callback)."""
         if self._order_info("reqAllOpenOrders"):
             await asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        if self._late_end_owed:              # the previous request's End, before this one's rows
+            self._late_end_owed = False
+            loop.call_soon(self._all_open_rows)            # this request's rows: after its future ended
+            self._keyed_futs.pop("openOrders", None)
+            return []
+        if self.all_open_drop_ends > 0:
+            self.all_open_drop_ends -= 1
+            self._late_end_owed = self.all_open_late_end
+            fut = loop.create_future()
+            self._keyed_futs["openOrders"] = fut           # left behind, as ib_async leaves it
+            loop.call_soon(self._all_open_rows)            # the rows arrive; the End does not
+            return await fut
         return await self._keyed("openOrders", self._all_open_rows)
 
     def _all_open_rows(self):
         listed = self._listed()
         for t in listed:
             wire = self.wire_status.get(t.order.orderId, t.orderStatus.status)
-            self.wrapper.openOrder(t.order.orderId, t.contract, t.order, SimpleNamespace(status=wire))
+            raw = self.wire_order(t)                       # a fresh object per row, as the decoder's
+            raw = copy.copy(raw)
+            self.wrapper.openOrder(t.order.orderId, t.contract, raw, SimpleNamespace(status=wire))
             if self.status_on_listing:
                 self.status(t, t.orderStatus.status)
         return listed
@@ -642,6 +691,10 @@ class MiniIB:
                 t.orderStatus.status = "Cancelled"  # ib_async's local overwrite
             else:
                 t.log.append(LogEntry(self.now, t.orderStatus.status))
+                old = self._wire.pop(id(t), None)
+                w = self.wire_order(t)          # the modify as sent; the broker's OCA kept (INFERRED)
+                if old is not None and not getattr(order, "ocaGroup", ""):
+                    w.ocaGroup, w.ocaType = getattr(old, "ocaGroup", ""), getattr(old, "ocaType", 0)
             return t
         if not order.orderId:
             order.orderId = self.next_id
@@ -675,15 +728,25 @@ class MiniIB:
                  and x.order.clientId == t.order.clientId]
         return legs if any(x is t for x in legs) else [t]
 
+    def wire_order(self, t):
+        """The broker's copy of ``t``'s order (made on first use from the cached order)."""
+        w = self._wire.get(id(t))
+        if w is None:
+            w = self._wire[id(t)] = copy.copy(t.order)
+        return w
+
     def _echo_oca(self, legs):
+        """The broker assigns the children's OCA group/type: on its own copy only, so it is
+        seen on raw openOrder rows and never on the bot's cached orders (real SDK)."""
         parent = legs[0]
         group = self.bracket_oca_group
         if group is None:
             group = f"oca-{parent.order.permId}"
         for leg in legs[1:]:
             if group:
-                leg.order.ocaGroup = group
-                leg.order.ocaType = self.bracket_oca_type
+                w = self.wire_order(leg)
+                w.ocaGroup = group
+                w.ocaType = self.bracket_oca_type
 
     def _children(self, t):
         return [x for x in self._trades if int(getattr(x.order, "parentId", 0) or 0) == t.order.orderId
@@ -698,6 +761,7 @@ class MiniIB:
         elif self.ack:
             order.permId = t.orderStatus.permId = self.next_perm
             self.next_perm += 1
+            self.wire_order(t)
             self.status(t, "PreSubmitted" if child else self.ack)
 
     def cancelOrder(self, order, manualCancelOrderTime=""):

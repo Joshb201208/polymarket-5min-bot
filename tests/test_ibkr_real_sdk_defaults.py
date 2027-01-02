@@ -97,3 +97,43 @@ def test_unset_commission_keeps_the_fee_reserve_not_a_huge_fee():
     before = book.held()
     book.commission("0000e.01", UNSET, 1.0)
     assert book.held() == before < Decimal(200)
+
+
+# --- detached parent (lead / Risk / Security, 31 Dec 2026) ---------------------------------
+
+
+def test_the_real_sdk_turns_an_empty_wire_parent_field_into_int_zero_at_both_callbacks():
+    """A known limit, pinned on purpose. ib_async 2.1.0 decodes an EMPTY parentId field as
+    int 0 before any hook of ours sees it, at both callbacks: orderStatus through
+    Decoder.wrap (``int(field or 0)``), openOrder through Decoder.parse (``int(v) if v else
+    field.default``, the default 0). So at our hooks an empty wire field and a sent "0" are
+    the same "SDK-normalized zero"; the detached-parent proof therefore never rests on the
+    zero alone (tests/test_ibkr_detached_stop.py). If an SDK upgrade changes this, this test
+    fails and the rule must be re-decided, not silently changed."""
+    import inspect
+
+    ib_async = pytest.importorskip("ib_async")
+    if not ib_types.REAL_IB_ASYNC:
+        pytest.skip("needs the real ib_async decoder")
+    from ib_async import Contract, Order, OrderState
+    from ib_async.decoder import Decoder
+    from tests.test_ibkr_stage2_bracket import _sdk_taps
+
+    _ib_async, ib, me = _sdk_taps()
+    dec = Decoder(ib.wrapper, 176)
+    # orderStatus: message id 3, then its 11 fields with parentId (the 7th) empty
+    dec.interpret(["3", "11", "PreSubmitted", "0", "1", "0", "101", "", "0", "4", "", ""])
+    rx = me._raw_stop[(4, 11)]
+    assert type(rx["parent_id"]) is int and rx["parent_id"] == 0
+    # openOrder: the decoder assigns the wire string to o.parentId, then parse() coerces it
+    src = inspect.getsource(Decoder.openOrder)
+    assert "o.parentId," in src and "self.parse(o)" in src
+    o = Order(orderId=11, clientId=4, permId=101, account="MOCK", orderRef="ref-sl", action="SELL", orderType="STP",
+              totalQuantity=1, tif="GTC")
+    o.parentId = ""                                   # the empty wire field, as decoded before parse()
+    dec.parse(o)
+    assert type(o.parentId) is int and o.parentId == 0
+    ib.wrapper.openOrder(11, Contract(conId=99, secType="STK", symbol="MOCK"), o, OrderState(status="PreSubmitted"))
+    (row,) = [r for r in me._raw_open_log if r["order_id"] == 11]
+    assert type(row["parent_id"]) is int and row["parent_id"] == 0
+    assert ib_async.__version__ == "2.1.0"

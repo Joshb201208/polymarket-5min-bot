@@ -208,6 +208,7 @@ def test_a_generation_change_before_the_probe_re_proves_or_holds(tmp_path, dress
             if expired:
                 monkeypatch.setattr(wil, "provenance_expired", lambda rec, now: "expired (test)")
             c.session.connection_generation += 1                 # as a reconnect, reconciled
+            await c._positions()      # LR7 v2: as the new generation's resync reads, before it is reconciled
             c.session.reconciled_generation = c.session.connection_generation
             await c._on_reconciled_admission(c.session.connection_generation)
             rec = _rec(_p(data))
@@ -553,6 +554,33 @@ def test_each_inventory_event_inside_the_proof_holds_and_says_the_inventory_chan
             rec = _rec(_p(data))
             assert hit["n"] == 1 and rec["state"] == wil.HELD and "changed during the proof" in rec["why"]
             assert any(lvl == "critical" and "changed during the proof" in b for lvl, _t, b in seen)
+        finally:
+            await c.aclose()
+            c.orders.close()
+    run(go())
+
+
+def test_a_reconnect_through_the_session_resync_re_proves_and_stays_armed(tmp_path, dress):
+    """LR7 v2: the session reconciles a new generation only after the client's resync has read
+    positions on it, so the re-proof's own positions read finds this generation's known
+    positions and does not count. Without that read the re-proof holds (see the test above)."""
+    data = _epoch(tmp_path)
+    assert dress(data)[0] == 0
+
+    async def go():
+        ib, c, _seen = await _boot(data)
+        try:
+            assert c._interlock_armed
+            gen0, known0 = c.session.connection_generation, c._pos_known[0]
+            assert known0 == gen0
+            c.session._bump("test reconnect")                    # the session's own generation change
+            assert c.session.reconciled_generation != c.session.connection_generation
+            await c.session._resync()                            # resync reads, then the reconciled callbacks
+            gen = c.session.connection_generation
+            rec = _rec(_p(data))
+            assert gen == gen0 + 1 and c.session.reconciled_generation == gen
+            assert c._interlock_armed and rec["state"] == wil.RUNNING, (c._interlock_hold, rec)
+            assert c._armed_gen == gen and c._pos_known[0] == gen
         finally:
             await c.aclose()
             c.orders.close()

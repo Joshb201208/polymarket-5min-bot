@@ -774,6 +774,8 @@ async def observe(client: Any, summary: Any, at: datetime) -> None:
                 logger.exception("Stage 2 cancel of working entries failed: %s", e)
     from stock_agent.ibkr import first_confirm
     await first_confirm.process(client)        # a waiting operator request, on this proven refresh
+    from stock_agent.ibkr import rearm_release
+    await rearm_release.process(client)        # the attended re-arm release, if one waits
 
 
 # ------------------------------------------------------------------ (d) first-live checkpoint
@@ -819,7 +821,7 @@ async def settle_first_entry(client: Any) -> bool:
         return False
 
 
-def _hold_blocks(client: Any) -> list[str]:
+def _hold_blocks(client: Any, *, rearm_confirm: bool = False) -> list[str]:
     """Every durable hold at this moment (lead ruling (6): hold / latch / freeze = refusal):
     the session write mode, the write interlock (hold-all-writes included), the operator
     entry lock, the engine's durable entry freezes and the Stage 2 pause/release grant.
@@ -839,7 +841,11 @@ def _hold_blocks(client: Any) -> list[str]:
 
     session = getattr(client, "session", None)
     if session is not None and hasattr(session, "write_mode_reason"):
-        check("the write mode", lambda: session.write_mode_reason(risk_reducing=False))
+        if rearm_confirm:        # R4: only the re-armed run's own wire hold is skipped
+            skip = getattr(client, "_rearm_veto_fn", None)
+            check("the write mode", lambda: session.write_mode_reason(risk_reducing=False, skip=skip))
+        else:
+            check("the write mode", lambda: session.write_mode_reason(risk_reducing=False))
 
     def interlock() -> str | None:
         own = getattr(client, "_release_held", None)
@@ -858,11 +864,14 @@ def _hold_blocks(client: Any) -> list[str]:
     def freezes() -> str | None:
         path = wil.freeze_path(orders)
         got = wil.read_freezes(path) if path is not None and path.exists() else {}
+        got = {k: v for k, v in got.items() if k not in CONFIRM_TOLERATED}   # the durable re-arm hold waits for this
         return ("durable entry freezes: " + ", ".join(sorted(got))) if got else None
     check("the entry freezes", freezes)
 
     def pause() -> str | None:
-        from stock_agent.stage2_pause import broker_hold_reason
+        from stock_agent.stage2_pause import broker_hold_reason, rearm_confirm_hold
+        if rearm_confirm:        # R4: markers / no grant tolerated, kept; every other cause holds
+            return rearm_confirm_hold(orders, getattr(client, "settings", None))
         return broker_hold_reason(orders, getattr(client, "settings", None))
     check("the Stage 2 pause", pause)
     return out
@@ -874,6 +883,12 @@ def _generation(client: Any) -> int | None:
     except Exception:  # noqa: BLE001
         return None
     return g if isinstance(g, int) and not isinstance(g, bool) else None
+
+
+CONFIRM_TOLERATED = frozenset({"rearm_admission", "bracket_freeze_cleared"})
+"""Risk 30 Dec: the two entry blocks that exist only to wait for this checkpoint (a reviewed
+re-arm, a reviewed bracket-freeze clear). The checkpoint tolerates them and never lifts them:
+new entries still need a separately authorised attended release (not in this release)."""
 
 
 def _confirm_blocks(client: Any) -> list[str]:
@@ -890,10 +905,21 @@ def _confirm_blocks(client: Any) -> list[str]:
     except Exception as e:  # noqa: BLE001
         blocks.append(f"the reconcile freeze check failed ({type(e).__name__})")
     held = getattr(getattr(client, "session", None), "entry_blocks", None)
+    held = sorted(k for k in (held or ()) if k not in CONFIRM_TOLERATED)
     if held:
-        blocks.append("entry blocks: " + ", ".join(sorted(held)))
-    blocks.extend(_hold_blocks(client))
+        blocks.append("entry blocks: " + ", ".join(held))
+    blocks.extend(_hold_blocks(client, rearm_confirm=_rearm_scope(client)))
     return blocks
+
+
+def _rearm_scope(client: Any) -> bool:
+    """Risk on c30a336 (R4): the narrowly scoped, read-only re-arm confirmation applies only
+    to the client's own re-armed RUNNING run with rearm_admission still held."""
+    fn = getattr(client, "rearm_confirm_scope", None)
+    try:
+        return bool(fn()) if callable(fn) else False
+    except Exception:  # noqa: BLE001 - unknown = every hold counts
+        return False
 
 
 EVIDENCE_KEYS = ("state", "ref", "symbol", "con_id", "parent_id", "stop_id", "stop_perm", "stop_remaining",

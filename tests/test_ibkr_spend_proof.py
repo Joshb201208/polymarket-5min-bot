@@ -76,6 +76,11 @@ def test_a_paper_refresh_sends_no_multi():
     ("500.0000", f"{DAY}:10000.0000000", None, Decimal("300")),        # wallet - 2% NetLiq floor
     ("10000.0000", f"{DAY}:400.0000000", f"{DAY}:600.0000000", Decimal("200")),   # min of both schedules
     ("10000.0000", f"{DAY}:600.0000000", f"{DAY}:400.0000000", Decimal("200")),
+    # Risk ruling C (30 Dec 2026): the measured two-date shape after a buy; the minimum of
+    # every entry of both schedules (a later debit deducted, a later inflow never credited)
+    ("10000.0000", f"{DAY}:600.0000000;20261125:400.0000000", None, Decimal("200")),
+    ("10000.0000", f"{DAY}:400.0000000;20261125:600.0000000", None, Decimal("200")),
+    ("10000.0000", f"{DAY}:900.0000000", f"{DAY}:900.0000000;20261126:400.0000000", Decimal("200")),
 ])
 def test_the_spend_proof_only_ever_lowers_the_permit(wallet, settled, settled_s, funds):
     async def go():
@@ -92,9 +97,16 @@ def test_the_spend_proof_only_ever_lowers_the_permit(wallet, settled, settled_s,
     (spend_rows()[1:], "$LEDGER-CashBalance USD is missing"),
     (spend_rows()[:2], "SettledCashByDate-S USD is missing"),
     (spend_rows(wallet="10000"), "malformed"),
-    (spend_rows(settled=f"{DAY}:1.0;20261125:2.0"), "single date and amount"),
+    (spend_rows(settled=f"{DAY}:1.0;20261125:2.0;20261126:3.0"), "one or two date and amount shape"),
+    (spend_rows(settled=f"{DAY}:1.0,20261125:2.0"), "one or two date and amount shape"),
+    (spend_rows(settled=f"{DAY}:1.0;20261125:2.0;"), "one or two date and amount shape"),
+    (spend_rows(settled=f"{DAY}:1.0; 20261125:2.0"), "one or two date and amount shape"),
+    (spend_rows(settled=f"{DAY}:1.0;{DAY}:2.0"), "not strictly increasing"),
+    (spend_rows(settled=f"20261125:1.0;{DAY}:2.0"), "not strictly increasing"),
+    (spend_rows(settled="20261123:1.0;20261124:2.0"), "not today"),
+    (spend_rows(settled=f"{DAY}:1.0;20261131:2.0"), "not a calendar date"),
     (spend_rows(settled="20261123:10000.0"), "not today"),
-    (spend_rows(settled=f"{DAY}:1e4"), "single date and amount"),
+    (spend_rows(settled=f"{DAY}:1e4"), "one or two date and amount shape"),
     (spend_rows() + [AccountValue(LIVE, "$LEDGER-CashBalance", "9999.0000", "USD")], "conflicting"),
     ([AccountValue(LIVE, r.tag, r.value, "BASE") for r in spend_rows()], "missing"),
 ])
@@ -115,7 +127,7 @@ def test_a_missing_malformed_or_conflicting_spend_row_refuses_the_permit(rows, w
 def test_an_unobserved_shape_is_logged_once_with_digits_masked(caplog):
     async def go():
         ib, c = make()
-        ib.multi_values = spend_rows(settled=f"{DAY}:1234.5;20261125:99.0")
+        ib.multi_values = spend_rows(settled=f"{DAY}:1234.5;20261125:99.0;20261126:1.0")
         await connected(c)
         for _ in range(3):
             c.spend_proof(c.now(), c._spend_read)
@@ -123,7 +135,7 @@ def test_an_unobserved_shape_is_logged_once_with_digits_masked(caplog):
     with caplog.at_level("WARNING"):
         run(go())
     lines = [r.getMessage() for r in caplog.records if "spend proof refused" in r.getMessage()]
-    assert len(lines) == 1 and "DDDDDDDD:DDDD.D;DDDDDDDD:DD.D" in lines[0]
+    assert len(lines) == 1 and "DDDDDDDD:DDDD.D;DDDDDDDD:DD.D;DDDDDDDD:D.D" in lines[0]
     assert "1234" not in lines[0] and LIVE not in lines[0]
 
 
@@ -219,10 +231,17 @@ def test_a_proven_negative_wallet_holds_entries_and_pages_but_exits_go():
     run(go())
 
 
-def test_a_proven_negative_settled_schedule_is_negative():
+@pytest.mark.parametrize("settled,settled_s", [
+    (None, f"{DAY}:-1.0000000"),
+    # Risk ruling C (30 Dec 2026): a negative entry of a valid two-date schedule, in either
+    # schedule, today or later, is proven negative
+    (f"{DAY}:10.0000000;20261125:-1.0000000", None),
+    (f"{DAY}:10.0000000", f"{DAY}:-1.0000000;20261125:10.0000000"),
+])
+def test_a_proven_negative_settled_schedule_is_negative(settled, settled_s):
     async def go():
         ib, c = make()
-        ib.multi_values = spend_rows(settled_s=f"{DAY}:-1.0000000")
+        ib.multi_values = spend_rows(settled=settled or f"{DAY}:10000.0000000", settled_s=settled_s)
         await connected(c)
         assert c.spend_proof(c.now(), c._spend_read).state == "negative"
         assert "spend_negative" in c.session.entry_blocks
@@ -278,7 +297,9 @@ def test_a_proven_negative_latches_durably_until_an_operator_clears_it(tmp_path)
     run(go())
 
 
-@pytest.mark.parametrize("rows", [spend_rows()[1:], spend_rows(wallet="-5"), spend_rows(settled=f"{DAY}:-1;x")])
+@pytest.mark.parametrize("rows", [spend_rows()[1:], spend_rows(wallet="-5"), spend_rows(settled=f"{DAY}:-1;x"),
+                                  spend_rows(settled=f"{DAY}:1.0;20261125:-1.0;20261126:1.0"),
+                                  spend_rows(settled=f"20261125:-1.0;{DAY}:1.0")])
 def test_a_refused_reading_never_latches_spend_negative(tmp_path, rows):
     from stock_agent.ibkr.orders_store import SqliteOrderStore
 
@@ -396,8 +417,8 @@ def test_wire_rows_on_other_request_ids_or_after_the_end_are_ignored(tmp_path, k
     (dict(multi_end_delay_s=3.0), "failed"),
     (dict(multi_bad_row="account"), "another account or a model"),
     (dict(multi_bad_row="model"), "another account or a model"),
-    (dict(multi_settled="20261229:1.0000000;20261230:2.0000000"), "single date and amount"),
-    (dict(multi_settled="1e4"), "single date and amount"),
+    (dict(multi_settled="20261229:1.0000000;20261230:2.0000000;20261231:3.0000000"), "date and amount shape"),
+    (dict(multi_settled="1e4"), "date and amount shape"),
     (dict(multi_omit="$LEDGER-CashBalance"), "missing"),
     (dict(multi_omit="SettledCashByDate-S"), "missing"),
     (dict(multi_conflict="SettledCashByDate"), "conflicting"),

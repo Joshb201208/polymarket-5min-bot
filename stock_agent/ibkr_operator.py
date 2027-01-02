@@ -86,12 +86,16 @@ import fcntl
 import inspect
 import json
 import logging
+import os
+import stat
 import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
 from stock_agent.ibkr import entry_fence
+
+from stock_agent.ibkr import write_interlock as _wil  # noqa: E402 - scrubbing of operator text
 
 logger = logging.getLogger(__name__)
 
@@ -101,13 +105,15 @@ LOCK_FILE = "agent.lock"
 WRITE_CALLS = ("placeOrder", "cancelOrder", "reqGlobalCancel", "exerciseOptions",
                "whatIfOrder", "whatIfOrderAsync")
 INIT_REFUSES = (ORDER_DB, ORDER_DB + ".hw", ORDER_DB + ".latch-wal", ORDER_DB + ".write-interlock",
-                ORDER_DB + ".entry-freeze", ORDER_DB + ".entry-lock",
-                ORDER_DB + ".entry-lock.log", "ibkr_fills.sqlite3")
+                ORDER_DB + ".entry-freeze", ORDER_DB + ".entry-freeze-audit", ORDER_DB + ".entry-lock",
+                ORDER_DB + ".entry-lock.log", ORDER_DB + ".write-interlock-rearm-audit",
+                ORDER_DB + ".rearm-release.log", "ibkr_fills.sqlite3")
 OFFLINE = ("approve-probe", "declare-resubmit-off", "revoke-probe", "reset-cumulative", "clear-entry-freeze",
            "set-envelope")
 # lead R-G3 / risk T1 (B11): the verbs that connect under agent.lock; ONLY these own the incident
 # page store, install the session alert hook and run the scoped incident drain + seal
-CONNECTING = ("set-stage", "resolve-sell", "clear-rollback")
+CONNECTING = ("set-stage", "resolve-sell", "clear-rollback", "clear-bracket-freeze", "clear-all-writes-hold")
+READBACK_MAX = 256 * 1024          # the operator's whole-account readback file (JSON), bytes
 # risk T4 (B11): a family page this command could not deliver or keep (NOT_OWNER / STOPPED /
 # a failed final incident save) makes the exit non-zero; the state-change receipt is separate
 EXIT_NOTIFY_FAILED = 5
@@ -248,6 +254,19 @@ def _parser() -> argparse.ArgumentParser:
                    "30 minutes or until today's close, whichever is first)")
     sub.add_parser("first-entry-status", help="read-only: the pending first-entry confirm request and the bot's "
                    "latest result (runs while the bot runs; exit 0 = read)")
+    r = sub.add_parser("release-rearm-admission", help="REQUEST the attended release of rearm_admission only, "
+                       "while the bot runs (offline, no broker; bound to the epoch, the RUNNING record and its "
+                       "process; single use; 30 minutes or the close; exit 0 = REQUEST recorded, NOT released; "
+                       "read the outcome with rearm-release-status)")
+    r.add_argument("--owner-authorization", required=True, help="the owner's explicit authorization (audited)")
+    r.add_argument("--ny-day", required=True, help="today's New York day, YYYY-MM-DD")
+    r.add_argument("--session-until", required=True, help="the end of the owner's authorized, staffed window "
+                   "today, New York time HH:MM (within 8 hours; recorded and checked by the bot)")
+    r.add_argument("--first-ref", required=True, help="the original first entry's exact client order id "
+                   "(its reservation and settlement are matched by the bot)")
+    r.add_argument("--scope", required=True, help="the authorized scope; only rearm_admission is accepted")
+    sub.add_parser("rearm-release-status", help="read-only: the pending re-arm release request and the bot's "
+                   "latest result (runs while the bot runs)")
     a = sub.add_parser("approve-probe", help="store the stage 1 one-share probe ticket (offline)")
     a.add_argument("--symbol", required=True)
     a.add_argument("--con-id", required=True, help="the qualified IBKR conId the ticket pins")
@@ -279,7 +298,95 @@ def _parser() -> argparse.ArgumentParser:
     f = sub.add_parser("clear-entry-freeze", help="refused in this release (Stage 2: an entry-freeze clear with "
                        "broker proof)")
     f.add_argument("--proof", required=True, help="what was reconciled (kept in the alert)")
+    b = sub.add_parser("clear-bracket-freeze", help="Risk ruling D: clear the durable bracket_unprotected freeze "
+                       "alone on a fresh PASS of the fixed bracket check on this start (connects; reads only; "
+                       "admission stays held)")
+    b.add_argument("--proof", required=True, help="the independent broker readback done (kept in the audit)")
+    b.add_argument("--freeze-sha256", required=True, help="sha256 of the stored freeze text (shown by status)")
+    b.add_argument("--symbol", required=True, help="the readback symbol of the one open bracket")
+    b.add_argument("--qty", required=True, help="the readback position and stop quantity")
+    b.add_argument("--stop-price", required=True, help="the readback stop (aux) price")
+    b.add_argument("--stop-perm", default=None, help="the readback stop permId (needed when its OCA echo was "
+                   "never pinned, e.g. after a restart)")
+    b.add_argument("--oca-digest", default=None, help="oca_digest of the readback stop's ocaType and ocaGroup "
+                   "(needed with --stop-perm; the raw group string is never passed)")
+    b.add_argument("--evidence", default=None, help="Risk on d57e38f: the package's canonical JSON evidence file "
+                   "for a legacy detached stop (its sha256 is bound into the audit and the provenance anchor)")
+    w = sub.add_parser("clear-all-writes-hold", help="Risk 30 Dec: the reviewed re-arm of an all-writes HELD "
+                       "record (bot stopped; connects; reads only). Needs an independent whole-account readback "
+                       "equal to this connection's read (file mode 0600); the next bot start re-proves it within 45 "
+                       "minutes; new entries stay held by the durable rearm_admission freeze until "
+                       "release-rearm-admission. Refuses a record with proof_started, bootstrap_burned or a "
+                       "used probe; clears all_writes (and the ever-bound post_probe stamp), audited")
+    w.add_argument("--proof", required=True, help="the independent broker readback done (kept in the audit)")
+    w.add_argument("--interlock-sha256", required=True, help="sha256 of the write interlock file (shown by status)")
+    w.add_argument("--readback", required=True, help="JSON file: positions {con_id, qty}, working orders {perm, "
+                   "con_id, action, type, qty, aux, oca_digest, tif, outside_rth, parent_perm, status, remaining} "
+                   "and executions {exec_id, perm, con_id, side, shares}, in write_interlock.rearm_canonical form")
+    q = sub.add_parser("rehearse", help="read-only rehearsal against the real Gateway: the fixed bracket check, "
+                       "the settled-cash parse and the re-arm preconditions, on a temporary copy of the orders "
+                       "and fills DBs (no DB write, no broker write); PASS/FAIL per item, no ids or balances")
+    q.add_argument("--readback", required=True, help="the same JSON file clear-all-writes-hold will get (the "
+                   "independent client-89 readback; the rehearsal's own connection never counts as it)")
+    q.add_argument("--interlock-sha256", required=True, help="sha256 of the write interlock file (shown by status)")
+    q.add_argument("--stop-perm", default=None, help="as clear-bracket-freeze (an unpinned OCA echo)")
+    q.add_argument("--oca-digest", default=None, help="as clear-bracket-freeze")
+    q.add_argument("--evidence", default=None, help="Risk RQ1: the package's D evidence file; runs "
+                   "clear-bracket-freeze's exact pre-write evaluation with nothing written (a PASS is provisional: "
+                   "legacy evidence, re-proved in the real clear)")
     return p
+
+
+EVIDENCE_MAX = 64 * 1024            # Risk on d57e38f: the D evidence file (canonical JSON), bytes
+
+
+def _evidence_bytes(path: str | None) -> bytes | None:
+    """Risk on d57e38f: the D evidence file's exact bytes (the client parses and hashes
+    them): no symlink, a regular 0600 file, at most EVIDENCE_MAX bytes. Refusal = ValueError
+    (fixed text, no content). None when not given."""
+    import os
+    import stat
+
+    if path is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as e:
+        raise ValueError(f"the evidence file cannot be opened ({type(e).__name__})") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > EVIDENCE_MAX:
+            raise ValueError("the evidence file is not a regular 0600 file within its size cap")
+        chunks, n = [], 0
+        while n <= EVIDENCE_MAX:
+            b = os.read(fd, EVIDENCE_MAX + 1 - n)
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+    except BlockingIOError:
+        raise ValueError("the evidence file is unreadable (BlockingIOError)") from None
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > EVIDENCE_MAX:
+        raise ValueError("the evidence file is not a regular 0600 file within its size cap")
+    return raw
+
+
+def read_readback(path: str) -> dict[str, Any]:
+    """The operator's readback file: no symlink, a regular file, at most READBACK_MAX bytes,
+    one JSON object. Refusal = ValueError (fixed text, no content)."""
+    from stock_agent.ibkr import write_interlock as wil
+
+    try:     # Security on b3ed837 (5): O_NONBLOCK, 0600 only, a read loop, no repeated key
+        got = wil.read_private_json(path, READBACK_MAX, "the readback file")
+    except FileNotFoundError:
+        raise ValueError("the readback file cannot be opened (FileNotFoundError)") from None
+    if not isinstance(got, dict):
+        raise ValueError("the readback is not a JSON object")
+    return got
 
 
 def _bound_envelope(client: Any, env: Any, regime: str) -> Any:
@@ -322,21 +429,294 @@ def _ticket(args: argparse.Namespace, account: str) -> dict[str, Any]:
                 session=args.session, not_after=str(args.not_after).strip())
 
 
-def _read_only_store(path: Path) -> Any:
+def _read_only_store(path: Path, *, immutable_without_sidecars: bool = False) -> Any:
     """The bot's SqliteOrderStore class over a read-only connection: its read methods
-    only (fence row, high-water check, intents); any write raises at sqlite."""
+    only (fence row, high-water check, intents); any write raises at sqlite. The
+    connection is the store's own _Conn class, so the witness config can be attached.
+
+    ``immutable_without_sidecars`` (the rehearsal's witness read only; lead ruling 31 Dec):
+    when NEITHER ``-wal`` nor ``-shm`` exists (lstat), sqlite's ``immutable=1`` is added, so
+    the read creates no file (there is no WAL content to miss, and agent.lock keeps the
+    writer stopped). When either exists, the plain ``mode=ro`` open is used, which reads
+    the WAL. Invariant: no existing non-sidecar file changes; no new file appears when
+    neither or both sidecars exist. With exactly one, sqlite may create the missing partner
+    (an existing ``-shm`` may also be updated in place)."""
+    import os
     import sqlite3
     import threading
 
-    from stock_agent.ibkr.orders_store import BUSY_TIMEOUT_S, SqliteOrderStore
+    from stock_agent.ibkr.orders_store import BUSY_TIMEOUT_S, SqliteOrderStore, _Conn
 
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    if immutable_without_sidecars and not any(os.path.lexists(str(path) + s) for s in ("-wal", "-shm")):
+        uri += "&immutable=1"
     store = SqliteOrderStore.__new__(SqliteOrderStore)
     store.persistent = True
     store._hw = Path(str(path) + ".hw")
-    store._db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False,
-                                isolation_level=None, timeout=BUSY_TIMEOUT_S)
+    store._db = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                                isolation_level=None, timeout=BUSY_TIMEOUT_S, factory=_Conn)
     store._lock = threading.Lock()
     return store
+
+
+REHEARSE_COPY = (ORDER_DB, "ibkr_fills.sqlite3")        # each with its sidecars (name prefix)
+
+
+def _no_ids(text: Any) -> str:
+    """Rehearsal output: fixed text with every digit run masked (no id, no balance)."""
+    import re
+
+    return re.sub(r"[0-9]+", "#", _wil.operator_safe(str(text or ""), 160)).strip()
+
+
+def _build_rehearse_client(config: Any, store: Any, fills: Any) -> Any:  # pragma: no cover - production wiring
+    from stock_agent.broker_factory import make_broker
+    from stock_agent.ibkr.ib_api import make_ib
+
+    return make_broker(config, ib=guard(make_ib()), order_store=store, fill_journal=fills)
+
+
+def _rehearse_locked(data: Path, args: argparse.Namespace, config: Any, out: Any,
+                     factory: Callable[[Any, Any, Any], Any] | None = None) -> int:
+    """Security on b3ed837 (4): the whole rehearsal runs with the log redactor installed."""
+    with _Scrubbing(Redactor(config=config)):
+        return _rehearse_scrubbed(data, args, config, out, factory)
+
+
+def _rehearse_scrubbed(data: Path, args: argparse.Namespace, config: Any, out: Any,
+                       factory: Callable[[Any, Any, Any], Any] | None = None) -> int:
+    """Under agent.lock (the bot is stopped): the read-only rehearsal (Risk 30 Dec). The real
+    orders DB is opened read-only (sqlite mode=ro; immutable=1 when neither -wal nor -shm
+    exists) for the rollback-witness check only: no existing non-sidecar file changes, and no
+    new file appears when neither or both sidecars exist (with exactly one, sqlite may create
+    the missing partner; an existing -shm may be updated in place; see _read_only_store).
+    The connecting checks run on a private temporary copy of the orders and fills DBs with
+    their sidecars, deleted at the end, so none of their writes reach DATA_DIR. Every broker write is
+    refused at the IB and socket level (guard). Prints PASS / FAIL per item, digits masked.
+    Exit 0 = every item PASS; 1 = a FAIL; 3 = a precondition."""
+    import shutil
+    import tempfile
+
+    from stock_agent.ibkr import stage2_witness
+    from stock_agent.ibkr import write_interlock as wil
+
+    items: list[dict[str, str]] = []
+
+    def item(name: str, why: str | None) -> None:
+        row = {"item": name, "result": "PASS" if why is None else "FAIL"}
+        if why is not None:
+            row["why"] = _no_ids(why)
+        items.append(row)
+
+    ipath = data / (ORDER_DB + ".write-interlock")
+    rec, rwhy = wil.read_record(ipath)
+    item("write interlock is a readable all-writes HELD record",
+         None if isinstance(rec, dict) and rec.get("state") == wil.HELD and wil.all_writes_held(rec)
+         else (rwhy or f"state {rec.get('state') if isinstance(rec, dict) else 'unreadable'}"))
+    # Risk on b3ed837 (4): the production checks of clear-all-writes-hold, exactly
+    want_sha = str(getattr(args, "interlock_sha256", None) or "").strip().lower()
+    try:
+        have_sha = wil.file_sha256(ipath)
+    except OSError as e:
+        have_sha = f"unreadable ({type(e).__name__})"
+    item("write interlock is the record the operator reviewed (sha256)",
+         None if want_sha and have_sha == want_sha else "no --interlock-sha256, or the file differs")
+    audit, awhy = wil.read_rearm_audit(ipath)
+    item("no unfinished re-arm audit", awhy if awhy is not None else (
+        "an earlier re-arm did not finish" if any(r.get("state") not in wil.REARM_AUDIT_DONE for r in audit) else None))
+    try:
+        ro = _read_only_store(data / ORDER_DB, immutable_without_sidecars=True)
+        try:
+            stage2_witness.attach(ro, config)
+            witness = ro.s2_rollback_witness_intact()
+        finally:
+            ro._db.close()
+    except Exception as e:  # noqa: BLE001 - unreadable = FAIL
+        witness = f"the real orders DB could not be read ({type(e).__name__})"
+    item("rollback witness intact on the real orders DB", witness)
+    readback = canon = evidence = None
+    if getattr(args, "readback", None) is None:
+        item("readback file", "no independent readback file (--readback is required)")
+    else:
+        try:
+            raw_rb = read_readback(args.readback)
+            readback, canon = wil.rearm_digest(raw_rb), wil.rearm_canonical(raw_rb)
+        except ValueError as e:
+            readback = None
+            item("readback file", str(e))
+    if getattr(args, "evidence", None) is not None:
+        try:
+            evidence = _evidence_bytes(args.evidence)
+        except ValueError as e:
+            item("D evidence file", str(e))
+    # Security on b3ed837 (4): no connection at all (not even read-only, with the engine's
+    # client id) unless the record is the reviewed all-writes HELD one and a readback is given
+    gate = ("write interlock is a readable all-writes HELD record",
+            "write interlock is the record the operator reviewed (sha256)", "no unfinished re-arm audit", "readback file",
+            "D evidence file")
+    if any(r["item"] in gate and r["result"] == "FAIL" for r in items) or readback is None:
+        item("rehearsal connected", "not run: a precondition above failed (nothing connected)")
+        return _rehearse_print(items, out, False)
+    tmp = Path(tempfile.mkdtemp(prefix="ibkr-rehearse-"))
+    try:
+        for src in sorted(data.iterdir()):
+            if not any(src.name.startswith(n) for n in REHEARSE_COPY) or src.is_symlink():
+                continue
+            if src.is_dir():
+                shutil.copytree(src, tmp / src.name, symlinks=True)
+            elif src.is_file():
+                shutil.copy2(src, tmp / src.name)
+        code = asyncio.run(_rehearse_connected(tmp, args, config, factory or _build_rehearse_client, witness,
+                                               readback, item, data=data, canon=canon, evidence=evidence))
+    except Exception as e:  # noqa: BLE001 - a FAIL, never a write
+        item("rehearsal ran to the end", f"{type(e).__name__}")
+        code = 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # PASS needs the independent readback compared and equal (never this connection's own read)
+    ok = code == 0 and all(r["result"] == "PASS" for r in items) and any(
+        r["item"] == "re-arm: inventory equals the readback file" and r["result"] == "PASS" for r in items)
+    return _rehearse_print(items, out, ok, provisional=evidence is not None)
+
+
+REHEARSE_PROVISIONAL = "PASS provisional: legacy evidence, re-proved in the real clear"
+
+
+def _rehearse_print(items: list[dict[str, str]], out: Any, ok: bool, *, provisional: bool = False) -> int:
+    """Risk RQ1: with --evidence every PASS is provisional (in memory only, consumable by
+    nothing: re-arm, start and release read only the durable anchor and audit)."""
+    for r in items:
+        res = REHEARSE_PROVISIONAL if provisional and r["result"] == "PASS" else r["result"]
+        print(f"{res}  {r['item']}" + (f"  ({r['why']})" if "why" in r else ""), file=out)
+    body = {"ok": ok, "action": "rehearse", "items": items, "writes": "none (temporary copy deleted)"}
+    if provisional:
+        body["provisional"] = REHEARSE_PROVISIONAL
+    print(json.dumps(body, sort_keys=True), file=out)
+    return 0 if ok else 1
+
+
+async def _rehearse_connected(tmp: Path, args: argparse.Namespace, config: Any, factory: Callable[..., Any],
+                              witness: str | None, readback: str | None, item: Callable[[str, str | None], None],
+                              *, data: Path, canon: Any = None, evidence: bytes | None = None) -> int:
+    from stock_agent.ibkr import settled_usd as su
+    from stock_agent.ibkr import write_interlock as wil
+    from stock_agent.ibkr.fills import FillJournal
+    from stock_agent.ibkr.orders_store import SqliteOrderStore
+
+    store = SqliteOrderStore(tmp / ORDER_DB)
+    # never the real witness file on the copy (a binding mismatch would stamp it sticky): no
+    # witness configuration at all; the intact check carries the real DB's read-only result
+    store.s2_witness = None
+    store.s2_rollback_witness_intact = lambda: witness          # type: ignore[method-assign]
+    fills = FillJournal(tmp / "ibkr_fills.sqlite3")
+    client = factory(config, store, fills)
+    client.session.alert = lambda *a, **k: None                  # a rehearsal pages nobody
+    try:
+        if evidence is not None and (why := client.d_evidence_slot(evidence)) is not None:
+            item("D evidence file", why)                            # parsed before the start (D's own order)
+            return 1
+        try:
+            await client._started()
+            client.session.require_read("rehearse")
+            item("connected and reconciled (read only)", None)
+        except Exception as e:  # noqa: BLE001
+            item("connected and reconciled (read only)", f"{type(e).__name__}: {e}")
+            return 1
+        groups = list(store.bracket_groups(open_only=True))
+        try:
+            read = await client._bracket_read()
+            if not groups:
+                item("fixed bracket check", "no open bracket group in the orders DB")
+            for n, g in enumerate(groups, 1):
+                if not g.get("oca_seen") and args.stop_perm is not None and args.oca_digest is not None:
+                    if int(args.stop_perm) != int(g.get("stop_perm") or 0):
+                        item(f"fixed bracket check, group {n}: readback stop permId", "differs from the orders DB")
+                        continue
+                    # Risk 9 (31 Dec): a provisional pin, verified on this read, never persisted
+                    if (r := client._first_pin(g, _bracket_group(g), read[0], sent_here=False,
+                                               expect=args.oca_digest, persist=False)) is not None:
+                        item(f"fixed bracket check, group {n}: OCA pin from the readback", r)
+                        continue
+                p, why = await client._group_protection(
+                    g, read=read, oca=args.oca_digest if not g.get("oca_seen") and args.stop_perm is not None else None)
+                item(f"fixed bracket check, group {n} ({g.get('symbol')})",
+                     None if p.value == "protected" else f"{p.value}: {why}")
+        except Exception as e:  # noqa: BLE001
+            item("fixed bracket check", f"{type(e).__name__}")
+        try:
+            _rows, _summary_, sent_at, read2 = await client._account_bundle()
+            sp = client.spend_proof(sent_at, read2)
+            state = getattr(sp, "state", None)
+            item("settled-cash parse (spend proof)", None if state == su.PROVEN else f"{state}: {getattr(sp, 'reason', '')}")
+        except Exception as e:  # noqa: BLE001
+            item("settled-cash parse (spend proof)", f"{type(e).__name__}")
+        try:
+            item("re-arm: orders store and witness", client._store_gap())
+            fsha, fwhy = wil.freeze_state(wil.freeze_path(store))
+            item("re-arm: entry freezes readable, no unfinished freeze-clear audit", fwhy if fsha is None or fwhy
+                 else None)
+            inv, read3, iwhy = await client.rearm_inventory()
+            item("re-arm: one canonical whole-account inventory", iwhy)
+            if inv is not None:
+                item("re-arm: inventory equals the readback file",
+                     "no independent readback file" if readback is None
+                     else None if wil.rearm_digest(inv) == readback else "the digests differ")
+                item("re-arm: every position a pinned PROTECTED bracket, no other working order",
+                     await client._rearm_gaps(inv, read3, provisional=True))
+            # Security / lead on c30a336 (R7): the store is the temporary copy, so the data dir
+            # compared with the held record's binding is the REAL one (every other key as is)
+            bind = {**client._rearm_binding(), "data_dir": os.path.realpath(str(data))}
+            item("re-arm: build, account, endpoint and epoch known and the held record's",
+                 client.rearm_binding_gap(bind, wil.read_record(tmp / (ORDER_DB + ".write-interlock"))[0]))
+        except Exception as e:  # noqa: BLE001
+            item("re-arm preconditions", f"{type(e).__name__}")
+        if evidence is not None:     # Risk RQ1: last (it clears the evidence slot), nothing written
+            try:
+                item("clear-bracket-freeze pre-write evaluation (provisional, nothing written)",
+                     await _rehearse_d(client, store, args, canon, evidence))
+            except Exception as e:  # noqa: BLE001
+                item("clear-bracket-freeze pre-write evaluation (provisional, nothing written)", type(e).__name__)
+        return 0
+    finally:
+        client._d_legacy = None                                      # lead LR2: never beyond this call
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001 - shutdown only
+            pass
+        for h in (store, fills):
+            try:
+                h.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _rehearse_d(client: Any, store: Any, args: argparse.Namespace, canon: Any, evidence: bytes) -> str | None:
+    """Risk RQ1: D's exact pre-write evaluation. The quantity and stop price come from the
+    independent readback file (the one position on the group's contract, the one working
+    order with the stop's permId), the freeze hash from the evidence (D compares it with the
+    stored text); --stop-perm / --oca-digest as for clear-bracket-freeze."""
+    groups = list(store.bracket_groups(open_only=True))
+    if len(groups) != 1:
+        return "not exactly one open bracket group"
+    g = groups[0]
+    perm = int(args.stop_perm) if args.stop_perm is not None else int(g.get("stop_perm") or 0)
+    pos = [p for p in (canon or {}).get("positions", []) if p.get("con_id") == g["con_id"]]
+    stops = [o for o in (canon or {}).get("orders", []) if o.get("perm") == perm]
+    if len(pos) != 1 or len(stops) != 1:
+        return "the readback file has no single position and stop for the group"
+    try:
+        fsha = json.loads(evidence)["freeze_sha256"]
+    except Exception:  # noqa: BLE001 - the evaluator names the malformed file
+        fsha = ""
+    return await client.rehearse_bracket_freeze(freeze_sha256=fsha, symbol=g["symbol"], qty=pos[0]["qty"],
+                                                stop_price=stops[0]["aux"], stop_perm=args.stop_perm,
+                                                oca_digest=args.oca_digest, evidence=evidence)
+
+
+def _bracket_group(g: dict[str, Any]) -> Any:
+    from stock_agent.ibkr import bracket
+
+    return bracket.BracketGroup.from_row(g)
 
 
 def _status(path: Path, settings: Any) -> dict[str, Any]:
@@ -370,10 +750,28 @@ def _interlock_status(store: Any) -> dict[str, Any]:
 
     state, why = wil.read_state(wil.interlock_path(store))
     try:
-        frozen: Any = sorted(wil.read_freezes(wil.freeze_path(store)))
+        import hashlib
+
+        # Risk ruling D: each key with the sha256 of its stored text (clear-bracket-freeze compares it)
+        raw = wil.read_freezes(wil.freeze_path(store))
+        frozen: Any = sorted(raw)
+        digests: Any = {k: hashlib.sha256(v.encode("utf-8")).hexdigest() for k, v in sorted(raw.items())}
     except Exception as e:  # noqa: BLE001 - reported
-        frozen = f"unreadable ({type(e).__name__})"
-    return {"state": state, "held": why, "entry_freezes": frozen}
+        frozen = digests = f"unreadable ({type(e).__name__})"
+    audit, awhy = wil.read_freeze_audit(wil.freeze_path(store))
+    pending: Any = (f"unreadable ({awhy})" if awhy is not None else
+                    [{"key": r.get("key"), "state": r.get("state"), "freeze_sha256": r.get("freeze_sha256")}
+                     for r in audit if r.get("state") not in wil.FREEZE_AUDIT_DONE])
+    ipath = wil.interlock_path(store)
+    try:
+        isha: Any = wil.file_sha256(ipath) if ipath is not None else None
+    except Exception as e:  # noqa: BLE001 - reported
+        isha = f"unreadable ({type(e).__name__})"
+    ra, rwhy = wil.read_rearm_audit(ipath) if ipath is not None else ([], None)
+    rearm: Any = (f"unreadable ({rwhy})" if rwhy is not None else
+                  [{"state": r.get("state"), "at": r.get("at")} for r in ra if r.get("state") not in wil.REARM_AUDIT_DONE])
+    return {"state": state, "held": why, "entry_freezes": frozen, "entry_freeze_sha256": digests,
+            "entry_freeze_clears_unfinished": pending, "interlock_sha256": isha, "rearm_unfinished": rearm}
 
 
 def _offline_refusal(client: Any, action: str) -> None:
@@ -468,6 +866,14 @@ async def _act(client: Any, args: argparse.Namespace, by: str, account: str,
         return 0, await client.entry_stage_action(by=by, clear_rollback=True)
     if args.action == "clear-entry-freeze":
         return 0, client.clear_entry_freeze(by=by, proof=args.proof)
+    if args.action == "clear-bracket-freeze":
+        return 0, await client.clear_bracket_freeze(by=by, proof=args.proof, freeze_sha256=args.freeze_sha256,
+                                                    symbol=args.symbol, qty=args.qty, stop_price=args.stop_price,
+                                                    stop_perm=args.stop_perm, oca_digest=args.oca_digest,
+                                                    evidence=_evidence_bytes(args.evidence))
+    if args.action == "clear-all-writes-hold":
+        return 0, await client.clear_all_writes_hold(by=by, proof=args.proof, interlock_sha256=args.interlock_sha256,
+                                                     readback=read_readback(args.readback))
     raise ValueError(f"unknown action {args.action}")  # pragma: no cover - argparse choices
 
 
@@ -499,8 +905,17 @@ def _summary(action: str, args: argparse.Namespace, result: Any) -> str | None:
         return f"own SELL {args.client_order_id} released on broker proof"
     if action == "clear-rollback":
         return f"orders DB rollback lock cleared (stage now {st.get('stage')}; budget reset is a separate step)"
+    if action == "clear-bracket-freeze":
+        # Security on 259f76c (2): only the scrubbed proof is paged (as the audit keeps it)
+        return (f"bracket freeze cleared on broker proof ({st.get('symbol')}); new entries stay held; "
+                f"proof: {_wil.operator_safe(str(args.proof), 200).strip()}")
+    if action == "clear-all-writes-hold":
+        return ("all-writes hold re-armed on broker proof (single-use, 45 minutes): the next start must re-prove "
+                "the same inventory; new entries stay held; "
+                f"proof: {_wil.operator_safe(str(args.proof), 200).strip()}")
     if action == "clear-entry-freeze":
-        return f"entry freezes cleared ({', '.join(st.get('cleared') or []) or 'none'}); proof: {str(args.proof).strip()[:200]}"
+        return (f"entry freezes cleared ({', '.join(st.get('cleared') or []) or 'none'}); "
+                f"proof: {_wil.operator_safe(str(args.proof), 200).strip()}")
     return None  # pragma: no cover
 
 
@@ -532,7 +947,8 @@ def _build_alerts(config: Any) -> Any:  # pragma: no cover - production wiring
 def main(argv: list[str] | None = None, *, config: Any = None,
          client_factory: Callable[[Any], Any] | None = None,
          alert_factory: Callable[[Any], Any] | None = None,
-         settings_factory: Callable[[Any], Any] | None = None, out: Any = None) -> int:
+         settings_factory: Callable[[Any], Any] | None = None, out: Any = None,
+         rehearse_factory: Callable[[Any, Any, Any], Any] | None = None) -> int:
     out = out or sys.stdout
     try:
         args = _parser().parse_args(argv)
@@ -555,6 +971,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
             return _entry_lock_verb(args.action, data, by, str(args.reason or ""), config, out)
         if args.action in ("confirm-first-entry", "first-entry-status"):     # item 4 d: never agent.lock
             return _first_confirm_verb(args, data, by, config, out)
+        if args.action in ("release-rearm-admission", "rearm-release-status"):   # never agent.lock
+            return _rearm_release_verb(args, data, by, config, out)
         if args.action == "init-orders-db":
             if found := [n for n in INIT_REFUSES if (data / n).exists()]:
                 raise Precondition(f"init-orders-db is for a new empty data dir only; found {', '.join(found)}")
@@ -572,6 +990,8 @@ def main(argv: list[str] | None = None, *, config: Any = None,
             return 3
         if args.action == "init-orders-db":
             return _init_locked(data, by, config, alert_factory or _build_alerts, out)
+        if args.action == "rehearse":
+            return _rehearse_locked(data, args, config, out, rehearse_factory)
         if args.action == "provision-stage2-witness":
             return _provision_witness_locked(data, by, config, out)
         if args.action == "status":
@@ -723,6 +1143,64 @@ def _first_confirm_verb(args: Any, data: Path, by: str, config: Any, out: Any) -
             day = date.fromisoformat(str(args.ny_day))
             got = first_confirm.request(db, ref=str(args.ref), ny_day=day, by=red.text(by))
         except first_confirm.Pending as e:
+            print(json.dumps(red.value({"ok": False, "action": action, "error": f"refused: {e}; nothing changed"})),
+                  file=out)
+            return 1
+        except ValueError as e:
+            print(json.dumps(red.value({"ok": False, "action": action, "error": str(e)})), file=out)
+            return 2
+        except Exception as e:  # noqa: BLE001 - not verified
+            print(json.dumps(red.value({"ok": False, "action": action, "unsafe": True,
+                                        "error": f"{type(e).__name__}: not verified (assume nothing recorded)"})),
+                  file=out)
+            return 4
+        print(json.dumps(red.value({"ok": True, "action": action, **got}), sort_keys=True), file=out)
+        return 0
+
+
+def _ny_time_today(day: Any, hhmm: str) -> Any:
+    """HH:MM New York time on ``day`` as an aware UTC datetime (ValueError = usage)."""
+    import re
+    from datetime import datetime, time, timezone
+    from zoneinfo import ZoneInfo
+
+    if not re.fullmatch(r"\d{2}:\d{2}", hhmm):
+        raise ValueError("--session-until is HH:MM, New York time")
+    t = time.fromisoformat(hhmm)
+    return datetime.combine(day, t, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+def _rearm_release_verb(args: Any, data: Path, by: str, config: Any, out: Any) -> int:
+    """Risk on b3ed837 (5): write the attended re-arm release REQUEST the running bot
+    evaluates, or read the request and result. No client, no connect, no agent.lock; the
+    interlock record is read only. Exit 0 = recorded (NOT released) / read; 1 = one is
+    pending; 2 = usage or not releasable; 3 = no orders DB; 4 = not verified."""
+    from datetime import date
+
+    from stock_agent.ibkr import rearm_release
+
+    action = args.action
+    with _Scrubbing(Redactor(config=config)) as red:
+        if not (data / ORDER_DB).is_file():
+            print(json.dumps({"ok": False, "action": action, "error": f"no {ORDER_DB} in DATA_DIR"}), file=out)
+            return 3
+        db = data / ORDER_DB
+        if action == "rearm-release-status":
+            try:
+                got = rearm_release.status(db)
+            except Exception as e:  # noqa: BLE001
+                print(json.dumps({"ok": False, "action": action, "error": f"{type(e).__name__}: unreadable"}),
+                      file=out)
+                return 4
+            print(json.dumps(red.value({"ok": True, "action": action, **got}), sort_keys=True), file=out)
+            return 0
+        try:
+            day = date.fromisoformat(str(args.ny_day))
+            got = rearm_release.request(db, ny_day=day, by=red.text(by),
+                                        owner_authorization=red.text(str(args.owner_authorization or "")),
+                                        session_until=_ny_time_today(day, str(args.session_until)),
+                                        first_ref=str(args.first_ref), scope=str(args.scope))
+        except rearm_release.Pending as e:
             print(json.dumps(red.value({"ok": False, "action": action, "error": f"refused: {e}; nothing changed"})),
                   file=out)
             return 1
@@ -1000,7 +1478,9 @@ def _locked(args: argparse.Namespace, by: str, config: Any, factory: Callable[[A
             body = {"ok": code == 0, "action": args.action, "account": red.fp, "result": _jsonable(result)}
         except BaseException as e:  # noqa: BLE001 - refusal: reported, exit 1
             code = 1
-            body = {"ok": False, "action": args.action, "account": red.fp, "error": f"{type(e).__name__}: {e}"}
+            # Security S7 on 25c56c4: an OS error's text (a server path) is never printed: its type only
+            err = type(e).__name__ if isinstance(e, OSError) else f"{type(e).__name__}: {e}"
+            body = {"ok": False, "action": args.action, "account": red.fp, "error": err}
             if not isinstance(e, Exception):
                 stop = e                    # risk on B12 (1): a cancellation is reported, then propagates
         body.update(box)
@@ -1096,7 +1576,7 @@ async def _run(client: Any, args: argparse.Namespace, by: str, account: str, say
         state["code"] = code
         line = _summary(args.action, args, result) if code == 0 else None
         if line is not None:
-            box["alert"] = f"IBKR operator ({by}): {line}"
+            box["alert"] = f"IBKR operator ({_wil.operator_safe(str(by), 80).strip()}): {line}"
             state["key"] = f"ibkr-operator:{args.action}:{datetime.now(timezone.utc).isoformat()}"
             say("warning", "IBKR operator action", box["alert"], state["key"], mirror_telegram=True)
         return code, result

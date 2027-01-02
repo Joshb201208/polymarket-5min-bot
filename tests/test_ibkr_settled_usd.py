@@ -137,7 +137,9 @@ def test_one_bad_schedule_refuses_both():
     (" 20261229:5.0000000", "measured"),
     ("20261229: 5.0000000", "measured"),
     ("2026122:5.0000000", "measured"),
-    ("20261229:5.0000000;20261230:4.0000000", "measured"),      # a second entry: never observed
+    ("20261229:5.0000000;20261230:4.0000000;20261231:3.0000000", "measured"),   # a third entry: never observed
+    ("20261229:5.0000000;20261229:4.0000000", "strictly increasing"),
+    ("20261230:5.0000000;20261229:4.0000000", "strictly increasing"),
     ("20261229:5.0000000,20261230:4.0000000", "measured"),
     ("20261229:5.0000000;", "measured"),
     ("20261229:1,000.0000000", "measured"),
@@ -149,6 +151,16 @@ def test_one_bad_schedule_refuses_both():
 def test_schedule_refusals(raw, why):
     value, reason = schedule_usd(raw, AT)
     assert value is None and why in reason and not any(ch.isdigit() for ch in reason)
+
+
+@pytest.mark.parametrize("raw,want", [
+    # Risk ruling C (30 Dec 2026): the measured two-date shape after a buy (today, then the
+    # next day); the minimum across dates: a later debit deducted, a later inflow never credited
+    ("20261229:5.0000000;20261230:4.00000000", D("4.00000000")),
+    ("20261229:4.0000000;20261230:5.00000000", D("4.0000000")),
+])
+def test_a_two_date_schedule_reads_at_its_minimum(raw, want):
+    assert schedule_usd(raw, AT) == (want, None)
 
 
 def test_the_baseline_must_be_today_in_new_york_too():

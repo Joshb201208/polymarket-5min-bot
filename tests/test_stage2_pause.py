@@ -58,6 +58,7 @@ def test_fresh_epoch_is_durably_held_at_scheduler_and_broker_but_exit_is_unaffec
         orders=SimpleNamespace(_hw=epoch / (p.ORDER_DB + ".hw")),
         session=SimpleNamespace(connection_generation=1, write_mode_reason=lambda **_: None),
         _post_probe_lost=lambda: None, _release_held=lambda: None, _arm_gen_bound=False,
+        _rearm_wire_veto=lambda op, **_: None,  # not a re-armed run (R3 veto inert)
     )
     with pytest.raises(BrokerError, match="Stage 2 entries held"):
         IbkrClient._socket_gate(client, 1, "submit", risk_reducing=False)

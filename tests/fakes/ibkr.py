@@ -1492,6 +1492,8 @@ class FakeIbkr:
                 self._trade_for(rec)
         for fl in self._executions_today():
             self._fills[fl.execution.execId] = fl
+        for row in self._positions():   # LR7: connectAsync always runs reqPositionsAsync (ib.py 2056)
+            self.positionEvent.emit(row)
         # ib_async connectAsync: reqAccountUpdatesAsync(account) when one account is known.
         if account or len(gw.managed) == 1:
             self.account_subscribed = True
@@ -1562,7 +1564,10 @@ class FakeIbkr:
 
     async def reqPositionsAsync(self) -> list[Position]:
         await self._io()
-        return self._positions()
+        rows = self._positions()
+        for row in rows:        # LR7: ib_async 2.1.0 wrapper.position emits each request row
+            self.positionEvent.emit(row)
+        return rows
 
     def positions(self, account: str = "") -> list[Position]:
         self._require()

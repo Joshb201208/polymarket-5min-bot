@@ -551,7 +551,8 @@ def test_a_bad_echo_latches_and_cancels_nothing(tmp_path, monkeypatch, s2):
         def place(contract, order):
             t = orig(contract, order)
             if order.orderType == "STP":
-                order.tif = "DAY"                  # the broker echoes a DAY stop
+                order.tif = "DAY"                  # the broker echoes a DAY stop (on its own rows too)
+                ib.wire_order(t).tif = "DAY"
             return t
         ib.placeOrder = place
         await _send(c)
@@ -582,6 +583,7 @@ def test_a_rejected_child_is_an_incident_never_closed(tmp_path, monkeypatch, s2,
 def test_the_exit_is_a_price_only_raise_of_the_same_stop(tmp_path, monkeypatch, s2):
     async def go():
         ib, c = await _s2_client(tmp_path, monkeypatch)
+        ib.bracket_oca_group = ""      # no broker OCA echo: with one, no modify (Risk on 259f76c (2))
         await _send(c)
         _fill_parent(ib, c)
         assert await c.bracket_protection("SPYX") == Protection.PROTECTED
@@ -608,15 +610,20 @@ def test_the_read_keeps_every_record_and_the_oca_echo_is_pinned_and_rechecked(tm
     async def go():
         from types import SimpleNamespace as NS
         ib, c = await _s2_client(tmp_path, monkeypatch)
+        # the broker's echo: on its raw rows only (real SDK); pinned at the send's ack
+        ib.bracket_oca_group, ib.bracket_oca_type = "g-synthetic", 3
         await _send(c)
         stop = _leg(ib, "-sl")
-        stop.order.ocaGroup, stop.order.ocaType = "g-synthetic", 3
         _fill_parent(ib, c)
         assert await c.bracket_protection("SPYX") == Protection.PROTECTED
         assert c.orders.bracket_groups()[0]["oca_seen"] == bracket.oca_digest(3, "g-synthetic")
-        # the echo is preserved by a price-only modify and verified after it
-        await c.bracket_modify("SPYX", leg="stop", price=44.55, last_price=45.0)
-        assert (stop.order.ocaGroup, stop.order.ocaType) == ("g-synthetic", 3)
+        # Risk on 259f76c (2): placeOrder would re-send the cached order without the echo, so
+        # no modify while the cached OCA differs from the raw echo; the echo stays as it was
+        n = len(ib.placed)
+        with pytest.raises(BrokerError, match="cached OCA fields differ from the broker's echo"):
+            await c.bracket_modify("SPYX", leg="stop", price=44.55, last_price=45.0)
+        assert len(ib.placed) == n
+        assert (ib.wire_order(stop).ocaGroup, ib.wire_order(stop).ocaType) == ("g-synthetic", 3)
         assert "bracket_unprotected" not in c.session.entry_blocks
         # a manual order with id 0 and another client's order with our stop's id are both kept
         real = c._refresh_open
@@ -638,7 +645,7 @@ def test_the_read_keeps_every_record_and_the_oca_echo_is_pinned_and_rechecked(tm
         read = await c._bracket_read()
         assert any(t is extra[0] for t in read[0]) and any(t is stop for t in read[0])
         extra.clear()
-        stop.order.ocaGroup = "g-changed"                     # the broker echo changed
+        ib.wire_order(stop).ocaGroup = "g-changed"            # the broker echo changed
         p, why, latched = await c.bracket_check("SPYX")
         assert p == Protection.UNKNOWN and latched and "OCA echo changed" in why
         await c.aclose()
@@ -829,10 +836,14 @@ def test_an_oversell_by_the_stop_latches_and_pages(tmp_path, monkeypatch, s2):
     run(go())
 
 
-def test_a_partial_parent_fill_is_an_incident_cancel_resize_same_stop_latch(tmp_path, monkeypatch, s2):
-    """Lead E5 with a synthetic 10-share bracket (the launch admission is one share)."""
+@pytest.mark.parametrize("oca", ["", None])
+def test_a_partial_parent_fill_is_an_incident_cancel_resize_same_stop_latch(tmp_path, monkeypatch, s2, oca):
+    """Lead E5 with a synthetic 10-share bracket (the launch admission is one share). With a
+    broker-assigned OCA echo (oca None) the resize is refused (Risk on 259f76c (2): the cached
+    order would be re-sent without the echo); the remainder cancel and the latch still happen."""
     async def go():
         ib, c = await _s2_client(tmp_path, monkeypatch)
+        ib.bracket_oca_group = oca
         monkeypatch.setattr(c, "_bracket_admission", lambda *a: None)
         await _send(c, qty=10)
         stop = _leg(ib, "-sl")
@@ -842,9 +853,13 @@ def test_a_partial_parent_fill_is_an_incident_cancel_resize_same_stop_latch(tmp_
         _p, why, latched = await c.bracket_check("SPYX")
         assert latched and "in part" in why and "bracket_partial_parent" in c.session.entry_blocks
         assert ib.cancelled == [_leg(ib, "").order.orderId]                  # the parent's remainder only
-        assert ib.placed[-1][1] is stop.order and stop.order.totalQuantity == 4 and "4" in why
         assert stop.order.orderId not in ib.cancelled
-        assert sum(o.action == "SELL" for _c, o in ib.placed) == n_sells + 1    # the same stop, re-sent once
+        if oca == "":
+            assert ib.placed[-1][1] is stop.order and stop.order.totalQuantity == 4 and "4" in why
+            assert sum(o.action == "SELL" for _c, o in ib.placed) == n_sells + 1    # the same stop, re-sent once
+        else:
+            assert "stop quantity change not sent" in why and stop.order.totalQuantity == 10
+            assert sum(o.action == "SELL" for _c, o in ib.placed) == n_sells        # nothing re-sent
         await c.aclose()
     run(go())
 
@@ -1102,7 +1117,7 @@ def test_risk_fixture_a_cache_only_working_stop_is_never_protected():
                 orderStatus=NS(status="Filled", filled=1))
     stop = NS(contract=contract, order=NS(orderId=11, clientId=4, permId=101, account="MOCK", orderRef="ref-sl",
                                           action="SELL", orderType="STP", parentId=10, totalQuantity=1, transmit=True,
-                                          tif="GTC"),
+                                          tif="GTC", outsideRth=False),
               orderStatus=NS(status="PreSubmitted", filled=0, remaining=1, whyHeld="trigger"))
 
     from stock_agent.ibkr.client import _OpenRows
@@ -1317,11 +1332,16 @@ def test_raw_rows_are_kept_per_call_conflicts_and_shape_drift_are_unknown():
         Protection.UNKNOWN, "the stop's raw open-order rows conflict within this read")
     fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="PreSubmitted"))])
     assert _sdk_prot(parent, fresh, wire, me)[0] == Protection.PROTECTED
-    for key, value in (("oca_type", 3), ("oca_group", "g-other"), ("aux", 1.5), ("tif", "DAY"), ("qty", 2),
+    for key, value in (("outside_rth", True), ("outside_rth", None), ("aux", 1.5), ("tif", "DAY"), ("qty", 2),
                        ("account", "OTHER"), ("parent_id", 9), ("con_id", 98), ("ref", "ref-tp"), ("type", "LMT"),
                        ("action", "BUY"), ("perm", 102), ("client_id", 5)):
         drift = ({**wire[0], key: value},)       # the raw row drifts from the record read (the SDK
         assert _sdk_prot(parent, fresh, drift, me)[0] == Protection.UNKNOWN, key   # folds only some fields)
+    # 30 Dec (Risk ruling A): a broker-assigned OCA echo on the raw row is not drift from the
+    # SDK record (ib_async never folds it onto a known Trade); a change from the pinned first
+    # echo is UNKNOWN
+    echo = ({**wire[0], "oca_type": 3, "oca_group": "g-synthetic"},)
+    assert _sdk_prot(parent, fresh, echo, me)[0] == Protection.PROTECTED
     fresh, wire = _sdk_read(ib, me, [(11, c, o, OrderState(status="Submitted"))])
     ib.wrapper.trades[next(k for k, t in ib.wrapper.trades.items() if t.order.orderId == 11)].orderStatus.status = \
         "Submitted"                                     # the record and row agree; the received status does not

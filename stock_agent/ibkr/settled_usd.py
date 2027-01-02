@@ -75,6 +75,11 @@ def amount(raw: Any) -> Decimal | None:
 # accepted ONLY so a negative reads as proven negative (durable hold + page, never a BUY).
 AMOUNT = r"-?[0-9]+\.[0-9]+"
 SCHEDULE_SHAPE = re.compile(rf"([0-9]{{8}}):({AMOUNT})")
+# Measured on the real Gateway on 30 Dec 2026 (live, seconds after a stock BUY fill): two
+# entries joined by ";" with no spaces and no trailing separator, masked shape
+# DDDDDDDD:DDDD.DDDDDDD;DDDDDDDD:DDDD.DDDDDDDD (today, then a later date). Risk ruling C
+# (30 Dec 2026): one or two entries only; more, or any other separator, is refused.
+SCHEDULE_ENTRIES = re.compile(rf"([0-9]{{8}}:{AMOUNT})(?:;([0-9]{{8}}:{AMOUNT}))?")
 WALLET_SHAPE = re.compile(AMOUNT)
 MASK_MAX = 48
 
@@ -96,28 +101,38 @@ def wallet_usd(raw: Any) -> Decimal | None:
 
 
 def schedule_usd(raw: Any, at: datetime) -> tuple[Decimal | None, str | None]:
-    """(settled USD today, None) or (None, reason without digits).
+    """(settled USD for spending, None) or (None, reason without digits).
 
-    Only the measured single entry: date ":" amount (see SCHEDULE_SHAPE). A second entry,
-    any separator, spaces, an exponent or a missing digit around the point is refused; an unverified
-    syntax never parses as zero. The sole date must be a calendar date equal to the read's
-    UTC date and its New York date. One entry: no future debit to deduct, no inflow
-    credited."""
+    Only the measured shapes (Risk ruling C, 30 Dec 2026): one entry date ":" amount, or
+    two such entries joined by ";" (SCHEDULE_ENTRIES). Any other separator, a third
+    entry, spaces, an exponent or a missing digit around the point is refused; an
+    unverified syntax never parses as zero. Every date must be a calendar date, strictly
+    increasing; the first must equal the read's UTC date and its New York date. The
+    result is the minimum of the amounts: a later debit (a buy still settling) is
+    deducted, a later inflow (a sale still settling) is never credited."""
     if not isinstance(raw, str):
         return None, "settlement schedule is not text"
-    m = SCHEDULE_SHAPE.fullmatch(raw)
+    m = SCHEDULE_ENTRIES.fullmatch(raw)
     if m is None:
-        return None, "settlement schedule is not the measured single date and amount shape"
-    try:
-        date = datetime.strptime(m.group(1), "%Y%m%d").date()
-    except ValueError:
-        return None, "settlement schedule date is not a calendar date"
-    value = amount(m.group(2))
-    if value is None:
-        return None, "settlement schedule amount is malformed"
-    if date != at.astimezone(timezone.utc).date() or date != at.astimezone(NEW_YORK).date():
-        return None, "settlement schedule date is not today in both UTC and New York"
-    return value, None
+        return None, "settlement schedule is not a measured one or two date and amount shape"
+    dates, values = [], []
+    for entry in (g for g in m.groups() if g is not None):
+        e = SCHEDULE_SHAPE.fullmatch(entry)
+        if e is None:
+            return None, "settlement schedule entry is malformed"
+        try:
+            dates.append(datetime.strptime(e.group(1), "%Y%m%d").date())
+        except ValueError:
+            return None, "settlement schedule date is not a calendar date"
+        value = amount(e.group(2))
+        if value is None:
+            return None, "settlement schedule amount is malformed"
+        values.append(value)
+    if any(b <= a for a, b in zip(dates, dates[1:])):
+        return None, "settlement schedule dates are not strictly increasing"
+    if dates[0] != at.astimezone(timezone.utc).date() or dates[0] != at.astimezone(NEW_YORK).date():
+        return None, "settlement schedule first date is not today in both UTC and New York"
+    return min(values), None
 
 
 def spend_proof(rows: Iterable[Any], *, account: str, at: datetime, source: str) -> SpendProof:
@@ -143,7 +158,8 @@ def spend_proof(rows: Iterable[Any], *, account: str, at: datetime, source: str)
         fields[tag] = value
     # Risk S3b/T3 (29 Dec 2026): on a valid, unconflicted, pinned request, ANY independently
     # proven negative (the wallet, or either exact current-date schedule) is NEGATIVE whatever
-    # its partners say, even missing or malformed. Nothing else is read as negative.
+    # its partners say, even missing or malformed. Nothing else is read as negative. Two-date
+    # schedules (Risk ruling C, 30 Dec): a negative entry of a fully valid schedule is NEGATIVE.
     wallet = wallet_usd(fields[WALLET]) if WALLET in fields else None
     if wallet is not None and wallet < 0:
         return SpendProof(NEGATIVE, wallet, None, source, "proven negative USD wallet")
@@ -171,5 +187,5 @@ def spend_proof(rows: Iterable[Any], *, account: str, at: datetime, source: str)
     return SpendProof(PROVEN, wallet, settled, source)
 
 
-__all__ = ["ALLOWLIST", "NEGATIVE", "PROVEN", "REFUSED", "SCHEDULE", "SCHEDULE_S", "WALLET",
+__all__ = ["ALLOWLIST", "NEGATIVE", "PROVEN", "REFUSED", "SCHEDULE", "SCHEDULE_ENTRIES", "SCHEDULE_S", "WALLET",
            "SpendProof", "amount", "masked", "schedule_usd", "spend_proof", "wallet_usd"]

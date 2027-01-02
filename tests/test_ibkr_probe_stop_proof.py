@@ -51,9 +51,9 @@ def test_the_strict_proof_holds_for_the_exact_stop_and_fails_otherwise(tmp_path)
         assert "not the recorded 26" in await c.verify_probe_stop("SPYX", 26)     # another stop price
         assert "no recorded stop price" in await c.verify_probe_stop("SPYX", None)
         assert "no recorded stop price" in await c.verify_probe_stop("SPYX")
-        s.order.auxPrice = 1.7976931348623157e308                               # UNSET_DOUBLE decode
+        ib.wire_order(s).auxPrice = 1.7976931348623157e308                      # UNSET_DOUBLE decode
         assert "not proven working" in await c.verify_probe_stop("SPYX", 27)
-        s.order.auxPrice = 27.0
+        ib.wire_order(s).auxPrice = 27.0
         ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 2.0, 30.0)]      # account disagrees
         assert "IBKR holds 2" in await c.verify_probe_stop("SPYX", 27)
         ib.positions = [Position(LIVE, stock("SPYX", SPYX_CON), 1.0, 30.0)]

@@ -42,7 +42,7 @@ from stock_agent.broker import (
     round_price,
 )
 from stock_agent.ibkr import IBKR_CAPABILITIES
-from stock_agent.ibkr.fills import LIQUIDATION_SOURCE
+from stock_agent.ibkr.fills import LIQUIDATION_SOURCE, RevisionConflict
 from stock_agent.ibkr import calendar as cal
 from stock_agent.ibkr.gateway_marker import MarkerState, file_witness, marker_paths, marker_state
 from stock_agent.ibkr.gateway_marker import boot_health_uid as _boot_health_uid
@@ -98,6 +98,7 @@ from stock_agent.ibkr import write_interlock as wil
 from stock_agent.ibkr import wire_fence
 from stock_agent.stage2_pause import broker_hold_reason
 
+
 SDK_PIN = ("ib_async", "2.1.0")     # the exact-frame renderer relies on this SDK's serializer
 
 
@@ -109,6 +110,21 @@ def _beat_zone(settings: Any) -> Any:
         return ZoneInfo(str(getattr(settings, "gateway_beat_tz", "America/New_York") or ""))
     except Exception:  # noqa: BLE001 - invalid zone = no heartbeat
         return None
+
+def _proof_zone(settings: Any) -> Any:
+    """Risk ruling 10 on d57e38f: the beat zone for the aged-out executions proof, validated
+    here with no fallback: the setting is explicitly present, a non-empty string, and loads
+    as exactly that IANA key. Anything else = None (the aged-out branch is UNKNOWN)."""
+    v = getattr(settings, "gateway_beat_tz", None)
+    if type(v) is not str or not v or v != v.strip():
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        z = ZoneInfo(v)
+    except Exception:  # noqa: BLE001 - invalid zone = unproven
+        return None
+    return z if getattr(z, "key", None) == v else None
+
 
 def sdk_pin_why() -> str | None:
     """Risk/lead on bca40e6 (a): the exact ib_async the frame renderer was proven against,
@@ -425,6 +441,61 @@ CLOCK_ELAPSED_TOL_S = 0.25
 # that the veto is sticky until a restart.
 CLOCK_FAULT_CLOSE_GAP_S = 300.0
 CLOCK_FAULT_CLOSES_MAX = 3
+# Lead 30 Dec (Risk's one retry on a new physical connection): a tainted socket is closed for
+# the supervisor to replace, once per taint, at most this many times per process
+OPEN_TAINT_CLOSES_MAX = 3
+# Risk on d57e38f (Q2): the fresh executions proof's HARD age ceiling through its final use
+EXEC_PROOF_MAX_AGE_S = 60.0
+_READS_OWN = object()        # Risk S1 on 25c56c4: _detached_gate reads the read's own executions result
+# Risk Q3 on d57e38f: the insert-only provenance anchor of a bracket stop's permId (adapter_state)
+PERM_PROV_KEY = "perm_prov:"
+EXEC_CONFLICT_KEY = "exec_conflict:"     # Risk S2 on 25c56c4: insert-only same-execId revision records
+# Risk on d57e38f: the D evidence file's exact fields (canonical JSON, nothing else)
+D_EVIDENCE_FIELDS = frozenset({"version", "stop_ref", "account_fp", "con_id", "client_id", "parent_order_id",
+                               "parent_perm", "stop_order_id", "stop_perm", "prior_linked_parent_id", "cohort",
+                               "freeze_sha256"})
+
+
+def parse_d_evidence(raw: Any) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Risk on d57e38f: the D evidence file's bytes as (fields, sha256 of the bytes, why
+    not). The bytes must be exactly json.dumps(sort_keys=True, separators=(",", ":")) of one
+    object with exactly D_EVIDENCE_FIELDS: version 1; ids positive ints (never bool);
+    stop_ref, account_fp and freeze_sha256 strings; cohort a non-empty list of objects of
+    exactly exec_id (string), commission (finite number) and currency (string), no
+    repeated exec_id. Anything else: (None, None, why); nothing is ever inferred."""
+    import hashlib as _h
+
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None, None, "the evidence file is empty or unreadable"
+    raw = bytes(raw)
+    try:
+        ev = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - fixed text
+        return None, None, "the evidence file is not valid JSON"
+    if not isinstance(ev, dict) or set(ev) != D_EVIDENCE_FIELDS:
+        return None, None, "the evidence file's fields are missing or unknown"
+    if json.dumps(ev, sort_keys=True, separators=(",", ":")).encode("utf-8") != raw:
+        return None, None, "the evidence file is not canonical JSON"
+    ints = ("con_id", "client_id", "parent_order_id", "parent_perm", "stop_order_id", "stop_perm",
+            "prior_linked_parent_id")
+    if ev["version"] != 1 or type(ev["version"]) is not int:
+        return None, None, "the evidence file's version is not 1"
+    if any(type(ev[k]) is not int or ev[k] <= 0 for k in ints):
+        return None, None, "an evidence id is not a positive integer"
+    if any(type(ev[k]) is not str or not ev[k] for k in ("stop_ref", "account_fp", "freeze_sha256")):
+        return None, None, "an evidence text field is empty or not text"
+    co = ev["cohort"]
+    if not isinstance(co, list) or not co:
+        return None, None, "the evidence cohort is empty or not a list"
+    for r in co:
+        if (not isinstance(r, dict) or set(r) != {"exec_id", "commission", "currency"}
+                or type(r["exec_id"]) is not str or not r["exec_id"] or type(r["currency"]) is not str
+                or type(r["commission"]) not in (int, float) or not math.isfinite(float(r["commission"]))):
+            return None, None, "an evidence cohort row is malformed"
+    if len({r["exec_id"] for r in co}) != len(co):
+        return None, None, "the evidence cohort repeats an execution"
+    return ev, _h.sha256(raw).hexdigest(), None
+OPEN_TAINT_CLOSE_GAP_S = 300.0      # Risk 30 Dec: at least this much actual time between forced closes
 # every clock fault state; any of them present = no positive clock evidence (Risk R5)
 STAMP_AFTER_CLOSE = "after_close"     # PDT coverage hook H4: what reconcile_session_close wrote
 STAMP_PRE_CLOSE = "pre_close"
@@ -594,9 +665,10 @@ class _BracketRows(list):
 
     def __init__(self, rows: Any, *, fresh_open: list[Any], cached: list[Any],
                  wire: tuple[dict[str, Any], ...] | None = None,
-                 status_rx: dict[tuple[int, int], dict[str, Any]] | None = None) -> None:
+                 status_rx: dict[tuple[int, int], dict[str, Any]] | None = None, execs: Any = None) -> None:
         super().__init__(rows)
         self.fresh_open, self.cached, self.wire, self.status_rx = fresh_open, cached, wire, status_rx
+        self.execs = execs          # Risk Q2 on d57e38f: this read's own fresh executions proof (or None)
 
 
 class _OpenRows(list):
@@ -606,6 +678,21 @@ class _OpenRows(list):
     def __init__(self, rows: Any = (), *, wire: tuple[dict[str, Any], ...] | None, gen: int) -> None:
         super().__init__(rows)
         self.wire, self.gen = wire, gen
+
+# Risk ruling D (30 Dec 2026): the audit states of a finished bracket-freeze clear
+FREEZE_AUDIT_DONE = wil.FREEZE_AUDIT_DONE
+
+
+def _rearm_restore(cur: dict[str, Any]) -> dict[str, Any]:
+    """Security on b3ed837 (2): the hold flags a re-armed run's close restores: all_writes,
+    and post_probe when the re-arm cleared it (rearmed_from)."""
+    old = cur.get("rearmed_from") if isinstance(cur.get("rearmed_from"), dict) else {}
+    return {"all_writes": True, **({"post_probe": True} if old.get("post_probe") else {})}
+
+
+REARM_ADMISSION_TEXT = ("re-armed after an all-writes hold: new entries wait for the first-entry checkpoint "
+                        "and the attended release-rearm-admission")
+
 
 class IbkrClient:
     """BROKER=ibkr. Construct with `ib=None` for a lazy real ib_async.IB."""
@@ -668,6 +755,7 @@ class IbkrClient:
             self._rows.install(ib.wrapper)
             self._install_raw_status(ib.wrapper)
             self._install_raw_open(ib.wrapper)
+            self._install_raw_exec(ib.wrapper)
         self.session.on_connecting.append(self.stream.reset)
         # risk R1 (a): the post-probe hold fires from the raw loss / generation bump itself
         self.session.on_bump.append(self._on_generation_bump)
@@ -685,6 +773,9 @@ class IbkrClient:
         self._regime_proven_at: float | None = None   # last fresh heartbeat; a reconnect keeps it
         self._regime_lapse_paged = False              # one critical page per non-ok regime episode
         self.session.write_vetoes.append(self._live_regime_veto)
+        # Risk on c30a336 (R3): the re-armed run's wire hold also covers the desk's writes
+        self._rearm_veto_fn = lambda act: self._rearm_wire_veto("write", log=act)
+        self.session.write_vetoes.append(self._rearm_veto_fn)
         self.session.on_tick.append(self._live_regime_tick)
         # Risk Q1/Q4 (12-28): the unproven clock starts at connect / stream reset itself (not
         # at a later tick or write) and only a genuine proof ends the episode
@@ -717,8 +808,23 @@ class IbkrClient:
         # and whyHeld (the N1 records above keep their own shape and epoch logic).
         self._raw_open_log: list[dict[str, Any]] = []
         self._raw_open_seq = 0
+        # Risk on d57e38f (Q2): raw execDetails rows / ends at the wrapper boundary (before the
+        # SDK's execId dedup and trade gate) and the count of live same-account executions
+        self._raw_exec_log: list[dict[str, Any]] = []
+        self._raw_exec_n = 0
+        self._exec_seq = 0
+        self._exec_proof_lock = asyncio.Lock()
         self._raw_stop: dict[tuple[int, int], dict[str, Any]] = {}
         self._completed_rows: dict[int, dict[str, Any]] = {}   # permId -> completed proof row
+        # detached parent (31 Dec 2026): orderRefs whose permId THIS process wrote to the
+        # orders DB, and by which path (a perm durable before the process started is absent)
+        self._perm_written: dict[str, str] = {}
+        self._d_legacy: tuple[dict[str, Any], str] | None = None   # D's parsed evidence (D's process only)
+        self._link_mode: dict[str, str] = {}                  # ref -> "linked" / "detached" (last logged)
+        # this generation's completed reqExecutions: (generation, executions, the monotonic
+        # time it completed at; _cohort_gap turns it into a proven beat clock instant)
+        self._gen_execs: dict[str, Any] | None = None      # the resync's fresh executions proof
+        self._zero_id_learned: set[str] = set()   # Risk S3 on 25c56c4: stop perms learned with zero durable ids
         self._sink_witness: dict[str, Any] | None = None   # the scheduler's pause witness (data only)
         self._marker_uid = _boot_health_uid()                  # resolved once, never under the flock
         self._paper_marker_uid = _boot_paper_health_uid()      # G5: the paper health user, likewise
@@ -792,9 +898,23 @@ class IbkrClient:
         self._probe_last_proof_at: tuple[str, int] | None = None   # (wall time, generation) of it
         self._hooks_missing: str | None = None    # lead R4: a relied-on IB event missing / not attached
         self._sig = 0                             # coherence: every order/position/execution/portfolio event
+        # LR7: (generation, {(account, conId): (qty, avgCost)}) from the last sound positions
+        # request's settle; the keys seen while one is in flight (None: idle); the one
+        # positionEvent emission _on_signal does not count (unchanged, first of its key).
+        self._pos_known: tuple[int, dict[tuple[str, int], tuple[Any, Any]]] = (-1, {})
+        self._pos_flight: set[tuple[str, int]] | None = None
+        self._pos_skip: Any = None
         self._last_positions: list[Any] | None = None           # W8e: the latest positions read
         self._positions_cut: tuple[int, float, int, bool] | None = None
         self._open_orders_cut: tuple[int, float, int, bool] | None = None
+        self._bracket_sent_on: dict[str, int] = {}   # group ref -> session.transport_seq it was sent on
+        self._open_taint: int | None = None     # session.transport_seq of a socket whose reqAllOpenOrders timed out
+        self._taint_closes = 0                  # tainted sockets closed by this process (bounded)
+        self._open_taint_why = ""
+        self._rearm_digest: str | None = None    # the re-armed inventory digest this process re-proved
+        self._rearm_token: str | None = None                 # the cause of the taint, kept in every refusal
+        self._taint_close_at: float | None = None   # session monotonic time of the last forced close
+        self._taint_close_task: asyncio.Task[None] | None = None
         self._proof_note: dict[str, str] = {}                   # W9: why a proof was refused
         self._probe_lane: dict[str, Any] | None = None          # P2: the one in-flight probe send
         self._unsafe_sells: dict[str, str] = {}                 # W9a: sticky invalid terminal records
@@ -846,6 +966,7 @@ class IbkrClient:
             except Exception:  # noqa: BLE001 - absent or not attachable: _hook_gaps reports it
                 pass
         self._hooks_missing = self._hook_gaps()
+        self.session.on_reconciled(self._open_taint_reconciled)     # first: the new socket's own read
         self.session.on_reconciled(self._on_reconciled_admission)
 
     # ------------------------------------------------------------ lifecycle (INTERFACES §5)
@@ -929,7 +1050,7 @@ class IbkrClient:
             try:
                 if rec is None:                  # risk on 3179d2b (7): a provisioned record carries it too
                     self._owner_provision_held(path, why=f"{why}; {post_probe}"[:300], post_probe=True)
-                elif rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING):
+                elif rec["state"] in (wil.CLEAN, wil.CLEARED, wil.RUNNING, wil.REARMED):
                     # a stale RUNNING (a dead process) is held durably too
                     self._owner_cas(path, rec["nonce"], wil.HELD, expect=rec["state"], why=post_probe[:300],
                             prior=rec["state"], post_probe=True)
@@ -966,6 +1087,25 @@ class IbkrClient:
                 self._hold_unsaved = True
                 why = f"{why}; the HELD record could not be written ({type(e).__name__})"
             rec = None                              # page below
+        elif rec["state"] == wil.REARMED and not self.rearm_consumer:
+            # Security on b3ed837 (2): only the bot's own engine start consumes a re-arm; an
+            # operator verb (or any other client) sees it as held and never writes it
+            why = "a reviewed re-arm waits for the bot's own start; this client never consumes or writes it"
+        elif rec["state"] == wil.REARMED and rec.get("rearm_proof_started") is not None:
+            # Security on b3ed837 (3): a re-arm re-proof began and never finished (a crash):
+            # the token is spent, the all-writes hold is back (wil._cas_fields)
+            why = "an earlier re-arm re-proof began and never finished: the token is spent; re-arm again"
+            try:
+                self._owner_cas(path, rec["nonce"], wil.HELD, expect=wil.REARMED, why=why, prior=wil.REARMED)
+            except Exception as e:  # noqa: BLE001 - still held in-process
+                self._hold_unsaved = True
+                why = f"{why}; the HELD record could not be written ({type(e).__name__})"
+            rec = None                              # page below
+        elif rec["state"] == wil.REARMED:
+            # Risk 30 Dec: a reviewed re-arm; this process re-proves the same inventory first
+            self._rearm_pending = rec
+            self._rearm_seen = (rec.get("rearm") or {}).get("token_id")
+            why = "this process re-proves the reviewed re-arm before any write"
         elif rec["state"] in (wil.CLEAN, wil.CLEARED):
             self._bootstrap_pending = rec
             self._proof_dispatched = False
@@ -983,12 +1123,20 @@ class IbkrClient:
             why = self._post_probe_hold if why in (None, self._post_probe_hold) else f"{why}; {self._post_probe_hold}"
         if why is not None:
             self._interlock_hold = why
-            if rec is None or rec["state"] not in (wil.CLEAN, wil.CLEARED):
+            if rec is None or rec["state"] not in (wil.CLEAN, wil.CLEARED, wil.REARMED):
                 self._page_interlock(why)
+        if isinstance(rec, dict) and (rec.get("rearm_origin") or rec["state"] == wil.REARMED):
+            self._rearm_entry_block()               # RUNNING after a re-arm is never admission
         self._load_entry_freezes()
 
     # ---- Stage 2 item 5: restart takeover of a dead owner's RUNNING record (lead ruling C1-C6)
     _takeover_basis: dict[str, Any] | None = None
+    _rearm_pending: dict[str, Any] | None = None     # a REARMED record this process re-proves
+    _rearm_seen: Any = None                          # its token (close before RUNNING spends it)
+    rearm_consumer = False
+    """Security on b3ed837 (2): True only on the bot's engine client (broker_factory
+    make_broker(..., engine=True), set by the scheduler). Only that client consumes a REARMED
+    record; every other client (operator verbs, the rehearsal, tools) treats it as held."""
 
     def _stage2_on(self) -> bool:
         try:
@@ -1074,7 +1222,18 @@ class IbkrClient:
             frozen = wil.read_freezes(fpath) if fpath is not None else {}
         except Exception as e:  # noqa: BLE001 - fail closed
             frozen = {"entry_freeze_unreadable": f"the entry freeze file is unreadable ({type(e).__name__})"}
+        try:            # Risk ruling D: a clear interrupted after its audit record holds entries
+            audit, awhy = wil.read_freeze_audit(fpath)
+            if awhy is not None:
+                frozen = {**frozen, "entry_freeze_clear_unfinished": awhy}
+            elif any(r.get("state") not in FREEZE_AUDIT_DONE for r in audit):
+                frozen = {**frozen, "entry_freeze_clear_unfinished": "a bracket freeze clear did not finish"}
+        except Exception as e:  # noqa: BLE001 - fail closed
+            frozen = {**frozen, "entry_freeze_clear_unfinished": f"the freeze audit is unreadable ({type(e).__name__})"}
         for key, raw in frozen.items():
+            if key == "rearm_admission":            # Security on b3ed837 (1): the durable re-arm hold
+                self._rearm_entry_block()
+                continue
             # security S-B3-1b: the freeze file may hold ids on disk; status and pages may not
             reason = _page_safe(raw, default="the durable entry freeze is set")
             self.session.block_entries(key, reason, "IBKR new trades paused (durable freeze)",
@@ -1224,7 +1383,21 @@ class IbkrClient:
             self._post_probe_lost()
 
     def _on_signal(self, *_a: Any) -> None:
+        skip, self._pos_skip = self._pos_skip, None
+        if skip is not None and _a and _a[0] is skip:
+            return                              # LR7: an in-flight row equal to the known position
         self._sig += 1
+
+    @staticmethod
+    def _pos_row(item: Any) -> tuple[tuple[str, int], tuple[Any, Any] | None]:
+        """LR7: ((account, conId), (qty, avgCost)); the value is None when unreadable."""
+        k = (str(getattr(item, "account", "") or ""), IbkrClient._pos_con(item))
+        v = (_dec(getattr(item, "position", None)), _dec(getattr(item, "avgCost", None)))
+        return k, (v if k[0] and k[1] > 0 and None not in v else None)
+
+    def _coh_moved(self, coh: Any) -> bool:
+        """LR7 V2-A: every coherence-gated commit: moved, or a positions request in flight."""
+        return self._pos_flight is not None or list(self.coherence()) != list(coh)
 
     # ---- risk on 3179d2b (3): coherent position-change tracking for the proofs' mark
     @staticmethod
@@ -1246,6 +1419,12 @@ class IbkrClient:
         the request returns, kept only if the returned snapshot has exactly that row (the
         SDK emits positionEvent for the request's own rows); anything else, and every event
         outside a request, is an unsolicited change: the contract's mark moves."""
+        if (fl := self._pos_flight) is not None:    # LR7: not counted only if unchanged and first
+            k, v = self._pos_row(item)
+            gen, known = self._pos_known
+            if v is not None and k not in fl and gen == self.session.connection_generation and known.get(k) == v:
+                self._pos_skip = item
+            fl.add(k)
         if self._pos_captures:
             for cap in self._pos_captures:
                 cap.append(item)
@@ -1304,7 +1483,7 @@ class IbkrClient:
             if not (self.session.connected() and self.session.ready and gen0 > 0):
                 raise BrokerError("guard", "not connected and ready")
             self._proof_dispatched = True          # T3: from here a failure is account evidence
-            pos = _strict_list(await self._keyed(self._positions_lock, self.ib.reqPositionsAsync, "reqPositions"),
+            pos = _strict_list(await self._keyed_positions(),
                                "reqPositions")
             if why := _positions_unsound(pos):   # lead A2 on 3179d2b: the one strict intake, zero rows too
                 raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
@@ -1320,7 +1499,7 @@ class IbkrClient:
             # flight is not in the earlier counts and may raise no event; re-read both last.
             again = _strict_list(await self._keyed(self._open_lock, self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
                                  "reqAllOpenOrders")
-            pos2 = _strict_list(await self._keyed(self._positions_lock, self.ib.reqPositionsAsync, "reqPositions"),
+            pos2 = _strict_list(await self._keyed_positions(),
                                 "reqPositions")
             if why := _positions_unsound(pos2):
                 raise BrokerError("uncertain", f"reqPositions: {why}", path="ibkr:reqPositions")
@@ -1406,7 +1585,7 @@ class IbkrClient:
         import time
 
         try:
-            if list(self.coherence()) != list(inv["coherence"]):
+            if self._coh_moved(inv["coherence"]):
                 return "the inventory or the connection changed during the proof"
             el = time.monotonic() - float(inv["t0_mono"])
             if not 0 <= el <= min(float(BOOTSTRAP_READ_S), float(self.BOOTSTRAP_READ_S)):
@@ -1438,6 +1617,8 @@ class IbkrClient:
         if self.__dict__.get("_fault_unsaved"):        # Risk T4: no proof start or re-proof
             self._bootstrap_pending = None
             return None
+        if self._rearm_pending is not None:
+            return self._rearm_admit()
         if self._bootstrap_pending is not None:
             return self._admit()
         if self._probe_sent and self._probe_gen != gen:
@@ -1449,6 +1630,11 @@ class IbkrClient:
                 # Stage 2 item 5: no empty-account re-proof; the reconcile gate (run in this
                 # generation's resync) freezes entries until broker evidence agrees
                 self._armed_gen = gen
+                if (why := self._rearm_conn_gap()) is not None:
+                    # Risk on 59d1076 (R8) / 706a020 (R12): a re-armed run is void on any
+                    # reconnect, before or after its wire opened (confirmation, release, grant
+                    # and every later write refuse; logged, no write)
+                    self.session._say("critical", "IBKR re-armed run void (reconnect)", why, "rearm-conn-void")
                 return None
             rec = wil.read_record(path)[0] if path is not None else None
             if rec is not None and rec["state"] == wil.RUNNING and rec["nonce"] == self._interlock_nonce:
@@ -1531,7 +1717,7 @@ class IbkrClient:
             if s._gate_reason or s._blocks or not s.ready:
                 return f"bot start A: the session is not clean and ready ({s.write_reason or s.status_reason})"
             return None
-        if origin == wil.CLEAN:
+        if origin in (wil.CLEAN, wil.REARMED):     # Security on b3ed837 (3): a re-armed start too
             why = s.write_mode_reason(risk_reducing=False)
             return f"bot start B needs write mode now ({why})" if why else None
         return f"no admission phase for a {origin} record"
@@ -1675,6 +1861,1364 @@ class IbkrClient:
         raise BrokerError("guard", "clear-entry-freeze is not available in this release: a durable entry freeze "
                           "stays until a reviewed Stage 2 clear with broker proof")
 
+    async def clear_bracket_freeze(self, *, by: str, proof: str, freeze_sha256: str, symbol: str,
+                                   qty: Any, stop_price: Any, stop_perm: Any = None,
+                                   oca_digest: str | None = None, evidence: Any = None) -> dict[str, Any]:
+        """Risk ruling D (30 Dec 2026, revised on 259f76c (3)): the one reviewed clear of the
+        durable ``bracket_unprotected`` entry freeze, and of nothing else. Sends nothing.
+
+        All of these, on THIS client's start and ONE physical connection generation:
+        - the operator's independent broker readback, given as ``symbol``, ``qty`` and
+          ``stop_price``, plus the sha256 of the stored freeze text (compare-and-clear);
+          when the stop's OCA echo was never pinned (a restart), also the stop's permId
+          ``stop_perm`` and ``oca_digest`` (bracket.oca_digest of the readback's ocaType and
+          ocaGroup): the raw echo must equal it, and every check below runs against it as a
+          provisional pin (never silently; never written before the commit);
+        - the write interlock is a complete durable all-writes HELD record (admission stays
+          held: clearing never releases entries), unchanged at the commit;
+        - this generation's start reconcile agreed with the store, nothing unknown; no
+          open-order timeout on this socket;
+        - no quarantine, foreign activity, spend-negative or short-position latch; no open
+          entry or sell intent; the rollback witness intact;
+        - exactly one open bracket group, for ``symbol``, with the durable received parent
+          fill record and journalled executions exactly attributed to that parent (order
+          id, client, ref, contract, side, permId) summing to its quantity, with no
+          correction (whether or not the parent is still in completed orders);
+        - a fresh read on this generation: protection PROTECTED by the fixed check (raw wire
+          row, received orderStatus, broker OCA echo bound to its first sighting); the
+          whole account's inventory exactly this one position of ``qty`` and this one
+          working stop (no other position, working order or working raw row); the raw stop
+          price equal to ``stop_price`` and the group's;
+        - nothing moved from that read to the commit (generation, order / position /
+          execution events, interlock record, unknowns, latches, intents, groups).
+        A protection read on a detached parent link (lead / Risk 31 Dec 2026) is admitted
+        only with the distinct detached proof (_detached_proof); this verb is its only pin.
+        An audit record is written first (state "clearing", with the pin it intends), then
+        the one set-once OCA pin with an exact read-back (anything else: the audit record
+        says "pin_failed", entries stay held and no later clear proceeds over it), then the
+        freeze file is rewritten without the key only if its text still hashes to
+        ``freeze_sha256``, then the audit record is marked "cleared". Any refusal before the
+        audit record leaves the orders DB untouched (Security 2.2). A crash in between leaves
+        the audit record "clearing": the next start holds entries on it
+        (_load_entry_freezes). The freeze's
+        in-process block is replaced by a held one; nothing here admits an entry.
+
+        Risk on d57e38f: ``evidence`` is the package's evidence FILE's bytes (canonical JSON,
+        parse_d_evidence), required for a detached stop with no provenance anchor and for an
+        aged-out cohort. Malformed, missing or unknown fields, or any field unequal to the
+        durable rows (_evidence_gap) or to ``freeze_sha256``: refused, nothing written. Its
+        sha256 and cohort are bound into the audit intent; after the pin the stop's insert-only
+        provenance anchor is written ("legacy" with that sha256 and cohort on a detached read,
+        "linked" on a linked one) and read back (a conflict: STOP / E_REQUIRED). On a detached
+        read the read's fresh executions proof must still be usable at the commit.
+
+        Lead LR2: the D-only evidence slot (_d_legacy) never outlives this call (cleared in a
+        finally on every exit). Risk RQ1: rehearse_bracket_freeze runs the very same pre-write
+        evaluation (_d_evaluate); only this verb commits (_d_commit, no await)."""
+        try:
+            d = await self._d_evaluate(by=by, proof=proof, freeze_sha256=freeze_sha256, symbol=symbol, qty=qty,
+                                       stop_price=stop_price, stop_perm=stop_perm, oca_digest=oca_digest,
+                                       evidence=evidence)
+            return self._d_commit(d)
+        finally:
+            self._d_legacy = None
+
+    async def rehearse_bracket_freeze(self, *, freeze_sha256: str, symbol: str, qty: Any, stop_price: Any,
+                                      stop_perm: Any = None, oca_digest: Any = None, evidence: Any = None
+                                      ) -> str | None:
+        """Risk RQ1 (31 Dec 2026): the reviewed freeze clear's EXACT pre-write evaluation
+        (_d_evaluate, shared with clear_bracket_freeze, not a copy) against the field-checked
+        evidence and this read's fresh broker proof, the provisional pin and anchor held in
+        memory only. Nothing is written: no audit, pin, anchor, freeze change, and no commit
+        path at all. None: it would pass (provisional: legacy evidence, re-proved in the real
+        clear; consumable by nothing); else the refusal's reason. The evidence slot is
+        cleared on return (LR2)."""
+        try:
+            await self._d_evaluate(by="rehearse", proof="rehearse: nothing written", freeze_sha256=freeze_sha256,
+                                   symbol=symbol, qty=qty, stop_price=stop_price, stop_perm=stop_perm,
+                                   oca_digest=oca_digest, evidence=evidence)
+            return None
+        except BrokerError as e:
+            t = str(e)
+            for pre in ("clear-bracket-freeze refused: ", "clear-bracket-freeze "):
+                if pre in t:
+                    t = t.split(pre, 1)[1]
+                    break
+            return t.removesuffix("; nothing changed")
+        finally:
+            self._d_legacy = None
+
+    def d_evidence_slot(self, evidence: Any) -> str | None:
+        """Risk RQ1: rehearse only, before its start: the parsed D evidence evaluates the
+        legacy stop provisionally in this process (the caller clears it, LR2). None: set."""
+        ev, esha, why = parse_d_evidence(evidence)
+        if why is not None:
+            return why
+        self._d_legacy = (ev, esha)
+        return None
+
+    async def _d_evaluate(self, *, by: str, proof: str, freeze_sha256: str, symbol: str, qty: Any,
+                          stop_price: Any, stop_perm: Any = None, oca_digest: str | None = None,
+                          evidence: Any = None) -> dict[str, Any]:
+        """Every check of the reviewed freeze clear before its audit record (clear_bracket_freeze's
+        docstring), shared by D and its rehearsal (Risk RQ1). Writes nothing D's own reads do
+        not already write (the read's journal); raises the refusal. Returns what the commit
+        binds. Its last check runs with no await before the caller's commit."""
+        import hashlib as _h
+
+        key = "bracket_unprotected"
+        if not str(by or "").strip() or not str(proof or "").strip():
+            raise BrokerError("guard", "clear-bracket-freeze needs --by and --proof")
+        who, why_txt = wil.operator_safe(by, 80).strip(), wil.operator_safe(proof, 200).strip()
+        if not who or not why_txt:
+            raise BrokerError("guard", "clear-bracket-freeze needs --by and --proof")
+        if not (isinstance(freeze_sha256, str) and len(freeze_sha256) == 64
+                and all(ch in "0123456789abcdef" for ch in freeze_sha256)):
+            raise BrokerError("guard", "clear-bracket-freeze needs the sha256 of the stored freeze text")
+        want_qty, want_stop = _dec(qty), _dec(stop_price)
+        if want_qty is None or want_qty <= 0 or want_stop is None or want_stop <= 0:
+            raise BrokerError("guard", "clear-bracket-freeze needs the readback quantity and stop price")
+        if oca_digest is not None and not (isinstance(oca_digest, str) and oca_digest.startswith("oca:")):
+            raise BrokerError("guard", "clear-bracket-freeze: --oca-digest is not an OCA digest")
+        try:
+            want_perm = None if stop_perm is None else int(stop_perm)
+        except (TypeError, ValueError):
+            want_perm = 0
+        if want_perm is not None and want_perm <= 0:
+            raise BrokerError("guard", "clear-bracket-freeze: --stop-perm is not a permId")
+        ev = esha = None
+        if evidence is not None:
+            ev, esha, ewhy = parse_d_evidence(evidence)
+            if ewhy is not None:
+                raise BrokerError("guard", f"clear-bracket-freeze refused: {ewhy}; nothing changed")
+            if ev["freeze_sha256"] != freeze_sha256:
+                raise BrokerError("guard", "clear-bracket-freeze refused: the evidence's freeze hash is not the "
+                                           "given one; nothing changed")
+        fpath, ipath = wil.freeze_path(self.orders), wil.interlock_path(self.orders)
+        if fpath is None or ipath is None:
+            raise BrokerError("guard", "clear-bracket-freeze needs a persistent orders DB")
+
+        def refuse(why: str) -> BrokerError:
+            logger.warning("IBKR clear-bracket-freeze by %s refused: %s", who, why)
+            return BrokerError("guard", f"clear-bracket-freeze refused: {why}; nothing changed")
+
+        def digest_now() -> str | None:
+            frozen = wil.read_freezes(fpath)
+            return None if key not in frozen else _h.sha256(frozen[key].encode("utf-8")).hexdigest()
+
+        def held_record() -> dict[str, Any]:
+            rec, _rwhy = wil.read_record(ipath)
+            if not (isinstance(rec, dict) and rec.get("state") == wil.HELD and wil.all_writes_held(rec)):
+                raise refuse("the write interlock is not a verified durable all-writes HELD record")
+            return rec
+
+        store_gap = self._store_gap
+
+        apath = wil.freeze_audit_path(fpath)
+
+        def offline_gates(*, online: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+            # Security S8 on 25c56c4: every offline gate runs BEFORE _started() (no socket, no
+            # resync journal write on a refusal) and again after it, unchanged
+            irec0 = held_record()
+            audit, awhy = wil.read_freeze_audit(fpath)
+            if awhy is not None:
+                raise refuse(awhy)
+            pending = [r for r in audit if r.get("state") not in FREEZE_AUDIT_DONE]
+            if any(r.get("state") == "pin_failed" for r in pending):
+                raise refuse("an earlier clear's OCA pin did not read back (needs review; never retried)")
+            # Risk on d57e38f (F5, ruling 6): a clear that stopped after its audit, or carried an
+            # OCA pin and did not finish, is never retried (STOP / E: independent review)
+            if any(r.get("state") == "stopped" or "pin" in r for r in pending):
+                raise refuse("an earlier clear stopped after its audit record or with an OCA pin (STOP: needs "
+                             "review; never retried)")
+            # Security S6 on 25c56c4: an unfinished legacy-evidence clear, or any unfinished clear
+            # when evidence is given, is never retried either (no retry over "clearing")
+            if any("evidence_sha256" in r or "cohort" in r for r in pending) or (ev is not None and pending):
+                raise refuse("an earlier evidence clear did not finish (STOP: needs review; never retried)")
+            if any(r.get("freeze_sha256") != freeze_sha256 for r in pending):
+                raise refuse("an unfinished clear of another freeze text is on record")
+            # a retry after a crash mid-clear: the freeze may already be gone (its audit says so)
+            if digest_now() not in ((freeze_sha256, None) if pending else (freeze_sha256,)):
+                raise refuse("the stored freeze is absent or its text changed")
+            if ev is not None:
+                # Risk RQ1: the evidence's own fields first, so a mismatch names itself (not the
+                # start reconcile's UNKNOWN it also causes); offline: all but the account
+                gs = self.orders.bracket_groups()
+                if len(gs) == 1 and (r := self._evidence_gap(gs[0], ev, offline=not online)) is not None:
+                    raise refuse(r)
+            return audit, pending, irec0
+
+        offline_gates(online=False)
+        if ev is not None:
+            # Risk Q3: in this D process only, the start reconcile evaluates the legacy stop on it
+            self._d_legacy = (ev, esha)
+        await self._started()
+        gen = self.session.require_read("clear_bracket_freeze")
+        audit, pending, irec = offline_gates(online=True)
+        if (r := store_gap()) is not None:
+            raise refuse(r)
+        groups = self.orders.bracket_groups()
+        if len(groups) != 1 or groups[0]["symbol"] != symbol:
+            raise refuse("the open bracket groups are not exactly the one for the readback symbol")
+        g = groups[0]
+        if not g["oca_seen"] and digest_now() != freeze_sha256:
+            # Risk F5 / plan item 11: a FIRST pin needs the real hash-bound freeze, whatever the audit says
+            raise refuse("a first OCA pin needs the stored freeze itself (absent or changed)")
+        ident0 = self._clear_identity(g)
+        if g["qty"] != want_qty or g["stop_price"] != want_stop:
+            raise refuse("the readback quantity or stop price differs from the orders DB")
+        if want_perm is not None and want_perm != g["stop_perm"]:
+            raise refuse("the readback stop permId differs from the orders DB")
+        if (f := self._fill_reconciled(g)) is not None:
+            raise refuse(f)
+        coh = self.coherence()                   # Risk on b3ed837 (2): BEFORE the first read
+        read = await self._bracket_read()
+        cid = int(self.settings.client_id)
+        prov = None
+        if not g["oca_seen"]:                    # never pinned (a restart): the operator's readback pins it
+            if want_perm is None or oca_digest is None:
+                raise refuse("the stop's OCA echo was never pinned: give --stop-perm and --oca-digest from "
+                             "the independent readback")
+            # Risk 9 (31 Dec): verified on this read now, nothing written; every check runs
+            # against it as a provisional pin; the one set-once pin is written at the commit
+            if (r := self._first_pin(g, bracket.BracketGroup.from_row(g), read[0], sent_here=False,
+                                     expect=oca_digest, persist=False)) is not None:
+                raise refuse(r)
+            prov = oca_digest
+        elif oca_digest is not None and oca_digest != g["oca_seen"]:
+            raise refuse("the readback OCA digest differs from the pinned first echo")
+        det: dict[str, Any] = {}
+        p, pwhy = await self._group_protection(g, read=read, oca=prov, detail=det,
+                                               legacy=None if ev is None else (ev, esha))
+        linked = det.get("mode") is bracket.LinkMode.LINKED
+        if ev is not None and (r := self._evidence_gap(g, ev)) is not None:
+            raise refuse(r)
+        try:
+            anchored = self.orders.get_state(PERM_PROV_KEY + g["ref"] + bracket.STOP_SUFFIX) is not None
+        except Exception as e:  # noqa: BLE001
+            raise refuse(f"the stop's provenance anchor is unreadable ({type(e).__name__})") from None
+        if not linked and not anchored and ev is None:
+            raise refuse("a detached stop with no provenance anchor needs the package's --evidence file")
+        try:
+            stop = bracket.find_leg(read[0], g["stop_id"], cid)
+        except bracket.Ambiguous:
+            stop = None
+        wire = getattr(read[0], "wire", None)
+        grp = bracket.BracketGroup.from_row(g)
+        rows = [] if stop is None or wire is None else bracket._wire_rows(stop, grp, cid, wire)
+        aux = {_dec(r.get("aux")) for r in rows}
+        pin = None if stop is None else bracket.pin_oca(stop, grp, cid, str(self.account or ""), wire, gen,
+                                                        perm=int(g.get("stop_perm") or 0))
+        # lead LR5: "linked" provenance only by _first_pin's own strict rule on this read: the
+        # SDK record, every raw row and the received orderStatus carry the durable parent
+        # (bracket.link_mode LINKED) and the stop is exactly the group's (_stop_learn_gap)
+        strict = False
+        if stop is not None and wire is not None:
+            try:
+                srec = self.orders.lookup(g["ref"] + bracket.STOP_SUFFIX)
+                known = int(g.get("stop_perm") or 0)
+                strict = (bracket.link_mode(stop, grp, cid, wire, getattr(read[0], "status_rx", None),
+                                            parent_perm=int(g.get("parent_perm") or 0)) is bracket.LinkMode.LINKED
+                          and srec is not None and known > 0 and srec.perm_id == known and int(g["stop_id"]) > 0
+                          and self._stop_learn_gap(stop, srec, {**g, "stop_perm": known}) is None
+                          and self._linked_perm_gap(stop, read[0], g, known) is None)
+            except Exception:  # noqa: BLE001 - unproved = not strictly linked
+                strict = False
+        if not strict and not anchored and ev is None:
+            raise refuse("the stop's link to its parent is not strictly proved on this read and it has no \
+provenance anchor (a legacy stop needs the package's --evidence file)")
+        if p != bracket.Protection.PROTECTED:
+            raise refuse(f"the fresh bracket check is {p.value} ({_safe_reason(pwhy)})")
+        if {c: q for c, q in read[1].items() if q != 0} != {g["con_id"]: want_qty}:
+            raise refuse("the account's positions are not exactly the readback position")
+        acct = str(self.account or "")
+        if any(not (t is stop) and bracket._status(t) not in bracket.TERMINAL
+               for t in getattr(read[0], "fresh_open", ()) if self._in_account(t.order)):
+            raise refuse("another order is working in the account")
+        if wire is None or any(not any(r is x for x in rows) and str(r.get("status") or "") not in bracket.TERMINAL
+                               for r in wire if not (ra := str(r.get("account") or "")) or ra == acct):
+            raise refuse("the raw open-order rows hold another working order (or none were captured)")
+        if aux != {want_stop}:
+            raise refuse("the raw stop price differs from the readback")
+        if pin is None or not (g["oca_seen"] or prov) or pin != (g["oca_seen"] or prov):
+            raise refuse("the stop's OCA echo is not bound to its first sighting on this connection")
+        # the commit: no await from here to the audit record; re-check what the awaits could move
+        if self._coh_moved(coh) or self.session.connection_generation != gen:
+            raise refuse("the connection or the broker inventory changed during the clear")
+        if held_record() != irec:
+            raise refuse("the write interlock record changed during the clear")
+        if (r := store_gap()) is not None:
+            raise refuse(r)
+        # Security on 259f76c (4): compare the freeze BEFORE the "clearing" record too, so a
+        # freeze changed during the read leaves no pending record that blocks both texts
+        if digest_now() not in ((freeze_sha256, None) if pending else (freeze_sha256,)):
+            raise refuse("the stored freeze changed during the clear")
+        if wil.read_freeze_audit(fpath) != (audit, None):
+            raise refuse("the freeze audit changed during the clear")
+        now_groups = self.orders.bracket_groups()
+        if [(x["ref"], x["qty"], x["stop_price"], x["oca_seen"]) for x in now_groups] != [
+                (g["ref"], g["qty"], g["stop_price"], g["oca_seen"])]:
+            raise refuse("the open bracket groups changed during the clear")
+        if self._clear_identity(g) != ident0:
+            raise refuse("the durable identity of the bracket changed during the clear")
+        if not strict and (r := self._exec_proof_gap(getattr(read[0], "execs", None))) is not None:
+            raise refuse(r)                                   # Risk Q2: the 60 s ceiling through the commit
+        return {"key": key, "who": who, "why_txt": why_txt, "freeze_sha256": freeze_sha256, "gen": gen, "g": g,
+                "fpath": fpath, "apath": apath, "audit": audit, "pending": pending, "prov": prov,
+                "oca_digest": oca_digest, "want_perm": want_perm, "ev": ev, "esha": esha, "strict": strict,
+                "anchored": anchored, "ident0": ident0, "digest_now": digest_now}
+
+    def _d_commit(self, d: dict[str, Any]) -> dict[str, Any]:
+        """The reviewed freeze clear's writes, right after _d_evaluate (no await between, none
+        here). Lead LR4: every failure after the audit record surfaces as STOP / E_REQUIRED."""
+        key, who, why_txt, freeze_sha256, gen, g = d["key"], d["who"], d["why_txt"], d["freeze_sha256"], d["gen"], d["g"]
+        fpath, apath, audit, pending, prov = d["fpath"], d["apath"], d["audit"], d["pending"], d["prov"]
+        oca_digest, want_perm, ev, esha = d["oca_digest"], d["want_perm"], d["ev"], d["esha"]
+        strict, anchored, ident0, digest_now = d["strict"], d["anchored"], d["ident0"], d["digest_now"]
+        rec = {"key": key, "by": who, "proof": why_txt, "freeze_sha256": freeze_sha256, "generation": gen,
+               "epoch": self.coverage_epoch(), "ref": g["ref"], "at": datetime.now(timezone.utc).isoformat(),
+               "operator_pin": bool(oca_digest is not None and want_perm is not None), "state": "clearing"}
+        if prov is not None:
+            rec["pin"] = prov                                                        # the pin's intent
+        if ev is not None:                       # Risk on d57e38f: the evidence bound to the intent
+            rec["evidence_sha256"] = esha
+            rec["cohort"] = {e["exec_id"]: [e["commission"], e["currency"]] for e in ev["cohort"]}
+        try:                                       # Risk S4 on 25c56c4: the old anchor, before any mutation
+            pre = self._clear_identity(g)
+        except Exception as e:  # noqa: BLE001
+            raise BrokerError("guard", f"clear-bracket-freeze refused: the durable identity is unreadable "
+                                       f"({type(e).__name__})") from None
+        if pre != ident0:
+            raise BrokerError("guard", "clear-bracket-freeze refused: the durable identity or the provenance "
+                                       "anchor changed before the clear")
+        def stop_e(why: str, state: str = "stopped") -> BrokerError:
+            # Risk F5 / ruling 6: after the audit record nothing is "unchanged": STOP / E
+            try:
+                wil._write(apath, [*audit, {**rec, "state": state, "stopped": why}])
+            except Exception as e:  # noqa: BLE001 - the pending "clearing" record blocks too
+                logger.warning("IBKR clear-bracket-freeze: the stop record was not written (%s)", type(e).__name__)
+            logger.warning("IBKR clear-bracket-freeze by %s STOPPED after its audit record: %s", who, why)
+            return BrokerError("guard", f"clear-bracket-freeze STOPPED after its audit record: {why}; E_REQUIRED: "
+                                        "the audit and any OCA pin are kept, nothing is retried and re-arm and "
+                                        "start stay refused until independent review")
+        try:                     # Security S7 on 25c56c4: the audit write itself is inside STOP / E
+            wil._write(apath, [*audit, rec])                                         # audit first
+        except Exception as e:  # noqa: BLE001 - an OSError, even after the replace (directory fsync)
+            raise stop_e(f"the audit record could not be written ({type(e).__name__})") from None
+        if prov is not None:
+            # the one audited, set-once pin, then an exact read-back: anything else stops here
+            # with the "clearing" record pending (entries stay held; no retry clears it)
+            try:
+                self.orders.bracket_set_oca(g["ref"], prov)
+                back = [(x["ref"], x["qty"], x["stop_price"], x["oca_seen"]) for x in self.orders.bracket_groups()]
+            except Exception as e:  # noqa: BLE001 - unsaved = refused
+                back = [type(e).__name__]
+            if back != [(g["ref"], g["qty"], g["stop_price"], prov)]:
+                # lead LR4: through stop_e (its own write failing is logged; "clearing" still blocks)
+                raise stop_e("the stop's OCA pin did not read back exactly (the audit says pin_failed)",
+                             state="pin_failed")
+        want_oca = prov if prov is not None else g["oca_seen"]
+        try:
+            after = self._clear_identity(g)
+            back_g = self.orders.bracket_groups()
+        except Exception as e:  # noqa: BLE001 - unreadable after the audit = STOP
+            raise stop_e(f"the durable identity could not be read back ({type(e).__name__})") from None
+        if after != ident0 or [x["oca_seen"] for x in back_g] != [want_oca]:
+            raise stop_e("the durable identity or the OCA pin differs from the audited intent")
+        want_anchor = ident0[-1]
+        if not anchored:
+            # Risk Q3: the one insert-only provenance anchor, set under HELD, read back exactly;
+            # lead LR5: "linked" only on the strict link rule, else "legacy" on the evidence
+            if strict and ev is None:
+                want_anchor = self._anchor_json(g, "linked", gen=gen)
+                r = self._put_anchor(g, "linked", gen=gen)
+            elif ev is not None:
+                mode = "linked" if strict else "legacy"
+                want_anchor = self._anchor_json(g, mode, gen=gen, evidence_sha256=esha, cohort=rec["cohort"])
+                r = self._put_anchor(g, mode, gen=gen, evidence_sha256=esha, cohort=rec["cohort"])
+            else:
+                r = "no provenance for a detached stop"
+            if r is not None:
+                raise stop_e(r)
+        try:                         # Risk S4 on 25c56c4: the exact expected old/new anchor, before the clear
+            final, final_g = self._clear_identity(g), self.orders.bracket_groups()
+        except Exception as e:  # noqa: BLE001
+            raise stop_e(f"the durable identity could not be read back ({type(e).__name__})") from None
+        if final != (*ident0[:-1], want_anchor) or [x["oca_seen"] for x in final_g] != [want_oca]:
+            raise stop_e("the durable identity, the provenance anchor or the OCA pin differs from the audited intent")
+        try:
+            now = digest_now()
+        except Exception as e:  # noqa: BLE001 - lead LR4
+            raise stop_e(f"the stored freeze could not be read ({type(e).__name__})") from None
+        if now not in ((freeze_sha256, None) if pending else (freeze_sha256,)):    # compare ...
+            raise stop_e("the stored freeze changed during the clear")
+        if now is not None:
+            try:
+                frozen = wil.read_freezes(fpath)
+                frozen.pop(key)
+                wil.write_freezes(fpath, frozen)                                     # ... and clear
+            except Exception as e:  # noqa: BLE001 - lead LR4
+                raise stop_e(f"the stored freeze could not be rewritten ({type(e).__name__})") from None
+        rec["state"] = "cleared"
+        try:
+            wil._write(apath, [*({**r, "state": "resolved"} if r in pending else r for r in audit), rec])
+        except Exception as e:  # noqa: BLE001 - lead LR4
+            rec["state"] = "clearing"
+            raise stop_e(f"the cleared audit record could not be written ({type(e).__name__})") from None
+        self.session.entry_blocks.pop(key, None)
+        self.session.block_entries("bracket_freeze_cleared", "a reviewed bracket freeze clear; admission stays held",
+                                   "IBKR bracket freeze cleared (entries still held)",
+                                   "The bracket freeze was cleared on broker proof. New entries stay held "
+                                   "until the write interlock's own reviewed clear.")
+        logger.warning("IBKR clear-bracket-freeze by %s: cleared (%s)", who, g["symbol"])
+        return {"cleared": [key], "symbol": g["symbol"], "generation": gen, "admission": "held"}
+
+    def _clear_identity(self, g: dict[str, Any]) -> tuple[Any, ...]:
+        """Risk F5 on d57e38f: the full durable identity D binds from its first check to its
+        final compare (the OCA pin itself is compared separately): the group row except
+        oca_seen, both legs' orders rows, the parent's journalled executions (id, perm,
+        con, shares, price, commission; Risk S4 on 25c56c4: client id, api order id,
+        orderRef, side, liquidation, execution time and receipt time), the account
+        fingerprint, the client id and, last, the stop's provenance anchor record (raw)."""
+        row = next((x for x in self.orders.bracket_groups() if x["ref"] == g["ref"]), None)
+        legs = tuple(self.orders.lookup(g["ref"] + sfx) for sfx in ("", bracket.STOP_SUFFIX))
+        perm = int((g.get("parent_fill") or {}).get("perm") or 0)
+        ex = sorted((str(r["exec_id"]), int(r["perm_id"]), int(r["con_id"]), str(r["shares"]), str(r["price"]),
+                     str(r.get("commission")), str(r.get("commission_currency")), str(r.get("client_id")),
+                     str(r.get("api_order_id")), str(r.get("order_ref")), str(r.get("side")),
+                     str(r.get("liquidation")), str(r.get("exec_time")), str(r.get("received_at")))
+                    for r in (self.fills.exec_rows(perm) if perm else []))
+        return (None if row is None else tuple(sorted((k, repr(v)) for k, v in row.items() if k != "oca_seen")),
+                legs, tuple(ex), fingerprint(str(self.account or "")), int(self.settings.client_id),
+                self.orders.get_state(PERM_PROV_KEY + g["ref"] + bracket.STOP_SUFFIX))
+
+    def _store_gap(self) -> str | None:
+        """Why the durable store and this connection do not allow an operator clear (None:
+        they do): reconciled, untainted, no latch, no unresolved intent, the witness intact."""
+        if (r := self.order_state_unknown_reason()) is not None or (r := self.reconcile_freeze_reason()) is not None:
+            return f"this connection is not reconciled ({_safe_reason(r)})"
+        if (r := self._open_tainted()) is not None:
+            return r
+        latched = [n for n, f in (("quarantine", getattr(self.orders, "quarantined", None)),
+                                  ("foreign activity", getattr(self.orders, "foreign_open", None)),
+                                  ("spend negative", getattr(self.orders, "spend_negative_open", None)),
+                                  ("short position", getattr(self.orders, "short_position_open", None)))
+                   if f is None or f()]
+        if latched:
+            return "a latch is open or unreadable: " + ", ".join(latched)
+        if self.orders.open_intents() or self.orders.open_sell_intents():
+            return "an entry or sell intent is unresolved"
+        if (w := self._witness_gap()) is not None:
+            return f"the rollback witness is not intact ({_safe_reason(w)})"
+        return None
+
+    # ---- Risk 30 Dec: clear-all-writes-hold, the reviewed re-arm of an all-writes hold ----------
+
+    async def rearm_inventory(self) -> tuple[dict[str, Any] | None, Any, str | None]:
+        """(the canonical whole-account inventory of ONE fresh read, that read, why not).
+        Positions, every working order in the account from the raw open-order rows (each
+        order's permId, OCA digest, tif, outsideRth, parent permId, wire status and the
+        fresh remaining quantity), and the account's executions. A row with no account
+        (unscoped) is refused, never skipped (Risk on b3ed837 (2)). Reads only."""
+        gen = self.session.connection_generation
+        read = await self._bracket_read()
+        fills = _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions")
+        trades, pos = read
+        wire = getattr(trades, "wire", None)
+        if wire is None or self.session.connection_generation != gen:
+            return None, read, "the read has no raw open-order rows of one connection"
+        acct = str(self.account or "")
+        remaining: dict[int, Any] = {}
+        for t in getattr(trades, "fresh_open", ()):
+            perm = int(getattr(t.order, "permId", 0) or getattr(t.orderStatus, "permId", 0) or 0)
+            rem = _dec(getattr(t.orderStatus, "remaining", None))
+            if perm and (perm in remaining and remaining[perm] != rem):
+                return None, read, "a working order has two different remaining quantities"
+            if perm:
+                remaining[perm] = rem
+        orders: dict[int, dict[str, Any]] = {}
+        for r in wire:
+            ra = str(r.get("account") or "")
+            if not ra:
+                return None, read, "an open-order row carries no account (unscoped)"
+            if ra != acct or str(r.get("status") or "") in bracket.TERMINAL:
+                continue
+            perm = int(r.get("perm") or 0)
+            rem = remaining.get(perm)
+            if perm <= 0 or rem is None or not isinstance(r.get("outside_rth"), bool):
+                return None, read, "a working order has no permId, fresh remaining quantity or outsideRth"
+            row = {"perm": perm, "con_id": int(r.get("con_id") or 0), "action": str(r.get("action") or ""),
+                   "type": str(r.get("type") or ""), "qty": str(r.get("qty")), "aux": str(r.get("aux")),
+                   "oca_digest": bracket.oca_digest(r.get("oca_type"), r.get("oca_group")),
+                   "tif": str(r.get("tif") or ""), "outside_rth": r["outside_rth"],
+                   "parent_perm": int(r.get("parent_perm") or 0), "status": str(r.get("status") or ""),
+                   "remaining": str(rem)}
+            if perm in orders and orders[perm] != row:
+                return None, read, "a working order has two different raw rows"
+            orders[perm] = row
+        execs = []
+        for f in fills:
+            e = getattr(f, "execution", None)
+            ea = str(getattr(e, "acctNumber", "") or "") if e is not None else ""
+            if not ea:
+                return None, read, "an execution carries no account (unscoped)"
+            if ea != acct:
+                continue
+            execs.append({"exec_id": str(getattr(e, "execId", "") or ""), "perm": int(getattr(e, "permId", 0) or 0),
+                          "con_id": int(getattr(getattr(f, "contract", None), "conId", 0) or 0),
+                          "side": str(getattr(e, "side", "") or ""), "shares": str(getattr(e, "shares", ""))})
+        inv = {"positions": [{"con_id": int(c), "qty": str(q)} for c, q in pos.items()],
+               "orders": list(orders.values()), "executions": execs}
+        try:
+            return wil.rearm_canonical(inv), read, None
+        except ValueError as e:
+            return None, read, f"the broker inventory is not canonical ({_safe_reason(str(e))})"
+
+    async def _rearm_gaps(self, inv: dict[str, Any], read: Any, *, provisional: bool = False) -> str | None:
+        """Why this account is not re-armable (None: it is): every position is an open
+        bracket of exactly its quantity, PROTECTED with its OCA echo pinned and its stop the
+        only working order on it (permId and OCA digest as the durable group says), the parent
+        fill exactly reconciled; no other working order in the account. Risk 9 (31 Dec 2026):
+        the re-arm verb and the start re-proof consume a durable pin only and never pin. With
+        ``provisional`` (rehearse only) a stop whose OCA echo was never pinned is evaluated
+        against the readback's digest of its one matching row, verified on this read and
+        never persisted."""
+        groups = list(self.orders.bracket_groups(open_only=True))
+        by_con = {}
+        for g in groups:
+            if g["con_id"] in by_con:
+                return "two open bracket groups on one contract"
+            by_con[g["con_id"]] = g
+        stops = {}
+        for p in inv["positions"]:
+            g = by_con.get(p["con_id"])
+            if g is None or Decimal(p["qty"]) != g["qty"]:
+                return "a position is not an open bracket of exactly its quantity"
+            oca = None
+            if not provisional and not g.get("oca_seen"):
+                return ("a bracket's stop OCA echo is not durably pinned: clear-bracket-freeze with the "
+                        "independent readback (--stop-perm, --oca-digest) pins it first")
+            if provisional and not g.get("oca_seen"):
+                known = int(g.get("stop_perm") or 0)
+                rows = [o for o in inv["orders"] if o["con_id"] == g["con_id"] and o["action"] == "SELL"
+                        and Decimal(o["qty"]) == g["qty"] and Decimal(o["aux"]) == Decimal(str(g["stop_price"]))
+                        and known > 0 and known == o["perm"]]
+                if len(rows) != 1:
+                    return "an unpinned stop has no single matching row in the readback"
+                if (r := self._first_pin(g, bracket.BracketGroup.from_row(g), read[0], sent_here=False,
+                                         expect=rows[0]["oca_digest"], persist=False)) is not None:
+                    return r
+                oca = rows[0]["oca_digest"]
+            state, why = await self._group_protection(g, read=read, oca=oca)
+            g = next((x for x in self.orders.bracket_groups(open_only=True) if x["ref"] == g["ref"]), g)
+            if oca is not None and not g.get("oca_seen"):
+                g = {**g, "oca_seen": oca}                         # provisional: in memory only
+            if state != bracket.Protection.PROTECTED or not g.get("oca_seen") or not g.get("stop_perm"):
+                return f"a bracket is not PROTECTED with a pinned stop ({_safe_reason(why)})"
+            if (r := self._fill_reconciled(g)) is not None:
+                return r
+            stops[int(g["stop_perm"])] = g
+        for o in inv["orders"]:
+            g = stops.get(o["perm"])
+            if g is None or o["con_id"] != g["con_id"] or o["action"] != "SELL" or o["oca_digest"] != g["oca_seen"] \
+                    or Decimal(o["qty"]) != g["qty"] or Decimal(o["aux"]) != Decimal(str(g["stop_price"])):
+                return "a working order in the account is not the pinned stop of an open bracket"
+            # Risk on b3ed837 (3): the exact protective fields: an STP GTC, regular hours only,
+            # linked to this group's parent (or unlinked once the parent filled), working, whole
+            par = int((g.get("parent_fill") or {}).get("perm") or g.get("parent_perm") or 0)
+            if o["type"] != "STP" or o["tif"] != "GTC" or o["outside_rth"] is not False \
+                    or o["parent_perm"] not in (0, par) or o["status"] not in ("PreSubmitted", "Submitted") \
+                    or Decimal(o["remaining"]) != g["qty"]:
+                return "a protective stop is not an STP GTC, regular hours, linked, working and whole"
+        if len(stops) != len({o["perm"] for o in inv["orders"]}):
+            return "a protected position's stop is missing from the working orders"
+        if (r := self._rearm_exec_gap(inv, stops)) is not None:
+            return r
+        if len(by_con) != len(inv["positions"]):
+            return "an open bracket group has no position (resolve it first)"
+        return None
+
+    def _rearm_exec_gap(self, inv: dict[str, Any], stops: dict[int, dict[str, Any]]) -> str | None:
+        """Risk on b3ed837 (2): every fresh execution in the account is exactly one
+        journalled parent execution of an open protected bracket (execId, permId, conId, BOT,
+        shares); no correction; a parent's journalled executions are all fresh or all aged
+        out (never part of them). Not only the parent sums."""
+        rows_of = getattr(self.fills, "exec_rows", None)
+        journal: dict[str, tuple[int, int, Decimal]] = {}
+        of_perm: dict[int, set[str]] = {}
+        try:
+            for g in stops.values():
+                perm = int((g.get("parent_fill") or {}).get("perm") or 0)
+                for r in (list(rows_of(perm)) if rows_of is not None and perm else []):
+                    journal[str(r["exec_id"])] = (perm, int(r["con_id"]), Decimal(str(r["shares"])))
+                    of_perm.setdefault(perm, set()).add(str(r["exec_id"]))
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the execution journal is not readable ({type(e).__name__})"
+        return self._fresh_exec_gap(inv["executions"], journal, of_perm)
+
+    @staticmethod
+    def _fresh_exec_gap(fresh: list[dict[str, Any]], journal: dict[str, tuple[int, int, Decimal]],
+                        of_perm: dict[int, set[str]]) -> str | None:
+        """The one comparison of fresh executions against the journal (re-arm and the
+        detached cohort, Risk R1 on d57e38f): no correction or repeated execId among the
+        fresh rows; each is exactly its journalled row (permId, conId, shares) and a BOT;
+        a parent's journalled executions are all fresh or none (never part)."""
+        from stock_agent.ibkr.fills import correction_key
+
+        if len({correction_key(e["exec_id"]) for e in fresh}) != len(fresh):
+            return "a fresh execution carries a correction"
+        seen: dict[int, set[str]] = {}
+        for e in fresh:
+            j = journal.get(e["exec_id"])
+            if j is None or j != (e["perm"], e["con_id"], Decimal(e["shares"])) or e["side"] != "BOT":
+                return "a fresh execution in the account is not a journalled parent fill of an open bracket"
+            seen.setdefault(e["perm"], set()).add(e["exec_id"])
+        if any(ids != of_perm.get(perm, set()) for perm, ids in seen.items()):
+            return "only part of a parent's journalled executions is fresh"
+        return None
+
+    def _rearm_binding(self) -> dict[str, Any]:
+        return {**self.bootstrap_binding(), "epoch_id": self.orders.get_state(wil.EPOCH_KEY)}
+
+    @staticmethod
+    def rearm_binding_gap(bind: dict[str, Any], rec: Any) -> str | None:
+        """Why a re-arm binding is not usable for this HELD record (None: it is). The data dir,
+        account, endpoint, build hashes and epoch must be known; the mode and regime are bound
+        as they are (equality at the re-proof)."""
+        need = ("data_dir", "account_fp", "endpoint", "producer_sha256", "client_sha256", "interlock_sha256",
+                "epoch_id")
+        if any(bind.get(k) is None for k in need):
+            return "the build, account, endpoint or epoch is unknown"
+        if not isinstance(rec, dict) or bind["epoch_id"] != rec.get("epoch_id"):
+            return "the epoch is not the held record's"
+        # Security on b3ed837 (3): the record's own binding, the mode and the regime too (the
+        # build hashes are the re-arm's own: bound in the token, equal at the re-proof)
+        old = rec.get("binding")
+        if not isinstance(old, dict):
+            return "the held record has no binding"
+        for k in ("data_dir", "account_fp", "endpoint", "allow_live", "expected_regime"):
+            if bind.get(k) is None or old.get(k) != bind[k]:
+                return "the held record was bound to another data dir, account, endpoint, mode or regime"
+        return None
+
+    def _rearm_parity(self, rec: dict[str, Any], *, phase: bool) -> str | None:
+        """Security on b3ed837 (3): every check a normal start's _admission_check makes that
+        is not the empty-account proof: the write hooks, the record's binding (mode and
+        regime included), the pinned account in its exact paper / live mode, the cross-mode
+        and endpoint checks and (``phase``: the start) write mode now. None = all pass."""
+        if self._hooks_missing:
+            return _page_safe(self._hooks_missing, default="the write hooks are missing")
+        if (r := self.rearm_binding_gap(self._rearm_binding(), rec)) is not None:
+            return r
+        s = self.session
+        allow = self.settings.allow_live
+        mode_ok = isinstance(allow, bool) and s.is_paper_account is (not allow)
+        if not (self.settings.account and s.account == self.settings.account and mode_ok):
+            return f"the connected account is not the pinned {'live' if allow is True else 'paper'} account"
+        if why := _cross_mode_reason(self.settings, s.account, s.is_paper_account) or s.endpoint_reason():
+            return why
+        return self._phase_mode_reason(rec) if phase else None
+
+    async def clear_all_writes_hold(self, *, by: str, proof: str, interlock_sha256: str,
+                                    readback: dict[str, Any]) -> dict[str, Any]:
+        """Risk 30 Dec: the reviewed re-arm of an all-writes HELD record, with the engine
+        stopped (the operator verb holds agent.lock). The operator's independent whole-account
+        readback (positions, working orders with stop permId and OCA digest, executions) must
+        equal this connection's own fresh read exactly; every open position must be a pinned,
+        PROTECTED bracket; nothing unreconciled. Audit first, then ONE compare-and-clear of
+        the exact HELD record (its sha256 and nonce) to REARMED with a single-use token bound
+        to the old nonce, build, account, endpoint, epoch and the inventory digest (45 min).
+        The next start re-proves the same digest before RUNNING; RUNNING is not admission.
+        Entry freezes, pauses and the reservation are untouched. Reads only at IBKR."""
+        import hashlib as _h
+        import secrets as _s
+
+        who, why_txt = wil.operator_safe(by, 80).strip(), wil.operator_safe(proof, 200).strip()
+        if not who or not why_txt:
+            raise BrokerError("guard", "clear-all-writes-hold needs --by and --proof")
+        await self._started()
+        gen = self.session.require_read("clear_all_writes_hold")
+        ipath = wil.interlock_path(self.orders)
+        if ipath is None:
+            raise BrokerError("guard", "clear-all-writes-hold needs a persistent orders DB")
+
+        def refuse(why: str) -> BrokerError:
+            logger.warning("IBKR clear-all-writes-hold by %s refused: %s", who, why)
+            return BrokerError("guard", f"clear-all-writes-hold refused: {why}; nothing changed")
+
+        try:
+            want = wil.rearm_digest(readback)
+        except ValueError as e:
+            raise refuse(f"the readback is malformed ({_safe_reason(str(e))})") from None
+        rec, rwhy = wil.read_record(ipath)
+        if not (isinstance(rec, dict) and rec.get("state") == wil.HELD and wil.all_writes_held(rec)):
+            raise refuse("the write interlock is not a readable all-writes HELD record")
+        if wil.file_sha256(ipath) != str(interlock_sha256).strip().lower():
+            raise refuse("the write interlock is not the record the operator reviewed (sha256)")
+        if blocked := wil.rearm_blockers(rec):        # Security on b3ed837 (2): never dropped
+            raise refuse(f"the held record carries a hold this verb never clears ({', '.join(blocked)})")
+        if self._fence_post_probe() is not None:     # the DB-level probe hold is never cleared here
+            raise refuse("the orders DB shows the stage 1 probe used, rolled back or unreadable (post-probe hold)")
+        bind = self._rearm_binding()
+        if (r := self._rearm_parity(rec, phase=False)) is not None:        # Security on b3ed837 (3)
+            raise refuse(_safe_reason(r))
+        audit, awhy = wil.read_rearm_audit(ipath)
+        if awhy is not None:
+            raise refuse(awhy)
+        if any(r.get("state") not in wil.REARM_AUDIT_DONE for r in audit):
+            raise refuse("an earlier re-arm did not finish (its audit is open): writes stay held")
+        if (r := self._store_gap()) is not None:
+            raise refuse(r)
+        fsha, fwhy = wil.freeze_state(wil.freeze_path(self.orders))      # Risk on b3ed837 (3): at issue
+        if fwhy is not None or fsha is None:
+            raise refuse(fwhy or "the entry freezes are unknown")
+        coh = self.coherence()
+        inv, read, iwhy = await self.rearm_inventory()
+        if iwhy is not None or inv is None:
+            raise refuse(iwhy or "no inventory")
+        got = wil.rearm_digest(inv)
+        if got != want:                          # before any pin: the pin uses the agreed digest only
+            raise refuse("the broker inventory differs from the operator's readback")
+        if (r := await self._rearm_gaps(inv, read)) is not None:
+            raise refuse(r)
+        # no await from here: everything the reads could move is re-checked
+        if self._coh_moved(coh) or self.session.connection_generation != gen:
+            raise refuse("the connection or the broker inventory changed during the re-arm")
+        if (r := self._store_gap()) is not None:
+            raise refuse(r)
+        if wil.read_record(ipath)[0] != rec or wil.file_sha256(ipath) != str(interlock_sha256).strip().lower():
+            raise refuse("the write interlock changed during the re-arm")
+        if wil.read_rearm_audit(ipath) != (audit, None):
+            raise refuse("the re-arm audit changed during the re-arm")
+        if wil.freeze_state(wil.freeze_path(self.orders)) != (fsha, None):
+            raise refuse("the entry freezes or their audit changed during the re-arm")
+        now = datetime.now(timezone.utc)
+        token = {"token_id": _s.token_hex(8), "from_nonce": rec["nonce"], "binding": bind, "digest": got,
+                 "issued_at": now.isoformat(), "expires_at": (now + timedelta(seconds=wil.REARM_TTL_S)).isoformat(),
+                 "by": who, "proof": why_txt}
+        cleared = sorted(k for k in wil.REARM_CLEARS if k in rec)
+        entry = {"token_id": token["token_id"], "from_nonce": rec["nonce"], "digest": got, "by": who,
+                 "proof": why_txt, "at": now.isoformat(), "state": "rearming", "clears": cleared,
+                 "keeps": "entry freezes, pauses, the reservation; adds the durable rearm_admission freeze"}
+        apath = wil.rearm_audit_path(ipath)
+        wil._write(apath, [*audit, entry])                                        # audit first
+        # Security on b3ed837 (1): the admission hold is durable BEFORE the CAS: the entry-
+        # freeze file carries "rearm_admission" (a crash, reboot or restart keeps it); only
+        # the attended release removes it. The token binds the freezes as they are now.
+        fpath = wil.freeze_path(self.orders)
+        before: dict[str, str] | None = None
+        try:
+            assert fpath is not None
+            before = wil.read_freezes(fpath)
+            if "rearm_admission" not in before:
+                wil.write_freezes(fpath, {**before, "rearm_admission": REARM_ADMISSION_TEXT})
+            fsha2, fwhy2 = wil.freeze_state(fpath)
+            if fwhy2 is not None or fsha2 is None:
+                raise RuntimeError(fwhy2 or "the entry freezes are unknown")
+            token["freezes_sha256"] = fsha2
+            out = wil.issue_rearm(ipath, basis=rec, basis_sha256=str(interlock_sha256).strip().lower(), token=token)
+        except Exception as e:  # noqa: BLE001 - refused, audited; writes stay held
+            self._rearm_refused(apath, audit, entry, fpath, before, type(e).__name__)
+            logger.warning("IBKR clear-all-writes-hold by %s: the CAS failed (%s); held", who, type(e).__name__)
+            raise refuse(f"the interlock compare-and-clear failed ({type(e).__name__}); the audit says refused "
+                         "and writes stay held") from None
+        entry["state"] = "rearmed"
+        wil._write(apath, [*audit, entry])
+        logger.warning("IBKR clear-all-writes-hold by %s: re-armed; the next start re-proves before any write", who)
+        return {"state": out["state"], "expires_at": token["expires_at"], "digest": got,
+                "interlock_sha256": _h.sha256(json.dumps(out, sort_keys=True).encode("utf-8")).hexdigest(),
+                "admission": "held"}
+
+    @staticmethod
+    def _rearm_refused(apath: Path, audit: list[dict[str, Any]], entry: dict[str, Any], fpath: Path | None,
+                       before: dict[str, str] | None, cause: str) -> None:
+        """Security on b3ed837 (5): a failed compare-and-clear never leaves the audit open:
+        it says "refused". The admission freeze this attempt added is taken back only when
+        it was absent before and the file is exactly what this attempt wrote."""
+        try:
+            if fpath is not None and before is not None and "rearm_admission" not in before:
+                if wil.read_freezes(fpath) == {**before, "rearm_admission": REARM_ADMISSION_TEXT}:
+                    wil.write_freezes(fpath, before)
+        except Exception:  # noqa: BLE001 - the freeze stays (entries held); logged
+            logger.exception("IBKR clear-all-writes-hold: the admission freeze could not be taken back")
+        try:
+            wil._write(apath, [*audit, {**entry, "state": "refused", "cause": cause}])
+        except Exception:  # noqa: BLE001 - an open audit holds the next re-arm (fail closed)
+            logger.exception("IBKR clear-all-writes-hold: the refused audit could not be written")
+
+    async def _rearm_admit(self) -> None:
+        """The start's re-proof of a REARMED record (Risk 30 Dec): on this process's own
+        reconciled connection, the same canonical inventory digest, binding and epoch, the
+        token unexpired and unspent, every bracket PROTECTED and pinned. RUNNING by CAS (the
+        token spent), with new entries still blocked (RUNNING is not admission); anything
+        else HELD (all writes) and paged. Reads only at IBKR; never raises (a cancel does)."""
+        rec = self._rearm_pending
+        if rec is None:
+            return
+        path = wil.interlock_path(self.orders)
+        why: str | None = None
+        tok = rec.get("rearm") if isinstance(rec.get("rearm"), dict) else {}
+        try:
+            coh, gen = self.coherence(), self.session.connection_generation
+            exp = wil._parse_at(tok.get("expires_at"))
+            if exp is None or datetime.now(timezone.utc) >= exp:
+                why = "the re-arm token expired (45 min, not renewable)"
+            elif tok.get("binding") != self._rearm_binding():
+                why = "the re-arm was made for another build, account, endpoint or epoch"
+            elif tok.get("token_id") in (rec.get("rearm_spent") or []):
+                why = "the re-arm token is already spent"
+            elif (r := self._store_gap()) is not None:
+                why = r
+            elif (r := self._rearm_parity(rec, phase=True)) is not None:     # Security on b3ed837 (3)
+                why = r
+            elif self.__dict__.get("_fault_unsaved") or self._hold_unsaved or self._post_probe_hold is not None:
+                why = self._post_probe_hold or "a hold this process owes was not saved"
+            else:
+                # Security on b3ed837 (3): the durable re-proof mark before the first read
+                marked = self._owner_cas(path, rec["nonce"], wil.REARMED, expect=wil.REARMED,
+                                         rearm_proof_started=datetime.now(timezone.utc).isoformat())
+                self._rearm_pending = rec = marked
+                inv, read, why = await self.rearm_inventory()
+                if why is None and inv is not None:
+                    why = await self._rearm_gaps(inv, read)
+                    if why is None and wil.rearm_digest(inv) != tok.get("digest"):
+                        why = "the broker inventory changed since the re-arm"
+                if why is None and (self._coh_moved(coh) or self.session.connection_generation != gen):
+                    why = "the connection or the broker inventory changed during the re-proof"
+                if why is None:
+                    why = self._store_gap()
+                if why is None:
+                    a, awhy = wil.read_rearm_audit(path)
+                    if awhy is not None or any(r.get("state") not in wil.REARM_AUDIT_DONE for r in a):
+                        why = awhy or "the re-arm audit is open"
+                if why is None:                  # Risk on b3ed837 (3): the freezes, at consumption
+                    fs = wil.freeze_state(wil.freeze_path(self.orders))
+                    if fs[1] is not None or fs[0] != tok.get("freezes_sha256"):
+                        why = fs[1] or "the entry freezes changed since the re-arm"
+                if why is None and "rearm_admission" not in wil.read_freezes(wil.freeze_path(self.orders)):
+                    why = "the durable rearm_admission freeze is missing"      # Security on b3ed837 (1)
+                if why is None:                  # the same checks as a normal start, now
+                    why = self._rearm_parity(rec, phase=True)
+                if why is None and datetime.now(timezone.utc) >= exp:
+                    # Risk on c30a336 (R6): the window bounds the re-proof's completion from
+                    # issue (checked again inside the RUNNING CAS), not the process start
+                    why = "the re-arm token expired before the re-proof completed (45 min from issue)"
+        except asyncio.CancelledError:
+            self._rearm_pending = None
+            self._rearm_fail(path, rec, "the re-arm re-proof was cancelled")
+            raise
+        except Exception as e:  # noqa: BLE001 - unproven = held
+            why = f"the re-arm re-proof failed ({type(e).__name__})"
+        if self._rearm_pending is not rec or self._after_close("the client closed during the re-arm re-proof"):
+            self._rearm_pending = None
+            return
+        self._rearm_pending = None
+        if why is not None:
+            self._rearm_fail(path, rec, why)
+            return
+        try:
+            cur = self._owner_cas(path, rec["nonce"], wil.RUNNING, expect=wil.REARMED, rearm_proof=tok["token_id"],
+                                  rearm_origin=tok["token_id"])
+        except Exception as e:  # noqa: BLE001 - changed / expired in the CAS / unwritable: held
+            # R6: an expiry inside the CAS is a failed re-proof (HELD, token spent); a lost CAS
+            # leaves the HELD write to fail as well, which is the unsaved hold
+            self._rearm_fail(path, rec, f"the re-arm RUNNING record could not be written ({type(e).__name__})")
+            return
+        self._interlock_nonce = cur["nonce"]
+        self._interlock_armed = True
+        self._interlock_hold = None
+        self._armed_gen = self.session.connection_generation
+        self._armed_from = wil.REARMED
+        self._epoch_armed = self._arm_gen_bound = True
+        self._rearm_digest, self._rearm_token = tok.get("digest"), tok["token_id"]   # what the release re-proves
+        self._rearm_issued_at = tok.get("issued_at")       # R2 (d): the original reservation predates it
+        # Risk on 59d1076 (R8): the re-proof's own connection, bound once and never rewritten
+        # (a reconciled reconnect rewrites _armed_gen, never this)
+        self._rearm_conn0 = (self.session.connection_generation, self.session.transport_seq)
+        self._rearm_refusals = 0           # R12 hook: refused write attempts of this re-armed run
+        self._rearm_entry_block()
+        logger.warning("IBKR write interlock: the reviewed re-arm re-proved by this process; writes armed, "
+                       "new entries held")
+        self._publish_gate("armed")
+        self._publish_gate_after_arm()
+
+    def _rearm_fail(self, path: Any, rec: dict[str, Any], why: str) -> None:
+        why = _page_safe(why, default="the re-arm re-proof failed")
+        try:
+            self._owner_cas(path, rec["nonce"], wil.HELD, expect=wil.REARMED, why=f"re-arm re-proof: {why}"[:300])
+        except Exception as e:  # noqa: BLE001 - still held in-process
+            self._hold_unsaved = True
+            why = f"{why}; the HELD record could not be written ({type(e).__name__})"
+        self._interlock_armed = False
+        self._interlock_hold = why
+        self._page_interlock(why)
+
+    def _rearm_entry_block(self) -> None:
+        """RUNNING after a re-arm is not admission (Risk 30 Dec): new entries stay blocked
+        until the audited first-entry checkpoint and a separately authorised attended release
+        (rearm_release / release_rearm_admission). Risk on c30a336 (R3) / lead on 706a020 (R12):
+        this run sends no broker write at all, ever (exits, stops and cancels included;
+        _rearm_wire_veto); the broker-resident native stop is left untouched."""
+        self.session.block_entries(
+            "rearm_admission", "re-armed after an all-writes hold: new entries wait for the first-entry "
+            "checkpoint and an attended release",
+            "IBKR writes re-armed (entries held)",
+            "The reviewed re-arm re-proved the account. This re-armed run sends no bot broker write "
+            "(exits, stops and cancels included), before or after the first-entry checkpoint and the "
+            "attended release; the native stop stays at the broker. Writes wait for a later ordinary run.")
+
+    async def release_rearm_admission(self, req: dict[str, Any], *, deadline: datetime) -> dict[str, Any]:
+        """Risk on b3ed837 (5): the attended release of "rearm_admission" ONLY, for one
+        request (rearm_release, already claimed single-use). Refuses (BrokerError guard)
+        unless: the block is set by THIS process's re-proof; the durable RUNNING record is
+        exactly the one the request bound (nonce, epoch, owner process, re-arm token) and
+        this process's own; the first-entry checkpoint is discharged; a fresh whole-account
+        inventory equals the re-armed digest (unmodified) with every position a pinned
+        PROTECTED bracket; a fresh proven account view issues an entry permit; a fresh
+        Stage 2 snapshot has no gap, no loss latch and (live) the PDT gate admits; and
+        nothing moved during the reads. No await between the final re-check and the unblock.
+        Reads only at IBKR; every other block, freeze, pause and hold is untouched."""
+        from stock_agent.ibkr import stage2_risk
+
+        def refuse(why: str) -> BrokerError:
+            return BrokerError("guard", f"re-arm release refused: {why}; rearm_admission stays")
+
+        ipath = wil.interlock_path(self.orders)
+        auth = str(req.get("owner_authorization") or "").strip()
+        if not auth:
+            raise refuse("no explicit owner authorization")
+        if ipath is None or "rearm_admission" not in self.session.entry_blocks:
+            raise refuse("there is no rearm_admission block to release")
+        if not getattr(self, "_rearm_digest", None) or getattr(self, "_rearm_token", None) != req.get("rearm_origin"):
+            raise refuse("this process did not re-prove the re-arm the request names")
+
+        def bound() -> str | None:
+            rec, why = wil.read_record(ipath)
+            if not isinstance(rec, dict) or rec.get("state") != wil.RUNNING:
+                return f"the write interlock is not RUNNING ({why or 'another state'})"
+            if (rec.get("nonce") != req.get("interlock_nonce") or rec.get("nonce") != self._interlock_nonce
+                    or rec.get("epoch_id") != req.get("epoch_id")
+                    or rec.get("epoch_id") != self.orders.get_state(wil.EPOCH_KEY)
+                    or rec.get("rearm_origin") != req.get("rearm_origin")):
+                return "the request is bound to another RUNNING record, epoch or re-arm"
+            own = wil.owner_id()
+            if own is None or rec.get("owner") != own or req.get("owner") != own:
+                return "the request is bound to another process"
+            if not self._interlock_armed or self._interlock_hold is not None:
+                return "writes are not armed in this process"
+            return None
+
+        from stock_agent.ibkr import rearm_release
+
+        def scoped() -> str | None:          # Risk on c30a336 (R2 a): the recorded session and scope
+            first = self.orders.s2_first()
+            return rearm_release.session_scope_gap(req, self.now(), rearm_origin=getattr(self, "_rearm_token", None),
+                                                   first_ref=(first or {}).get("ref"))
+
+        def armed_gen() -> str | None:       # R2 (b): the re-arm's own armed generation, throughout
+            if (not self._arm_gen_bound or self.session.connection_generation != self._armed_gen
+                    or self._armed_from != wil.REARMED):
+                return "the connection is not the one the re-arm re-proof armed (a fresh re-arm is needed)"
+            return self._rearm_conn_gap()          # R8: the immutable original binding
+
+        if (r := bound()) is not None or (r := scoped()) is not None or (r := armed_gen()) is not None:
+            raise refuse(r)
+        if (r := stage2_risk.first_entry_block(self)) is not None or self.orders.s2_first() is None:
+            raise refuse(r or "the first-entry checkpoint was never discharged")
+        await self._started()
+        gen = self.session.require_read("release_rearm_admission")
+        if gen != self._armed_gen:
+            raise refuse("the connection is not the one the re-arm re-proof armed (a fresh re-arm is needed)")
+        coh = self.coherence()
+        inv, read, iwhy = await self.rearm_inventory()
+        if iwhy is not None or inv is None:
+            raise refuse(iwhy or "no inventory")
+        if wil.rearm_digest(inv) != self._rearm_digest:
+            raise refuse("the whole-account inventory changed since the re-arm")
+        if (r := await self._rearm_gaps(inv, read)) is not None:
+            raise refuse(r)
+        if (r := self._rearm_first_gap(inv)) is not None:      # R2 (d)
+            raise refuse(r)
+        await self.get_account()
+        if self.session.permit is None:
+            raise refuse("the fresh account view issued no entry permit (Multi or stream proof)")
+        snap = await stage2_risk.snapshot(self)
+        if snap.gaps:
+            raise refuse("the Stage 2 snapshot has gaps: " + "; ".join(snap.gaps)[:200])
+        if (r := stage2_risk.loss_latch_reason(self)) is not None:
+            raise refuse(r)
+        from stock_agent.ibkr import pdt_gate
+
+        def session_proof() -> str | None:   # R2 (c): the exact PDT / session proof
+            if not snap.live:
+                return None
+            if snap.ny_day is None or (r := pdt_gate.check(self.orders._db, snap.ny_day, snap.pdt)) is not None:
+                return r or "the PDT day is unknown"
+            if stage2_risk._ny_day_now(self) != snap.ny_day:
+                return "the New York session day changed since the Stage 2 snapshot"
+            return None
+        if (r := session_proof()) is not None:
+            raise refuse(r)
+        # ---- no await from here to the unblock
+        if self.now() >= deadline:
+            raise refuse("the request expired during the reads")
+        if self._coh_moved(coh) or self.session.connection_generation != gen:
+            raise refuse("the connection or the broker inventory changed during the reads")
+        if (r := bound()) is not None or (r := stage2_risk.loss_latch_reason(self)) is not None:
+            raise refuse(r)
+        if (r := stage2_risk.first_entry_block(self)) is not None:
+            raise refuse(r)
+        # Risk on c30a336 (R2 b, c, a, d): at commit, after the awaited snapshot: the armed
+        # generation, the live permit (expiry included), the PDT / session proof, the
+        # authorized session and scope, the original reservation and its settlement
+        if (r := armed_gen()) is not None or (r := scoped()) is not None:
+            raise refuse(r)
+        if (r := self.session.account_proof_reason()) is not None:
+            raise refuse(f"the entry permit is no longer valid ({r})")
+        if (r := session_proof()) is not None or (r := self._rearm_first_gap(inv)) is not None:
+            raise refuse(r)
+        # Security on b3ed837 (1): the durable hold goes first (the one place it is removed),
+        # every other durable freeze kept exactly; then this process's in-memory block
+        fpath = wil.freeze_path(self.orders)
+        try:
+            frozen = wil.read_freezes(fpath) if fpath is not None else None
+        except Exception as e:  # noqa: BLE001 - unreadable: refused
+            raise refuse(f"the entry freezes are unreadable ({type(e).__name__})") from None
+        if frozen is None or "rearm_admission" not in frozen:
+            raise refuse("the durable rearm_admission freeze is missing")
+        frozen.pop("rearm_admission")
+        try:
+            wil.write_freezes(fpath, frozen)
+        except Exception as e:  # noqa: BLE001 - not written: the hold stays
+            raise refuse(f"the entry freezes could not be written ({type(e).__name__})") from None
+        self.session.unblock_entries("rearm_admission")
+        self._rearm_released = True          # R12: the wire stays closed (no grant opens it)
+        logger.warning("IBKR re-arm release: rearm_admission released by %s (owner authorization recorded)",
+                       wil.operator_safe(req.get("by"), 80))
+        return {"released": "rearm_admission"}
+
+    def _fill_reconciled(self, g: dict[str, Any]) -> str | None:
+        """Why the group's parent fill is not durably reconciled (None: it is): the received
+        Filled record exactly matching the group, account and parent, and journalled
+        executions of that permId each attributed to the parent (api order id, client id,
+        orderRef, conId, symbol, a buy, not a liquidation), no correction, summing exactly to
+        the group quantity. Durable evidence only: the parent may have aged out of the
+        broker's completed orders (Risk on 259f76c (3))."""
+        rec = g.get("parent_fill")
+        cid = int(self.settings.client_id)
+        if not isinstance(rec, dict) or rec.get("malformed") or not rec.get("perm"):
+            return "the parent's durable received-fill record is missing"
+        try:
+            perm = int(rec["perm"])
+            if (rec["order_id"] != g["parent_id"] or rec["client_id"] != cid or Decimal(rec["qty"]) != g["qty"]
+                    or rec["con_id"] != g["con_id"] or rec["side"] != "BUY" or g["parent_perm"] not in (0, perm)
+                    or not self.account or rec["account_fp"] != fingerprint(self.account)):
+                return "the parent's durable fill record does not match the group, parent or account"
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return "the parent's durable fill record is malformed"
+        rows_of = getattr(self.fills, "exec_rows", None)
+        try:
+            ex = list(rows_of(perm)) if rows_of is not None else []
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the execution journal is not readable ({type(e).__name__})"
+        keys = [r.get("correction_key") for r in ex]
+        if not ex or len(set(keys)) != len(keys):
+            return "the parent's executions are missing or carry a correction"
+        try:
+            if any(int(r["api_order_id"]) != g["parent_id"] or int(r["client_id"]) != cid
+                   or r["order_ref"] != g["ref"] or int(r["con_id"]) != g["con_id"] or r["side"] != "buy"
+                   or r["symbol"] != g["symbol"] or int(r.get("liquidation") or 0) != 0
+                   or not Decimal(str(r["shares"])) > 0 for r in ex):
+                return "an execution of the parent's permId is not attributed to the parent"
+            if sum(Decimal(str(r["shares"])) for r in ex) != g["qty"]:
+                return "the parent's executions do not sum to the group quantity"
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return "the parent's executions are malformed"
+        return None
+
+    def _detached_proof(self, g: dict[str, Any], wire: Any, execs: Any = None, legacy: Any = None) -> str | None:
+        """Lead and Risk (31 Dec 2026): why a stop whose parent link reads 0 is not durably
+        proven to protect the filled position (None: it is); bracket.protection's
+        ``detached_proof``, one helper for every gating reader (_group_protection, the
+        reconcile gate). The SDK coerces an empty wire parent field to int 0, so the zero
+        is never load-bearing: each of these is required on its own, and removing any one
+        reads UNKNOWN. (1) The stop's permId as the orders DB holds it (this group's stop
+        ref, order id and client, no other row with the permId) is the one the read shows
+        (bracket checks the read side). (2) It was durable before this process started:
+        a perm this process wrote (the submit acknowledgement or a later read) is
+        refused. (3) The durable received parent fill and its reconciled journal cohort
+        (_fill_reconciled). (4) Whole-account coverage: this read's raw open-order rows of
+        one connection, no open-order timeout on the socket, and this connection's
+        completed executions request holding all of the cohort, or none of it with every
+        row received before the last Gateway midnight (_cohort_gap). (5) The parent absent
+        from the read or fully, terminally Filled (bracket.protection)."""
+        sref = g["ref"] + bracket.STOP_SUFFIX
+        perm, cid = g.get("stop_perm"), int(self.settings.client_id)
+        if type(perm) is not int or perm <= 0:
+            return "the stop's permanent id is not durably recorded"
+        try:
+            rec, owners = self.orders.lookup(sref), list(self.orders.refs_with_perm(perm))   # Risk R3
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the durable stop record is not readable ({type(e).__name__})"
+        pf = g.get("parent_fill") if isinstance(g.get("parent_fill"), dict) else {}
+        if (rec is None or rec.perm_id != perm or rec.client_id != cid or rec.order_id != g["stop_id"]
+                or not g["stop_id"] or g["stop_id"] == g["parent_id"] or perm == pf.get("perm")
+                or owners != [sref]):
+            return "the durable stop record does not match the group's stop"
+        if g.get("stop_transmit") is not True:
+            return "the stop's transmit is not proved by the send record"
+        if sref in self._perm_written:
+            return f"the stop's permanent id was recorded by this process ({self._perm_written[sref]}), not before it"
+        aged, r = self._anchor_gap(g, legacy)          # Risk Q3: committed provenance (or D's evidence)
+        if r is not None:
+            return r
+        if (r := self._fill_reconciled(g)) is not None:
+            return r
+        if (r := self.orders.fence_rollback() or self._witness_gap()) is not None:
+            return f"the Stage 2 rollback witness is not intact ({_safe_reason(r)})"
+        if wire is None:
+            return "the read has no raw open-order rows of one connection (no whole-account coverage)"
+        if (r := self._open_tainted()) is not None:
+            return r
+        return self._cohort_gap(g, execs, aged=aged)
+
+    def _cohort_gap(self, g: dict[str, Any], proof: Any = None, *, aged: Any = None) -> str | None:
+        """Why the parent's journalled executions are not accounted for by a fresh executions
+        proof (None: they are). ``proof`` is the caller's own result (the read's _exec_proof,
+        or for resync's own reconciliation its own), never another's; it must be usable now (_exec_proof_gap: this generation, no live execution since, at
+        most 60 s old). Its raw request rows (before the SDK's dedup) are read, not the SDK
+        list. Risk Q5 on d57e38f: no execution of the pinned account is dropped: each one
+        must be exactly a journalled execution of this parent (any other contract, ref or
+        perm reads UNKNOWN); a row with no account refuses; another account's row is
+        excluded only when it shares no permId or execId with this parent or its stop.
+        Risk Q4: each journalled cohort row has exactly one fee, finite, USD, not unset,
+        and no correction. Then all of them fresh and exactly the journal, or none of them
+        with every row received before the last midnight in the Gateway beat timezone at or
+        before the instant that request completed. IB Gateway serves executions since
+        midnight only: https://interactivebrokers.github.io/tws-api/executions_commissions.html
+        No partial credit; a missing request, account or clock is never read as none."""
+        perm = int(g["parent_fill"]["perm"])
+        got = proof                  # Risk S1 on 25c56c4: the caller's own result, never a fallback
+        if (r := self._exec_proof_gap(got)) is not None:
+            return r
+        acct = str(self.account or "")
+        if not acct:
+            return "the pinned account is unknown (no execution can be scoped)"
+        try:
+            ex = list(self.fills.exec_rows(perm))
+            jids = {str(r["exec_id"]) for r in ex}
+            mine = {perm, int(g.get("stop_perm") or 0)} - {0}
+            fresh: list[dict[str, Any]] = []          # Risk R1: a list, never keyed (no silent overwrite)
+            for e in got["rows"]:
+                if not e["account"]:
+                    return "an execution carries no account (unscoped)"
+                if e["account"] != acct:
+                    if e["perm"] in mine or e["exec_id"] in jids:
+                        return "another account's execution collides with this bracket's ids"
+                    continue
+                if e["perm"] != perm or e["liquidation"]:   # its contract, ref and ids: _fresh_exec_gap / ident
+                    return "an execution in the account is not this parent's (no execution is dropped)"
+                fresh.append({**e, "ident": (e["client_id"], e["order_id"], e["ref"])})
+            journal = {str(r["exec_id"]): (int(r["perm_id"]), int(r["con_id"]), Decimal(str(r["shares"]))) for r in ex}
+            ident = {str(r["exec_id"]): (int(r["client_id"] or 0), int(r["api_order_id"] or 0), str(r["order_ref"] or ""))
+                     for r in ex}
+            price = {str(r["exec_id"]): float(r["price"]) for r in ex}
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the executions are not readable ({type(e).__name__})"
+        jid = set(journal)
+        if not ex:
+            return "the parent has no journalled executions"
+        if (r := self._exec_conflict_gap(jid | {str(e["exec_id"]) for e in fresh}, mine)) is not None:
+            return r
+        if len(jid) != len(ex):
+            return "the parent's journalled executions are duplicated"
+        if (r := self._cohort_fee_gap(ex)) is not None:
+            return r
+        try:
+            if (r := self._fresh_exec_gap(fresh, journal, {perm: jid})) is not None:
+                return r
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return "a fresh execution is malformed"
+        for e in fresh:          # where the journal row carries them: client id, api order id, orderRef
+            if any(j and j != v for j, v in zip(ident[e["exec_id"]], e["ident"], strict=True)):
+                return "a fresh execution's client id, order id or orderRef differs from its journalled row"
+            try:
+                if float(e["price"]) != price[e["exec_id"]]:
+                    return "a fresh execution's price differs from its journalled row"
+            except (TypeError, ValueError):
+                return "a fresh execution is malformed"
+        if fresh:                # _fresh_exec_gap: all of this parent's journalled executions
+            return None
+        # Risk on d57e38f: an aged-out cohort only with the reviewed clear's completed proof
+        # (or, during that clear, its evidence): exactly these executions with these fees
+        if aged is None:
+            return "an aged-out cohort needs the reviewed freeze clear's completed evidence"
+        try:
+            mine = {str(r["exec_id"]): (float(r["commission"]), str(r["commission_currency"])) for r in ex}
+            proved = {str(k): (float(v[0]), str(v[1])) for k, v in dict(aged).items()}
+        except (TypeError, ValueError, KeyError, IndexError):
+            return "the reviewed freeze clear's cohort is unreadable"
+        if mine != proved:
+            return "the parent's executions or fees differ from the reviewed freeze clear's cohort"
+        done, tz = self._execs_done_at(got["mono"]), _proof_zone(self.settings)
+        if done is None or tz is None:
+            return "the clock to judge the executions' age is not proven"
+        day = done.astimezone(tz).date()
+        midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
+        try:
+            at = [datetime.fromisoformat(str(r["received_at"])) for r in ex]
+            at.append(datetime.fromisoformat(str(g["parent_fill"]["at"])))
+        except (KeyError, TypeError, ValueError):
+            return "a journalled execution's or the fill record's receipt time is malformed"
+        if any(t.utcoffset() is None or t >= midnight for t in at):
+            return "the parent's executions are absent from this connection's read but not older than the last midnight"
+        return None
+
+    def _anchor_identity(self, g: dict[str, Any]) -> dict[str, Any]:
+        """The exact identity a stop's provenance anchor binds (Risk Q3 on d57e38f)."""
+        pf = g.get("parent_fill") if isinstance(g.get("parent_fill"), dict) else {}
+        return {"stop_ref": g["ref"] + bracket.STOP_SUFFIX, "stop_perm": int(g.get("stop_perm") or 0),
+                "stop_order_id": int(g["stop_id"]), "client_id": int(self.settings.client_id),
+                "con_id": int(g["con_id"]), "account_fp": fingerprint(str(self.account or "")),
+                "parent_order_id": int(g["parent_id"]),
+                "parent_perm": int(g.get("parent_perm") or pf.get("perm") or 0)}
+
+    def _anchor_json(self, g: dict[str, Any], mode: str, **extra: Any) -> str:
+        """The exact stored bytes of a provenance anchor (Risk S4 on 25c56c4: D's expected new anchor)."""
+        return json.dumps({**self._anchor_identity(g), "mode": mode, **extra}, sort_keys=True, separators=(",", ":"))
+
+    def _put_anchor(self, g: dict[str, Any], mode: str, **extra: Any) -> str | None:
+        """Risk Q3 on d57e38f: write the stop's insert-only provenance anchor and read it
+        back (None: the stored anchor is exactly this one, by identity, mode and extras;
+        an earlier equal anchor counts). Any conflict or unreadable result: the reason."""
+        ident = self._anchor_identity(g)
+        if not (ident["stop_perm"] > 0 and ident["parent_perm"] > 0 and str(self.account or "")):
+            return "the stop's provenance identity is incomplete"
+        val = {**ident, "mode": mode, **extra}
+        try:
+            back = self.orders.put_state_once(PERM_PROV_KEY + ident["stop_ref"], self._anchor_json(g, mode, **extra),
+                                              at=datetime.now(timezone.utc))
+            got = json.loads(back) if back is not None else None
+        except Exception as e:  # noqa: BLE001 - unsaved = no provenance
+            return f"the stop's provenance anchor could not be saved ({type(e).__name__})"
+        if not isinstance(got, dict) or {k: v for k, v in got.items() if k != "gen"} != {
+                k: v for k, v in val.items() if k != "gen"}:
+            return "the stop's provenance anchor conflicts with the one on record"
+        return None
+
+    def _anchor_gap(self, g: dict[str, Any], legacy: Any = None) -> tuple[Any, str | None]:
+        """Risk Q3 on d57e38f: (the reviewed aged-out cohort or None, why not) for a detached
+        stop's provenance. A committed anchor must match the exact identity: "linked"
+        (written on a linked read) carries no cohort; "legacy" (written by the reviewed
+        freeze clear) counts only with that clear's completed audit record carrying the
+        same evidence sha256 and cohort. With no anchor, only D's parsed evidence
+        (``legacy``: (fields, sha256)), checked field by field against the durable rows,
+        evaluates provisionally. An operator permId alone is never provenance."""
+        ident = self._anchor_identity(g)
+        try:
+            raw = self.orders.get_state(PERM_PROV_KEY + ident["stop_ref"])
+            got = None if raw is None else json.loads(raw)
+        except Exception as e:  # noqa: BLE001
+            return None, f"the stop's provenance anchor is unreadable ({type(e).__name__})"
+        if got is None:
+            if legacy is None:
+                return None, ("the stop's permanent id has no provenance anchor (a legacy stop needs the reviewed "
+                              "freeze clear's evidence)")
+            ev, _sha = legacy
+            if (r := self._evidence_gap(g, ev)) is not None:
+                return None, r
+            return {e["exec_id"]: [e["commission"], e["currency"]] for e in ev["cohort"]}, None
+        if not isinstance(got, dict) or any(got.get(k) != v for k, v in ident.items()):
+            return None, "the stop's provenance anchor does not match the stop's durable identity"
+        mode = got.get("mode")
+        if mode not in ("linked", "legacy") or (mode == "legacy" and not isinstance(got.get("cohort"), dict)):
+            return None, "the stop's provenance anchor is malformed"
+        if mode == "legacy" and legacy is not None and legacy[1] != got.get("evidence_sha256"):
+            return None, "the evidence differs from the reviewed freeze clear's on record"
+        # the aged-out cohort: a completed reviewed clear of this ref carrying its evidence
+        # sha256 and cohort (for a legacy anchor: the anchor's own), else D's evidence now
+        fpath = wil.freeze_path(self.orders)
+        audit, awhy = ([], "no freeze audit") if fpath is None else wil.read_freeze_audit(fpath)
+        done = [r for r in (audit or []) if r.get("state") == "cleared" and r.get("ref") == g["ref"]
+                and isinstance(r.get("evidence_sha256"), str) and isinstance(r.get("cohort"), dict)
+                and (mode == "linked" or (r["evidence_sha256"] == got.get("evidence_sha256")
+                                          and r["cohort"] == got["cohort"]))]
+        if mode == "legacy" and (awhy is not None or not done):
+            return None, "the stop's legacy provenance has no completed reviewed freeze clear on record"
+        if done and awhy is None:
+            return done[-1]["cohort"], None
+        if legacy is not None:
+            if (r := self._evidence_gap(g, legacy[0])) is not None:
+                return None, r
+            return {e["exec_id"]: [e["commission"], e["currency"]] for e in legacy[0]["cohort"]}, None
+        # lead LR1 / Risk Q4: a linked anchor proves provenance only; an aged-out cohort on it
+        # needs a completed reviewed clear's cohort (a populated fee column never qualifies)
+        return None, None
+
+    def _evidence_gap(self, g: dict[str, Any], ev: Any, *, offline: bool = False) -> str | None:
+        """Risk on d57e38f: each D evidence field against the durable rows (None: all
+        equal): the stop ref, account fingerprint, contract, client, parent order id and
+        permId, stop order id and permId, the prior linked capture's parent link (nonzero,
+        the durable parent order id), and every journalled execution of the parent with its
+        fee amount and currency (exactly the cohort). The freeze hash is D's own compare."""
+        if not isinstance(ev, dict):
+            return "the evidence is missing"
+        ident = self._anchor_identity(g)
+        if any(ev.get(k) != v for k, v in ident.items() if not (offline and k == "account_fp")):
+            return "the evidence does not match the stop's durable identity"   # offline: no account yet
+        if ev.get("prior_linked_parent_id") != ident["parent_order_id"]:
+            return "the evidence's prior linked parent is not the durable parent order"
+        try:
+            rec = self.orders.lookup(ident["stop_ref"])
+            ex = list(self.fills.exec_rows(ident["parent_perm"]))
+            mine = {str(r["exec_id"]): (float(r["commission"]), str(r["commission_currency"])) for r in ex}
+        except Exception as e:  # noqa: BLE001
+            return f"the durable rows for the evidence are unreadable ({type(e).__name__})"
+        if rec is None or rec.perm_id != ident["stop_perm"] or rec.order_id != ident["stop_order_id"]:
+            return "the evidence does not match the durable stop record"
+        if len(mine) != len(ex) or mine != {r["exec_id"]: (float(r["commission"]), r["currency"])
+                                            for r in ev["cohort"]}:
+            return "the evidence cohort is not exactly the parent's journalled executions and fees"
+        return None
+
+    def _cohort_fee_gap(self, ex: list[dict[str, Any]]) -> str | None:
+        """Risk Q4 on d57e38f (presence and shape only): each journalled execution of the
+        cohort has its one commission, finite, USD and not the unset sentinel; no row is a
+        correction of another and no fee report is pending in this process. An unreturned
+        report is never zero. (Pre-existence is the D evidence's, not the journal's.)"""
+        from stock_agent.ibkr.fills import UNSET_DOUBLE, correction_key
+
+        if len({correction_key(str(r["exec_id"])) for r in ex}) != len(ex):
+            return "a journalled execution of the parent carries a correction"
+        pend = getattr(getattr(self, "holds", None), "execs", None) or {}
+        for r in ex:
+            fee, cur = r.get("commission"), r.get("commission_currency")
+            try:
+                bad = fee is None or not math.isfinite(float(fee)) or float(fee) >= UNSET_DOUBLE
+            except (TypeError, ValueError):
+                bad = True
+            if bad or cur != "USD":
+                return "a journalled execution's fee is missing, unset, not finite or not USD"
+            base = correction_key(str(r["exec_id"]))
+            held = pend.get(base)
+            if held is not None and getattr(held, "commission", 0) is None:
+                return "a journalled execution's fee report is pending"
+            if any(str(k).startswith(f"{base}#fix") for k in list(pend)):
+                return "a journalled execution's fee was corrected"
+        return None
+
+    def _execs_done_at(self, mono: Any) -> datetime | None:
+        """Lead L2: the proven beat clock instant of a monotonic time on this generation (the
+        clock proof comes after the executions request in the resync, on the same transport
+        and generation): the proven clock now less the monotonic time elapsed since. None
+        when the clock is not proven or the time is not a past monotonic reading."""
+        now = self._beat_clock()
+        try:
+            back = float(self.session._mono()) - float(mono)
+        except (TypeError, ValueError):
+            return None
+        return None if now is None or back < 0 else now - timedelta(seconds=back)
+
     def _interlock_fault(self, why: str) -> None:
         why = _page_safe(why, default="the write interlock faulted")  # security S3 / S-B3-1a: no ids / paths / amounts
         self._interlock_hold = self._interlock_hold or why
@@ -1746,6 +3290,8 @@ class IbkrClient:
         self._cancel_pacing_waiters()  # Risk R1: no pacing waiter acquires once close began
         if self._clock_close_task is not None:
             self._clock_close_task.cancel()   # no clock-fault close after shutdown began
+        if self._taint_close_task is not None:
+            self._taint_close_task.cancel()   # nor a taint close
         # risk R5: close begins: no background retry may write or upgrade from here on.
         # Cancelling the task does not stop a worker thread already inside an attempt, so
         # close joins it through the retry gate (its final checks see _closing first).
@@ -2023,6 +3569,18 @@ class IbkrClient:
             # failed first evidence (the sticky _hold_unsaved) is never upgraded by a later read
             ok = not self._hold_unsaved and isinstance(wrote, dict) and self._own_hold_rec == wrote
             return (SHUTDOWN_HELD, None) if ok else (SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_WRITE)
+        if self._rearm_seen is not None and path is not None and not self._interlock_armed:
+            # Security on b3ed837 (3): the bot closed before its re-arm reached RUNNING: the
+            # token it loaded is spent now (HELD, all writes: wil._cas_fields), never left usable
+            self._rearm_pending = None
+            try:
+                cur = wil.read_record(path)[0]
+            except Exception:  # noqa: BLE001 - unreadable: never touched
+                cur = None
+            if isinstance(cur, dict) and cur.get("state") == wil.REARMED \
+                    and (cur.get("rearm") or {}).get("token_id") == self._rearm_seen:
+                return self._retire_held(path, cur, "the bot closed before its re-arm re-proof finished: the "
+                                         "token is spent; re-arm again")
         pending, self._bootstrap_pending = self._bootstrap_pending, None   # never completes now
         owed = self._probe_sent or (self.__dict__.get("_armed_once", False) and self._interlock_hold is not None)
         if owed or self._interlock_armed:
@@ -2036,6 +3594,15 @@ class IbkrClient:
                 or (self._own_hold_rec is not None and cur == self._own_hold_rec))
             if not own:
                 return SHUTDOWN_HELD_WRITE_FAILED, _CAUSE_NO_EVIDENCE
+            if not owed and cur.get("rearm_origin"):
+                # Security on b3ed837 (2): a re-armed run never retires to CLEAN (a CLEAN
+                # start with positions would fail into a plain HELD): the all-writes hold the
+                # re-arm cleared for this one run is restored (the next run re-arms again)
+                self._interlock_hold = "the client is closing"
+                out = self._retire_held(path, cur, "a re-armed run closed: the all-writes hold is back; re-arm "
+                                        "again (clear-all-writes-hold) for the next run", **_rearm_restore(cur))
+                self._interlock_armed = False
+                return out
             if not owed:
                 self._interlock_hold = "the client is closing"
                 try:
@@ -2074,6 +3641,8 @@ class IbkrClient:
                 and cur.get("state") in (wil.HELD, wil.FAULT)
             if cur.get("state") == wil.FAULT or (cached and not self._probe_sent):
                 why = str(cur.get("why") or "") or why
+            if cur.get("rearm_origin"):         # Security on b3ed837 (2): as above, all writes
+                extra.update(_rearm_restore(cur))
             out = self._retire_held(path, cur, why, keep_state=True, keep_prior=cached, **extra)
             self._interlock_armed = False
             return out
@@ -2155,6 +3724,8 @@ class IbkrClient:
                    execs: list[Any] | None, positions: list[Any] | None) -> bool:
         """Evaluate this generation's fresh reads against the store. Never sends anything."""
         snap = Snapshot(gen, str(self.account or ""), opens, completed, execs, positions)
+        gen_execs = self._gen_execs          # Risk S1 on 25c56c4: resync's own result, for its own reconcile only
+
         def protection(row: Any, *a: Any, **k: Any) -> Any:
             # the same call as the equity engineer's _group_protection (open_intent included),
             # so the gate and the entry path cannot disagree; a bad row is UNKNOWN
@@ -2167,12 +3738,13 @@ class IbkrClient:
                 proof = f"the parent's provenance could not be checked ({type(e).__name__})"
             # Risk stop-ship (c): the reconnect read proves a working stop the same way
             # (its fresh open rows, their raw wire copies, this connection's raw statuses)
+            wire = getattr(opens, "wire", None) if getattr(opens, "gen", None) == gen else None
             return bracket.protection(bracket.BracketGroup.from_row(row), *a, **k,
                                       open_intent=self._bracket_open_intent(row),
                                       account=str(self.account or ""), client_id=int(self.settings.client_id),
                                       parent_proof=proof, fresh_open=list(opens or ()),
-                                      wire=getattr(opens, "wire", None) if getattr(opens, "gen", None) == gen else None,
-                                      status_rx=self._status_rx_now())
+                                      wire=wire, status_rx=self._status_rx_now(),
+                                      detached_proof=self._detached_gate(row, a[0], wire, execs=gen_execs))
         try:
             groups = list(self.orders.bracket_groups(open_only=True))
             day0 = datetime.combine(self.now().astimezone(_NY).date(), datetime.min.time(), tzinfo=_NY)
@@ -2356,16 +3928,51 @@ class IbkrClient:
             if not t.done() and not t.cancelling() and t.cancel():
                 closed.add(t)
 
+    async def _keyed_positions(self) -> Any:
+        async with self._positions_lock:
+            return await self._pos_request("reqPositions")
+
+    async def _pos_request(self, what: str) -> Any:
+        """LR7: every positions request (caller holds _positions_lock). The settle counts
+        unless the request completed, sound and on one generation, with exactly the known
+        positions, one event per row; only then is the snapshot the known positions."""
+        self._last_positions = None
+        self._positions_cut = None
+        gen, got = self.session.connection_generation, None
+        self._pos_flight = fl = set()
+        try:
+            got = await self._req(self.ib.reqPositionsAsync, what)
+            return got
+        finally:
+            self._pos_flight = self._pos_skip = None
+            snap = None
+            try:                                 # lead: a settle that cannot read the answer counts
+                if (isinstance(got, list) and gen == self.session.connection_generation
+                        and _positions_unsound(got) is None):
+                    snap = {k: v for k, v in map(self._pos_row, got)}
+            except Exception:  # noqa: BLE001 - unreadable = not a sound snapshot
+                snap = None
+            if snap is None or None in snap.values():    # Risk Q3: an unreadable row clears too
+                self._sig += 1
+                self._pos_known = (-1, {})
+            else:
+                if snap != self._pos_known[1] or self._pos_known[0] != gen or set(snap) - fl:
+                    self._sig += 1
+                self._pos_known = (gen, snap)
+
     async def _keyed(self, lock: asyncio.Lock, aw_fn: Callable[[], Any], what: str) -> Any:
         """A request ib_async keys by a constant (one future per key per connection): one at
         a time on this client, so a second request never replaces the first one's future."""
         async with lock:
             return await self._req(aw_fn, what)
 
-    async def _req(self, aw_fn: Callable[[], Any], what: str, *, refused_321: bool = False) -> Any:
+    async def _req(self, aw_fn: Callable[[], Any], what: str, *, refused_321: bool = False,
+                   at_dispatch: Callable[[], None] | None = None) -> Any:
         await self._paced(what)
         if (gate := _DISPATCH_GATE.get()) is not None and gate[0] is asyncio.current_task():
             gate[1](what)    # review K2/M1: owner task only; after the key lock and pacing, before dispatch
+        if at_dispatch is not None:
+            at_dispatch()    # Risk on c30a336 (R1): synchronous, no await before the SDK call; may refuse
         try:
             aw = self._unless_321(aw_fn, what) if refused_321 else aw_fn()
             return await asyncio.wait_for(aw, timeout=self.settings.request_timeout)
@@ -2436,8 +4043,9 @@ class IbkrClient:
                     self._raw[("p", rec["perm"])] = rec
                 if rec["order_id"]:
                     self._raw[("o", rec["client_id"], rec["order_id"])] = rec
+                    pid = rest[0] if rest else kw.get("parentId")      # absent / not an int = None, never 0
                     self._raw_stop[(rec["client_id"], rec["order_id"])] = {
-                        **rec, "parent_id": int((rest[0] if rest else kw.get("parentId", 0)) or 0),
+                        **rec, "parent_id": pid if type(pid) is int else None,
                         "why_held": str((rest[3] if len(rest) > 3 else kw.get("whyHeld", "")) or "")}
             except Exception:  # noqa: BLE001 - never break the SDK callback
                 logger.exception("raw orderStatus record failed")
@@ -2469,6 +4077,112 @@ class IbkrClient:
 
         hook._sa_raw_owner = self  # type: ignore[attr-defined]
         wrapper.openOrder = hook
+
+    def _install_raw_exec(self, wrapper: Any) -> None:
+        """Risk on d57e38f (Q2): an immutable copy of every raw execDetails row and end marker
+        at the wrapper boundary, before ib_async drops a repeated execId or a row with no
+        Trade (wrapper.execDetails: the event fires only for a live, new, trade-matched row).
+        A live row (no pending request of that id) for the pinned account, or one with no
+        account, moves ``_exec_seq``: it invalidates every executions proof taken before."""
+        orig, end = getattr(wrapper, "execDetails", None), getattr(wrapper, "execDetailsEnd", None)
+        if orig is None or end is None or getattr(orig, "_sa_raw_owner", None) is self:
+            return
+
+        def hook(reqId, contract, execution, *rest, **kw):  # noqa: N803
+            try:
+                live = reqId not in (getattr(wrapper, "_futures", None) or {})
+                self._raw_exec_n += 1
+                row = bracket.raw_exec_row(reqId, contract, execution, n=self._raw_exec_n, live=live,
+                                           gen=self.session.connection_generation)
+                self._raw_exec_log.append(row)
+                if len(self._raw_exec_log) > 4000:
+                    del self._raw_exec_log[:1000]
+                if live and (not row["account"] or row["account"] == str(self.account or "")):
+                    self._exec_seq += 1
+            except Exception:  # noqa: BLE001 - never break the SDK callback; an unread row invalidates
+                self._exec_seq += 1
+                logger.exception("raw execDetails record failed")
+            return orig(reqId, contract, execution, *rest, **kw)
+
+        def hook_end(reqId, *rest, **kw):  # noqa: N803
+            try:
+                self._raw_exec_n += 1
+                self._raw_exec_log.append({"end": True, "req": reqId, "n": self._raw_exec_n,
+                                           "gen": self.session.connection_generation})
+            except Exception:  # noqa: BLE001
+                self._exec_seq += 1
+                logger.exception("raw execDetailsEnd record failed")
+            return end(reqId, *rest, **kw)
+
+        hook._sa_raw_owner = self  # type: ignore[attr-defined]
+        hook_end._sa_raw_owner = self  # type: ignore[attr-defined]
+        wrapper.execDetails = hook
+        wrapper.execDetailsEnd = hook_end
+        self._exec_hooked = True
+
+    async def _exec_proof(self, *, strict: bool = False) -> tuple[list[Any], dict[str, Any] | None, str | None]:
+        """Risk on d57e38f (Q2): one completed reqExecutions taken as a proof (serialized):
+        (the SDK fills, the proof or None, why not). The proof holds the request's own raw
+        rows (exactly one end marker after the request started, every row of that request
+        id, one generation throughout), the SDK result equal to them by execId, the
+        monotonic completion time and the live-execution count at the start. The fills are
+        journalled as before (strict: a journal failure raises)."""
+        async with self._exec_proof_lock:
+            gen, seq0, n0 = self.session.connection_generation, self._exec_seq, self._raw_exec_n
+            start = float(self.session._mono())          # lead LR3: the 60 s run from the request's start
+            fills = _strict_list(await self._req(self.ib.reqExecutionsAsync, "reqExecutions"), "reqExecutions")
+            mono = float(self.session._mono())
+            for fill in fills:
+                self._journal(fill, strict=strict)
+            if not getattr(self, "_exec_hooked", False):
+                return list(fills), None, "the raw executions are not captured on this client"
+            new = [r for r in self._raw_exec_log if r["n"] > n0]
+            # Risk S1 on 25c56c4: every raw row from n0+1 through the CURRENT counter is held
+            # (none evicted from the bounded log, none lost to a failed copy)
+            if [r["n"] for r in new] != list(range(n0 + 1, self._raw_exec_n + 1)):
+                return list(fills), None, "the executions request's raw rows are not contiguous (a row was evicted or lost)"
+            ends = [r["req"] for r in new if r.get("end")]
+            if len(ends) != 1:
+                return list(fills), None, "the executions request's end is missing or ambiguous"
+            rows = [r for r in new if not r.get("end") and not r["live"]]
+            end_n = next(r["n"] for r in new if r.get("end"))
+            if any(r["n"] > end_n for r in rows):
+                return list(fills), None, "the executions request's end is not after all of its rows"
+            try:
+                sdk = sorted(str(f.execution.execId) for f in fills)
+            except Exception:  # noqa: BLE001
+                sdk = None
+            if (any(r["req"] != ends[0] for r in rows) or any(r["gen"] != gen for r in new)
+                    or self.session.connection_generation != gen or sdk != sorted(r["exec_id"] for r in rows)):
+                return list(fills), None, "the executions request's raw rows do not match its answer"
+            if not start <= mono:
+                return list(fills), None, "the executions request's start and completion are unordered"
+            return list(fills), {"state": "proved", "gen": gen, "start": start, "mono": mono, "seq": seq0,
+                                 "rows": [dict(r) for r in rows]}, None
+
+    def _exec_proof_gap(self, proof: Any) -> str | None:
+        """Why an executions proof is not usable now (None: it is): this generation, no live
+        execution since it started, at most EXEC_PROOF_MAX_AGE_S old (monotonic). Risk S1 on
+        25c56c4: an explicit tri-state: None (not attempted), {"failed": why} (attempted and
+        not proved) or the proof; only a proof is ever usable."""
+        if not isinstance(proof, dict):
+            return "no completed executions request on this connection"
+        if "failed" in proof:
+            return f"this read's executions request did not prove its rows ({_safe_reason(str(proof['failed']))})"
+        if proof.get("gen") != self.session.connection_generation:
+            return "no completed executions request on this connection"
+        if proof.get("seq") != self._exec_seq:
+            return "an execution arrived after this connection's executions request"
+        try:
+            start, done, now = float(proof["start"]), float(proof["mono"]), float(self.session._mono())
+        except (KeyError, TypeError, ValueError):
+            return "the executions request's start or completion time is unreadable"
+        if not start <= done <= now:
+            return "the executions request's start and completion are unordered"
+        age = now - start                    # lead LR3: measured from before the request was sent
+        if not 0 <= age <= EXEC_PROOF_MAX_AGE_S:
+            return "the executions request is older than its 60 s limit"
+        return None
 
     def _status_rx_now(self) -> dict[tuple[int, int], dict[str, Any]]:
         """The raw orderStatus records received on the current connection (copies)."""
@@ -2654,6 +4368,114 @@ class IbkrClient:
             return "the write interlock record is not this process's own running record", False
         return None, False
 
+    def _rearm_wire_veto(self, op: str, *, log: bool = True) -> str | None:
+        """Risk on c30a336 (R3) / lead ruling on 706a020 (R12, Option X): a re-armed run NEVER
+        sends a broker write, for the life of the process: no SELL, no stop cancel, resize or
+        modify, no reducing replace or raw order, no cancel of working entries, no option
+        close, before or after the attended release of rearm_admission, with or without any
+        Stage 2 grant. The recovery night is the read-only first-entry confirmation and the
+        attended release only; the first write-capable session is a later ordinary run.
+        Checked on the common fenced path under the write mutex, at the socket gate, in the
+        desk's write vetoes and at the final socket sink. The native GTC stop stays at the
+        broker untouched and executes there if triggered. Nothing is stored that could open
+        it; a ``log=False`` call is a pure probe. A refused attempt (``log=True``) is logged
+        and counted in memory (``_rearm_refusals``, the hook for the run's end record), not
+        latched or paged."""
+        rec = self.__dict__.get("_fence_rec")
+        rearmed = self.__dict__.get("_armed_from") == wil.REARMED or (
+            isinstance(rec, dict) and rec.get("rearm_origin") is not None)
+        if not rearmed:
+            return None
+        if (g := self._rearm_conn_gap()) is not None:
+            why = f"a re-armed run sends no broker write: {g}"          # Risk on 59d1076 (R8)
+        elif not self.__dict__.get("_rearm_released") or "rearm_admission" in self.session.entry_blocks:
+            why = "a re-armed run sends no broker write (exits, stops and cancels included) before the attended release"
+        else:
+            why = ("a re-armed run sends no broker write, after the attended release too and with any grant "
+                   "(the recovery run is confirmation and release only; writes wait for a later ordinary run)")
+        if log:
+            self._rearm_refusals = int(self.__dict__.get("_rearm_refusals") or 0) + 1
+            logger.warning("IBKR %s refused: %s; the native stop stays at the broker", op, why)
+        return why
+
+    def _rearm_conn_gap(self) -> str | None:
+        """Risk on 59d1076 (R8): a re-armed run is bound to the connection (generation and
+        transport) its re-proof ran on, recorded once and never rewritten. Any reconnect
+        voids it: the read-only confirmation and the release refuse (the run's writes are
+        refused regardless, R12); a fresh attended re-arm is the only way on."""
+        if self.__dict__.get("_armed_from") != wil.REARMED:
+            return None
+        conn0 = self.__dict__.get("_rearm_conn0")
+        if conn0 is None or (self.session.connection_generation, self.session.transport_seq) != conn0:
+            return "the connection changed since the re-arm re-proof (this re-armed run is void; a fresh re-arm)"
+        return None
+
+    def _rearm_first_gap(self, inv: dict[str, Any]) -> str | None:
+        """Risk on c30a336 (R2 d), read only: the release matches the ORIGINAL first entry,
+        not merely "a checkpoint exists and is settled". The checkpoint's ref is the
+        first-flagged reservation made before this re-arm was issued, filled its exact
+        quantity and settled; its durable settlement evidence is attributed (operator,
+        confirm-request nonce claimed in s2_confirm for this ref, PROTECTED) and agrees with
+        the reservation (status, size, symbol, contract) and with exactly one first_settled
+        audit row; the re-armed inventory holds exactly that contract at that size."""
+        try:
+            first = self.orders.s2_first_record()
+        except Exception as e:  # noqa: BLE001 - unreadable = unproven
+            return f"the first-entry checkpoint is unreadable ({type(e).__name__})"
+        if not first or first.get("settled_at") is None or not isinstance(first.get("evidence"), dict):
+            return "the original first entry is not durably settled"
+        ref, ev = first["ref"], first["evidence"]
+        res = self.orders.s2_reservation(ref)
+        issued = wil._parse_at(self.__dict__.get("_rearm_issued_at"))
+        if res is None or not res.get("first") or issued is None:
+            return "the first entry's original reservation is missing"
+        try:
+            at = datetime.fromisoformat(str(res["at"]))
+            filled, qty = Decimal(str(res["filled_qty"])), Decimal(str(res["qty"]))
+            if at.tzinfo is None or at >= issued:
+                return "the first entry's reservation is not the original one (made after the re-arm)"
+            if (res["released_at"] is None or res["status"] not in ("Filled", "FilledUnseen")
+                    or filled <= 0 or filled != qty):
+                return "the original reservation did not settle its exact filled quantity"
+            if (ev.get("status") != str(res["status"]) or Decimal(ev.get("filled_qty", "x")) != filled
+                    or ev.get("symbol") != str(res["symbol"]) or ev.get("protection") != bracket.Protection.PROTECTED.value
+                    or Decimal(ev.get("stop_remaining", "x")) != filled or Decimal(ev.get("position", "x")) != filled
+                    or (int(res["con_id"] or 0) and int(ev.get("con_id") or 0) != int(res["con_id"]))):
+                return "the settlement evidence does not match the original reservation"
+            if not str(ev.get("by") or "").strip() or not any(
+                    c["nonce"] == ev.get("nonce") and c["by"] == ev.get("by") for c in first["confirms"]):
+                return "the settlement evidence is not attributed to an audited confirm request"
+            if [r["detail"] for r in first["settled_log"]] != [ev]:
+                return "the first_settled audit does not match the settlement evidence exactly once"
+            con = int(res["con_id"] or 0) or int(ev.get("con_id") or 0)
+            held = [p for p in inv.get("positions") or [] if int(p.get("con_id") or 0) == con]
+            if len(held) != 1 or Decimal(str(held[0].get("qty"))) != filled:
+                return "the re-armed inventory does not hold the original first entry at its size"
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return "the original first entry's records are malformed"
+        return None
+
+    def rearm_confirm_scope(self) -> bool:
+        """Risk on c30a336 (R4): True only for this process's own re-armed RUNNING run whose
+        rearm_admission is still held (in memory and durably) and not yet released. Only
+        then may the read-only first-entry confirmation tolerate the deliberate admission
+        holds (both Stage 2 pause markers / no grant, the re-arm wire hold, rearm_admission);
+        it lifts none of them. Read only; any doubt is False (every hold then counts)."""
+        try:
+            if (self.__dict__.get("_armed_from") != wil.REARMED or not self.__dict__.get("_rearm_token")
+                    or self.__dict__.get("_rearm_released")
+                    or "rearm_admission" not in self.session.entry_blocks or not self._interlock_armed
+                    or self._rearm_conn_gap() is not None):          # R8: a reconnect voids it
+                return False
+            path = wil.interlock_path(self.orders)
+            rec = wil.read_record(path)[0] if path is not None else None
+            if (not isinstance(rec, dict) or rec.get("state") != wil.RUNNING
+                    or rec.get("nonce") != self._interlock_nonce or rec.get("rearm_origin") != self._rearm_token):
+                return False
+            return "rearm_admission" in wil.read_freezes(wil.freeze_path(self.orders))
+        except Exception:  # noqa: BLE001 - unknown = not in scope
+            return False
+
     def _send_fenced(self, op: str, fn: Callable[..., Any], *args: Any, token: dict[str, Any] | None = None,
                      probe_lane: bool = False, probe_stop: bool = False,
                      on_admit: Callable[[], None] | None = None,
@@ -2684,6 +4506,8 @@ class IbkrClient:
             with wil.mutex(path) if path is not None else _nullcontext():
                 own_cancel = op == "cancel" and (token or {}).get("msg") == 4
                 why, latch = self._fence_why(own_cancel=own_cancel)
+                if why is None and (r := self._rearm_wire_veto(op)) is not None:
+                    why, latch = r, False            # Risk on c30a336 (R3): refused, not sent, no latch
                 if why is None and self._probe_sent and not probe_lane:
                     if probe_stop and self._probe_budget > 0:
                         self._probe_budget -= 1
@@ -2749,8 +4573,9 @@ class IbkrClient:
             # known not sent (every write is already latched; the ticket stays spent)
             late = (" after its pre-transport 'possibly handed' journal line, which stays as audit"
                     if tok.get("late_refused") else "")
+            held = "" if tok.get("rearm_refused") else "; every write held"
             raise BrokerError("guard", f"IBKR {op}: refused at the socket ({tok['sink_refused']}); not sent "
-                              f"(recorded at the sink{late}; every write held)", path=f"ibkr:{op}")
+                              f"(recorded at the sink{late}{held})", path=f"ibkr:{op}")
         if tok["real"] and tok["msg"] is not None and not tok["handed"]:
             self._latch_all_writes(f"the IBKR {op} frame was not consumed at the socket during its own call "
                                    "(queued or not emitted): delivery not provable")
@@ -2853,6 +4678,23 @@ class IbkrClient:
                             self._probe_wire_left -= 1
                         else:
                             why = "an order frame after the probe other than the probe BUY and its one stop"
+                    if why is None and (rw := self._rearm_wire_veto(cur["op"])) is not None:
+                        # Risk / lead on 706a020 (R12): a re-armed run never writes, re-checked
+                        # at the final handoff under the flock the transport write runs in.
+                        # Provably not sent: recorded and logged, not latched (no page per attempt)
+                        try:
+                            if path is not None:
+                                wil.record_handed(path, {
+                                    "kind": "sink_refused", "msg": int(mid or 0), "op": cur["op"],
+                                    "ref": cur.get("ref") or "", "epoch": (self._fence_rec or {}).get("epoch_id"),
+                                    "gen": cur["gen"], "pid": os.getpid(),
+                                    "handoff": "none: refused at the sink before the transport",
+                                    "at": datetime.now(timezone.utc).isoformat()})
+                        except Exception:  # noqa: BLE001 - not recorded: dropped and latched below
+                            why = rw
+                        else:
+                            cur["sink_refused"], cur["rearm_refused"] = rw, True
+                            return None
                     if why is None and cur.get("sink") is not None:
                         # risk on 39a8d78 (2): the call's own admission, re-checked at the sink
                         # from in-memory values only (no SQLite, no file, no callback I/O)
@@ -4018,7 +5860,7 @@ class IbkrClient:
                 got: list[Any] | None = None
                 unmatched = False
                 try:
-                    got = _strict_list(await self._req(self.ib.reqPositionsAsync, what), what)
+                    got = _strict_list(await self._pos_request(what), what)
                 finally:
                     self._pos_captures.remove(cap)
                     unmatched = self._settle_capture(cap, got)
@@ -4053,13 +5895,35 @@ class IbkrClient:
         try:
             async with self._open_lock:           # Risk: the raw boundary (seq0) is inside the key lock
                 self._open_orders_cut = None
+                if (why := self._open_tainted()) is not None:
+                    raise BrokerError("uncertain", f"IBKR reqAllOpenOrders: {why}", path="ibkr:reqAllOpenOrders")
                 gen = self.session.connection_generation
                 seq0 = self._raw_open_seq
-                trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders"),
-                                      "reqAllOpenOrders")
+                seq_d = self.session.transport_seq
+                cut: dict[str, int] = {}
+
+                def at_dispatch() -> None:
+                    # Risk on c30a336 (R1): the generation, the physical socket and the raw-row
+                    # boundary at the actual SDK dispatch (after pacing). A change since the
+                    # read began refuses before anything is sent.
+                    if (self.session.connection_generation != gen or self.session.transport_seq != seq_d
+                            or self._open_tainted() is not None):
+                        raise BrokerError("uncertain", "IBKR reqAllOpenOrders: the connection changed before "
+                                          "dispatch; not sent", path="ibkr:reqAllOpenOrders")
+                    cut.update(seq0=self._raw_open_seq, seq_d=self.session.transport_seq)
+                try:
+                    trades = _strict_list(await self._req(self.ib.reqAllOpenOrdersAsync, "reqAllOpenOrders",
+                                                          at_dispatch=at_dispatch), "reqAllOpenOrders")
+                except BrokerError as e:
+                    if e.kind == "timeout" and "seq_d" in cut:
+                        self._open_timed_out(cut["seq_d"], _safe_reason(str(e)))
+                    raise
+                seq0 = cut["seq0"]
                 # the raw rows delivered from this request's dispatch to its end (copied, immutable);
                 # None when the connection changed meanwhile (no wire proof from this read)
                 wire = [dict(r) for r in self._raw_open_log if r["seq"] > seq0]
+                if (why := self._open_tainted()) is not None:      # timed out meanwhile (another caller)
+                    raise BrokerError("uncertain", f"IBKR reqAllOpenOrders: {why}", path="ibkr:reqAllOpenOrders")
             same = gen == self.session.connection_generation and all(r["gen"] == gen for r in wire)
             out = _OpenRows(wire=tuple(wire) if same else None, gen=gen)
             for t in trades:
@@ -4089,13 +5953,197 @@ class IbkrClient:
             self._open_orders_cut = None
             raise
 
+    def _open_timed_out(self, seq: int, cause: str = "") -> None:
+        """30 Dec 2026 (Gateway: openOrderEnd never came, 4 times in 6 h). The read failed
+        closed. ib_async keys every reqAllOpenOrders on the one "openOrders" key and leaves the
+        timed-out future and results behind (wrapper.startReq / _endReq): drop them, and taint
+        this PHYSICAL socket (session.transport_seq; a 1100/1102 generation bump is the same
+        socket). A late End can end a later read early and callbacks carry no request id, so
+        no later open-order read on this socket is complete inventory (Risk on 259f76c (1)):
+        every one is refused, which refuses admission, repair, modify and the freeze clear
+        alike, until a new socket reconciles. No retry here (Risk rejected a same-socket
+        retry). Lead 30 Dec: the tainted socket is closed once (bounded, _taint_close) so the
+        supervisor's new socket can reconcile; without it no order read, exits included, works
+        until a restart. Risk on b3ed837 (1): ``seq`` is the socket the request was
+        DISPATCHED on; a timeout that lands after that socket was replaced taints nothing
+        current (the old socket is gone) and closes nothing."""
+        if seq != self.session.transport_seq:     # the SDK reset its request futures on that close
+            logger.warning("IBKR reqAllOpenOrders timed out on a connection that was already replaced; "
+                           "the current connection is not tainted")
+            return
+        w = getattr(self.ib, "wrapper", None)
+        for name in ("_futures", "_results"):
+            box = getattr(w, name, None)
+            if isinstance(box, dict):
+                box.pop("openOrders", None)
+        if self._open_taint != seq:
+            self._open_taint = seq
+            self._open_taint_why = (cause or "no answer")[:200]
+            self.session.block_entries(
+                "open_orders_timeout", "an open-order read timed out on this connection",
+                "IBKR open-order read timed out",
+                "An open-order read went unanswered. No open-order read on this connection counts as "
+                "complete until a new gateway connection reconciles; new trades paused.")
+            self.session.account_unproven("an open-order read timed out on this connection", quiet=True)
+            self._taint_close(seq)
+        logger.warning("IBKR reqAllOpenOrders timed out: open-order reads on this connection are refused "
+                       "until a new connection reconciles")
+
+    def _taint_close(self, seq: int) -> None:
+        """Close the tainted socket ``seq`` for the supervisor to replace: once per taint, at
+        most OPEN_TAINT_CLOSES_MAX per process and OPEN_TAINT_CLOSE_GAP_S apart (Risk 30 Dec). The close waits for the
+        order-write lock, so it never lands between a write's checks and its socket write. The
+        new socket proves nothing until its resync reconciles (session.ready, the reconcile
+        gate); only that clears the taint (_open_taint_reconciled). Past the limit: no close,
+        the socket stays tainted (every open-order read refused) and the operator is paged."""
+        if self._taint_close_task is not None and not self._taint_close_task.done():
+            return
+
+        async def close() -> None:
+            async with self._write_lock:
+                if not (self._open_taint == seq == self.session.transport_seq and self.session.connected()):
+                    return                           # already replaced (or closed): nothing to do
+                if self._taint_closes >= OPEN_TAINT_CLOSES_MAX:
+                    self.session.block_entries(
+                        "open_orders_close_limit", "open-order reads timed out past the reconnect limit",
+                        "IBKR open-order reads: reconnect limit reached",
+                        "Open-order reads kept timing out; no further reconnects for this. No open-order "
+                        "read on this connection is trusted, so exits that need one are refused too. "
+                        "Check the gateway; a service restart is needed.")
+                    return
+                now = float(self.session._mono())
+                if self._taint_close_at is not None and not (now - self._taint_close_at >= OPEN_TAINT_CLOSE_GAP_S):
+                    # Risk 30 Dec: closes closer than the gap (or a clock that does not advance)
+                    # are not retried: the socket stays tainted and the operator is paged
+                    self.session.block_entries(
+                        "open_orders_close_spacing", "open-order reads timed out again within 300 s of a reconnect",
+                        "IBKR open-order reads: timed out again soon after a reconnect",
+                        "An open-order read timed out again less than 300 s after the last forced reconnect. "
+                        "No further reconnect for this; no open-order read on this connection is trusted, so "
+                        "exits that need one are refused too. Check the gateway; a service restart is needed.")
+                    return
+                self._taint_close_at = now
+                self._taint_closes += 1
+                logger.warning("IBKR closing the connection: an open-order read timed out (%d/%d)",
+                               self._taint_closes, OPEN_TAINT_CLOSES_MAX)
+                # lead 30 Dec: the close keeps the reason naming the open-order read
+                cur = str(self.session.status_reason or "")
+                self.session.close_socket(cur if "reqAllOpenOrders" in cur else
+                                          "open-order read timed out (ibkr:reqAllOpenOrders); the tainted "
+                                          "socket was closed once to reconnect")
+        try:
+            self._taint_close_task = asyncio.get_running_loop().create_task(close())
+        except RuntimeError:
+            pass
+
+    def _open_tainted(self) -> str | None:
+        """Why no open-order read on this socket is complete inventory (None: it can be)."""
+        if self._open_taint is not None and self._open_taint == self.session.transport_seq:
+            return (f"an earlier read timed out on this connection (reqAllOpenOrders: {self._open_taint_why}); "
+                    "it never proves complete inventory")
+        return None
+
+    def _open_taint_reconciled(self, gen: int) -> None:
+        """A reconciled generation on a NEW socket ends the taint (its resync read every open
+        order afresh on that socket)."""
+        if self._open_taint is not None and self._open_taint != self.session.transport_seq:
+            self._open_taint = None
+            self.session.unblock_entries("open_orders_timeout")
+
     def _learn_perm(self, trade: Any) -> None:
         ref = getattr(trade.order, "orderRef", "") or ""
         perm = int(trade.order.permId or trade.orderStatus.permId or 0)
         if ref and perm and trade.order.clientId == self.settings.client_id:
             rec = self.orders.lookup(ref)
+            if rec is not None and not rec.perm_id and ref.endswith(bracket.STOP_SUFFIX):
+                # Security 1a (31 Dec 2026): a bracket stop's permId is learned only from an
+                # echo linked to its durable parent (never from a detached or look-alike row)
+                g = next((x for x in self.orders.bracket_groups(open_only=False)
+                          if x["ref"] + bracket.STOP_SUFFIX == ref), None)
+                pid = getattr(trade.order, "parentId", None)
+                if g is None or not (type(pid) is int and g["parent_id"] > 0 and pid == g["parent_id"]):
+                    return                     # no durable parent to compare (no group): never written
+                if (why := self._stop_learn_gap(trade, rec, g)) is not None:
+                    logger.warning("IBKR bracket %s: the stop's permanent id is not learned (%s)", g["symbol"], why)
+                    return
+                if not rec.order_id or not g["stop_id"]:
+                    self._zero_id_learned.add(ref)     # Risk S3 on 25c56c4: bookkeeping, never anchor authority
             if rec is not None and not rec.perm_id:
+                self._perm_written[ref] = "a later broker read or event"
                 self.orders.record_ids(ref, order_id=trade.order.orderId, perm_id=perm)
+
+    def _stop_learn_gap(self, trade: Any, rec: Any, g: dict[str, Any]) -> str | None:
+        """Risk R4 on d57e38f: why a linked-looking bracket stop callback is not this group's
+        exact stop (None: it is), before any order id or permId is written. Fixed texts."""
+        o, st = trade.order, trade.orderStatus
+        try:
+            oid = int(getattr(o, "orderId", 0) or 0)
+            if rec.order_id and rec.order_id != oid:
+                return "its order id differs from the durable record"
+            if g["stop_id"] and oid != g["stop_id"]:
+                return "its order id is not the group's stop"
+            # lead on 204a952: a crash after the stop frame went out but before its order id
+            # was saved leaves both durable ids 0; the stop's send record (its ref, client and
+            # the group row, written before the first frame) and the parentId equal to the
+            # durable parent's order id (checked by the caller) tie the callback to the group.
+            # A known non-zero id is never contradicted (above); the parent's id never passes.
+            if oid <= 0 or oid == int(g.get("parent_id") or 0):
+                return "its order id is not the group's stop"
+            # lead on 204a952: an order id already held by another order of this client
+            # (any ref but the stop's own) is never this stop's
+            if any(r != rec.client_order_id for r in self.orders.refs_with_order_id(int(rec.client_id), oid)):
+                return "its order id belongs to another order of this client"
+            if not (rec.order_id or g["stop_id"]) and g.get("stop_transmit") is not True:
+                return "its send record does not prove the stop was transmitted"   # Security S9 on 25c56c4
+            acct = str(self.account or "")
+            if not acct or str(getattr(o, "account", "") or "") != acct:
+                return "its account is not the pinned account"
+            if int(getattr(trade.contract, "conId", 0) or 0) != g["con_id"]:
+                return "its contract is not the group's"
+            if (getattr(o, "action", "") != "SELL" or getattr(o, "orderType", "") != "STP"
+                    or Decimal(str(getattr(o, "totalQuantity", ""))) != Decimal(str(g["qty"]))
+                    or Decimal(str(getattr(o, "auxPrice", ""))) != Decimal(str(g["stop_price"]))):
+                return "it is not the group's SELL STP at the group's quantity and stop price"
+            # Security S9 on 25c56c4: both SDK perms positive and equal (a zero is never dropped)
+            po, ps = int(getattr(o, "permId", 0) or 0), int(getattr(st, "permId", 0) or 0)
+            if po <= 0 or ps <= 0 or po != ps:
+                return "its permanent ids conflict"
+            pf = g.get("parent_fill") if isinstance(g.get("parent_fill"), dict) else {}
+            if po in {int(g.get("parent_perm") or 0), int(pf.get("perm") or 0)}:
+                return "its permanent id is the parent's"
+            if any(r != rec.client_order_id for r in self.orders.refs_with_perm(po)):
+                return "its permanent id belongs to another order"
+            ppm, par = int(getattr(o, "parentPermId", 0) or 0), int(g.get("parent_perm") or 0)
+            if ppm and par and ppm != par:
+                return "its parent permanent id conflicts with the durable parent's"   # Risk ruling 5
+        except (TypeError, ValueError, ArithmeticError, KeyError):
+            return "its fields are unreadable"
+        return None
+
+    def _linked_perm_gap(self, stop: Any, trades: Any, g: dict[str, Any], known: Any) -> str | None:
+        """Risk S3 on 25c56c4: why a linked read does not prove the stop's exact permanent
+        identity for a linked anchor or automatic pin (None: it does): the durable stop perm
+        is positive and owned by the stop's row alone, and both SDK perms (order and status),
+        the received raw orderStatus perm and every raw open-order row's perm equal it. A perm
+        learned at the zero-id crash boundary is recovery bookkeeping only (no anchor)."""
+        sref, cid = g["ref"] + bracket.STOP_SUFFIX, int(self.settings.client_id)
+        if type(known) is not int or known <= 0:
+            return "the stop's permanent id is not durably recorded"
+        if sref in self._zero_id_learned:
+            return "the stop's permanent id was learned at the no-echo crash boundary (no anchor)"
+        try:
+            if list(self.orders.refs_with_perm(known)) != [sref]:
+                return "the stop's permanent id is not owned by its durable record alone"
+            wire = getattr(trades, "wire", None)
+            rows = [] if wire is None else bracket._wire_rows(stop, bracket.BracketGroup.from_row(g), cid, wire)
+            rx = (getattr(trades, "status_rx", None) or {}).get((cid, int(g["stop_id"])))
+            seen = [getattr(stop.order, "permId", None), getattr(stop.orderStatus, "permId", None),
+                    None if rx is None else rx.get("perm"), *(r.get("perm") for r in rows)]
+        except Exception as e:  # noqa: BLE001 - unproved
+            return f"the stop's permanent ids could not be read ({type(e).__name__})"
+        if not rows or any(type(v) is not int or v != known for v in seen):
+            return "the stop's permanent ids on this read are not all its durable permanent id"
+        return None
 
     async def _resync(self) -> None:
         """After every (re)connect / restore: open orders, completed orders, executions,
@@ -4118,7 +6166,9 @@ class IbkrClient:
         else:   # read-only API mode: never answered (3 and 9 Dec), so not asked; unknown = refuse
             logger.warning("IBKR completed orders not requested (read_only marker); missing orders stay unknown")
         completed = list(self._completed) if self._completed_known else None
-        execs = await self._journal_executions(strict=True)   # W8e: a journal write failure fails the resync
+        execs, proof, _why = await self._exec_proof(strict=True)   # W8e: a journal write failure fails the resync
+        self._gen_execs = proof if proof is not None and proof["gen"] == gen else {
+            "failed": _why or "the executions request's connection changed"}
         try:
             self.orders.replay_latches()                  # W8g: evidence a previous process did not get into the DB
         except Exception as e:  # noqa: BLE001 - stays pending = every automatic release held
@@ -4955,6 +7005,9 @@ class IbkrClient:
                 return  # combo parent executions are dropped; legs are kept (INTERFACES §7)
             self.fills.record_execution(fill.contract, ex)
             self._bump_con(fill.contract)    # N1a/N6: a fill or correction voids sell proofs in flight
+        except RevisionConflict as rc:
+            self._bump_con(fill.contract)
+            self._exec_conflict(rc, strict=strict)   # Risk S2 on 25c56c4: kept, recorded, disqualifying
         except Exception as e:  # noqa: BLE001 - never let an event crash the loop
             self._bump_con(fill.contract)
             logger.exception("IBKR fill journal failed: %s", exc_name(e))
@@ -4984,6 +7037,47 @@ class IbkrClient:
         except Exception as e:  # noqa: BLE001 - fail closed: entries wait for the next refresh
             logger.exception("IBKR execution hold failed: %s", e)
             self._capital_event("execution not recorded")
+
+    def _exec_conflict(self, rc: Any, *, strict: bool) -> None:
+        """Risk S2 on 25c56c4: a same-execId revision is never journalled over the stored row.
+        One insert-only orders-store record per index (the execId, the old and the new
+        permId) keeps it; _cohort_gap refuses while any exists. Unsaved: STOP (writes held)."""
+        val = json.dumps({"exec_id": rc.exec_id, "old": rc.old, "new": rc.new}, sort_keys=True, default=str)
+        keys = [EXEC_CONFLICT_KEY + "id:" + rc.exec_id] + [
+            EXEC_CONFLICT_KEY + f"perm:{int(p)}" for p in {rc.old.get("perm_id"), rc.new.get("perm_id")} if p]
+        try:
+            at = datetime.now(timezone.utc)
+            saved = all(self.orders.put_state_once(k, val, at=at) is not None for k in keys)
+        except Exception as e:  # noqa: BLE001 - unsaved = STOP
+            saved, why = False, exc_name(e)
+        else:
+            why = "not read back"
+        if not saved:
+            msg = f"a revised IBKR execution could not be recorded ({why})"
+            self._interlock_fault(msg)
+            self.session._say("critical", "IBKR revised execution not recorded: writes held",
+                              f"{msg}. New orders, stops and replaces are held; reconcile at IBKR directly.",
+                              "exec-conflict")
+            if strict:
+                raise BrokerError("guard", f"{msg}: reconcile refused", path="ibkr:reqExecutions")
+            return
+        logger.warning("IBKR execution revised under the same execId: the journalled row is kept and the "
+                       "revision recorded (the affected bracket proof is refused)")
+        self.session._say("critical", "IBKR execution revised under the same execId",
+                          "IBKR reported an execution again with different details. The journal keeps the "
+                          "first record and the revision is recorded; the affected bracket stays unproven. "
+                          "Reconcile at IBKR directly.", f"exec-conflict:{rc.exec_id}")
+
+    def _exec_conflict_gap(self, exec_ids: Any, perms: Any) -> str | None:
+        """Risk S2 on 25c56c4: why a cohort is disqualified by a recorded same-execId revision
+        (None: no record of any of these execIds or permIds); unreadable refuses."""
+        try:
+            keys = [EXEC_CONFLICT_KEY + "id:" + str(e) for e in exec_ids] + [
+                EXEC_CONFLICT_KEY + f"perm:{int(p)}" for p in perms if p]
+            hit = any(self.orders.get_state(k) is not None for k in keys)
+        except Exception as e:  # noqa: BLE001
+            return f"the revised-execution records are unreadable ({type(e).__name__})"
+        return "a revised execution with the same execId is on record (the journal keeps the first)" if hit else None
 
     @staticmethod
     def _order_key(perm_id: Any, order_id: Any, client_id: Any) -> str:
@@ -6923,6 +9017,7 @@ class IbkrClient:
         self._order_gate("submit", sell_con=con)
         self._final_admission(gen, "submit", cost=cost, order=parent, symbol=symbol, contract=contract,
                               stage2=(snap, env))
+        self._bracket_sent_on[cid] = self.session.transport_seq     # the socket its first OCA pin binds to
         try:
             self.orders.record_bracket_send(cid, client_id=self.settings.client_id, submitted_at=self.now(),
                                             qty=qty, symbol=symbol, con_id=con, stop_price=stop.auxPrice,
@@ -6998,10 +9093,32 @@ class IbkrClient:
                     bad.append("parent allOrNone not echoed")
         except Exception as e:  # noqa: BLE001 - unknown = latched
             bad = [f"the echo could not be checked ({type(e).__name__})"]
+        if not bad:
+            await self._pin_at_ack(ref)
         if bad:
             self.freeze_entries("bracket_echo", f"bracket {ref} echo mismatch: {', '.join(bad)}")
             self.session._say("critical", "IBKR bracket echo mismatch", f"{ref}: {', '.join(bad)}; new entries "
                               "paused, the legs at IBKR are left working", f"bracket-echo:{ref}")
+
+    async def _pin_at_ack(self, ref: str) -> None:
+        """Risk ruling A / on 259f76c (2): pin the stop's first OCA echo right after the ack,
+        from one fresh read on the very socket the bracket went out on (the first
+        authoritative raw echo of the exact child), so a later reconnect never leaves it
+        unpinned. Any gap pins nothing (the next exact read on this socket tries again; off
+        it, only the operator's readback pins). Never raises."""
+        try:
+            if self._bracket_sent_on.get(ref) != self.session.transport_seq:
+                return
+            g = next(x for x in self.orders.bracket_groups() if x["ref"] == ref)
+            if g["oca_seen"]:
+                return
+            read = await self._bracket_read()
+            g = next(x for x in self.orders.bracket_groups() if x["ref"] == ref)
+            if not g["oca_seen"] and (why := self._first_pin(g, bracket.BracketGroup.from_row(g), read[0],
+                                                             sent_here=True)) is not None:
+                logger.warning("IBKR bracket %s OCA echo not pinned at the ack: %s", ref, why)
+        except Exception as e:  # noqa: BLE001 - unpinned: the next exact read on this socket decides
+            logger.warning("IBKR bracket %s OCA echo not pinned at the ack: %s", ref, type(e).__name__)
 
     async def _bracket_read(self) -> tuple[list[Any], dict[int, Decimal]]:  # rows: _BracketRows
         """A fresh broker read for protection: all-client open orders plus this session's
@@ -7034,42 +9151,183 @@ class IbkrClient:
             out.append(t)
         pos: dict[int, Decimal] = {}
         avg: dict[int, Decimal | None] = {}
+        if why := _positions_unsound(list(positions)):   # Risk on b3ed837 (2): never summed as zero
+            raise BrokerError("uncertain", f"IBKR bracket read: {why}", path="ibkr:reqPositions")
         for p in positions:
             if getattr(p, "account", "") == self.account:
                 c = int(getattr(p.contract, "conId", 0) or 0)
-                pos[c] = pos.get(c, Decimal(0)) + (_dec(p.position) or Decimal(0))
+                q = _dec(p.position)
+                if q is None:
+                    raise BrokerError("uncertain", "IBKR bracket read: a position is not a finite quantity",
+                                      path="ibkr:reqPositions")
+                pos[c] = pos.get(c, Decimal(0)) + q
                 avg[c] = _dec(getattr(p, "avgCost", None)) if c not in avg else None   # two rows: unknown
         self._bracket_avg = avg            # reqPositions avgCost per conId, for s2_convert
         # Risk stop-ship (c) on 4b76a4b: a working stop counts only if THIS read's fresh
         # all-client open snapshot lists that exact order (bracket.protection, fresh_open)
+        # Risk Q2 on d57e38f: a read listing a stop whose parent link reads 0 takes its own
+        # fresh executions proof on the same connection (the detached proof's coverage)
+        # Risk S1 on 25c56c4: None (not attempted), the proof, or {"failed": why}; a failed
+        # or connection-changed request is never replaced by another (resync's) proof
+        execs: dict[str, Any] | None = None
+        if any(str(getattr(t.order, "orderRef", "") or "").endswith(bracket.STOP_SUFFIX)
+               and not int(getattr(t.order, "parentId", 0) or 0) for t in listed):
+            _f, proof, why = await self._exec_proof()
+            if proof is None:
+                execs = {"failed": why or "the executions request is not proved"}
+            elif proof["gen"] != gen0:
+                execs = {"failed": "the executions request's connection is not the read's"}
+            else:
+                execs = proof
         return _BracketRows(out, fresh_open=list(listed), cached=cached, wire=wire,
-                            status_rx=self._status_rx_now()), pos
+                            status_rx=self._status_rx_now(), execs=execs), pos
 
     async def _group_protection(self, g: dict[str, Any], *, require_oca_echo: bool = True,
-                                read: tuple[list[Any], dict[int, Decimal]] | None = None
-                                ) -> tuple[Any, str]:
+                                read: tuple[list[Any], dict[int, Decimal]] | None = None,
+                                oca: str | None = None, detail: dict[str, Any] | None = None,
+                                legacy: Any = None) -> tuple[Any, str]:
+        """``oca``: a provisional OCA pin (the operator's readback digest) evaluated as if
+        pinned and never persisted (rehearse, and D before its one audited pin). ``detail``
+        (Risk R7 on d57e38f), when given, receives the result as data: ``mode`` (a
+        bracket.LinkMode or None) and ``pin`` ("durable": the group's stored pin, or
+        "provisional": evaluated on ``oca``; None when neither). Only a durable pin
+        qualifies start or release; a provisional result is never logged as final."""
         trades, pos = read if read is not None else await self._bracket_read()
         grp = bracket.BracketGroup.from_row(g)
+        if oca is not None and not grp.oca_seen:
+            from dataclasses import replace as _replace
+            grp = _replace(grp, oca_seen=oca)
         cid = int(self.settings.client_id)
         try:
             proof = self._parent_proof(g, bracket.find_leg(trades, g["parent_id"], cid))
         except bracket.Ambiguous:
             proof = None                             # protection reads the same ambiguity as UNKNOWN
-        got = bracket.protection(grp, trades, pos.get(g["con_id"], Decimal(0)), require_oca_echo=require_oca_echo,
+        pin = "durable" if g["oca_seen"] else ("provisional" if oca is not None else None)
+        p, why, mode = bracket.protection_mode(grp, trades, pos.get(g["con_id"], Decimal(0)),
+                                               require_oca_echo=require_oca_echo,
                                  open_intent=self._bracket_open_intent(g), account=str(self.account or ""),
                                  client_id=cid, parent_proof=proof,
                                  # a read without its fresh snapshot proves no working stop
                                  fresh_open=getattr(trades, "fresh_open", ()), cached=getattr(trades, "cached", ()),
-                                 wire=getattr(trades, "wire", None), status_rx=getattr(trades, "status_rx", None))
+                                 wire=getattr(trades, "wire", None), status_rx=getattr(trades, "status_rx", None),
+                                 detached_proof=self._detached_gate(g, trades, getattr(trades, "wire", None),
+                                                                    legacy))
+        got = (p, why)
+        if detail is not None:
+            detail.update(mode=mode, pin=pin)
+        if pin == "durable":
+            self._log_link(g, got, mode)               # a provisional result is never logged as final
         if not grp.oca_seen and got[0] in (bracket.Protection.PENDING, bracket.Protection.PROTECTED):
-            try:            # the first exact read pins the stop's OCA echo (an opaque digest)
-                stop = bracket.find_leg(trades, g["stop_id"], cid)
-                if stop is not None:
-                    self.orders.bracket_set_oca(g["ref"], bracket.oca_digest(getattr(stop.order, "ocaType", 0),
-                                                                             getattr(stop.order, "ocaGroup", "")))
-            except Exception as e:  # noqa: BLE001 - unpinned = re-pinned on the next exact read
-                logger.warning("IBKR bracket %s OCA echo not saved: %s", g["ref"], type(e).__name__)
+            if mode is not bracket.LinkMode.LINKED:
+                # Risk 9 (31 Dec): never a silent first pin on a detached read (only D pins it)
+                return bracket.Protection.UNKNOWN, ("the detached stop's OCA echo is not durably pinned "
+                                                    "(only the reviewed freeze clear pins it)")
+            # the first exact read pins the stop's OCA echo (an opaque digest). Risk ruling A
+            # (30 Dec) and on 259f76c (2): from the raw row of the exact child, on the physical
+            # connection it was sent on, bound to its durable permId and stop price; a pin that
+            # cannot be verified or saved is UNKNOWN (a later read tries again)
+            if (why := self._first_pin(g, grp, trades, sent_here=True)) is not None:
+                return bracket.Protection.UNKNOWN, why
+            if detail is not None:
+                detail.update(pin="durable")
+            self._log_link(g, got, mode)
         return got
+
+    def _detached_gate(self, g: dict[str, Any], trades: Any, wire: Any, legacy: Any = None, *,
+                       execs: Any = _READS_OWN) -> str | None:
+        """The detached-parent proof for bracket.protection, computed only when the read's
+        stop does not carry the durable parent (a linked stop never needs it). ``execs``:
+        the read's own executions result (default), or resync's own for its reconciliation."""
+        try:
+            stop = bracket.find_leg(list(trades), g["stop_id"], int(self.settings.client_id))
+        except bracket.Ambiguous:
+            return "the read holds two records for the stop"
+        try:
+            if stop is None or int(getattr(stop.order, "parentId", 0) or 0) == g["parent_id"]:
+                return "the stop is linked (no detached proof needed)"
+            pf = int((g.get("parent_fill") or {}).get("perm") or 0)
+            rows = [] if wire is None else bracket._wire_rows(stop, bracket.BracketGroup.from_row(g),
+                                                              int(self.settings.client_id), wire)
+            seen = [getattr(stop.order, "parentPermId", None), *(r.get("parent_perm") for r in rows)]
+            if not pf or any(type(v) is not int or v not in (0, pf) for v in seen):
+                return "the stop's parent permanent id is neither 0 nor the filled parent's"
+            own = getattr(trades, "execs", None) if execs is _READS_OWN else execs
+            return self._detached_proof(g, wire, own, legacy if legacy is not None else self._d_legacy)
+        except Exception as e:  # noqa: BLE001 - unproven = UNKNOWN
+            return f"the detached proof could not be checked ({type(e).__name__})"
+
+    def _log_link(self, g: dict[str, Any], got: tuple[Any, str], link: Any) -> None:
+        """Risk 7 (31 Dec): log whether a durably pinned PROTECTED stop is linked or detached,
+        on change (no raw ids); the mode is the structured result, never the reason text."""
+        if got[0] != bracket.Protection.PROTECTED or link is None:
+            return
+        mode = "detached" if link is bracket.LinkMode.DETACHED else "linked"
+        if self._link_mode.get(g["ref"]) != mode:
+            self._link_mode[g["ref"]] = mode
+            logger.warning("IBKR bracket %s: PROTECTED, the stop is %s", g["symbol"],
+                           "detached from its filled parent (bound by its durable permanent id)"
+                           if mode == "detached" else "linked to its parent")
+
+    def _first_pin(self, g: dict[str, Any], grp: Any, trades: Any, *, sent_here: bool,
+                   expect: str | None = None, persist: bool = True) -> str | None:
+        """Pin the stop's first OCA echo from this read (None: pinned and read back). With
+        ``sent_here`` the read must be on the socket the bracket was sent on, by this
+        process (no silent pin after a restart or reconnect). Else ``expect`` is the digest
+        of the operator's independent readback, which the raw echo must equal."""
+        cid = int(self.settings.client_id)
+        sent = self._bracket_sent_on.get(g["ref"])
+        if sent_here and sent != self.session.transport_seq:
+            return ("the stop's OCA echo was never pinned on the connection it was sent on "
+                    "(needs the operator's independent readback)")
+        if not sent_here and not expect:
+            return "the stop's OCA echo needs the operator's independent readback to pin"
+        try:
+            stop = bracket.find_leg(trades, g["stop_id"], cid)
+            # the durable permId as the orders DB holds it now (this read may have learned it)
+            cur = next((x for x in self.orders.bracket_groups() if x["ref"] == g["ref"]), None)
+        except bracket.Ambiguous:
+            stop = cur = None
+        known = int((cur or {}).get("stop_perm") or 0)
+        if sent_here and (stop is None or bracket.link_mode(stop, grp, cid, getattr(trades, "wire", None),
+                                                            getattr(trades, "status_rx", None),
+                                                            parent_perm=int(g.get("parent_perm") or 0))
+                          is not bracket.LinkMode.LINKED):
+            # Risk R6 on d57e38f: an automatic pin only from a read whose SDK record, every raw
+            # row and the received orderStatus all carry the durable parent (never detached/mixed)
+            return "the stop is not linked to its durable parent on this very read (nothing pinned)"
+        dig = None if stop is None or cur is None or cur.get("stop_id") != g["stop_id"] else bracket.pin_oca(
+            stop, grp, cid, str(self.account or ""), getattr(trades, "wire", None),
+            self.session.connection_generation, perm=known)
+        if dig is None:
+            return "the stop's first OCA echo could not be verified against its send record"
+        if expect is not None and dig != expect:
+            return "the stop's OCA echo differs from the operator's independent readback"
+        if not persist:
+            return None                              # verified on this read, nothing written
+        if sent_here:
+            # Risk Q3 on d57e38f: the linked provenance anchor, on this very linked read, from
+            # the exact stop (R4), before the pin (an unsaved or conflicting anchor pins nothing)
+            try:
+                rec = self.orders.lookup(g["ref"] + bracket.STOP_SUFFIX)
+                lw = None if rec is None else self._stop_learn_gap(stop, rec, {**g, "stop_perm": known})
+            except Exception as e:  # noqa: BLE001
+                lw = type(e).__name__
+            if lw is not None or rec is None or rec.perm_id != known:
+                return "the stop is not exactly the group's stop on this read (nothing pinned)"
+            if (r := self._linked_perm_gap(stop, trades, g, known)) is not None:
+                return f"{r} (nothing pinned)"
+            if (r := self._put_anchor({**g, "stop_perm": known}, "linked",
+                                      gen=self.session.connection_generation)) is not None:
+                return f"{r} (nothing pinned)"
+        try:
+            self.orders.bracket_set_oca(g["ref"], dig)
+            back = next((x for x in self.orders.bracket_groups() if x["ref"] == g["ref"]), None)
+        except Exception as e:  # noqa: BLE001 - unsaved = unpinned = UNKNOWN
+            logger.warning("IBKR bracket %s OCA echo not saved: %s", g["ref"], type(e).__name__)
+            back = None
+        if back is None or back.get("oca_seen") != dig:
+            return "the stop's first OCA echo was not saved"
+        return None
 
     async def bracket_evidence(self, ref: str) -> dict[str, Any] | None:
         """Item 4's first-entry confirm (read-only): the group's protection and the exact
@@ -7498,6 +9756,18 @@ class IbkrClient:
                                   path="ibkr:replace")
             if trade is None or self._origin(trade.order) != OWN:
                 raise BrokerError("guard", f"IBKR {symbol}: the bracket stop is not ours", path="ibkr:replace")
+            # Risk on 259f76c (2): placeOrder re-sends the cached order, and ib_async never folds
+            # the broker-assigned OCA onto it: no modify (resize too) while the cached OCA
+            # differs from this read's raw echo, until a broker-safe encoding is verified
+            wire = getattr(read[0], "wire", None)
+            rows = [] if wire is None else bracket._wire_rows(trade, bracket.BracketGroup.from_row(g),
+                                                               int(self.settings.client_id), wire)
+            raw_oca = {(int(r.get("oca_type") or 0), str(r.get("oca_group") or "")) for r in rows}
+            cached_oca = (int(getattr(trade.order, "ocaType", 0) or 0), str(getattr(trade.order, "ocaGroup", "") or ""))
+            if raw_oca != {cached_oca}:
+                raise BrokerError("guard", f"IBKR {symbol}: the stop's cached OCA fields differ from the broker's "
+                                  "echo (or no raw row): no modify until a broker-safe encoding is verified",
+                                  path="ibkr:replace")
             order = trade.order
             trigger = _dec(order.auxPrice)
             new = Decimal(str(round_price(float(price)))) if price is not None else trigger
@@ -7594,7 +9864,7 @@ class IbkrClient:
         admits it. A refusal keeps the durable reservation (outcome stays recoverable, never
         silently released). Own exact cancels are exempt (risk-reducing, never new
         exposure)."""
-        why = self._post_probe_lost() or self._release_held()
+        why = self._post_probe_lost() or self._release_held() or self._rearm_wire_veto(op)
         s = self.session
         cur = s.connection_generation
         if why is None and gen is not None and gen != cur:
@@ -8344,6 +10614,8 @@ class IbkrClient:
     def _note_ids(self, cid: str, **ids: Any) -> None:
         """After the send: the order is at IBKR, so a failed id write (e.g. a locked DB) must
         not surface as an error; the orderRef still finds it. Alert and carry on."""
+        if ids.get("perm_id"):
+            self._perm_written[cid] = "the submit acknowledgement"
         try:
             self.orders.record_ids(cid, **ids)
         except Exception as e:  # noqa: BLE001

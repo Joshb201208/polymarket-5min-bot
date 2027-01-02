@@ -33,14 +33,25 @@ def test_untransmitted_legs_are_held_unlisted_until_the_transmitting_leg():
 
 
 def test_children_echo_the_oca_group_settable_or_absent():
+    """The broker assigns the OCA group/type on its own copy: raw openOrder rows carry it,
+    the bot's cached orders never do (ib_async copies only six fields onto a known Trade)."""
     ib = MiniIB()
     p, tp, sl = _bracket(ib)
-    assert tp.order.ocaGroup == sl.order.ocaGroup == f"oca-{p.order.permId}"
-    assert tp.order.ocaType == sl.order.ocaType == 3
+    assert ib.wire_order(tp).ocaGroup == ib.wire_order(sl).ocaGroup == f"oca-{p.order.permId}"
+    assert ib.wire_order(tp).ocaType == ib.wire_order(sl).ocaType == 3
+    assert (tp.order.ocaGroup, tp.order.ocaType) == (sl.order.ocaGroup, sl.order.ocaType) == ("", 0)
+    assert ib.wire_order(sl) is not sl.order
+    seen = []
+    ib.wrapper.openOrder = (lambda orig: lambda oid, c, o, st: (seen.append(o), orig(oid, c, o, st)))(
+        ib.wrapper.openOrder)
+    run(ib.reqAllOpenOrdersAsync())
+    assert [(o.ocaGroup, o.ocaType) for o in seen] == [("", 0)] + [(f"oca-{p.order.permId}", 3)] * 2
+    assert all(o is not t.order for o, t in zip(seen, (p, tp, sl)))
+    assert sl.order.ocaGroup == ""                      # still not folded onto the cached order
     ib2 = MiniIB()
     ib2.bracket_oca_group, ib2.bracket_oca_type = "", 3
     _p, tp2, _sl = _bracket(ib2)
-    assert not getattr(tp2.order, "ocaGroup", "")
+    assert not getattr(tp2.order, "ocaGroup", "") and not ib2.wire_order(tp2).ocaGroup
 
 
 def test_a_parent_fill_activates_the_children_and_a_child_fill_cancels_its_sibling():
