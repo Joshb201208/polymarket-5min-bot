@@ -248,6 +248,7 @@ class IbkrSession:
         self._wake: asyncio.Event | None = None
         self._supervisor: asyncio.Task | None = None
         self._closed = False
+        self._disconnect_reason: str | None = None   # why a deliberate close happened (close_socket)
         self._failures = 0
         self._tokens = settings.pacing_per_s
         self._token_t = monotonic()
@@ -497,12 +498,14 @@ class IbkrSession:
             except Exception:  # noqa: BLE001 - reporting never blocks trading
                 logger.exception("IBKR alert hook failed")
 
-    def write_mode_reason(self, *, risk_reducing: bool) -> str | None:
+    def write_mode_reason(self, *, risk_reducing: bool, skip: Callable[[bool], str | None] | None = None) -> str | None:
         """Risk (3), the final socket gate's mode part, side-effect free: the gate and
         session blocks, the health/settings marker (a risk-reducing write may use one that
         was valid on this generation, as require_write) and readiness. Entry blocks and the
         account permit are NOT re-read here: the durable save itself spends the permit."""
         for veto in list(self.write_vetoes):
+            if veto is skip:             # Risk on c30a336 (R4): the re-arm confirmation's one exemption
+                continue
             if why := veto(False):
                 gate = f"{self.write_reason}; " if (self._gate_reason or self._blocks) else ""
                 return f"IBKR read-only: {gate}{why}"
@@ -617,8 +620,15 @@ class IbkrSession:
             logger.warning("IBKR pacing violation (100), count %d", self.pacing_violations)
 
     def _on_disconnected(self) -> None:
+        why, self._disconnect_reason = self._disconnect_reason, None
         if not self._closed:
-            self._bump("API socket closed (gateway restart or outage)")
+            self._bump(why or "API socket closed (gateway restart or outage)")
+
+    def close_socket(self, reason: str) -> None:
+        """A deliberate close of the current socket whose operator-visible reason is
+        ``reason`` (a forced close must not mask why it closed; lead 30 Dec)."""
+        self._disconnect_reason = str(reason)
+        self._safe_disconnect()
 
     def _safe_disconnect(self) -> None:
         try:
@@ -662,6 +672,7 @@ class IbkrSession:
         async with self._lock:
             if self._closed or self.connected():
                 return
+            self._disconnect_reason = None
             problem = self.settings.problem()
             if problem:
                 self.status_reason = problem

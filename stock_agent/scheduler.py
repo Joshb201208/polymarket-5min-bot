@@ -294,7 +294,7 @@ class StockAgentScheduler:
             supplied = getattr(services, name, None)
             return supplied if supplied is not None else factory()
 
-        self.broker = service("broker", lambda: make_broker(self.config))
+        self.broker = service("broker", lambda: make_broker(self.config, engine=True))   # the one re-arm consumer
         self.ledger = service("ledger", lambda: build_ledger(
             self.config.DATA_DIR, broker=self.broker, alert=self._queue_ledger_alert, clock=_now_utc,
         ))

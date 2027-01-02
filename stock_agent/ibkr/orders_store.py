@@ -182,6 +182,16 @@ CREATE TABLE IF NOT EXISTS exec_coverage (
 _WAL_IDS = itertools.count()
 
 
+# Security S10 on 25c56c4: adapter_state keys only put_state_once may write (insert-only:
+# the stop's provenance anchor and the same-execId revision records); an update refuses
+INSERT_ONLY_PREFIXES = ("perm_prov:", "exec_conflict:")
+
+
+def _no_insert_only(key: str) -> None:
+    if str(key).startswith(INSERT_ONLY_PREFIXES):
+        raise ValueError("an insert-only state key is never updated (put_state_once only)")
+
+
 @dataclass
 class OrderRecord:
     client_order_id: str
@@ -669,6 +679,7 @@ class _EntryIntents:
                 "term_max": None if r[2] is None else Decimal(r[2])}
 
     def put_state(self, key: str, value: str, *, at: datetime) -> None:
+        _no_insert_only(key)
         with self._lock:  # type: ignore[attr-defined]
             self._db.execute(  # type: ignore[attr-defined]
                 "INSERT INTO adapter_state (key, value, at) VALUES (?,?,?)"
@@ -678,8 +689,19 @@ class _EntryIntents:
         r = self._db.execute("SELECT value FROM adapter_state WHERE key=?", (key,)).fetchone()  # type: ignore[attr-defined]
         return None if r is None else str(r[0])
 
+    def put_state_once(self, key: str, value: str, *, at: datetime) -> str | None:
+        """Risk Q3 on d57e38f: an insert-only adapter_state row (never updated, never
+        replaced): the stored value read back afterwards (the earlier one on a conflict)."""
+        with self._lock:  # type: ignore[attr-defined]
+            self._db.execute(  # type: ignore[attr-defined]
+                "INSERT INTO adapter_state (key, value, at) VALUES (?,?,?) ON CONFLICT(key) DO NOTHING",
+                (key, value, at.isoformat()))
+        return self.get_state(key)
+
     def put_states(self, items: dict[str, str], *, at: datetime) -> None:
         """Stage 2 item 5: several adapter_state rows in ONE transaction (all or none)."""
+        for key in items:
+            _no_insert_only(key)
         with self._lock:  # type: ignore[attr-defined]
             db = self._db  # type: ignore[attr-defined]
             db.execute("BEGIN IMMEDIATE")
@@ -1319,7 +1341,7 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _SpendNegat
         if not (isinstance(digest, str) and digest.startswith("oca:") and len(digest) <= 24):
             raise ValueError("not an OCA digest")
         with self._lock:
-            self._db.execute("UPDATE bracket_groups SET oca_seen=? WHERE ref=? AND oca_seen IS NULL", (digest, ref))
+            self._db.execute("UPDATE bracket_groups SET oca_seen=? WHERE ref=? AND (oca_seen IS NULL OR oca_seen = '')", (digest, ref))
 
     def bracket_set_parent_fill(self, ref: str, rec: dict[str, Any]) -> bool:
         """Risk (28 Dec): the durable record of a RECEIVED, exactly attributed Filled parent
@@ -1444,6 +1466,19 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _SpendNegat
     def by_perm_id(self, perm_id: int) -> OrderRecord | None:
         return self._row("perm_id", int(perm_id)) if perm_id else None
 
+    def refs_with_perm(self, perm_id: int) -> list[str]:
+        """Every orders row's client order id carrying this permId (read-only; the
+        orders_perm index is not unique, so one row is never proof of sole ownership)."""
+        return [str(r[0]) for r in self._db.execute(
+            "SELECT client_order_id FROM orders WHERE perm_id=? ORDER BY client_order_id", (int(perm_id),))]
+
+    def refs_with_order_id(self, client_id: int, order_id: int) -> list[str]:
+        """Every orders row's client order id of this client id carrying this order id
+        (read-only; order ids are per client id, so other clients' rows never count)."""
+        return [str(r[0]) for r in self._db.execute(
+            "SELECT client_order_id FROM orders WHERE client_id=? AND order_id=? ORDER BY client_order_id",
+            (int(client_id), int(order_id)))]
+
     # ---------------------------------------------- Stage 2 item 4 (stage2_risk; own tables s2_*)
 
     def _s2_tx(self, fn: Any, *, audit: bool = False) -> Any:
@@ -1541,6 +1576,22 @@ class SqliteOrderStore(_PermissionLatch, _RouteLatch, _ForeignLatch, _SpendNegat
     def s2_first(self) -> dict[str, Any] | None:
         r = self._s2_tx(lambda db: db.execute("SELECT ref, cost, at, settled_at FROM s2_first WHERE id=1").fetchone())
         return None if r is None else dict(zip(("ref", "cost", "at", "settled_at"), r))
+
+    def s2_first_record(self) -> dict[str, Any] | None:
+        """Risk on c30a336 (R2 d), read only: the first-live checkpoint with its durable
+        settlement evidence, every ``first_settled`` audit row of its ref and the confirm
+        request rows (s2_confirm) of that ref, read in one transaction."""
+        def tx(db: Any) -> dict[str, Any] | None:
+            r = db.execute("SELECT ref, cost, at, settled_at, evidence FROM s2_first WHERE id=1").fetchone()
+            if r is None:
+                return None
+            logs = [{"detail": json.loads(d), "at": a} for d, a in db.execute(
+                "SELECT detail, at FROM s2_log WHERE kind='first_settled' AND ref=? ORDER BY id", (r[0],))]
+            confirms = [dict(zip(("nonce", "by", "claimed_at", "outcome"), x)) for x in db.execute(
+                "SELECT nonce, by, claimed_at, outcome FROM s2_confirm WHERE ref=?", (r[0],))]
+            return {"ref": r[0], "cost": r[1], "at": r[2], "settled_at": r[3],
+                    "evidence": json.loads(r[4]) if r[4] else None, "settled_log": logs, "confirms": confirms}
+        return self._s2_tx(tx)
 
     def s2_first_settle(self, ref: str, evidence: dict[str, Any], *, at: datetime,
                         expect: dict[str, Any] | None = None) -> bool:

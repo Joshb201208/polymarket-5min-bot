@@ -187,6 +187,49 @@ def broker_hold_reason(orders: object, settings: object) -> str | None:
         return HELD
 
 
+def rearm_confirm_hold(orders: object, settings: object) -> str | None:
+    """Risk on 59d1076 (R10), read only: the Stage 2 hold as the re-arm's first-entry
+    confirmation sees it. Tolerated is exactly the deliberate state, positively verified
+    under the interlock mutex: both pause markers present, trusted and well formed (the
+    recorded install stamp and fingerprint, or the plain hold stamp when there is no install
+    record), and no grant at all. Anything else (a grant present or unreadable, a marker
+    missing, foreign, malformed or unreadable, a bad install record, not a canonical Stage 2
+    epoch directly under the checkout, a mutex failure) holds. The deploy hold is not a
+    bot-side input: the operator verifies it independently.
+
+    Risk on 706a020 (R13): the check is unconditional. An open state (both pauses absent, or
+    a valid grant, however correctly issued) is not the deliberate hold and refuses."""
+    hw = getattr(orders, "_hw", None)
+    epoch = Path(hw).parent if hw else None
+    try:
+        if (str(getattr(settings, "entry_stage", 1)).strip() != "2" or epoch is None
+                or not _named_epoch(epoch) or epoch.parent != ROOT or epoch.resolve(strict=True) != epoch):
+            return HELD
+        from stock_agent.ibkr import write_interlock
+        with write_interlock.mutex(_interlock(epoch)):
+            return None if _deliberate_hold(epoch) else HELD
+    except Exception:  # noqa: BLE001 - unknown, unreadable or a mutex failure: held
+        return HELD
+
+
+def _deliberate_hold(epoch: Path) -> bool:
+    """Both markers well formed and no grant (raises on anything unreadable)."""
+    try:
+        (epoch / GRANT).lstat()
+        return False                          # a grant (valid or not) is not the deliberate state
+    except FileNotFoundError:
+        pass
+    proof = _origin(epoch) if _present(epoch / ORIGIN) else None
+    expected = _encode(proof["stamp"]) if proof is not None else _encode({"state": "hold"})
+    for label, path in zip(("global", "epoch"), _markers(epoch), strict=True):
+        if proof is not None:
+            if _fingerprint(path, stamp=expected) != proof["markers"][label]:
+                return False
+        elif _read(path)[0] != expected:
+            return False
+    return True
+
+
 def _target(config: object, raw: str) -> Path:
     epoch = Path(raw)
     if str(epoch) != raw or epoch.parent != ROOT or not _named_epoch(epoch):
@@ -361,6 +404,10 @@ def _release(epoch: Path, config: object, args: argparse.Namespace, row: dict) -
     end = _stamp(args.expires)
     if not _now() < end <= _now() + MAX_AGE or _present(epoch / GRANT):
         raise Refused("invalid expiry or prior grant; use hold before a fresh release")
+    if getattr(args, "rearm_release", None) is not None:
+        # lead on 706a020 (R12, Option X): no grant binds or opens a re-armed run
+        raise Refused("a re-armed run never opens its writes: no grant binds a re-arm (--rearm-release is "
+                      "refused); stop it to the all-writes hold and use the audited return to normal")
     _valid_stage(epoch, config)
     proof = _origin(epoch)
     owned = list(zip(("global", "epoch"), _markers(epoch), strict=True))
@@ -408,6 +455,8 @@ def main(argv: list[str] | None = None, *, config: object | None = None) -> int:
     install.add_argument("--adopt-existing", action="store_true")
     release = verbs.add_parser("release")
     release.add_argument("--expires", required=True, type=str)
+    release.add_argument("--rearm-release", default=None,
+                         help="refused since 706a020 (R12): no grant binds or opens a re-armed run")
     verbs.add_parser("hold")
     args = parser.parse_args(argv)
     try:

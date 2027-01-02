@@ -98,6 +98,8 @@ def test_a2_two_zero_rows_for_one_contract_refuse_the_bootstrap(tmp_path):
         try:
             assert (await c.bootstrap_inventory())["ok"] is True          # control: flat clears
             ib.positions[:] = [Position(LIVE, stock("SPYX", 1000001), 0.0, 40.0)]
+            once = await c.bootstrap_inventory()        # LR7 v2 / V2-B: changed since the last helper read: refuses once
+            assert once["ok"] is False and "changed" in once["incoherent"]
             assert (await c.bootstrap_inventory())["ok"] is True          # one zero row is flat
             ib.positions.append(Position(LIVE, stock("SPYX", 1000001), 0.0, 40.0))
             bad = await c.bootstrap_inventory()

@@ -512,6 +512,9 @@ async def _restart(ib, tmp_path):
     c2.settings = c2.session.settings = dataclasses.replace(c2.settings, expected_regime="margin_no_borrow", entry_stage=2)
     ib2._trades = [t for t in _die_ib._trades if id(t) not in _die_ib._held]
     ib2.positions, ib2.executions = list(_die_ib.positions), list(_die_ib.executions)
+    # the same Gateway keeps its own copies (the broker-assigned OCA echo the first process pinned)
+    ib2._wire = dict(_die_ib._wire)
+    ib2.bracket_oca_group, ib2.bracket_oca_type = _die_ib.bracket_oca_group, _die_ib.bracket_oca_type
     ib2.next_perm, ib2.next_id = _die_ib.next_perm + 100, _die_ib.next_id + 100
     ib2.status_on_listing = _die_ib.status_on_listing     # the same Gateway: status after each open row
     said: list = []
@@ -694,7 +697,6 @@ def test_next_session_parent_aged_out_follows_bracket_protection_and_sends_nothi
     read, the stop still works. The gate does not call it "partly echoed"; the group's
     state is bracket.protection's (item 2's FILLED/CLOSED/UNKNOWN rules), and nothing is
     sent or cancelled either way."""
-    from stock_agent.ibkr import bracket
     async def go():
         ib, c = await _sent_and_filled(tmp_path, monkeypatch)
         _die(c)
@@ -703,9 +705,8 @@ def test_next_session_parent_aged_out_follows_bracket_protection_and_sends_nothi
         ib2, c2, said = await _restart(ib, tmp_path)
         try:
             row = c2.orders.bracket_groups(open_only=True)[0]
-            trades = list(await c2.ib.reqAllOpenOrdersAsync()) + list(await c2.ib.reqCompletedOrdersAsync(False))
-            state, _why = bracket.protection(bracket.BracketGroup.from_row(row), trades, 1,
-                                             account=c2.account, client_id=c2.settings.client_id)
+            # the oracle sees the same evidence as the gate (fresh rows and their raw wire copies)
+            state, _why = await c2._group_protection(row)
             why = c2.reconcile_freeze_reason() or ""
             assert "partly echoed" not in why
             if state.name in rg.OK_STATES:

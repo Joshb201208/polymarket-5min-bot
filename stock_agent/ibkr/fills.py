@@ -56,6 +56,20 @@ CREATE INDEX IF NOT EXISTS execs_key ON execs(correction_key);
 """
 
 
+class RevisionConflict(Exception):
+    """Risk S2 on 25c56c4: an execDetails row whose execId is already journalled with a
+    different identity, quantity, price or liquidation flag. Nothing was written."""
+
+    def __init__(self, exec_id: str, old: dict[str, Any], new: dict[str, Any]) -> None:
+        super().__init__("a revised execution with a journalled execId")
+        self.exec_id, self.old, self.new = exec_id, old, new
+
+
+# the fields a same-execId revision may never change (stored column, row index)
+_REVISION_FIELDS = (("perm_id", 3), ("api_order_id", 4), ("client_id", 5), ("order_ref", 6), ("con_id", 7),
+                    ("side", 10), ("shares", 11), ("price", 12), ("liquidation", 15))
+
+
 def correction_key(exec_id: str) -> str:
     return exec_id.rsplit(".", 1)[0] if "." in exec_id else exec_id
 
@@ -147,6 +161,15 @@ class FillJournal:
                str(getattr(contract, "currency", "") or "").upper() or None,
                str(getattr(execution, "acctNumber", "") or "") or None)
         with self._lock:
+            # Risk S2 on 25c56c4: one compare and write under the journal's lock; a stored row
+            # is never overwritten by a revision of its identity, quantity, price or flag
+            old = self._db.execute("SELECT " + ", ".join(c for c, _ in _REVISION_FIELDS)
+                                   + " FROM execs WHERE exec_id=?", (eid,)).fetchone()
+            # (a stored permId 0 enriched to its permId is not a revision: Risk V1's recovery path)
+            if old is not None and any(old[i] != row[j] for i, (c, j) in enumerate(_REVISION_FIELDS)
+                                       if not (c == "perm_id" and not old[i])):
+                raise RevisionConflict(eid, {c: old[i] for i, (c, _j) in enumerate(_REVISION_FIELDS)},
+                                       {c: row[j] for c, j in _REVISION_FIELDS})
             self._db.execute(
                 "INSERT INTO execs (exec_id, correction_key, rank, perm_id, api_order_id, client_id, order_ref,"
                 " con_id, sec_type, symbol, side, shares, price, cum_qty, exec_time, liquidation, received_at,"
@@ -270,4 +293,4 @@ class FillJournal:
         return {r[0] for r in self._db.execute("SELECT exec_id FROM execs")}
 
 
-__all__ = ["LIQUIDATION_SOURCE", "OUR_PREFIX", "UNSET_DOUBLE", "FillJournal", "correction_key"]
+__all__ = ["LIQUIDATION_SOURCE", "OUR_PREFIX", "UNSET_DOUBLE", "FillJournal", "RevisionConflict", "correction_key"]
